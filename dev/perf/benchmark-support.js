@@ -70,6 +70,177 @@ export function asRecord(value) {
         null;
 }
 
+const importFailureDiagnosticMaxTextLength = 2048;
+const importFailureDiagnosticMaxItems = 6;
+
+/**
+ * Convert error detail exposed by the browser into a bounded JSON-safe value.
+ * @param {unknown} value
+ * @param {number} [depth]
+ * @returns {Record<string, unknown>|null}
+ */
+function summarizeSerializedImportError(value, depth = 0) {
+    if (typeof value === 'string') {
+        const message = boundedImportFailureText(value);
+        return message === null ? null : {message};
+    }
+    const error = asRecord(value);
+    if (error === null) { return null; }
+    /** @type {Record<string, unknown>} */
+    const result = {};
+    const name = boundedImportFailureText(error.name, 128);
+    const message = boundedImportFailureText(error.message ?? error.error, importFailureDiagnosticMaxTextLength);
+    const code = boundedImportFailureText(error.code, 128);
+    if (name !== null) { result.name = name; }
+    if (message !== null) { result.message = message; }
+    if (code !== null) { result.code = code; }
+    if (depth < 2 && Object.hasOwn(error, 'cause') && error.cause !== null) {
+        const cause = summarizeSerializedImportError(error.cause, depth + 1);
+        if (cause !== null) { result.cause = cause; }
+    }
+    return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} [maxLength]
+ * @returns {string|null}
+ */
+function boundedImportFailureText(value, maxLength = importFailureDiagnosticMaxTextLength) {
+    if (typeof value !== 'string') { return null; }
+    const text = value.trim();
+    if (text.length === 0) { return null; }
+    return text.length <= maxLength ? text : `${text.slice(0, maxLength)}…[truncated]`;
+}
+
+/**
+ * Capture the strongest bounded import-failure detail exposed to the browser
+ * qualification harness. The current completion event reports counts and
+ * imported titles, but does not normally serialize the underlying Error list.
+ * @param {unknown} value
+ * @returns {Record<string, unknown>}
+ */
+export function summarizeImportFailureDiagnostics(value) {
+    const data = asRecord(value) ?? {};
+    const completion = asRecord(data.completion) ?? {};
+    const debug = asRecord(data.lastImportDebug);
+    /** @type {[string, unknown][]} */
+    const candidateErrors = [
+        ['completion.errors[0]', Array.isArray(completion.errors) ? completion.errors[0] : null],
+        ['completion.firstError', completion.firstError],
+        ['lastImportDebug.errors[0]', Array.isArray(debug?.errors) ? debug.errors[0] : null],
+        ['lastImportDebug.firstError', debug?.firstError],
+        ['lastImportDebug.error', debug?.error],
+    ];
+    let firstUnderlyingError = null;
+    for (const [source, value1] of candidateErrors) {
+        const error = summarizeSerializedImportError(value1);
+        if (error !== null) {
+            firstUnderlyingError = {source, error};
+            break;
+        }
+    }
+    const importedTitles = Array.isArray(completion.importedTitles) ?
+completion.importedTitles
+    .slice(0, importFailureDiagnosticMaxItems)
+    .map((title) => boundedImportFailureText(title, 256))
+    .filter((title) => title !== null) :
+[];
+    const completionSummary = {
+        importRunGeneration: optionalMetric(completion.importRunGeneration),
+        importRunCurrent: typeof completion.importRunCurrent === 'boolean' ? completion.importRunCurrent : null,
+        errorCount: optionalMetric(completion.errorCount),
+        importedTitles,
+        sequence: optionalMetric(completion.sequence),
+        completedAtEpochMs: optionalMetric(completion.completedAtEpochMs),
+        completedAtMonotonicMs: optionalMetric(completion.completedAtMonotonicMs),
+    };
+    /**
+     * @param {unknown} items
+     * @returns {unknown[]}
+     */
+    const phases = (items) => (Array.isArray(items) ?
+items.slice(-importFailureDiagnosticMaxItems).map((item) => {
+    const phase = asRecord(item);
+    return phase === null ?
+null :
+{
+    phase: boundedImportFailureText(phase.phase, 256) ?? boundedImportFailureText(phase.label, 256),
+    elapsedMs: optionalMetric(phase.elapsedMs),
+};
+}).filter((item) => item !== null) :
+[]);
+    const debugSummary = debug === null ?
+null :
+{
+    dictionaryTitle: boundedImportFailureText(debug.dictionaryTitle, 256),
+    hasResult: typeof debug.hasResult === 'boolean' ? debug.hasResult : null,
+    resultTitle: boundedImportFailureText(debug.resultTitle, 256),
+    errorCount: optionalMetric(debug.errorCount),
+    addSettingsErrorCount: optionalMetric(debug.addSettingsErrorCount),
+    usesFallbackStorage: typeof debug.usesFallbackStorage === 'boolean' ? debug.usesFallbackStorage : null,
+    importerPhases: phases(debug.importerPhaseTimings),
+    localPhases: phases(debug.localPhaseTimings),
+    operationCorrelation: 'latest global snapshot; completion-operation correlation is not guaranteed',
+};
+    const stepHistory = Array.isArray(data.stepTimingHistory) ?
+data.stepTimingHistory.slice(-importFailureDiagnosticMaxItems).map((item) => {
+    const step = asRecord(item);
+    return step === null ?
+null :
+{
+    dictionaryIndex: optionalMetric(step.dictionaryIndex),
+    stepDisplay: boundedImportFailureText(step.stepDisplay, 128),
+    label: boundedImportFailureText(step.label, 256),
+    elapsedMs: optionalMetric(step.elapsedMs),
+    heapDeltaBytes: optionalMetric(step.heapDeltaBytes),
+    finalOpenStep: step.finalOpenStep === true,
+};
+}).filter((item) => item !== null) :
+[];
+    const visibleErrorText = boundedImportFailureText(data.visibleErrorText ?? data.errorText);
+    const progressLabel = boundedImportFailureText(data.progressLabel, 256);
+    const consoleErrors = Array.isArray(data.consoleErrors) ?
+data.consoleErrors.slice(-importFailureDiagnosticMaxItems)
+    .map((message) => boundedImportFailureText(message, 1024))
+    .filter((message) => message !== null) :
+[];
+    const storage = asRecord(data.openStorageDiagnostics);
+    const openStorageDiagnostics = storage === null ?
+null :
+{
+    mode: boundedImportFailureText(storage.mode, 128),
+    openFailureClass: boundedImportFailureText(storage.openFailureClass, 128),
+    lastError: boundedImportFailureText(storage.lastError, 1024),
+    opfsVfsPtr: optionalMetric(storage.opfsVfsPtr),
+    opfsReadyTimeoutMs: optionalMetric(storage.opfsReadyTimeoutMs),
+};
+    let detailAvailability = 'completion-and-progress-only';
+    if (firstUnderlyingError !== null) {
+        detailAvailability = 'serialized-underlying-error';
+    } else if (visibleErrorText !== null) {
+        detailAvailability = 'visible-error-text-only';
+    } else if (consoleErrors.length > 0) {
+        detailAvailability = 'browser-console-errors-only';
+    }
+    return {
+        schemaVersion: 1,
+        dictionary: boundedImportFailureText(data.dictionary, 256),
+        detailAvailability,
+        firstUnderlyingError,
+        visibleErrorText,
+        progressLabel,
+        completion: completionSummary,
+        recentImportSteps: stepHistory,
+        lastImportDebug: debugSummary,
+        openStorageDiagnostics,
+        browserConsoleErrors: consoleErrors,
+        note: firstUnderlyingError !== null ?
+            'The first serialized importer error is retained above.' :
+            'The completion signal exposes an error count but no underlying Error list; this is the strongest bounded evidence exposed to the qualification page.',
+    };
+}
+
 /**
  * Missing diagnostic metrics are not measurements of zero work.
  * @param {unknown} value
