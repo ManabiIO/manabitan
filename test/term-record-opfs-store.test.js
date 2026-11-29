@@ -6524,6 +6524,7 @@ describe('TermRecordOpfsStore preserves length-delimited Unicode fields', () => 
 describe('TermRecordOpfsStore query-scoped exact reads', () => {
     /**
      * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null}} [options]
+     * @returns {Promise<{dictionaryName: string, store: TermRecordOpfsStore, files: Map<string, Uint8Array>}>}
      */
     async function importFixture({fileFactory = () => null} = {}) {
         const dictionaryName = 'Scoped';
