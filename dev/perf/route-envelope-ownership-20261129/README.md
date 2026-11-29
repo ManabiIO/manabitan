@@ -87,8 +87,8 @@ a stable magnitude or percentage. The evidence supporting this small change
 is the consistent direction against both controls and the directly verified
 removal of more than 20 MB of copying/allocation without replacement work.
 
-`observations.json` preserves all eighteen unrounded results and all twelve
-matched differences. `manifest.json` records source, fixture and harness
+[The original observations](observations.json) preserve all eighteen unrounded results and all twelve
+matched differences. [The provenance manifest](manifest.json) records source, fixture and harness
 identities. Those source hashes were assembled after execution from the
 unchanged, reviewed runtime diff; the original runner did not perform automatic
 pre/post source checks. `acquisition-driver.mjs.txt` preserves that exact
@@ -100,7 +100,7 @@ measured patch and SHA remain in the manifest; the final formatted SHA is
 recorded separately. A TypeScript lexer comparison excludes trivia and verifies
 that every token remains identical. This formatting change was not retimed.
 
-The portable `test/perf/route-envelope-ownership-20261129/replay.mjs` was prepared afterward. It replaces absolute acquisition
+The [portable replay](../../../test/perf/route-envelope-ownership-20261129/replay.mjs) was prepared afterward. It replaces absolute acquisition
 paths with arguments and adds prospective pre/post fingerprints of runtime
 inputs. Its functional smoke is separate from the fixed cohort above. Do not
 attribute those newer fingerprint checks to the original measurements.
@@ -204,5 +204,5 @@ frozen baseline with the original timeout/assertions and identical settings.
 The complete-suite result remains a timeout-bearing result; it is not
 relabeled as green. Normal hosted CI must still close that gate.
 
-`validation.json` records the commands, results, limitations and receipt hashes;
+[The validation receipts](validation.json) record the commands, results, limitations and receipt hashes;
 `validation-logs` preserves the full-suite and focused verification output.
