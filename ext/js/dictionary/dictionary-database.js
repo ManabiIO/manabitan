@@ -5329,8 +5329,8 @@ void 0 :
                         const checkpoint = /** @type {unknown} */ (this._safeParseJson(this._asString(job.checkpointJson), null));
                         if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) { return false; }
                         const sampler = /** @type {unknown} */ (Reflect.get(checkpoint, 'sampler'));
-                        const summary = sampler && typeof sampler === 'object' ? /** @type {unknown} */ (Reflect.get(sampler, 'summary')) : null;
-                        const entries = summary && typeof summary === 'object' ? /** @type {unknown} */ (Reflect.get(summary, 'entries')) : null;
+                        const samplerSummary = sampler && typeof sampler === 'object' ? /** @type {unknown} */ (Reflect.get(sampler, 'summary')) : null;
+                        const entries = samplerSummary && typeof samplerSummary === 'object' ? /** @type {unknown} */ (Reflect.get(samplerSummary, 'entries')) : null;
                         const samples = /** @type {unknown} */ (Reflect.get(checkpoint, 'samples'));
                         return Reflect.get(checkpoint, 'legacyProbe') === false &&
                         Reflect.get(checkpoint, 'publishedBatches') === 0 &&
