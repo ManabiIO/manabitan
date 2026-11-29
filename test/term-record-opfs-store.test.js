@@ -6522,12 +6522,16 @@ describe('TermRecordOpfsStore preserves length-delimited Unicode fields', () => 
 });
 
 describe('TermRecordOpfsStore query-scoped exact reads', () => {
-    async function importFixture() {
+    /**
+     * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null}} [options]
+     * @returns {Promise<{dictionaryName: string, store: TermRecordOpfsStore, files: Map<string, Uint8Array>}>}
+     */
+    async function importFixture({fileFactory = () => null} = {}) {
         const dictionaryName = 'Scoped';
         /** @type {Map<string, Uint8Array>} */
         const files = new Map();
         const store = new TermRecordOpfsStore();
-        store._recordsDirectoryHandle = createFakeDirectoryHandle(files);
+        store._recordsDirectoryHandle = createFakeDirectoryHandle(files, {fileFactory});
         store.setRawTermBankSourceBytes(128 * 1024 * 1024);
         await store.beginImportSession();
         for (const [i, expression, reading] of /** @type {const} */ ([[0, '猫', 'ねこ'], [1, '犬', 'いぬ']])) {
@@ -6547,6 +6551,20 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         await store.endImportSession();
         return {dictionaryName, store, files};
     }
+
+    test('reuses retained route chunks for native File snapshots', async () => {
+        const {store, dictionaryName} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        const readRange = vi.spyOn(store, '_readFileRange');
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+        assert.ok(view);
+        assert.equal(
+            readRange.mock.calls.filter(([file, start]) => file.name.endsWith('.mbti') && start >= 40).length,
+            0,
+        );
+    });
 
     test('keeps independent exact reads private until a full prefix load', async () => {
         const {store, dictionaryName} = await importFixture();
