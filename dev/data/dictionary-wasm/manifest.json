@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "7b5bb45309d141eaa296ecef6c3cef7a94f22760266217a7c26dc467ea6db39c",
+    "sourceDigest": "3c031270219d65283551dba28577b28d3b3184eefca4587045db8169dc7ad996",
     "sourceFileCount": 14,
     "targets": [
         {
@@ -21,7 +21,7 @@
                 "-Wl,-z,stack-size=65536",
                 "-Wl,--strip-all"
             ],
-            "sha256": "40948d5c20d26253e86c93d267e3cbb3817ea87c9731e02bcca0523c0eb3d6af"
+            "sha256": "6bd9fe86d20561b4725aaba6794184679d5fcdad71c90cdd8f8f0c720b2f9cff"
         },
         {
             "name": "term-bank-parser.wasm",
