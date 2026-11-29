@@ -1725,7 +1725,7 @@ test('raw-only strategy re-admits v2 no-gain generations only when discovery fou
         sql: 'INSERT INTO termContentOptimizationJobs(jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, cursorJson, checkpointJson, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
         bind: ['history-' + generation, 'Corpus-' + generation, generation, version, phase, 'null', JSON.stringify(checkpoint)],
     });
-    const emptyV2Discovery = {legacyProbe: false, publishedBatches: 0, sampleMode: 'summary', sampler: {summary: {entries: 0}}, samples: []};
+    const emptyV2Discovery = {publishedBatches: 0, sampleMode: 'summary', sampler: {summary: {entries: 0}}, samples: []};
 
     putDictionary('Corpus-empty', 'generation-empty');
     putHistory('generation-empty', 'no-gain', emptyV2Discovery);
@@ -1733,6 +1733,19 @@ test('raw-only strategy re-admits v2 no-gain generations only when discovery fou
         dictionaryTitle: 'Corpus-empty', dictionaryGeneration: 'generation-empty',
     });
     connection.exec({sql: 'DELETE FROM dictionaries WHERE title = ?', bind: ['Corpus-empty']});
+
+    putDictionary('Corpus-explicit-false', 'generation-explicit-false');
+    putHistory('generation-explicit-false', 'no-gain', {...emptyV2Discovery, legacyProbe: false});
+    expect(database._findOnlineContentOptimizationCandidate(strategy)).toMatchObject({
+        dictionaryTitle: 'Corpus-explicit-false', dictionaryGeneration: 'generation-explicit-false',
+    });
+    connection.exec({sql: 'DELETE FROM dictionaries WHERE title = ?', bind: ['Corpus-explicit-false']});
+
+    putDictionary('Corpus-active-probe', 'generation-active-probe');
+    putHistory('generation-active-probe', 'no-gain', {...emptyV2Discovery, legacyProbe: true});
+    putDictionary('Corpus-invalid-probe', 'generation-invalid-probe');
+    putHistory('generation-invalid-probe', 'no-gain', {...emptyV2Discovery, legacyProbe: null});
+    expect(database._findOnlineContentOptimizationCandidate(strategy)).toBeNull();
 
     putDictionary('Corpus-completed', 'generation-completed');
     putHistory('generation-completed', 'completed', emptyV2Discovery);

@@ -5332,7 +5332,9 @@ void 0 :
                         const samplerSummary = sampler && typeof sampler === 'object' ? /** @type {unknown} */ (Reflect.get(sampler, 'summary')) : null;
                         const entries = samplerSummary && typeof samplerSummary === 'object' ? /** @type {unknown} */ (Reflect.get(samplerSummary, 'entries')) : null;
                         const samples = /** @type {unknown} */ (Reflect.get(checkpoint, 'samples'));
-                        return Reflect.get(checkpoint, 'legacyProbe') === false &&
+                        // Existing v2 jobs may omit the optional inactive flag.
+                        const legacyProbe = /** @type {unknown} */ (Reflect.get(checkpoint, 'legacyProbe'));
+                        return (typeof legacyProbe === 'undefined' || legacyProbe === false) &&
                         Reflect.get(checkpoint, 'publishedBatches') === 0 &&
                         Reflect.get(checkpoint, 'sampleMode') === 'summary' && entries === 0 &&
                         Array.isArray(samples) && samples.length === 0;
