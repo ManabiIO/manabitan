@@ -6566,6 +6566,23 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         );
     });
 
+    test('falls back to ranged reads when routed chunk bodies are not retained', async () => {
+        const {store, dictionaryName} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        assert.ok(store._exactLookupRoute);
+        for (const shard of store._exactLookupRoute.shards.values()) {
+            for (const chunk of shard.chunks) {
+                chunk.bytes = null;
+            }
+        }
+        const readRange = vi.spyOn(store, '_readFileRange');
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+        assert.ok(view);
+        assert.ok(readRange.mock.calls.some(([file]) => file.name.endsWith('.mbti')));
+    });
+
     test('keeps independent exact reads private until a full prefix load', async () => {
         const {store, dictionaryName} = await importFixture();
         assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
