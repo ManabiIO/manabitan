@@ -121,8 +121,12 @@ const MAX_SINGLE_LOOKUP_INDEX_READ_BYTES = 32 * 1024 * 1024;
 const MIN_DIRECT_LOOKUP_INDEX_READ_BYTES = 8 * 1024 * 1024;
 const LOOKUP_INDEX_READ_AHEAD_BYTES = 16 * 1024 * 1024;
 const EMPTY_BYTES = new Uint8Array(0);
+// Keep routing filters available for large dictionaries even when retaining
+// every index body would exceed the bounded in-memory cache. A route with
+// uncached bodies still narrows the normal ranged-reader path.
 const MAX_EXACT_LOOKUP_ROUTE_BYTES = 32 * 1024 * 1024;
 const MAX_EXACT_LOOKUP_SELECTED_BYTES = 64 * 1024 * 1024;
+const MAX_EXACT_LOOKUP_CACHED_BYTES = 32 * 1024 * 1024;
 const MAX_EXACT_LOOKUP_SELECTED_FRACTION = 0.75;
 const MAX_EXACT_LOOKUP_ROUTE_CHUNKS = 512;
 const MAX_EXACT_LOOKUP_ROUTE_TERMS = 64;
@@ -961,10 +965,10 @@ class DenseIdRecordStore {
 
 /** @typedef {Pick<PersistentRecordChunk, 'firstId'|'count'>} PersistentRecordRange */
 /** @typedef {PersistentRecordRange & {start: number, end: number, header: Uint8Array}} ExactLookupChunkRange */
-/** @typedef {ExactLookupChunkRange & {bytes: Uint8Array}} ExactLookupCachedChunk */
+/** @typedef {ExactLookupChunkRange & {bytes: Uint8Array|null}} ExactLookupCachedChunk */
 /** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[]}} ExactLookupShardSelection */
 /** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array})[]}} ExactLookupShardRoute */
-/** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, chunkCount: number, published: boolean}} ExactLookupRoute */
+/** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, cachedBytes: number, chunkCount: number, published: boolean}} ExactLookupRoute */
 /** @typedef {{dictionaryName: string, chunks: PersistentRecordChunk[], terms: Set<string>, isCurrent: () => boolean}} ExactLookupView */
 
 /**
@@ -4511,7 +4515,7 @@ COMPACT_RECORD_FIELDS_BYTES_PER_ROW :
                             chunk.bytes instanceof Uint8Array && chunk.start <= start && chunk.end >= end
                         )) ?? null;
                     }
-                    if (cachedChunk !== null) {
+                    if (cachedChunk?.bytes instanceof Uint8Array) {
                         return cachedChunk.bytes.subarray(start - cachedChunk.start, end - cachedChunk.start);
                     }
                     return rangedReader?.read(start, end) ?? this._readFileRange(indexFile, start, end);
@@ -6635,20 +6639,20 @@ view.chunks :
         if (dictionaryName === null) { return; }
         /** @type {ExactLookupRoute} */
         const route = this._exactLookupRoute ?? {
-            dictionaryName, shards: new Map(), bytes: 0, chunkCount: 0, published: false,
+            dictionaryName, shards: new Map(), bytes: 0, cachedBytes: 0, chunkCount: 0, published: false,
         };
         const base = splitPersistedTermLookupIndex(payload).base;
         const filter = buildTermLookupFilterFromBase(base, preparedFilter);
         if (
             filter === null || route.dictionaryName !== dictionaryName ||
             route.chunkCount >= MAX_EXACT_LOOKUP_ROUTE_CHUNKS ||
-            route.bytes + filter.byteLength + chunk.byteLength > MAX_EXACT_LOOKUP_ROUTE_BYTES
+            route.bytes + filter.byteLength > MAX_EXACT_LOOKUP_ROUTE_BYTES
         ) {
             this._exactLookupRoute = null;
             this._exactLookupRouteAbandoned = true;
             return;
         }
-        const retainedChunk = new Uint8Array(chunk);
+        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ? new Uint8Array(chunk) : null;
         let shard = route.shards.get(state);
         if (typeof shard === 'undefined') {
             shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: []};
@@ -6662,11 +6666,12 @@ view.chunks :
             count,
             start,
             end: shard.end,
-            header: retainedChunk.slice(0, LOOKUP_INDEX_CHUNK_HEADER_BYTES),
+            header: (retainedChunk ?? chunk).slice(0, LOOKUP_INDEX_CHUNK_HEADER_BYTES),
             filter,
             bytes: retainedChunk,
         });
-        route.bytes += filter.byteLength + retainedChunk.byteLength;
+        route.bytes += filter.byteLength;
+        route.cachedBytes += retainedChunk?.byteLength ?? 0;
         ++route.chunkCount;
         this._exactLookupRoute = route;
     }
