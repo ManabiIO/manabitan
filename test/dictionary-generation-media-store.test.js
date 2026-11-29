@@ -27,7 +27,7 @@ function stubOpfs(hooks = {}) {
         /**
          * @param {string} name
          * @param {{create?: boolean}} [options]
-         * @returns {Promise<{getFile: () => Promise<File>, createWritable: () => Promise<{write: (input: Blob|{position: number, data: Blob}) => Promise<void>, close: () => Promise<void>, abort: () => Promise<void>}>}>}
+         * @returns {Promise<{getFile: () => Promise<File>, createWritable: () => Promise<{write: (input: Blob|{position: number, data: Blob}) => Promise<void>, truncate: (size: number) => Promise<void>, close: () => Promise<void>, abort: () => Promise<void>}>}>}
          */
         async getFileHandle(name, {create = false} = {}) {
             if (!files.has(name)) {
@@ -55,6 +55,7 @@ function stubOpfs(hooks = {}) {
                                 buffer.slice(position + data.size),
                             ]);
                         },
+                        async truncate(size) { buffer = buffer.slice(0, size); },
                         async close() {
                             files.set(name, new File([buffer], name));
                             hooks.onClose?.();
@@ -453,6 +454,105 @@ describe('Dictionary generation media storage', () => {
         } finally {
             await staged.discard();
         }
+    });
+
+    test('stages source ranges before validation and publishes only after the checked index arrives', async () => {
+        const {blob, plan, inline} = createPack();
+        const files = stubOpfs();
+        const database = createStagingDatabase();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        const split = Math.floor(blob.size / 2);
+        await Promise.all([
+            staged.appendRange(0, blob.slice(0, split)),
+            staged.appendRange(split, blob.slice(split)),
+        ]);
+        expect(files.get(generation + '.bin')?.size).toBe(0);
+        await expect(database._awaitGenerationMediaPublication(plan.descriptor)).rejects.toThrow('does not match the owned write');
+        await staged.seal(plan);
+        await database._awaitGenerationMediaPublication(plan.descriptor);
+        const reopened = new DictionaryGenerationMediaStore();
+        await expect(reopened.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({content: inline.buffer});
+        await staged.discard();
+    });
+
+    test('reclaims quota-failed source ranges before the single-blob fallback', async () => {
+        /** @type {string[]} */
+        const events = [];
+        let failRangeWrite = true;
+        const files = stubOpfs({
+            async onWrite(position) {
+                events.push(`write:${position}`);
+                if (position > 0 && failRangeWrite) {
+                    failRangeWrite = false;
+                    throw new DOMException('Quota exceeded', 'QuotaExceededError');
+                }
+            },
+            onAbort() { events.push('abort'); },
+            onRemove() { events.push('remove'); },
+            onClose() { events.push('close'); },
+        });
+        const database = createStagingDatabase();
+        const {blob, plan} = createPack();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        await expect(staged.appendRange(0, blob)).rejects.toThrow('Quota exceeded');
+        await expect(staged.seal(plan)).rejects.toThrow('Quota exceeded');
+        await staged.discard();
+        expect(files.size).toBe(0);
+        expect(database._generationMediaWrite).toBeNull();
+        await expect(database.writeGenerationMedia(blob, plan)).resolves.toBe(true);
+        await expect(database._awaitGenerationMediaPublication(plan.descriptor)).resolves.toBeUndefined();
+        expect(events).toEqual([`write:${512 + plan.index.byteLength}`, 'abort', 'remove', 'write:0', 'close']);
+        expect(files.size).toBe(1);
+    });
+
+    test('handles failed range setup when every append is rejected before joining the write chain', async () => {
+        const files = stubOpfs({async onOpen() { throw new Error('Range setup failed'); }});
+        const database = createStagingDatabase();
+        const {plan} = createPack();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        await expect(staged.appendRange(0, new Blob())).rejects.toThrow('Invalid generation media source range');
+        await staged.discard();
+        expect(files.size).toBe(0);
+        expect(database.canWriteGenerationMedia()).toBe(true);
+    });
+
+    test('cancels and joins an in-flight source range before rollback removes its file', async () => {
+        const entered = deferPromise();
+        const resume = deferPromise();
+        /** @type {string[]} */
+        const events = [];
+        const files = stubOpfs({
+            async onWrite() {
+                events.push('write-start');
+                entered.resolve(void 0);
+                await resume.promise;
+                events.push('write-finish');
+            },
+            onAbort() { events.push('abort'); },
+            onClose() { events.push('close'); },
+            onRemove() { events.push('remove'); },
+        });
+        const database = createStagingDatabase();
+        const {blob, plan} = createPack();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        const append = staged.appendRange(0, blob);
+        await entered.promise;
+        const discarded = staged.discard();
+        const rollback = database._rollbackGenerationMedia(generation);
+        try {
+            expect(files.has(generation + '.bin')).toBe(true);
+            expect(events).toEqual(['write-start']);
+        } finally {
+            resume.resolve(void 0);
+            await Promise.all([append, discarded, rollback]);
+        }
+        expect(events).toEqual(['write-start', 'write-finish', 'abort', 'remove']);
+        expect(files.has(generation + '.bin')).toBe(false);
+        expect(database.canWriteGenerationMedia()).toBe(true);
     });
 
     test('cancels a delayed open and joins the single cleanup without selecting an index', async () => {

@@ -1573,7 +1573,8 @@ export class DictionaryImporter {
         let sourceMediaPreparation = null;
         const stagedSourceMedia = {
             preparation: /** @type {Promise<import('./source-zip-media-preparation.js').SpeculativeSourceMedia|null>|null} */ (null),
-            write: /** @type {ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayload']>|null} */ (null),
+            write: /** @type {ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayload']>|ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayloadRanges']>|null} */ (null),
+            failure: /** @type {Error|null} */ (null),
         };
         const discardStagedSourceMedia = async () => {
             await stagedSourceMedia.preparation;
@@ -1687,11 +1688,27 @@ export class DictionaryImporter {
                 dictionaryDatabase.canWriteGenerationMedia()
             );
             if (canPackSourceMedia && archiveCatalog === 'dense-zip' && archiveContent instanceof Blob) {
-                sourceMediaPreparation = startSourceZipMediaPreparation(archiveContent, () => this._isCancelled());
+                sourceMediaPreparation = startSourceZipMediaPreparation(archiveContent, () => this._isCancelled(), (geometry, offset, blob) => {
+                    if (!acceptMediaPrefetch || this._isCancelled() || stagedSourceMedia.failure !== null) { return; }
+                    try {
+                        if (stagedSourceMedia.write === null) {
+                            stagedSourceMedia.write = dictionaryDatabase.stageGenerationMediaPayloadRanges(geometry);
+                        }
+                        const staged = stagedSourceMedia.write;
+                        if (!('appendRange' in staged)) { return; }
+                        void staged.appendRange(offset, blob).catch((error) => {
+                            stagedSourceMedia.failure = toError(error);
+                        });
+                    } catch (error) {
+                        stagedSourceMedia.failure = toError(error);
+                    }
+                });
                 if (sourceMediaPreparation !== null) {
                     stagedSourceMedia.preparation = sourceMediaPreparation.result.then((prepared) => {
                         if (prepared === null || !acceptMediaPrefetch || this._isCancelled()) { return prepared; }
                         try {
+                            if (stagedSourceMedia.failure !== null) { return prepared; }
+                            if (stagedSourceMedia.write !== null) { return prepared; }
                             stagedSourceMedia.write = dictionaryDatabase.stageGenerationMediaPayload(prepared.blob, prepared.plan);
                         } catch (error) {
                             // A staging admission failure leaves the readonly

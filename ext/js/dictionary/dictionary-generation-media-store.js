@@ -17,6 +17,7 @@
 
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {deferPromise} from '../core/utilities.js';
+import {safePerformance} from '../core/safe-performance.js';
 
 const DIRECTORY = 'manabitan-dictionary-media-v1';
 const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -87,7 +88,7 @@ export function createGenerationMediaIndex(records, dataBytes) {
  * the index against the actual immutable source span.
  * @param {number} count
  * @param {(index: number) => string} getPath
- * @returns {{write: (index: number, path: string, offset: number, length: number, outputLength: number, method: number, signature: number) => boolean, finish: (dataBytes: number) => GenerationMediaIndex|null}|null}
+ * @returns {{geometry: () => Omit<GenerationMediaDescriptor, 'dataBytes'>, write: (index: number, path: string, offset: number, length: number, outputLength: number, method: number, signature: number) => boolean, finish: (dataBytes: number) => GenerationMediaIndex|null}|null}
  */
 export function createGenerationMediaIndexWriter(count, getPath) {
     const layout = createGenerationMediaIndexLayout(count, getPath)
@@ -104,6 +105,9 @@ export function createGenerationMediaIndexWriter(count, getPath) {
     let end = 0
     let settled = false
     return {
+        geometry() {
+            return {version: 2, prefix, suffix, firstId, slotCount, count};
+        },
         write(i, path, offset, length, outputLength, method, signature) {
             if (settled || !Number.isInteger(i) || i < 0 || i >= count ||
             !isMediaRange(offset, length, outputLength, method, MAX_DATA_BYTES) ||
@@ -415,6 +419,154 @@ export class DictionaryGenerationMediaStore {
         return {
             promise,
             select,
+            cancel: () => {
+                cancelled = true;
+                selection.resolve(null);
+            },
+        };
+    }
+
+    /**
+     * Stage consecutive source spans before their bytes have been validated.
+     * The generation remains journal-owned and unpublished until select() is
+     * called with the completed, CRC-checked index.
+     * @param {string} generationId
+     * @param {Omit<GenerationMediaDescriptor, 'dataBytes'>} geometry
+     * @returns {{promise: Promise<void>, appendRange: (offset: number, blob: Blob) => Promise<void>, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
+     * @throws {Error} If the staging geometry is invalid.
+     */
+    stageRanges(generationId, geometry) {
+        if (
+            !GENERATION_ID.test(generationId) || geometry.version !== 2 ||
+            typeof geometry.prefix !== 'string' || typeof geometry.suffix !== 'string' ||
+            !Number.isSafeInteger(geometry.firstId) || geometry.firstId < 0 ||
+            !Number.isSafeInteger(geometry.slotCount) || geometry.slotCount <= 0 || geometry.slotCount > MAX_ROWS ||
+            !Number.isSafeInteger(geometry.count) || geometry.count <= 0 || geometry.count > geometry.slotCount
+        ) {
+            throw new Error('Invalid generation media range staging geometry');
+        }
+        const payloadOffset = HEADER_BYTES + geometry.slotCount * ROW_BYTES;
+        const selection = /** @type {import('core').DeferredPromiseDetails<GenerationMediaPrefix|null>} */ (deferPromise());
+        let cancelled = false;
+        let selected = false;
+        let expectedOffset = 0;
+        const metrics = {setupMs: 0, payloadWriteMs: 0, indexWriteMs: 0, closeMs: 0, fileSnapshotMs: 0, headerValidationMs: 0, totalMs: 0};
+        const startedAt = safePerformance.now();
+        let writable = /** @type {FileSystemWritableFileStream|null} */ (null);
+        let closed = false;
+        let writeChain = Promise.resolve().then(async () => {
+            if (cancelled) { return; }
+            const directory = await this._getDirectory(true);
+            if (cancelled) { return; }
+            if (directory === null) { throw new Error('Dictionary media requires OPFS'); }
+            const handle = await directory.getFileHandle(generationId + '.bin', {create: true});
+            if (cancelled) { return; }
+            writable = await handle.createWritable();
+            metrics.setupMs = safePerformance.now() - startedAt;
+        });
+        // Setup starts before callers know whether range staging is usable. Keep
+        // a failed setup handled even if every attempted append is rejected
+        // before it can join the write chain.
+        writeChain.catch(() => {});
+        /**
+         * @param {number} offset
+         * @param {Blob} blob
+         * @returns {Promise<void>}
+         * @throws {Error} If this range is invalid or the writer fails.
+         */
+        const appendRange = (offset, blob) => {
+            if (
+                cancelled || selected || !Number.isSafeInteger(offset) || offset !== expectedOffset ||
+                !(blob instanceof Blob) || blob.size <= 0 || expectedOffset + blob.size > MAX_DATA_BYTES
+            ) {
+                return Promise.reject(new Error('Invalid generation media source range'));
+            }
+            expectedOffset += blob.size;
+            const queued = writeChain.then(async () => {
+                if (cancelled) { return; }
+                if (writable === null) { throw new Error('Generation media range writer is unavailable'); }
+                const start = safePerformance.now();
+                await writable.write({type: 'write', position: payloadOffset + offset, data: blob});
+                metrics.payloadWriteMs += safePerformance.now() - start;
+            });
+            writeChain = queued;
+            return queued;
+        };
+        const promise = (async () => {
+            try {
+                const selectedPrefix = await selection.promise;
+                if (selectedPrefix === null || cancelled) {
+                    await writeChain.catch(() => {});
+                    throw new DOMException('Generation media range staging cancelled', 'AbortError');
+                }
+                await writeChain;
+                if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                if (writable === null || expectedOffset !== selectedPrefix.descriptor.dataBytes) {
+                    throw new Error('Generation media source ranges do not match the validated span');
+                }
+                let t = safePerformance.now();
+                await writable.truncate(payloadOffset + selectedPrefix.descriptor.dataBytes);
+                await writable.write({type: 'write', position: 0, data: selectedPrefix.prefix});
+                metrics.indexWriteMs = safePerformance.now() - t;
+                t = safePerformance.now();
+                await writable.close();
+                metrics.closeMs = safePerformance.now() - t;
+                closed = true;
+                const directory = await this._getDirectory(false);
+                if (directory === null) { throw new Error('Missing generation media directory'); }
+                const handle = await directory.getFileHandle(generationId + '.bin');
+                t = safePerformance.now();
+                const file = await handle.getFile();
+                metrics.fileSnapshotMs = safePerformance.now() - t;
+                t = safePerformance.now();
+                await this._validateFile(file, generationId, selectedPrefix.descriptor, selectedPrefix.descriptorKey);
+                metrics.headerValidationMs = safePerformance.now() - t;
+                metrics.totalMs = safePerformance.now() - startedAt;
+            } catch (error) {
+                if (writable !== null && !closed) {
+                    closed = true;
+                    try {
+                        await writable.abort(error);
+                    } catch (abortError) {
+                        throw new AggregateError([error, abortError], 'Generation media range write and abort failed');
+                    }
+                }
+                throw error;
+            } finally {
+                if (writable !== null && !closed) {
+                    closed = true;
+                    await writable.abort();
+                }
+            }
+        })();
+        void promise.catch(() => {});
+        /**
+         * @param {GenerationMediaIndex} plan
+         * @returns {string}
+         * @throws {Error} If the selected plan does not match the staged geometry.
+         */
+        const select = (plan) => {
+            if (selected || cancelled) { throw new Error('Generation media range staging is already settled'); }
+            const next = plan.descriptor;
+            if (
+                !isGenerationMediaDescriptor(next) || next.version !== geometry.version ||
+                next.prefix !== geometry.prefix || next.suffix !== geometry.suffix ||
+                next.firstId !== geometry.firstId || next.slotCount !== geometry.slotCount ||
+                next.count > geometry.count || plan.index.byteLength !== geometry.slotCount * ROW_BYTES
+            ) {
+                throw new Error('Validated generation media index does not match staged geometry');
+            }
+            const descriptorKey = encodeGenerationMediaDescriptor(next);
+            const prefix = new Blob([createHeader(generationId, descriptorKey), plan.index]);
+            selected = true;
+            selection.resolve({descriptor: {...next}, descriptorKey, prefix});
+            return descriptorKey;
+        };
+        return {
+            promise,
+            appendRange,
+            select,
+            getTimings: () => ({...metrics}),
             cancel: () => {
                 cancelled = true;
                 selection.resolve(null);

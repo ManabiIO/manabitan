@@ -29,25 +29,31 @@ async function prepare(archive) {
         if (!(archive instanceof Blob)) { throw new TypeError('Missing source ZIP'); }
         const entries = await readDenseZipDirectory(archive);
         if (entries === null) {
-            self.postMessage(null);
+            self.postMessage({type: 'result', value: null});
             return;
         }
         /* eslint-disable @stylistic/semi */
         const imageEntries = /** @type {import('@zip.js/zip.js').Entry[]} */ (
             /** @type {unknown} */ (entries.filter(({filename}) => getImageMediaTypeFromFileName(filename) !== null))
         )
-        const packed = await preparePackedSourceZipMediaIndex(archive, imageEntries, new RawZipPayloadReader(archive), () => {})
+        const packed = await preparePackedSourceZipMediaIndex(
+            archive,
+            imageEntries,
+            new RawZipPayloadReader(archive),
+            () => {},
+            (geometry, offset, blob) => self.postMessage({type: 'payload-range', geometry, offset, blob}),
+        )
         /* eslint-enable @stylistic/semi */
         if (packed === null) {
-            self.postMessage(null);
+            self.postMessage({type: 'result', value: null});
             return;
         }
         // eslint-disable-next-line @stylistic/semi
         const {blob, plan, ...metrics} = packed
-        self.postMessage({blob, plan, metrics}, [plan.index.buffer]);
+        self.postMessage({type: 'result', value: {blob, plan, metrics}}, [plan.index.buffer]);
     } catch (_) {
         // A malformed or unreferenced image declines speculative preparation.
         // The importer can still resolve the actually referenced entries.
-        self.postMessage(null);
+        self.postMessage({type: 'result', value: null});
     }
 }
