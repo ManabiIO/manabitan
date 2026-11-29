@@ -648,7 +648,8 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
             }));
         }
 
-        const matches = await Promise.allSettled(requests.map(({request}) => readContext.findFrameOverride({kind: 'raw-entry',
+        const findFrameOverride = readContext.findFrameOverride;
+        const matches = await Promise.allSettled(requests.map(({request}) => findFrameOverride({kind: 'raw-entry',
             logicalOffset: request.contentOffset,
             recordLength: request.contentLength,
             originalCodecId: null})));

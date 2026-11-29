@@ -1717,11 +1717,11 @@ test('raw-only strategy re-admits v2 no-gain generations only when discovery fou
     const {database, connection} = await createLayoutDatabase(0);
     const strategy = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
     const v2 = 'fastcover-f18-level3-16k-w64k-v2';
-    const putDictionary = (title, generation) => connection.exec({
+    const putDictionary = (/** @type {string} */ title, /** @type {string} */ generation) => connection.exec({
         sql: 'INSERT INTO dictionaries(title, version, summaryJson) VALUES (?, 1, ?)',
         bind: [title, JSON.stringify({title, importSuccess: true, storageGenerationId: generation})],
     });
-    const putHistory = (generation, phase, checkpoint, version = v2) => connection.exec({
+    const putHistory = (/** @type {string} */ generation, /** @type {string} */ phase, /** @type {object} */ checkpoint, /** @type {string} */ version = v2) => connection.exec({
         sql: 'INSERT INTO termContentOptimizationJobs(jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, cursorJson, checkpointJson, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
         bind: ['history-' + generation, 'Corpus-' + generation, generation, version, phase, 'null', JSON.stringify(checkpoint)],
     });
@@ -1761,6 +1761,7 @@ test('production discovery retains bounded raw-selector references after an earl
     const currentJob = database.getOnlineContentOptimizationJobs().find((entry) => entry.jobId === job.jobId);
     if (!currentJob) { throw new Error('Missing discovery owner'); }
     const page = await database.readOnlineContentOptimizationDiscoveryPage(currentJob, null, new AbortController().signal);
+    if (!('items' in page)) { throw new Error('Discovery page did not retain its references'); }
     expect(page.items).toEqual([{kind: 'reference', reference}]);
     expect(page.done).toBe(false);
     expect(iterate).toHaveBeenCalledOnce();

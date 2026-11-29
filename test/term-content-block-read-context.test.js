@@ -26,10 +26,10 @@ let contextFactoryId = 0;
 /**
  * @param {Map<number, Uint8Array>} references
  * @param {(identity: Identity) => Promise<Frame|null>} resolve
- * @param {{referenceGate?: Promise<unknown>, isCurrentFrame?: (identity: Identity, physicalKey: string) => Promise<boolean>, isCurrentFrameLayout?: (identity: Identity, layoutId: string) => Promise<boolean>, isCurrentRange?: (offset: number, length: number) => Promise<boolean>}} [options]
+ * @param {{referenceGate?: Promise<unknown>, findFrameOverride?: (query: {kind: 'legacy-entry'|'raw-entry', logicalOffset: number, recordLength: number, originalCodecId: string|null}) => Promise<Identity|null>, isCurrentFrame?: (identity: Identity, physicalKey: string) => Promise<boolean>, isCurrentFrameLayout?: (identity: Identity, layoutId: string) => Promise<boolean>, isCurrentRange?: (offset: number, length: number) => Promise<boolean>}} [options]
  * @returns {{acquire: () => ReadContext, counts: {live: number, acquired: number, forks: number, released: number}}}
  */
-function contextFactory(references, resolve, {referenceGate, isCurrentFrame, isCurrentFrameLayout, isCurrentRange} = {}) {
+function contextFactory(references, resolve, {referenceGate, findFrameOverride, isCurrentFrame, isCurrentFrameLayout, isCurrentRange} = {}) {
     const counts = {live: 0, acquired: 0, forks: 0, released: 0};
     const rootKey = `test-root-${++contextFactoryId}`;
     /**
@@ -65,6 +65,10 @@ function contextFactory(references, resolve, {referenceGate, isCurrentFrame, isC
                 const frame = await resolve(identity);
                 assertOwned();
                 return frame;
+            },
+            async findFrameOverride(query) {
+                assertOwned();
+                return findFrameOverride ? await findFrameOverride(query) : null;
             },
             fork() {
                 assertOwned();
@@ -355,7 +359,7 @@ test('the current replacement transient failure keeps its own taxonomy after a s
     expect(old.counts.live + current.counts.live).toBe(0);
 });
 
-test('raw scalar and batch reads use a single leased context without frame loaders', async () => {
+test('raw scalar and batch reads use one leased context while preserving direct byte reads', async () => {
     const resolve = vi.fn(async () => { throw new Error('Raw bytes unexpectedly resolved as a frame'); });
     const factory = contextFactory(new Map([[1, new Uint8Array([7])]]), resolve);
     const store = blockStore();
