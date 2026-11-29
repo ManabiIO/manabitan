@@ -66,6 +66,8 @@
         {"path": "dev/perf/import-qualification-ca365/package-preparation/package-native-projection-members.json", "ignore": true},
         {"path": "dev/perf/import-qualification-ca365/package-preparation/package-native-projection-receipt.json", "ignore": true},
         {"path": "dev/perf/import-qualification-ca365/package-preparation/review-summary.json", "ignore": true},
+        {"path": "test/perf/crc-shift-powers-20261129/evidence-index.json", "ignore": true},
+        {"path": "test/perf/crc-shift-powers-20261129/summary.json", "ignore": true},
 
         {
             "path": "test/perf/dictionaries.lock.json",
