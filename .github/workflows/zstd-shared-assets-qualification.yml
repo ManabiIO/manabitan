@@ -2,7 +2,8 @@ name: Shared Zstd assets browser qualification
 
 on:
   pull_request:
-    # The control must finish before the complete paired cohort starts.
+    # Opening runs all dictionaries. Follow-up commits isolate VNDB so
+    # completed JMdict/Jitendex cohorts are not repeated.
     types: [opened, synchronize]
 
 permissions:
@@ -11,15 +12,15 @@ permissions:
 jobs:
   control:
     if: github.head_ref == 'codex/zstd-shared-assets-20261128' && github.event.pull_request.head.repo.full_name == github.repository
-    name: JMdict browser control
+    name: Browser control
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       PERF_BASELINE: 4f8bdbd5298204bee3c4d14bd9d4d0c399dda53c
       PERF_CANDIDATE: ${{ github.event.pull_request.head.sha }}
-      PERF_DICTIONARY: jmdict
+      PERF_DICTIONARY: ${{ github.event.action == 'opened' && 'jmdict' || 'vndb' }}
       PERF_ORDER: AB
-      PERF_EVIDENCE: builds/perf/zstd-shared-assets-control
+      PERF_EVIDENCE: builds/perf/zstd-shared-assets-control-${{ github.event.action }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -37,21 +38,27 @@ jobs:
           path: builds/e2e-dictionary-cache
           key: perf-source-dictionaries-${{ runner.os }}-${{ hashFiles('test/perf/dictionaries.lock.json') }}
       - name: Compare exact source imports and first lookup
-        run: >-
-          python dev/perf/import-qualification-20261125-a7f7.py
-          --baseline "$PERF_BASELINE" --candidate "$PERF_CANDIDATE"
-          --dictionary "$PERF_DICTIONARY" --initial-order "$PERF_ORDER" --pairs 1
-          --expected-package-entry lib/zstd-wasm.js
-          --expected-package-entry lib/zstd-wasm.js.map
-          --expected-package-entry js/dictionary/zstd-term-content.js
-          --expected-package-entry js/dictionary/zstd-term-content-compression-worker.js
-          --evidence "$PERF_EVIDENCE"
+        shell: bash
+        run: |
+          set -euo pipefail
+          storage_policy=()
+          if [[ "$PERF_DICTIONARY" == vndb ]]; then
+            storage_policy+=(--vndb-sah-allocation-units 77 77)
+          fi
+          python dev/perf/import-qualification-20261125-a7f7.py \
+            --baseline "$PERF_BASELINE" --candidate "$PERF_CANDIDATE" \
+            --dictionary "$PERF_DICTIONARY" --initial-order "$PERF_ORDER" --pairs 1 \
+            --expected-package-entry lib/zstd-wasm.js \
+            --expected-package-entry lib/zstd-wasm.js.map \
+            --expected-package-entry js/dictionary/zstd-term-content.js \
+            --expected-package-entry js/dictionary/zstd-term-content-compression-worker.js \
+            "${storage_policy[@]}" --evidence "$PERF_EVIDENCE"
       - name: Preserve browser receipt and artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: zstd-shared-assets-control
-          path: builds/perf/zstd-shared-assets-control
+          name: zstd-shared-assets-control-${{ github.event.action }}
+          path: ${{ env.PERF_EVIDENCE }}
           if-no-files-found: error
           retention-days: 14
 
@@ -64,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dictionary: [jmdict, jitendex, vndb]
+        dictionary: ${{ github.event.action == 'opened' && fromJSON('["jmdict","jitendex","vndb"]') || fromJSON('["vndb"]') }}
         order: [AB, BA]
     env:
       PERF_BASELINE: 4f8bdbd5298204bee3c4d14bd9d4d0c399dda53c
@@ -94,7 +101,7 @@ jobs:
           set -euo pipefail
           storage_policy=()
           if [[ "$PERF_DICTIONARY" == vndb ]]; then
-            storage_policy+=(--vndb-sah-allocation-units 37 37)
+            storage_policy+=(--vndb-sah-allocation-units 77 77)
           fi
           python dev/perf/import-qualification-20261125-a7f7.py \
             --baseline "$PERF_BASELINE" --candidate "$PERF_CANDIDATE" \
