@@ -370,6 +370,27 @@ test('raw scalar and batch reads use one leased context while preserving direct 
     expect(resolve).not.toHaveBeenCalled();
 });
 
+test.each([true, false])('keeps later raw rows in mixed batches with override lookup %s', async (withFinder) => {
+    const resolve = vi.fn(async () => frame('mixed:frame'));
+    const factory = contextFactory(new Map([[1, reference()], [2, new Uint8Array([7])]]), resolve);
+    const store = blockStore();
+    store.setReadContextProvider(() => {
+        const context = factory.acquire();
+        if (!withFinder) { delete context.findFrameOverride; }
+        return context;
+    });
+    expect(await store.readDetailed(2, 1, 'raw')).toEqual({status: 'ok', bytes: new Uint8Array([7])});
+    expect(await store.readDetailedBatch([
+        {contentOffset: 1, contentLength: 3, contentDictName: 'raw-block-v1'},
+        {contentOffset: 2, contentLength: 1, contentDictName: 'raw'},
+    ])).toEqual([
+        {status: 'ok', bytes: new Uint8Array([1, 2, 3])},
+        {status: 'ok', bytes: new Uint8Array([7])},
+    ]);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(factory.counts.live).toBe(0);
+});
+
 test('provider failures remain temporary and null providers preserve legacy reads', async () => {
     const store = blockStore();
     store.setReadContextProvider(() => { throw new Error('Lease admission unavailable'); });

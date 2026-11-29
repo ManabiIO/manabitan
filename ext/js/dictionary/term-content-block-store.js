@@ -639,38 +639,32 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
      */
     async _readRawEntryBatch(requests, readContext) {
         if (requests.length === 0) { return []; }
-        if (readContext === null || typeof readContext.findFrameOverride !== 'function') {
-            return await Promise.all(requests.map(async ({request}) => {
-                try {
-                    const bytes = await this._readRawEntry(request.contentOffset, request.contentLength, request.contentDictName, readContext);
-                    return {status: 'ok', bytes};
-                } catch (error) { return this._createReadFailure(error); }
-            }));
-        }
-
-        const findFrameOverride = readContext.findFrameOverride;
-        const matches = await Promise.allSettled(requests.map(({request}) => findFrameOverride({kind: 'raw-entry',
-            logicalOffset: request.contentOffset,
-            recordLength: request.contentLength,
-            originalCodecId: null})));
+        const findFrameOverride = readContext?.findFrameOverride;
+        const matches = typeof findFrameOverride === 'function' ?
+            await Promise.allSettled(requests.map(({request}) => findFrameOverride.call(readContext, {kind: 'raw-entry',
+                logicalOffset: request.contentOffset,
+                recordLength: request.contentLength,
+                originalCodecId: null}))) :
+            null;
         /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}}>} */
         const direct = [];
         /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}, identity: TermContentFrameIdentity}>} */
         const overridden = [];
         const results = new Array(requests.length);
-        for (let i = 0; i < matches.length; ++i) {
-            const match = matches[i];
-            if (match.status === 'rejected') {
+        for (let i = 0; i < requests.length; ++i) {
+            const {request} = requests[i];
+            const match = matches?.[i];
+            if (match?.status === 'rejected') {
                 results[i] = this._createReadFailure(match.reason);
-            } else if (match.value === null) {
-                direct.push(requests[i]);
+            } else if (typeof match === 'undefined' || match.value === null) {
+                direct.push({index: i, request});
             } else {
-                overridden.push({...requests[i], identity: match.value});
+                overridden.push({index: i, request, identity: match.value});
             }
         }
         const directSlices = direct.length === 0 ?
 [] :
-await readContext.readSlicesDetailed(direct.map(({request}) => ({
+await (readContext ?? this._contentStore).readSlicesDetailed(direct.map(({request}) => ({
     offset: request.contentOffset,
     length: request.contentLength,
 })));
@@ -771,41 +765,18 @@ await readContext.readSlicesDetailed(direct.map(({request}) => ({
      * @returns {Promise<Uint8Array>}
      */
     async _readRawEntry(contentOffset, contentLength, contentDictName, readContext) {
-        if (readContext === null) {
-            const bytes = await this._contentStore.readSlice(contentOffset, contentLength);
-            if (!(bytes instanceof Uint8Array)) {
-                throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
-            }
-            return bytes;
-        }
-        /** @type {TermContentFrameIdentity} */
-        const identity = {kind: 'raw-entry',
+        const override = await readContext?.findFrameOverride?.({kind: 'raw-entry',
             logicalOffset: contentOffset,
             recordLength: contentLength,
-            sourceStoredLength: contentLength,
-            originalCodecId: null,
-            expectedDecodedLength: contentLength,
-            originalEnvelope: 'none'};
-        if (readContext !== null && typeof readContext.findFrameOverride === 'function') {
-            const override = await readContext.findFrameOverride({kind: 'raw-entry',
-                logicalOffset: contentOffset,
-                recordLength: contentLength,
-                originalCodecId: null});
-            if (override === null) {
-                const bytes = await readContext.readSlice(contentOffset, contentLength);
-                if (!(bytes instanceof Uint8Array)) {
-                    throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
-                }
-                return bytes;
-            }
-            Object.assign(identity, override);
-        }
-        const bytes = await this._getOrLoadFrame(
-            JSON.stringify(['raw-entry', contentOffset, contentLength]),
-            identity,
-            {contentOffset, contentLength, contentDictName},
-            readContext,
-        );
+            originalCodecId: null}) ?? null;
+        const bytes = override === null ?
+            await (readContext ?? this._contentStore).readSlice(contentOffset, contentLength) :
+            await this._getOrLoadFrame(
+                JSON.stringify(['raw-entry', contentOffset, contentLength]),
+                override,
+                {contentOffset, contentLength, contentDictName},
+                readContext,
+            );
         if (!(bytes instanceof Uint8Array)) {
             throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
         }
