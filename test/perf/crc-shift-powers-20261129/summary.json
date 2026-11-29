@@ -1,0 +1,131 @@
+{
+    "baselineCommit": "a8328cd9e62d61f5670db24164854d62fa0fa65f",
+    "node": "v24.22.3",
+    "baselineWasmSha256": "5d216041823936521f8a70b721472fb8c42052d165d771a92b59ed967d8d2695",
+    "candidateWasmSha256": "735403f370780d413e8197a83b162a03b299b9eec86882b80b49f8c698dfd58e",
+    "baselineSourceDigest": "3c031270219d65283551dba28577b28d3b3184eefca4587045db8169dc7ad996",
+    "candidateSourceDigest": "515c27a43eec5923f29f6b60fd9c76ad1f3e865dfbf47f00c2aa9b14722428e4",
+    "archiveSha256": "da5baed5332761513dcef8d0b07ad0d9201cdd7f37831dea37e7162994ec3792",
+    "boundary": "The production deferred-source CRC verifier on every real VNDB group, replayed against captured in-memory pre-verification input. Parse, inflation, fixture reads, allocation, copy, witness restoration and verification are outside verifier timing. This is a component result, not complete browser import latency.",
+    "sweeps": {
+        "forward": {
+            "all170": {
+                "wallMs": {
+                    "A": 1093.7014000000047,
+                    "B": 1015.5405497500078,
+                    "C": 1065.731274
+                },
+                "candidateVsBaselineMs": -78.16085024999688,
+                "candidateVsControlMs": -50.19072424999217
+            },
+            "reuse144": {
+                "wallMs": {
+                    "A": 715.2966392500045,
+                    "B": 591.2562289999971,
+                    "C": 672.1186142499987
+                },
+                "candidateVsBaselineMs": -124.04041025000743,
+                "candidateVsControlMs": -80.86238525000158
+            },
+            "ordinary26": {
+                "wallMs": {
+                    "A": 378.40476075000015,
+                    "B": 424.2843207500107,
+                    "C": 393.6126597500013
+                },
+                "candidateVsBaselineMs": 45.87956000001054,
+                "candidateVsControlMs": 30.671661000009408
+            }
+        },
+        "reverse": {
+            "all170": {
+                "wallMs": {
+                    "A": 1039.1447180000011,
+                    "B": 1020.5982782499817,
+                    "C": 1076.5131685000067
+                },
+                "candidateVsBaselineMs": -18.54643975001943,
+                "candidateVsControlMs": -55.914890250024996
+            },
+            "reuse144": {
+                "wallMs": {
+                    "A": 691.8394059999972,
+                    "B": 642.9485709999831,
+                    "C": 693.9084987500082
+                },
+                "candidateVsBaselineMs": -48.890835000014135,
+                "candidateVsControlMs": -50.959927750025145
+            },
+            "ordinary26": {
+                "wallMs": {
+                    "A": 347.305312000004,
+                    "B": 377.64970724999864,
+                    "C": 382.6046697499986
+                },
+                "candidateVsBaselineMs": 30.344395249994648,
+                "candidateVsControlMs": -4.954962499999965
+            }
+        }
+    },
+    "ordinaryBalancedControl": {
+        "groups": 26,
+        "tripletsPerGroup": 12,
+        "wallTimeComparisons": {
+            "B/A": {
+                "medianPairedDelta": 6.253026500001511,
+                "medianPairedPercent": 2.3152637076556015,
+                "totalPercent": 1.9324156434475714
+            },
+            "B/C": {
+                "medianPairedDelta": 1.1372945000034633,
+                "medianPairedPercent": 0.42526350044678196,
+                "totalPercent": 1.17756334172463
+            },
+            "C/A": {
+                "medianPairedDelta": 1.0596830000041564,
+                "medianPairedPercent": 0.4388250822125572,
+                "totalPercent": 0.7460668915038493
+            }
+        }
+    },
+    "work": {
+        "lengthTransitions": 123470,
+        "baselinePolynomialSquarings": 1203310,
+        "candidatePolynomialSquaringsPerFreshInstance": 31,
+        "candidatePolynomialSquaringsForThreeWorkers": 93,
+        "coldTableInitializationFixedBitIterationsPerInstance": 992
+    },
+    "corpora": [
+        {
+            "id": "jmdict",
+            "archiveSha256": "3a614c92cfa747946de8422fc408d6d93926ba76541df66e434b24976a10160f",
+            "bankCount": 53,
+            "groupCount": 12,
+            "rows": 528299,
+            "maxWasmHeapBytes": 43384832
+        },
+        {
+            "id": "jitendex",
+            "archiveSha256": "e914c76596220dffc6ee0c069cd05992f03adb2988c12c3cebe817a3ac271356",
+            "bankCount": 219,
+            "groupCount": 22,
+            "rows": 436555,
+            "maxWasmHeapBytes": 76087296
+        },
+        {
+            "id": "vndb",
+            "archiveSha256": "da5baed5332761513dcef8d0b07ad0d9201cdd7f37831dea37e7162994ec3792",
+            "bankCount": 665,
+            "groupCount": 170,
+            "rows": 6648310,
+            "maxWasmHeapBytes": 45219840
+        }
+    ],
+    "limits": [
+        "Node component timings; no browser, IndexedDB, OPFS, UI, or parallel-worker latency claim.",
+        "Full sweeps exclude two first-group warmups per arm; retained fresh-instance pilot uses already compiled modules.",
+        "Full sweep arm orders balance all groups, not the 26-group ordinary subset; the separate control balances every individual ordinary input.",
+        "Ordinary controls have mildly positive candidate point estimates; they do not prove zero overhead.",
+        "JMdict and Jitendex have no deferred verifier calls with the current locked corpus and production grouping."
+    ]
+}

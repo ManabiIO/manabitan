@@ -117,7 +117,65 @@ function candidateCrc(bytes, alignment = 0) {
     return wasm.term_bank_crc32_test(writeBytes(bytes, alignment), bytes.length) >>> 0
 }
 
+/**
+ * Independent bit-transition oracle: exponentiate the 32-column matrix for
+ * one zero byte, rather than the native reflected-polynomial multiplication.
+ * @param {number} crc
+ * @param {number} length
+ * @returns {number}
+ */
+function advanceCrcMatrix(crc, length) {
+    /**
+     * @param {number[]} matrix
+     * @param {number} vector
+     * @returns {number}
+     */
+    const apply = (matrix, vector) => {
+        let result = 0
+        for (let bit = 0; vector !== 0; ++bit, vector >>>= 1) {
+            if ((vector & 1) !== 0) { result ^= matrix[bit] }
+        }
+        return result >>> 0
+    }
+    let matrix = Array.from({length: 32}, (_, bit) => {
+        let value = (2 ** bit) >>> 0
+        for (let shift = 0; shift < 8; ++shift) {
+            value = ((value >>> 1) ^ ((value & 1) !== 0 ? 0xedb88320 : 0)) >>> 0
+        }
+        return value
+    })
+    let result = crc >>> 0
+    for (let remaining = length; remaining !== 0; remaining = Math.floor(remaining / 2)) {
+        if (remaining % 2 !== 0) { result = apply(matrix, result) }
+        matrix = matrix.map((value) => apply(matrix, value))
+    }
+    return result
+}
+
 describe('term bank CRC32', () => {
+    test('keeps all length-bit operators exact across initialization and heap reuse', () => {
+        const lengths = [
+            0xffffffff,
+            0,
+            ...Array.from({length: 32}, (_, bit) => 2 ** bit),
+            0xaaaaaaaa,
+            0x55555555,
+            0x7fffffff,
+            0x80000001,
+            17,
+            0,
+            4097,
+        ]
+        for (const length of lengths) {
+            for (const first of [0, 1, 0x80000000, 0xffffffff, 0x12345678]) {
+                const second = (length ^ 0xa5f0713b) >>> 0
+                const expected = (advanceCrcMatrix(first, length) ^ second) >>> 0
+                expect(wasm.term_bank_crc32_combine_test(first, second, length) >>> 0).toBe(expected)
+                wasm.wasm_reset_heap()
+            }
+        }
+    })
+
     test('combines exact source spans with the independent zlib CRC', () => {
         const first = randomBytes(8192, 0x51a73b92)
         for (const length of [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 63, 64, 255, 256, 257, 511, 512, 1023, 1024, 65535, 65536, 1048577]) {
