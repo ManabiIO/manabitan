@@ -12,7 +12,7 @@ import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {ByteBoundedLruCache, TermContentBlockImportSession, TermContentBlockStore, wrapCompressedTermContentBlock} from '../ext/js/dictionary/term-content-block-store.js';
 import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES, writeCompressedTermContentBlockEnvelope} from '../ext/js/dictionary/term-content-block-envelope.js';
 import {TermContentIntegrityError, TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
-import {encodeRawTermContentBlockReference, encodeRawTermContentCompactBlockReference} from '../ext/js/dictionary/raw-term-content.js';
+import {encodeRawTermContentBlockReference, encodeRawTermContentCompactBlockReference, RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES} from '../ext/js/dictionary/raw-term-content.js';
 import {beginCompressWrappedTermContentZstdSpansBatch, compressWrappedTermContentZstdBatch, compressWrappedTermContentZstdSpansBatch, decompressTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 
 vi.mock('../ext/js/dictionary/zstd-term-content.js', () => ({
@@ -23,6 +23,11 @@ vi.mock('../ext/js/dictionary/zstd-term-content.js', () => ({
         envelopeMs: 0,
         wrapped: false,
     })),
+    compressWrappedTermContentZstdBlocks: vi.fn(async (
+        /** @type {Uint32Array} */ lengths,
+        /** @type {(index: number) => Uint8Array} */ createBlock,
+        /** @type {string|null} */ dictName,
+    ) => compressWrappedTermContentZstdBatch(Array.from(lengths, (_, index) => createBlock(index)), dictName)),
     compressWrappedTermContentZstdSpansBatch: vi.fn(async (
         /** @type {Uint8Array} */ source,
         /** @type {Uint32Array} */ offsets,
@@ -376,6 +381,26 @@ describe('TermContentBlockStore', () => {
         expect(append).not.toHaveBeenCalled();
     });
 
+    test.each([
+        {name: 'empty', starts: []},
+        {name: 'missing first end', starts: [0]},
+        {name: 'nonzero first start', starts: [1, 2, 4]},
+        {name: 'repeated first start', starts: [0, 0, 4]},
+        {name: 'missing later end', starts: [0, 2]},
+        {name: 'backward later end', starts: [0, 2, 1]},
+        {name: 'repeated later end', starts: [0, 2, 2]},
+        {name: 'out-of-bounds later end', starts: [0, 2, 5]},
+    ])('rejects $name block boundaries before appending content', async ({starts}) => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {referencePackTargetBytes: 20});
+        const append = vi.spyOn(contentStore, '_appendBatchInternal');
+        await expect(blockStore._tryAppendPacked(() => ({
+            packedChunks: [Uint8Array.of(1, 2), Uint8Array.of(3, 4)],
+            blockStartIndexes: Uint32Array.from(starts),
+        }), Uint32Array.of(1, 1, 1, 1), null, true)).rejects.toThrow(new RangeError('Invalid compact term-content block reference'));
+        expect(append).not.toHaveBeenCalled();
+    });
+
     test.each([-1, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER - 2])('rejects an invalid later block prefix (%s)', async (laterOffset) => {
         const contentStore = new TermContentOpfsStore();
         const blockStore = new TermContentBlockStore(contentStore, {blockTargetBytes: 1, minInputBytes: 0});
@@ -462,6 +487,100 @@ describe('TermContentBlockStore', () => {
         expect(await blockStore.tryAppendSpans(source, offsets, lengths, 'jmdict', true)).toBeNull();
         expect(blockStore.tryBeginAppendSpans(source, offsets, lengths, 'jmdict', true)).toBeNull();
         expect(append).not.toHaveBeenCalled();
+    });
+
+    test.each([1, 2, 3, 255, 257, 2048])('preserves scalar references across %i-entry slabs and long block runs', async (entriesPerSlab) => {
+        const compress = vi.mocked(compressWrappedTermContentZstdSpansBatch);
+        compress.mockClear();
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {
+            blockTargetBytes: 511,
+            referencePackTargetBytes: entriesPerSlab * 20 + 7,
+            minInputBytes: 0,
+        });
+        const lengths = Uint32Array.from({length: 1031}, (_, index) => (
+            index % 17 === 0 || index === 1030 ? 0 : (index === 517 ? 800 : 3)
+        ));
+        const offsets = new Uint32Array(lengths.length);
+        let sourceBytes = 0;
+        for (let i = 0; i < lengths.length; ++i) {
+            offsets[i] = sourceBytes;
+            sourceBytes += lengths[i];
+        }
+        const source = new Uint8Array(new SharedArrayBuffer(sourceBytes));
+        source.fill(7);
+        /** @type {number[]} */
+        let blockOffsets = [];
+        /** @type {number[]} */
+        let storedLengths = [];
+        /** @type {Uint8Array[]} */
+        let references = [];
+        vi.spyOn(contentStore, 'appendBatchWithDerivedChunks').mockImplementation(async (primary, createDerived) => {
+            let position = 2 ** 32 + 37;
+            storedLengths = primary.map(({byteLength}) => byteLength);
+            blockOffsets = primary.map(({byteLength}) => {
+                const offset = position;
+                position += byteLength;
+                return offset;
+            });
+            references = await createDerived(blockOffsets, storedLengths);
+            const derivedOffsets = references.map(({byteLength}) => {
+                const offset = position;
+                position += byteLength;
+                return offset;
+            });
+            return {
+                primaryOffsets: blockOffsets,
+                primaryLengths: storedLengths,
+                derivedOffsets,
+                derivedLengths: references.map(({byteLength}) => byteLength),
+            };
+        });
+
+        const result = await blockStore.tryAppendSpans(source, offsets, lengths, 'jmdict', true);
+
+        if (result === null) { throw new Error('Expected compressed content'); }
+        expect(compress).toHaveBeenCalledOnce();
+        // Compression descriptors may coalesce; the scalar row oracle uses
+        // the independently specified block boundaries of this fixture.
+        const blockStarts = Uint32Array.of(0, 181, 362, 517, 518, 699, 879, 1031);
+        const [, compressionOffsets, compressionLengths, compressionBlockStarts, blockLengths] = compress.mock.calls[0];
+        expect(blockLengths).toStrictEqual(Uint32Array.of(510, 510, 438, 800, 510, 510, 426));
+        expect(compressionOffsets).toStrictEqual(Uint32Array.from(
+            blockStarts.subarray(0, -1),
+            (startIndex) => offsets[startIndex],
+        ));
+        expect(compressionLengths).toStrictEqual(blockLengths);
+        expect(compressionBlockStarts).toStrictEqual(Uint32Array.from(
+            {length: blockLengths.length + 1},
+            (_, index) => index,
+        ));
+        expect(compressionOffsets.length).toBe(7);
+        expect(compressionOffsets.length).toBeLessThan(lengths.length);
+        const actual = new Uint8Array(lengths.length * 20);
+        let outputOffset = 0;
+        for (const bytes of references) {
+            expect(bytes.byteLength).toBeLessThanOrEqual(entriesPerSlab * 20);
+            actual.set(bytes, outputOffset);
+            outputOffset += bytes.byteLength;
+        }
+        expect(outputOffset).toBe(actual.byteLength);
+        for (let blockIndex = 0; blockIndex < blockLengths.length; ++blockIndex) {
+            let entryOffset = 0;
+            for (let index = blockStarts[blockIndex]; index < blockStarts[blockIndex + 1]; ++index) {
+                expect(actual.subarray(index * 20, (index + 1) * 20)).toStrictEqual(
+                    encodeRawTermContentCompactBlockReference(
+                        blockOffsets[blockIndex],
+                        storedLengths[blockIndex],
+                        blockLengths[blockIndex],
+                        entryOffset === blockLengths[blockIndex] ? 0 : entryOffset,
+                    ),
+                );
+                entryOffset += lengths[index];
+            }
+            expect(entryOffset).toBe(blockLengths[blockIndex]);
+        }
+        expect(result.contentLengths).toStrictEqual(lengths);
     });
 
     test('compresses shared parser spans without a main-thread packing copy', async () => {
@@ -1262,6 +1381,56 @@ describe('TermContentBlockStore', () => {
             blockOffset: 0,
         });
         expect(decompressTermContentZstd).not.toHaveBeenCalled();
+    });
+
+    test('reads an online immutable replacement frame without touching retired source bytes', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const oldBlock = wrapCompressedTermContentBlock(new Uint8Array([9, 9, 9]));
+        await contentStore.appendBatch([oldBlock]);
+        const [{offset: referenceOffset}] = await contentStore.appendBatch([
+            encodeRawTermContentBlockReference(0, oldBlock.byteLength, 3, 0, 3),
+        ]);
+        const readSlice = vi.spyOn(contentStore, 'readSlice');
+        const blockStore = new TermContentBlockStore(contentStore);
+        const release = vi.fn();
+        /** @type {import('../ext/js/dictionary/term-content-block-store.js').TermContentResolvedFrame} */
+        const resolvedFrame = {
+            bytes: new Uint8Array([1, 2, 3]),
+            codecId: 'manabitan-zstd-' + 'b'.repeat(64),
+            envelope: 'none',
+            decodedLength: 3,
+            physicalKey: 'root-1:file-1:0:3',
+            release,
+        };
+        const resolver = vi.fn(async () => resolvedFrame);
+        blockStore.setOnlineFrameResolver(resolver);
+        vi.mocked(decompressTermContentZstd).mockImplementationOnce((bytes) => {
+            expect(release).not.toHaveBeenCalled();
+            return Uint8Array.from(bytes);
+        });
+
+        const legacyLabel = 'raw-block-v1:' + resolvedFrame.codecId;
+        await expect(blockStore.readDetailed(referenceOffset, 3, legacyLabel)).resolves.toEqual({
+            status: 'ok',
+            bytes: new Uint8Array([1, 2, 3]),
+        });
+        expect(resolver).toHaveBeenCalledWith({
+            kind: 'block',
+            logicalOffset: 0,
+            recordLength: oldBlock.byteLength,
+            sourceStoredLength: oldBlock.byteLength,
+            originalCodecId: null,
+            expectedDecodedLength: 3,
+            originalEnvelope: 'mbc2',
+        });
+        expect(readSlice).toHaveBeenCalledOnce();
+        expect(readSlice).toHaveBeenCalledWith(referenceOffset, RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES);
+        expect(decompressTermContentZstd).toHaveBeenCalledWith(
+            new Uint8Array([1, 2, 3]),
+            resolvedFrame.codecId,
+            {defaultHeapSize: 3, maxOutputSize: 3, codecSource: 'immutable-layout'},
+        );
+        expect(release).toHaveBeenCalledOnce();
     });
 
     test('rejects a reference whose entry extends beyond its block', async () => {

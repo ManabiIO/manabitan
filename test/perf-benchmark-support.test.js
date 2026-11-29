@@ -22,7 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
 import {afterEach, describe, expect, test, vi} from 'vitest';
-import {createBenchmarkEnvironment, extractImportResult, median, metricDelta, optionalMetric, parsePositiveInteger, percentDelta, roundMetric} from '../dev/perf/benchmark-support.js';
+import {createBenchmarkEnvironment, extractImportResult, median, metricDelta, optionalMetric, parsePositiveInteger, percentDelta, roundMetric, summarizeImportFailureDiagnostics} from '../dev/perf/benchmark-support.js';
 import {ensureFixtureFile, ensureSelectedPinnedDictionaryCache, loadDictionaryFixtures, selectDictionaryFixtures} from '../dev/perf/dictionary-fixtures.js';
 
 const fixtures = await loadDictionaryFixtures();
@@ -73,6 +73,53 @@ function validReport() {
         }],
     };
 }
+
+describe('import failure diagnostics', () => {
+    test('preserves the strongest evidence exposed by the current count-only completion payload', () => {
+        const diagnostics = summarizeImportFailureDiagnostics({
+            dictionary: 'VNDB Characters by Bee',
+            completion: {
+                importRunGeneration: 1,
+                importRunCurrent: true,
+                errorCount: 1,
+                importedTitles: [],
+                sequence: 1,
+                completedAtEpochMs: 1795896666173,
+                completedAtMonotonicMs: 24758.3,
+            },
+            progressLabel: '',
+            lastImportDebug: null,
+            stepTimingHistory: [{dictionaryIndex: 1, stepDisplay: 'Step 3 of 5', label: 'Loading dictionary', elapsedMs: 96.6}],
+        });
+        expect(diagnostics.detailAvailability).toBe('completion-and-progress-only');
+        expect(diagnostics).toMatchObject({completion: {errorCount: 1, importedTitles: []}});
+        expect(diagnostics.firstUnderlyingError).toBeNull();
+        expect(diagnostics.recentImportSteps).toContainEqual(expect.objectContaining({stepDisplay: 'Step 3 of 5', label: 'Loading dictionary'}));
+        expect(diagnostics.note).toContain('no underlying Error list');
+    });
+
+    test('keeps the first serialized underlying error and bounded cause chain', () => {
+        const diagnostics = summarizeImportFailureDiagnostics({
+            completion: {errorCount: 1, errors: [{name: 'ArchiveError', message: 'bad central directory', cause: {name: 'RangeError', message: 'truncated record'}}]},
+        });
+        expect(diagnostics.detailAvailability).toBe('serialized-underlying-error');
+        expect(diagnostics.firstUnderlyingError).toEqual({
+            source: 'completion.errors[0]',
+            error: {name: 'ArchiveError', message: 'bad central directory', cause: {name: 'RangeError', message: 'truncated record'}},
+        });
+    });
+
+    test('bounds visible text and diagnostic history', () => {
+        const diagnostics = summarizeImportFailureDiagnostics({
+            errorText: 'E'.repeat(4096),
+            stepTimingHistory: Array.from({length: 20}, (_, index) => ({dictionaryIndex: 1, stepDisplay: `Step ${String(index)} of 5`, label: 'Importing data'})),
+            consoleErrors: Array.from({length: 20}, (_, index) => `console ${String(index)}`),
+        });
+        expect(String(diagnostics.visibleErrorText).length).toBeLessThan(2100);
+        expect(diagnostics.recentImportSteps).toHaveLength(6);
+        expect(diagnostics.browserConsoleErrors).toHaveLength(6);
+    });
+});
 
 describe('benchmark timing boundary', () => {
     test('includes time spent dispatching the file input', () => {

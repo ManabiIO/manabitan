@@ -17,6 +17,8 @@
 
 import {openSyncImportIndexWriter, SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
+import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain} from './term-lookup-route.js';
+import {createTermKeyHashState, finishTermKeyHashState, updateTermKeyHashState} from './term-key-hash.js';
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
@@ -25,6 +27,7 @@ import {
     RAW_TERM_CONTENT_DICT_NAME,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
     RAW_TERM_CONTENT_TOKEN_DICT_NAME,
+    getRawTermContentBlockCompressionDictName,
 } from './raw-term-content.js';
 import {
     appendExactRowMatches,
@@ -115,8 +118,18 @@ const MAX_LOOKUP_INDEX_BYTES_PER_RECORD = 512;
 const resolvedContentReferenceOrigins = new WeakMap();
 const ARRAY_BUFFER_BYTE_LENGTH_DESCRIPTOR = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength');
 const MAX_SINGLE_LOOKUP_INDEX_READ_BYTES = 32 * 1024 * 1024;
+const MIN_DIRECT_LOOKUP_INDEX_READ_BYTES = 8 * 1024 * 1024;
 const LOOKUP_INDEX_READ_AHEAD_BYTES = 16 * 1024 * 1024;
 const EMPTY_BYTES = new Uint8Array(0);
+// Keep routing filters available for large dictionaries even when retaining
+// every index body would exceed the bounded in-memory cache. A route with
+// uncached bodies still narrows the normal ranged-reader path.
+const MAX_EXACT_LOOKUP_ROUTE_BYTES = 32 * 1024 * 1024;
+const MAX_EXACT_LOOKUP_SELECTED_BYTES = 64 * 1024 * 1024;
+const MAX_EXACT_LOOKUP_CACHED_BYTES = 32 * 1024 * 1024;
+const MAX_EXACT_LOOKUP_SELECTED_FRACTION = 0.75;
+const MAX_EXACT_LOOKUP_ROUTE_CHUNKS = 512;
+const MAX_EXACT_LOOKUP_ROUTE_TERMS = 64;
 
 /**
  * Parses an on-disk decimal filename field without allowing Number rounding,
@@ -197,8 +210,8 @@ function parseCompactRecordFields(bytes, count) {
     const lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
     cursor += count * 2;
     const scoreKeys = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
-    for (const scoreKey of scoreKeys) {
-        if (scoreKey >= scoreCount) {
+    for (let i = 0; i < scoreKeys.length; ++i) {
+        if (scoreKeys[i] >= scoreCount) {
             throw new Error('Compact term-record score key is invalid');
         }
     }
@@ -403,6 +416,33 @@ function getSynchronousResolvedContentReferences(chunk, count) {
     return {uniqueIndexList, offsets, lengths};
 }
 
+/* eslint-disable @stylistic/semi */
+/**
+ * Selects columns that stay stable across the synchronous score and field passes.
+ * Reuse the existing factory-origin proof; shared or accessor-backed inputs keep
+ * their original per-row reads and staged columns.
+ * @param {{scoreList: number[]|Int32Array|Float64Array, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}}} chunk
+ * @param {number} count
+ * @returns {{uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}|null}
+ */
+function getSynchronousRecordFieldReferences(chunk, count) {
+    const references = getSynchronousResolvedContentReferences(chunk, count)
+    if (references === null) { return null }
+    const scores = /** @type {unknown} */ (Object.getOwnPropertyDescriptor(chunk, 'scoreList')?.value)
+    if (
+        typeof ARRAY_BUFFER_BYTE_LENGTH_DESCRIPTOR?.get !== 'function' ||
+        !(scores instanceof Int32Array) || !ArrayBuffer.isView(scores) ||
+        Object.getPrototypeOf(scores) !== Int32Array.prototype ||
+        Object.hasOwn(scores, 'length') || Object.hasOwn(scores, 'buffer') ||
+        scores.length < count
+    ) { return null }
+    try {
+        ARRAY_BUFFER_BYTE_LENGTH_DESCRIPTOR.get.call(scores.buffer)
+    } catch { return null }
+    return references
+}
+/* eslint-enable @stylistic/semi */
+
 /**
  * @param {{resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}}} chunk
  * @param {number} start
@@ -418,6 +458,37 @@ function sliceResolvedContentReferences(chunk, start, end) {
         lengths: references.lengths,
     };
 }
+
+/* eslint-disable @stylistic/semi */
+/**
+ * Keep the existing origin proof when an internal split creates fresh plain
+ * chunk/reference objects. Recheck the parent after slicing: user-controlled
+ * slice methods or getters may have replaced its columns. Only the exact
+ * private index subview and unchanged content columns can inherit the proof.
+ * No value validation is cached across an awaited append.
+ * @param {{fixedContentLength?: number, resolvedContentReferences?: ResolvedContentReferences}} parent
+ * @param {{rowCount: number, resolvedContentReferences?: ResolvedContentReferences}} child
+ * @param {number} start
+ * @param {number} count
+ */
+function inheritSlicedContentReferenceOrigin(parent, child, start, count) {
+    const source = getSynchronousResolvedContentReferences(parent, count)
+    const references = child.resolvedContentReferences
+    if (source === null || typeof references === 'undefined') { return }
+    const indexes = references.uniqueIndexList
+    const sourceIndexes = source.uniqueIndexList
+    if (
+        references.offsets !== source.offsets || references.lengths !== source.lengths ||
+        !ArrayBuffer.isView(indexes) || Object.getPrototypeOf(indexes) !== Uint32Array.prototype ||
+        Object.hasOwn(indexes, 'buffer') || Object.hasOwn(indexes, 'length') || Object.hasOwn(indexes, 'byteOffset') ||
+        Object.hasOwn(sourceIndexes, 'byteOffset') ||
+        indexes.buffer !== sourceIndexes.buffer ||
+        indexes.byteOffset !== sourceIndexes.byteOffset + start * Uint32Array.BYTES_PER_ELEMENT ||
+        indexes.length !== child.rowCount
+    ) { return }
+    resolvedContentReferenceOrigins.set(child, references)
+}
+/* eslint-enable @stylistic/semi */
 
 /**
  * Reconstructs parser string offsets only for small imports which retain
@@ -592,6 +663,122 @@ function isStorageEntryNotFoundError(error) {
         error.name === 'NotFoundError' ||
         /\b(?:file|entry) not found\b/i.test(error.message)
     );
+}
+
+
+/** Optional metadata reads never publish dictionary health or derived lookup state. */
+export class ContentReferenceIterationError extends Error {
+    /**
+     * @param {'stale'|'unavailable'|'invalid'|'resource'} kind
+     * @param {string} message
+     * @param {unknown} [cause]
+     */
+    constructor(kind, message, cause) {
+        super(message, typeof cause === 'undefined' ? void 0 : {cause});
+        /**
+         *
+         */
+        this.name = 'ContentReferenceIterationError';
+        /**
+         *
+         */
+        this.kind = kind;
+    }
+}
+
+/** @typedef {import('./term-key-hash.js').TermKeyHashState} ContentReferenceHashState */
+/**
+ * @typedef {object} ContentReferenceCursor
+ * @property {number} version
+ * @property {string} dictionaryName
+ * @property {string} generation
+ * @property {string} shardFileName
+ * @property {string|null} shardGeneration
+ * @property {number|null} containerLength
+ * @property {number} chunkOffset
+ * @property {number} chunkIndex
+ * @property {number} rowsBeforeChunk
+ * @property {number} row
+ * @property {number} verifyOffset
+ * @property {string|null} chunkIdentity
+ * @property {ContentReferenceHashState} hash
+ */
+/** @typedef {{recordId: number, entryContentOffset: number, entryContentLength: number, entryContentDictName: string}} ContentReference */
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+function contentReferenceIdentity(bytes) {
+    return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+}
+/**
+ * @param {string} dictionaryName
+ * @param {string} generation
+ * @param {string} shardFileName
+ * @returns {ContentReferenceCursor}
+ */
+function createContentReferenceCursor(dictionaryName, generation, shardFileName) {
+    return {version: 1,
+        dictionaryName,
+        generation,
+        shardFileName,
+        shardGeneration: null,
+        containerLength: null,
+        chunkOffset: LOOKUP_INDEX_FILE_HEADER_BYTES,
+        chunkIndex: 0,
+        rowsBeforeChunk: 0,
+        row: 0,
+        verifyOffset: 0,
+        chunkIdentity: null,
+        hash: createTermKeyHashState()};
+}
+
+/**
+ * @param {unknown} persistedCursor
+ * @param {string} dictionaryName
+ * @param {string} generation
+ * @returns {ContentReferenceCursor}
+ * @throws {TypeError} If the persisted cursor is invalid.
+ */
+export function copyContentReferenceCursor(persistedCursor, dictionaryName, generation) {
+    const cursor = /** @type {ContentReferenceCursor} */ (persistedCursor);
+    const fields = ['version',
+        'dictionaryName',
+        'generation',
+        'shardFileName',
+        'shardGeneration',
+        'containerLength',
+        'chunkOffset',
+        'chunkIndex',
+        'rowsBeforeChunk',
+        'row',
+        'verifyOffset',
+        'chunkIdentity',
+        'hash'];
+    const safe = (/** @type {number} */ value, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value >= minimum && value <= maximum;
+    if (!cursor || typeof cursor !== 'object' || Object.keys(cursor).length !== fields.length ||
+    fields.some((key) => !Object.hasOwn(cursor, key)) || cursor.version !== 1 ||
+    cursor.dictionaryName !== dictionaryName || cursor.generation !== generation ||
+    typeof cursor.shardFileName !== 'string' || cursor.shardFileName.length === 0 || cursor.shardFileName.length > 4096 ||
+    (cursor.shardGeneration !== null && (typeof cursor.shardGeneration !== 'string' || !/^[0-9a-f]{32}$/.test(cursor.shardGeneration))) ||
+    (cursor.containerLength !== null && !safe(cursor.containerLength, LOOKUP_INDEX_FILE_HEADER_BYTES)) ||
+    !safe(cursor.chunkOffset, LOOKUP_INDEX_FILE_HEADER_BYTES) || !safe(cursor.chunkIndex, 0, U32_NULL) ||
+    !safe(cursor.rowsBeforeChunk, 0, U32_NULL) || !safe(cursor.row, 0, U32_NULL) || !safe(cursor.verifyOffset) ||
+    (cursor.chunkIdentity !== null && (typeof cursor.chunkIdentity !== 'string' || !/^[0-9a-f]{80}$/.test(cursor.chunkIdentity))) ||
+    !cursor.hash || Object.keys(cursor.hash).length !== 2 || !Array.isArray(cursor.hash.lanes) ||
+    cursor.hash.lanes.length !== 4 || [...cursor.hash.lanes].some((value) => !safe(value, 0, U32_NULL)) ||
+    !Array.isArray(cursor.hash.tail) || cursor.hash.tail.length !== cursor.verifyOffset % 16 ||
+    [...cursor.hash.tail].some((value) => !safe(value, 0, 255))) {
+        throw new TypeError('Invalid content-reference cursor');
+    }
+    if ((cursor.shardGeneration === null) !== (cursor.containerLength === null) ||
+    (cursor.chunkIdentity === null && (cursor.row !== 0 || cursor.verifyOffset !== 0)) ||
+    (cursor.shardGeneration === null && (cursor.chunkIndex !== 0 || cursor.rowsBeforeChunk !== 0 ||
+    cursor.chunkOffset !== LOOKUP_INDEX_FILE_HEADER_BYTES || cursor.chunkIdentity !== null))) {
+        throw new TypeError('Inconsistent content-reference cursor');
+    }
+    return {...cursor, hash: {lanes: [...cursor.hash.lanes], tail: [...cursor.hash.tail]}};
 }
 
 class DenseIdRecordStore {
@@ -776,6 +963,14 @@ class DenseIdRecordStore {
  * @property {import('./term-lookup-index.js').PersistedTermLookupIndex} lookupIndex
  */
 
+/** @typedef {Pick<PersistentRecordChunk, 'firstId'|'count'>} PersistentRecordRange */
+/** @typedef {PersistentRecordRange & {start: number, end: number, header: Uint8Array}} ExactLookupChunkRange */
+/** @typedef {ExactLookupChunkRange & {bytes: Uint8Array|null}} ExactLookupCachedChunk */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[]}} ExactLookupShardSelection */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array})[]}} ExactLookupShardRoute */
+/** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, cachedBytes: number, chunkCount: number, published: boolean}} ExactLookupRoute */
+/** @typedef {{dictionaryName: string, chunks: PersistentRecordChunk[], terms: Set<string>, isCurrent: () => boolean}} ExactLookupView */
+
 /**
  * @typedef {object} TermRecordRenamePlan
  * @property {TermRecordShardState} state
@@ -833,6 +1028,10 @@ export class TermRecordOpfsStore {
         this._queuedWriteBudgetBytes = this._computeQueuedWriteBudgetBytes();
         /** @type {boolean} */
         this._importSessionActive = false;
+        /** @type {ExactLookupRoute|null} */
+        this._exactLookupRoute = null;
+        /** @type {boolean} */
+        this._exactLookupRouteAbandoned = false;
         /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
         this._importIndexWorkerPromise = null;
         /** @type {DenseIdRecordStore} */
@@ -886,6 +1085,7 @@ export class TermRecordOpfsStore {
 
     /** */
     _invalidateAllPersistentLookupState() {
+        this._exactLookupRoute = null;
         ++this._persistentLookupGeneration;
         this._persistentRecordChunksByDictionary.clear();
         this._persistentIndexLoadedDictionaryNames.clear();
@@ -900,6 +1100,7 @@ export class TermRecordOpfsStore {
      * @param {boolean} [resetRepairRetry=true]
      */
     _invalidatePersistentLookupState(dictionaryName, resetRepairRetry = true) {
+        if (this._exactLookupRoute?.dictionaryName === dictionaryName) { this._exactLookupRoute = null; }
         this._persistentLookupGenerationByDictionary.set(
             dictionaryName,
             (this._persistentLookupGenerationByDictionary.get(dictionaryName) ?? 0) + 1,
@@ -967,7 +1168,9 @@ export class TermRecordOpfsStore {
         }
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async _awaitPersistentIndexRepairs() {
         while (this._persistentIndexRepairPromiseByDictionary.size > 0) {
             await Promise.allSettled(this._persistentIndexRepairPromiseByDictionary.values());
@@ -1105,7 +1308,9 @@ export class TermRecordOpfsStore {
         await this._runExclusiveStorageMutation(async () => await this._prepare());
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async _prepare() {
         await this._closeAllWritables();
         this._recordsById.clear();
@@ -1140,7 +1345,9 @@ export class TermRecordOpfsStore {
         }
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async _ensureRecordsDirectoryHandle() {
         if (this._recordsDirectoryHandle !== null) { return; }
         if (typeof navigator === 'undefined' || !('storage' in navigator) || !('getDirectory' in navigator.storage)) { return; }
@@ -1157,6 +1364,8 @@ export class TermRecordOpfsStore {
                 return;
             }
             this._importSessionActive = true;
+            this._exactLookupRoute = null;
+            this._exactLookupRouteAbandoned = false;
             this._deferIndexBuild = true;
             this._indexDirty = true;
             this._reloadFromShardsAfterImport = false;
@@ -1497,7 +1706,9 @@ export class TermRecordOpfsStore {
         await this._runExclusiveStorageMutation(async () => await this._reset(), true);
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async _reset() {
         await this._abandonImportWritesForRollback();
         await this._ensureRecordsDirectoryHandle();
@@ -2139,7 +2350,7 @@ export class TermRecordOpfsStore {
             stableStringOffsets instanceof Uint32Array &&
             stableStringLengths instanceof Uint16Array &&
             stableStringsBuffer instanceof Uint8Array &&
-            stableExpressionIndexes instanceof Uint32Array &&
+            (stableExpressionIndexes instanceof Uint16Array || stableExpressionIndexes instanceof Uint32Array) &&
             stableReadingIndexes instanceof Uint32Array &&
             stableStringOffsets.length === stableStringLengths.length &&
             stableExpressionIndexes.length >= count &&
@@ -2272,6 +2483,8 @@ export class TermRecordOpfsStore {
                 termRecordPreinternedPlan: sliceTermRecordPreinternedPlan(chunk.termRecordPreinternedPlan ?? null, runStart, runCount),
                 resolvedContentReferences: sliceResolvedContentReferences(chunk, runStart, runEnd),
             };
+            // eslint-disable-next-line @stylistic/semi
+            inheritSlicedContentReferenceOrigin(chunk, chunkSlice, runStart, count)
             const metrics = await this._encodeAndAppendArtifactChunkForState(
                 state,
                 chunkSlice,
@@ -2368,7 +2581,7 @@ export class TermRecordOpfsStore {
      * @param {number[]|Uint32Array} contentLengths
      * @param {import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null} [preinternedPlan]
      * @param {string} [contentDictName='raw']
-     * @param {Map<string, {bytes: Uint8Array, preinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan}>|null} [preparedLookupIndexes=null]
+     * @param {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|null} [preparedLookupIndexes=null]
      * @returns {Promise<{encodeMs: number, appendWriteMs: number, validationMs: number, recordFieldEncodeMs: number, lookupIndexEncodeMs: number}>}
      */
     async _encodeAndAppendArtifactChunkForState(state, chunk, firstId, contentOffsets, contentLengths, preinternedPlan = null, contentDictName = 'raw', preparedLookupIndexes = null) {
@@ -2452,6 +2665,8 @@ export class TermRecordOpfsStore {
                     fixedContentLength: chunk.fixedContentLength,
                     resolvedContentReferences: sliceResolvedContentReferences(chunk, runStart, runEnd),
                 };
+            // eslint-disable-next-line @stylistic/semi
+            if (!isWholeChunk) { inheritSlicedContentReferenceOrigin(chunk, runChunk, runStart, count) }
             const runUsesContentReferences = hasResolvedContentReferences(runChunk, runCount);
             const runOffsets = isWholeChunk || hasFixedContentSpan(runChunk, runCount) || runUsesContentReferences ? contentOffsets : contentOffsets.slice(runStart, runEnd);
             const runLengths = isWholeChunk || hasFixedContentSpan(runChunk, runCount) || runUsesContentReferences ? contentLengths : contentLengths.slice(runStart, runEnd);
@@ -2486,6 +2701,9 @@ export class TermRecordOpfsStore {
                 encodedChunk.lookupIndexBytes,
                 encodedChunk.recordFields,
                 encodedChunk.recordFieldsFormat,
+                (this._rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES ?
+                    preparedLookupIndex?.routeFilter ?? buildTermLookupFilter(runPlan?.stringHashes) :
+                    null,
             );
             appendWriteMs += safePerformance.now() - tAppendStart;
             runStart = runEnd;
@@ -3020,12 +3238,409 @@ export class TermRecordOpfsStore {
         return content.slice(start, end);
     }
 
+
+    /**
+     * Read a large, already bounded index into its final buffer in the
+     * dictionary worker. The caller still validates the on-disk data.
+     * @param {FileSystemFileHandle} fileHandle
+     * @param {File} file
+     * @returns {Promise<Uint8Array>}
+     */
+    async _readWholeLookupIndex(fileHandle, file) {
+        if (file.size >= MIN_DIRECT_LOOKUP_INDEX_READ_BYTES && typeof fileHandle.createSyncAccessHandle === 'function') {
+            try {
+                // The DOM library still declares the original zero-argument method.
+                const readOnlyHandle = /** @type {{createSyncAccessHandle: (options: {mode: 'read-only'}) => Promise<FileSystemSyncAccessHandle>}} */ (fileHandle);
+                const access = await readOnlyHandle.createSyncAccessHandle({mode: 'read-only'});
+                try {
+                    if (access.getSize() === file.size) {
+                        const bytes = new Uint8Array(file.size);
+                        if (access.read(bytes, {at: 0}) === bytes.byteLength) { return bytes; }
+                    }
+                } finally {
+                    access.close();
+                }
+            } catch (_) {
+                // The snapshot read also works when read-only access is unavailable.
+            }
+        }
+        return await this._readFileRange(file, 0, file.size);
+    }
+
+    /**
+     * The index loader bounds and validates each window before publishing it.
+     * Yield between reads so other lookup work can run in this worker.
+     * @param {FileSystemFileHandle} fileHandle
+     * @param {File} file
+     * @returns {Promise<{read: (start: number, end: number) => Promise<Uint8Array>, close: () => void}|null>}
+     */
+    async _openRangedLookupIndexReader(fileHandle, file) {
+        const {scheduler} = /** @type {{scheduler?: {yield: () => Promise<void>}}} */ (globalThis);
+        if (typeof scheduler?.yield !== 'function' || typeof fileHandle.createSyncAccessHandle !== 'function') { return null; }
+        /** @type {FileSystemSyncAccessHandle|null} */
+        let access = null;
+        const close = () => {
+            const handle = access;
+            access = null;
+            try { handle?.close(); } catch (_) { /* Use the snapshot if direct reads are unavailable. */ }
+        };
+        try {
+            const readOnlyHandle = /** @type {{createSyncAccessHandle: (options: {mode: 'read-only'}) => Promise<FileSystemSyncAccessHandle>}} */ (fileHandle);
+            access = await readOnlyHandle.createSyncAccessHandle({mode: 'read-only'});
+            if (access.getSize() !== file.size) {
+                close();
+                return null;
+            }
+        } catch (_) {
+            close();
+            return null;
+        }
+        return {
+            read: async (start, end) => {
+                if (access !== null && end - start <= LOOKUP_INDEX_READ_AHEAD_BYTES) {
+                    await scheduler.yield();
+                    if (access !== null) {
+                        try {
+                            const bytes = new Uint8Array(end - start);
+                            if (access.read(bytes, {at: start}) === bytes.byteLength) { return bytes; }
+                        } catch (_) { /* Retry the range using the file snapshot. */ }
+                        close();
+                    }
+                }
+                return await this._readFileRange(file, start, end);
+            },
+            close,
+        };
+    }
+
+    /**
+     * One private maintenance page from authoritative MBTIDX11 record fields.
+     * The .mbti container also holds derived lookup indexes; those bodies are
+     * deliberately never read/parsed here. Corrupt derived sections do not hide
+     * otherwise valid content references. No foreground caches/health are changed.
+     * byteBudget bounds ranged input bytes plus a conservative per-descriptor
+     * charge; memory is O(byteBudget). Large chunks first stream/verify their
+     * authoritative record-fields checksum across empty resumable pages, then
+     * reread only bounded row columns. Keep the OLD cursor until returned rows
+     * and the new cursor are durably checkpointed together.
+     * entryContentDictName is the original record selector; the content owner
+     * resolves the actual frame codec separately through its immutable read root.
+     * The database owner must supply a durable generation ID AND its synchronous
+     * current-generation predicate. The store additionally checks its mutation
+     * counters, state identity and import/mutation admission after every await.
+     * No call to prepare/load/repair is made; prepare the store before idle work.
+     * @param {string} dictionaryName
+     * @param {string} generation
+     * @param {ContentReferenceCursor|null} cursor
+     * @param {{byteBudget?: number, maxReferences?: number, maxBlockReferences?: number, signal?: AbortSignal, isGenerationCurrent: () => boolean, skipSelector?: (selector: string) => boolean}} options
+     * @returns {Promise<{references: ContentReference[], cursor: ContentReferenceCursor|null, done: boolean, bytesRead: number, cursorAfterBlockReference?: (recordId: number) => ContentReferenceCursor}>}
+     */
+    async iterateContentReferences(dictionaryName, generation, cursor, {byteBudget = 262144, maxReferences = 16384, maxBlockReferences, signal, isGenerationCurrent, skipSelector}) {
+        if (typeof dictionaryName !== 'string' || dictionaryName.length === 0 || dictionaryName.length > 1024 ||
+        typeof generation !== 'string' || generation.length === 0 || generation.length > 256 ||
+        typeof isGenerationCurrent !== 'function' || !Number.isSafeInteger(byteBudget) ||
+        byteBudget < 1024 || byteBudget > 1024 * 1024 || !Number.isSafeInteger(maxReferences) || maxReferences < 1 || maxReferences > 16384 ||
+        (typeof maxBlockReferences !== 'undefined' && (!Number.isSafeInteger(maxBlockReferences) ||
+        maxBlockReferences < maxReferences || maxBlockReferences > 16384))) {
+            throw new TypeError('Invalid content-reference iteration request');
+        }
+        const globalGeneration = this._persistentLookupGeneration;
+        const dictionaryGeneration = this._getPersistentLookupGeneration(dictionaryName);
+        /**
+         * @param {'stale'|'unavailable'|'invalid'|'resource'} kind
+         * @param {string} message
+         * @returns {never}
+         * @throws {ContentReferenceIterationError} If metadata admission or source integrity fails.
+         */
+        const fail = (kind, message) => { throw new ContentReferenceIterationError(kind, message); };
+        /**
+         * @throws {Error} On preemption or a source/admission change.
+         */
+        const assertCurrent = () => {
+            if (signal?.aborted) {
+                const error = new Error('Content-reference iteration aborted');
+                error.name = 'AbortError';
+                throw error;
+            }
+            if (isGenerationCurrent() !== true || globalGeneration !== this._persistentLookupGeneration ||
+            dictionaryGeneration !== this._getPersistentLookupGeneration(dictionaryName) ||
+            this._pendingDictionaryDeletionNames.has(dictionaryName)) {
+                fail('stale', 'Content-reference generation changed');
+            }
+            if (this._importSessionActive || this._storageMutationActive) {
+                fail('unavailable', 'Content-reference maintenance admission was preempted');
+            }
+        };
+        assertCurrent();
+        const directory = this._recordsDirectoryHandle;
+        if (directory === null) { fail('unavailable', 'Term-record storage is not prepared'); }
+        /**
+         * @param {string|null} after
+         * @returns {TermRecordShardState|null}
+         */
+        const nextShard = (after) => {
+            /** @type {TermRecordShardState|null} */
+            let next = null;
+            for (const state of this._shardStateByFileName.values()) {
+                if (this._decodeDictionaryNameFromShardFileName(state.fileName) !== dictionaryName ||
+                (after !== null && state.fileName <= after)) { continue; }
+                if (next === null || state.fileName < next.fileName) { next = state; }
+            }
+            return next;
+        };
+        const current = cursor === null ? null : copyContentReferenceCursor(cursor, dictionaryName, generation);
+        const state = current === null ? nextShard(null) : this._shardStateByFileName.get(current.shardFileName) ?? null;
+        if (state === null) {
+            if (current !== null) { fail('stale', 'Content-reference shard no longer exists'); }
+            return {references: [], cursor: null, done: true, bytesRead: 0};
+        }
+        const position = current ?? createContentReferenceCursor(dictionaryName, generation, state.fileName);
+        const info = this._decodeShardInfoFromShardFileName(state.fileName);
+        if (info === null || info.dictionaryName !== dictionaryName || !this._isCanonicalTermRecordStorageFileName(state.fileName)) {
+            fail('invalid', 'Content-reference shard identity is invalid');
+        }
+        /**
+         * @throws {Error} On mutation, deletion, or directory replacement.
+         */
+        const check = () => {
+            assertCurrent();
+            if (this._recordsDirectoryHandle !== directory || this._shardStateByFileName.get(state.fileName) !== state ||
+            state.writable !== null || state.pendingWriteBytes !== 0 || state.queuedWriteBytes !== 0 || state.queuedWritePromise !== null ||
+            state.lookupIndexWritable !== null || state.pendingLookupIndexBytes !== 0 || state.lookupIndexQueuedBytes !== 0 || state.lookupIndexWritePromise !== null) {
+                fail('stale', 'Content-reference shard is no longer immutable');
+            }
+        };
+        let bytesRead = 0;
+        /**
+         * @param {File} file
+         * @param {number} start
+         * @param {number} end
+         * @returns {Promise<Uint8Array>}
+         */
+        const read = async (file, start, end) => {
+            check();
+            if (typeof Reflect.get(file, 'slice') !== 'function') { fail('resource', 'Bounded file slicing is unavailable'); }
+            if (!Number.isSafeInteger(file.size) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+            start < 0 || end < start || end > file.size) { fail('invalid', 'Content-reference range is outside its container'); }
+            if (end - start > byteBudget - bytesRead) { fail('resource', 'Content-reference metadata exceeds the page budget'); }
+            const bytes = await this._readFileRange(file, start, end);
+            check();
+            if (bytes.byteLength !== end - start) { fail('unavailable', 'Content-reference range read was incomplete'); }
+            bytesRead += bytes.byteLength;
+            return bytes;
+        };
+        try {
+            check();
+            const descriptor = await state.fileHandle.getFile();
+            check();
+            const indexHandle = await directory.getFileHandle(state.fileName + LOOKUP_INDEX_FILE_SUFFIX, {create: false});
+            check();
+            const file = await indexHandle.getFile();
+            check();
+            if (!Number.isSafeInteger(descriptor.size) || !Number.isSafeInteger(file.size) ||
+            descriptor.size < BINARY_HEADER_PREFIX_BYTES + 2 || file.size < LOOKUP_INDEX_FILE_HEADER_BYTES) {
+                fail('invalid', 'Content-reference authoritative container is truncated');
+            }
+            // Descriptor files contain ONLY the generation and common codec name.
+            // Refuse an unusually large name as a resource deferral, not corruption.
+            if (descriptor.size > byteBudget / 4) { fail('resource', 'Content-reference descriptor exceeds metadata admission'); }
+            const descriptorBytes = await read(descriptor, 0, descriptor.size);
+            if (!this._isBinaryFormat(descriptorBytes)) { fail('invalid', 'Unsupported content-reference descriptor format'); }
+            const generationBytes = descriptorBytes.subarray(BINARY_MAGIC_BYTES, BINARY_HEADER_PREFIX_BYTES);
+            if (!bytesEqual(descriptorBytes, this._createBinaryHeader(info.contentDictName, generationBytes))) {
+                fail('invalid', 'Content-reference descriptor codec metadata is invalid');
+            }
+            const header = await read(file, 0, LOOKUP_INDEX_FILE_HEADER_BYTES);
+            const headerView = new DataView(header.buffer, header.byteOffset, header.byteLength);
+            if (this._textDecoder.decode(header.subarray(0, LOOKUP_INDEX_MAGIC_BYTES)) !== LOOKUP_INDEX_MAGIC_TEXT ||
+            readSafeU64Le(headerView, 8) !== descriptor.size ||
+            !bytesEqual(generationBytes, header.subarray(24, LOOKUP_INDEX_FILE_HEADER_BYTES))) {
+                fail('invalid', 'Content-reference container identity does not match its descriptor');
+            }
+            const shardGeneration = contentReferenceIdentity(generationBytes);
+            if ((position.shardGeneration !== null && position.shardGeneration !== shardGeneration) ||
+            (position.containerLength !== null && position.containerLength !== file.size)) {
+                fail('stale', 'Content-reference container changed since checkpoint');
+            }
+            if (skipSelector?.(info.contentDictName) === true) {
+                const next = nextShard(state.fileName);
+                check();
+                return {references: [],
+                    cursor: next === null ? null : createContentReferenceCursor(dictionaryName, generation, next.fileName),
+                    done: next === null,
+                    bytesRead};
+            }
+            position.shardGeneration = shardGeneration;
+            position.containerLength = file.size;
+            const chunkCount = headerView.getUint32(16, true);
+            const expectedCount = headerView.getUint32(20, true);
+            if (chunkCount === 0 || expectedCount === 0 || chunkCount > expectedCount ||
+            position.chunkIndex >= chunkCount || position.rowsBeforeChunk >= expectedCount) {
+                fail('invalid', 'Content-reference container counters are invalid');
+            }
+            const minimumBytes = LOOKUP_INDEX_FILE_HEADER_BYTES + chunkCount * LOOKUP_INDEX_CHUNK_HEADER_BYTES +
+            expectedCount * COMPACT_RECORD_FIELDS_BYTES_PER_ROW;
+            const maximumBytes = Math.max(
+                MAX_LOOKUP_INDEX_OVERHEAD_BYTES,
+                expectedCount * MAX_LOOKUP_INDEX_BYTES_PER_RECORD + MAX_LOOKUP_INDEX_OVERHEAD_BYTES,
+            );
+            if (!Number.isSafeInteger(minimumBytes) || minimumBytes > file.size || file.size > maximumBytes) {
+                fail('invalid', 'Content-reference container size is implausible');
+            }
+            const chunkHeader = await read(file, position.chunkOffset, position.chunkOffset + LOOKUP_INDEX_CHUNK_HEADER_BYTES);
+            const chunk = new DataView(chunkHeader.buffer, chunkHeader.byteOffset, chunkHeader.byteLength);
+            const firstId = chunk.getUint32(0, true);
+            const count = chunk.getUint32(4, true);
+            const offsetBase = readSafeU64Le(chunk, 8);
+            const payloadLength = chunk.getUint32(16, true);
+            const baseLength = chunk.getUint32(20, true);
+            const expectedHash = chunk.getUint32(32, true);
+            const format = chunk.getUint32(36, true);
+            const fieldsStart = position.chunkOffset + LOOKUP_INDEX_CHUNK_HEADER_BYTES + payloadLength;
+            if (firstId === 0 || count === 0 || firstId + count - 1 > MAX_TERM_RECORD_ID ||
+            count > expectedCount - position.rowsBeforeChunk || baseLength === 0 || baseLength >= payloadLength ||
+            !Number.isSafeInteger(fieldsStart) || fieldsStart > file.size || position.row >= count) {
+                fail('invalid', 'Content-reference chunk metadata is invalid');
+            }
+            const identity = contentReferenceIdentity(chunkHeader);
+            if (position.chunkIdentity !== null && position.chunkIdentity !== identity) {
+                fail('stale', 'Content-reference chunk changed since checkpoint');
+            }
+            position.chunkIdentity = identity;
+            const compactHeader = format === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_COMPACT ?
+                await read(file, fieldsStart, fieldsStart + COMPACT_RECORD_FIELDS_HEADER_BYTES) :
+EMPTY_BYTES;
+            let fieldsLength;
+            try {
+                fieldsLength = getRecordFieldsByteLength(compactHeader, 0, count, format);
+            } catch (error) {
+                throw new ContentReferenceIterationError('invalid', 'Content-reference record-fields format is invalid', error);
+            }
+            const fieldsEnd = fieldsStart + fieldsLength;
+            if (!Number.isSafeInteger(fieldsEnd) || fieldsEnd > file.size || position.verifyOffset > fieldsLength ||
+            (position.row > 0 && position.verifyOffset !== fieldsLength)) {
+                fail('invalid', 'Content-reference field dimensions are invalid');
+            }
+            if (position.verifyOffset < fieldsLength) {
+                const length = Math.min(fieldsLength - position.verifyOffset, byteBudget - bytesRead);
+                if (length <= 0) { fail('resource', 'Content-reference checksum has no admitted read budget'); }
+                const bytes = await read(file, fieldsStart + position.verifyOffset, fieldsStart + position.verifyOffset + length);
+                position.hash = updateTermKeyHashState(position.hash, bytes);
+                position.verifyOffset += length;
+                if (position.verifyOffset === fieldsLength && finishTermKeyHashState(position.hash, fieldsLength) !== expectedHash) {
+                    fail('invalid', 'Content-reference authoritative field checksum failed');
+                }
+                return {references: [], cursor: position, done: false, bytesRead};
+            }
+            if (finishTermKeyHashState(position.hash, fieldsLength) !== expectedHash) {
+                fail('invalid', 'Content-reference checkpoint checksum is inconsistent');
+            }
+            const compact = format === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_COMPACT;
+            const rowBytes = compact ?
+COMPACT_RECORD_FIELDS_BYTES_PER_ROW :
+                (format === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_FLOAT64_SCORE ? FLOAT64_SCORE_RECORD_FIELDS_BYTES : LOOKUP_INDEX_RECORD_FIELDS_BYTES);
+            const descriptorCharge = 64 + info.contentDictName.length * 2;
+            const blockRange = typeof maxBlockReferences !== 'undefined' &&
+            typeof getRawTermContentBlockCompressionDictName(info.contentDictName) !== 'undefined';
+            const rowLimit = blockRange ? maxBlockReferences : maxReferences;
+            const rows = Math.min(rowLimit, count - position.row, Math.floor((byteBudget - bytesRead) / (rowBytes + descriptorCharge)));
+            if (rows <= 0) { fail('resource', 'Content-reference row has no admitted output budget'); }
+            let offsets;
+            let lengths = EMPTY_BYTES;
+            let keys = EMPTY_BYTES;
+            let scoreCount = 0;
+            if (compact) {
+                scoreCount = new DataView(compactHeader.buffer, compactHeader.byteOffset, compactHeader.byteLength).getUint32(8, true);
+                const offsetsStart = fieldsStart + COMPACT_RECORD_FIELDS_HEADER_BYTES + scoreCount * 4;
+                const lengthsStart = offsetsStart + count * 4;
+                const keysStart = lengthsStart + count * 2;
+                offsets = await read(file, offsetsStart + position.row * 4, offsetsStart + (position.row + rows) * 4);
+                lengths = await read(file, lengthsStart + position.row * 2, lengthsStart + (position.row + rows) * 2);
+                keys = await read(file, keysStart + position.row * 2, keysStart + (position.row + rows) * 2);
+            } else {
+                offsets = await read(file, fieldsStart + position.row * rowBytes, fieldsStart + (position.row + rows) * rowBytes);
+            }
+            const values = new DataView(offsets.buffer, offsets.byteOffset, offsets.byteLength);
+            const lengthValues = new DataView(lengths.buffer, lengths.byteOffset, lengths.byteLength);
+            const keyValues = new DataView(keys.buffer, keys.byteOffset, keys.byteLength);
+            /** @type {ContentReference[]} */
+            const references = [];
+            for (let row = 0; row < rows; ++row) {
+                const delta = values.getUint32(row * (compact ? 4 : rowBytes), true);
+                const length = compact ? lengthValues.getUint16(row * 2, true) : values.getUint32(row * rowBytes + 4, true);
+                const entryContentOffset = delta === U32_NULL ? -1 : offsetBase + delta;
+                const entryContentLength = length === (compact ? U16_NULL : U32_NULL) ? -1 : length;
+                validateContentOffset(entryContentOffset);
+                validateContentLength(entryContentLength);
+                if (compact && keyValues.getUint16(row * 2, true) >= scoreCount) {
+                    fail('invalid', 'Content-reference compact score key is invalid');
+                }
+                references.push({recordId: firstId + position.row + row,
+                    entryContentOffset,
+                    entryContentLength,
+                    entryContentDictName: info.contentDictName});
+            }
+            // Save the verified range start before the ordinary end cursor
+            // can advance to the next chunk or shard. An interior cursor never
+            // grants ownership of the unconsumed suffix.
+            const rangeStart = blockRange ? copyContentReferenceCursor(position, dictionaryName, generation) : null;
+            const cursorAfterBlockReference = rangeStart === null ?
+                void 0 :
+                (/** @type {number} */ recordId) => {
+                    check();
+                    const consumed = recordId - (firstId + rangeStart.row) + 1;
+                    if (!Number.isSafeInteger(consumed) || consumed < 1 || consumed >= rows) {
+                        throw new RangeError('Content-reference cursor must end inside its verified block range');
+                    }
+                    return copyContentReferenceCursor({...rangeStart, row: rangeStart.row + consumed}, dictionaryName, generation);
+                };
+            position.row += rows;
+            if (position.row === count) {
+                position.chunkIndex += 1;
+                position.rowsBeforeChunk += count;
+                position.chunkOffset = fieldsEnd;
+                position.row = 0;
+                position.verifyOffset = 0;
+                position.chunkIdentity = null;
+                position.hash = createTermKeyHashState();
+                if (position.chunkIndex === chunkCount) {
+                    if (position.rowsBeforeChunk !== expectedCount || fieldsEnd !== file.size) {
+                        fail('invalid', 'Content-reference container final counts are invalid');
+                    }
+                    const next = nextShard(state.fileName);
+                    check();
+                    return {references,
+                        cursor: next === null ? null : createContentReferenceCursor(dictionaryName, generation, next.fileName),
+                        done: next === null,
+                        bytesRead,
+                        ...(cursorAfterBlockReference ? {cursorAfterBlockReference} : {})};
+                }
+            }
+            check();
+            return {references,
+                cursor: position,
+                done: false,
+                bytesRead,
+                ...(cursorAfterBlockReference ? {cursorAfterBlockReference} : {})};
+        } catch (error) {
+            // Optional discovery must never quarantine or initiate a whole-file
+            // derived-index repair. The owning scheduler can retry the old cursor.
+            check();
+            if (error instanceof ContentReferenceIterationError || (error instanceof Error && error.name === 'AbortError')) { throw error; }
+            if (error instanceof RangeError) {
+                throw new ContentReferenceIterationError('invalid', 'Content-reference authoritative metadata is invalid', error);
+            }
+            throw new ContentReferenceIterationError('unavailable', 'Content-reference storage read failed; retry this cursor', error);
+        }
+    }
+
     /**
      * @param {number} id
+     * @param {Iterable<PersistentRecordChunk[]>} [owners]
      * @returns {PersistentRecordChunk|null}
      */
-    _findPersistentRecordChunk(id) {
-        for (const chunks of this._persistentRecordChunksByDictionary.values()) {
+    _findPersistentRecordChunk(id, owners = this._persistentRecordChunksByDictionary.values()) {
+        for (const chunks of owners) {
             let low = 0;
             let high = chunks.length - 1;
             while (low <= high) {
@@ -3045,16 +3660,24 @@ export class TermRecordOpfsStore {
 
     /**
      * @param {Iterable<number>} ids
+     * @param {ExactLookupView|null} [view=null]
      * @returns {Promise<Map<number, TermRecord>>}
      */
-    async getByIdsAsync(ids) {
+    async getByIdsAsync(ids, view = null) {
         const idList = [...new Set(ids)];
+        if (view !== null && !view.isCurrent()) { return new Map(); }
         const result = this.getByIds(idList);
+        const owners = view === null ? void 0 : [view.chunks, ...this._persistentRecordChunksByDictionary.values()];
+        if (view !== null) {
+            for (const [id, record] of result) {
+                if (record.dictionary === view.dictionaryName) { result.delete(id); }
+            }
+        }
         /** @type {Map<ReturnType<TermRecordOpfsStore['_findPersistentRecordChunk']>, number[]>} */
         const idsByChunk = new Map();
         for (const id of idList) {
             if (result.has(id)) { continue; }
-            const chunk = this._findPersistentRecordChunk(id);
+            const chunk = this._findPersistentRecordChunk(id, owners);
             if (chunk === null) { continue; }
             const chunkIds = idsByChunk.get(chunk);
             if (typeof chunkIds === 'undefined') {
@@ -3068,7 +3691,7 @@ export class TermRecordOpfsStore {
             if (chunk === null) { continue; }
             if (
                 this.getDictionaryHealth(chunk.dictionaryName).status === 'reimportRequired' ||
-                !(this._persistentRecordChunksByDictionary.get(chunk.dictionaryName) ?? []).includes(chunk)
+                (view?.dictionaryName !== chunk.dictionaryName && !(this._persistentRecordChunksByDictionary.get(chunk.dictionaryName) ?? []).includes(chunk))
             ) { continue; }
             const compactFields = chunk.compactRecordFields;
             const fieldsView = compactFields === null ?
@@ -3115,7 +3738,7 @@ export class TermRecordOpfsStore {
                         compactFields.scores[compactFields.scoreKeys[ordinal]],
                     sequence: getPersistedTermSequence(chunk.lookupIndex, ordinal),
                 };
-                this._storeRecord(record);
+                if (view?.dictionaryName !== chunk.dictionaryName) { this._storeRecord(record); }
                 result.set(id, record);
             }
         }
@@ -3780,20 +4403,56 @@ export class TermRecordOpfsStore {
             this._recordPersistentIndexFailure(dictionaryName, 'transient', 'Term-record directory is unavailable');
             return false;
         }
-        const states = [...this._shardStateByFileName.values()]
-            .filter((state) => this._decodeDictionaryNameFromShardFileName(state.fileName) === dictionaryName)
-            .sort((a, b) => a.fileName.localeCompare(b.fileName));
+        const states = this._getDictionaryShardStates(dictionaryName);
         if (states.length === 0) {
             this._recordPersistentIndexFailure(dictionaryName, 'missing', 'No term-record shards exist');
             return false;
         }
+        const isCurrent = () => this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration);
+        let recordChunks;
+        try {
+            recordChunks = await this._readPersistentDictionaryIndex(this._recordsDirectoryHandle, dictionaryName, states, isCurrent);
+        } catch (error) {
+            if (isCurrent()) {
+                this._recordPersistentIndexFailure(
+                    dictionaryName,
+                    error instanceof PersistentLookupIndexError ? error.kind : 'transient',
+                    error instanceof Error ? error.message : String(error),
+                );
+            }
+            return false;
+        }
+        if (recordChunks === null || !isCurrent() || !this._validatePersistentRecordIdOwnership(dictionaryName, recordChunks)) { return false; }
+        this._indexByDictionary.delete(dictionaryName);
+        this._persistentRecordChunksByDictionary.set(dictionaryName, recordChunks);
+        if (this._exactLookupRoute?.dictionaryName === dictionaryName) { this._exactLookupRoute = null; }
+        this._persistentIndexLoadedDictionaryNames.add(dictionaryName);
+        this._persistentIndexFailureByDictionary.delete(dictionaryName);
+        this._setDictionaryHealth(dictionaryName, 'available');
+        return true;
+    }
+
+    /**
+     * @param {FileSystemDirectoryHandle} directory
+     * @param {string} dictionaryName
+     * @param {TermRecordShardState[]} states
+     * @param {() => boolean} isCurrent
+     * @param {Map<TermRecordShardState, ExactLookupShardSelection>|null} [selection=null]
+     * @returns {Promise<PersistentRecordChunk[]|null>}
+     * @throws {Error} If any required part of the index cannot be verified.
+     */
+    async _readPersistentDictionaryIndex(directory, dictionaryName, states, isCurrent, selection = null) {
         /** @type {PersistentRecordChunk[]} */
         const recordChunks = [];
+        /** @type {Awaited<ReturnType<TermRecordOpfsStore['_openRangedLookupIndexReader']>>} */
+        let rangedReader = null;
         try {
             for (const state of states) {
+                rangedReader?.close();
+                rangedReader = null;
                 let indexFileHandle;
                 try {
-                    indexFileHandle = await this._recordsDirectoryHandle.getFileHandle(
+                    indexFileHandle = await directory.getFileHandle(
                         `${state.fileName}${LOOKUP_INDEX_FILE_SUFFIX}`,
                         {create: false},
                     );
@@ -3823,16 +4482,48 @@ export class TermRecordOpfsStore {
                 if (recordFile.size < (BINARY_HEADER_PREFIX_BYTES + 2) || indexFile.size < LOOKUP_INDEX_FILE_HEADER_BYTES) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index is truncated for ${state.fileName}`);
                 }
+                const selectedShard = selection?.get(state);
+                if (selection !== null && (
+                    typeof selectedShard === 'undefined' || selectedShard.end !== indexFile.size
+                )) {
+                    throw new PersistentLookupIndexError('invalid', `Lookup index does not match the import route for ${state.fileName}`);
+                }
                 // Read small indexes in one pass. For larger files, check the
                 // descriptor before prefetching a bounded window of chunks.
-                const shouldReadWholeIndex = indexFile.size <= MAX_SINGLE_LOOKUP_INDEX_READ_BYTES;
+                const shouldReadWholeIndex = selection === null && indexFile.size <= MAX_SINGLE_LOOKUP_INDEX_READ_BYTES;
                 const initialReadLength = shouldReadWholeIndex ? indexFile.size : LOOKUP_INDEX_FILE_HEADER_BYTES;
+                // Only native OPFS File snapshots take the cache path. Opaque
+                // File-like test doubles use the existing reader so their
+                // contents are still validated on every route attempt.
+                const hasNativeFileSnapshot = (
+                    typeof File !== 'undefined' &&
+                    indexFile instanceof File
+                );
+                const hasCachedSelection = (
+                    hasNativeFileSnapshot &&
+                    selection !== null &&
+                    selectedShard?.chunks.every(({bytes}) => bytes instanceof Uint8Array) === true
+                );
+                if (!shouldReadWholeIndex && !hasCachedSelection) {
+                    rangedReader = await this._openRangedLookupIndexReader(indexFileHandle, indexFile);
+                }
+                const readIndexBytes = (/** @type {number} */ start, /** @type {number} */ end) => {
+                    /** @type {ExactLookupCachedChunk|null} */
+                    let cachedChunk = null;
+                    if (hasCachedSelection) {
+                        cachedChunk = selectedShard?.chunks.find((chunk) => (
+                            chunk.bytes instanceof Uint8Array && chunk.start <= start && chunk.end >= end
+                        )) ?? null;
+                    }
+                    if (cachedChunk?.bytes instanceof Uint8Array) {
+                        return cachedChunk.bytes.subarray(start - cachedChunk.start, end - cachedChunk.start);
+                    }
+                    return rangedReader?.read(start, end) ?? this._readFileRange(indexFile, start, end);
+                };
                 const [indexRead, recordHeader] = await Promise.all([
-                    this._readFileRange(
-                        indexFile,
-                        0,
-                        initialReadLength,
-                    ),
+                    shouldReadWholeIndex ?
+                        this._readWholeLookupIndex(indexFileHandle, indexFile) :
+                        readIndexBytes(0, initialReadLength),
                     this._readFileRange(recordFile, 0, BINARY_HEADER_PREFIX_BYTES),
                 ]);
                 if (indexRead.byteLength !== initialReadLength) {
@@ -3843,10 +4534,14 @@ export class TermRecordOpfsStore {
                 // body share the same window even when a chunk crosses a boundary.
                 let window = indexRead;
                 let windowStart = 0;
+                let selectedChunkEnd = 0;
                 const readIndexRange = async (/** @type {number} */ start, /** @type {number} */ end, /** @type {number} */ chunkStart) => {
                     if (start < windowStart || end > windowStart + window.byteLength) {
-                        const readEnd = Math.min(indexFile.size, Math.max(chunkStart + LOOKUP_INDEX_READ_AHEAD_BYTES, end));
-                        const bytes = await this._readFileRange(indexFile, chunkStart, readEnd);
+                        const readEnd = selectedChunkEnd || Math.min(indexFile.size, Math.max(chunkStart + LOOKUP_INDEX_READ_AHEAD_BYTES, end));
+                        if (end > readEnd) {
+                            throw new PersistentLookupIndexError('invalid', `Lookup index chunk exceeds its import range for ${state.fileName}`);
+                        }
+                        const bytes = await readIndexBytes(chunkStart, readEnd);
                         if (bytes.byteLength !== readEnd - chunkStart) {
                             throw new PersistentLookupIndexError('transient', `Short lookup index read for ${state.fileName}`);
                         }
@@ -3858,7 +4553,7 @@ export class TermRecordOpfsStore {
                 const indexHeader = shouldReadWholeIndex ?
                     indexRead.subarray(0, LOOKUP_INDEX_FILE_HEADER_BYTES) :
                     indexRead;
-                if (!this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration)) { return false; }
+                if (!isCurrent()) { return null; }
                 const headerView = new DataView(indexHeader.buffer, indexHeader.byteOffset, indexHeader.byteLength);
                 if (this._textDecoder.decode(indexHeader.subarray(0, LOOKUP_INDEX_MAGIC_BYTES)) !== LOOKUP_INDEX_MAGIC_TEXT) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index header is invalid for ${state.fileName}`);
@@ -3871,7 +4566,13 @@ export class TermRecordOpfsStore {
                 if (!bytesEqual(recordGenerationId, indexGenerationId)) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index generation does not match ${state.fileName}`);
                 }
-                state.generationId = new Uint8Array(recordGenerationId);
+                if (typeof selectedShard !== 'undefined') {
+                    if (!bytesEqual(recordGenerationId, selectedShard.generationId)) {
+                        throw new PersistentLookupIndexError('invalid', `Lookup index generation does not match the import route for ${state.fileName}`);
+                    }
+                } else {
+                    state.generationId = new Uint8Array(recordGenerationId);
+                }
                 let expectedDescriptorFileLength;
                 try {
                     expectedDescriptorFileLength = readSafeU64Le(headerView, 8);
@@ -3904,10 +4605,18 @@ export class TermRecordOpfsStore {
                 ) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index size is implausible for ${state.fileName}`);
                 }
+                if (typeof selectedShard !== 'undefined' && (
+                    selectedShard.chunkCount !== chunkCount || selectedShard.recordCount !== expectedRecordCount
+                )) {
+                    throw new PersistentLookupIndexError('invalid', `Lookup index dimensions do not match the import route for ${state.fileName}`);
+                }
                 let cursor = LOOKUP_INDEX_FILE_HEADER_BYTES;
                 let actualRecordCount = 0;
-                for (let chunkIndex = 0; chunkIndex < chunkCount; ++chunkIndex) {
-                    const chunkHeaderStart = cursor;
+                const readChunkCount = selectedShard?.chunks.length ?? chunkCount;
+                for (let chunkIndex = 0; chunkIndex < readChunkCount; ++chunkIndex) {
+                    const selectedChunk = selectedShard?.chunks[chunkIndex];
+                    selectedChunkEnd = selectedChunk?.end ?? 0;
+                    const chunkHeaderStart = selectedChunk?.start ?? cursor;
                     const chunkHeaderEnd = chunkHeaderStart + LOOKUP_INDEX_CHUNK_HEADER_BYTES;
                     if (!Number.isSafeInteger(chunkHeaderEnd) || chunkHeaderEnd > indexFile.size) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index chunk header is truncated for ${state.fileName}`);
@@ -3915,7 +4624,10 @@ export class TermRecordOpfsStore {
                     const chunkHeader = shouldReadWholeIndex ?
                         indexRead.subarray(chunkHeaderStart, chunkHeaderEnd) :
                         await readIndexRange(chunkHeaderStart, chunkHeaderEnd, chunkHeaderStart);
-                    if (!this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration)) { return false; }
+                    if (!isCurrent()) { return null; }
+                    if (typeof selectedChunk !== 'undefined' && !bytesEqual(chunkHeader, selectedChunk.header)) {
+                        throw new PersistentLookupIndexError('invalid', `Lookup index chunk header does not match the import route for ${state.fileName}`);
+                    }
                     const chunkView = new DataView(chunkHeader.buffer, chunkHeader.byteOffset, chunkHeader.byteLength);
                     const firstId = chunkView.getUint32(0, true);
                     const count = chunkView.getUint32(4, true);
@@ -3972,13 +4684,13 @@ export class TermRecordOpfsStore {
                         throw new PersistentLookupIndexError('invalid', `Lookup index record fields are invalid for ${state.fileName}`, error);
                     }
                     const chunkBodyEnd = recordFieldsStart + recordFieldsLength;
-                    if (!Number.isSafeInteger(chunkBodyEnd) || chunkBodyEnd > indexFile.size) {
+                    if (!Number.isSafeInteger(chunkBodyEnd) || chunkBodyEnd > indexFile.size || (selectedChunkEnd !== 0 && chunkBodyEnd !== selectedChunkEnd)) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index chunk metadata is invalid for ${state.fileName}`);
                     }
                     const chunkBody = shouldReadWholeIndex ?
                         indexRead.subarray(payloadStart, chunkBodyEnd) :
                         await readIndexRange(payloadStart, chunkBodyEnd, chunkHeaderStart);
-                    if (!this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration)) { return false; }
+                    if (!isCurrent()) { return null; }
                     const payload = chunkBody.subarray(0, payloadLength);
                     let sections;
                     try {
@@ -4038,45 +4750,123 @@ export class TermRecordOpfsStore {
                     actualRecordCount += count;
                     cursor = chunkBodyEnd;
                 }
-                if (cursor !== indexFile.size || actualRecordCount !== expectedRecordCount) {
+                if (selection === null && (cursor !== indexFile.size || actualRecordCount !== expectedRecordCount)) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index file length is invalid for ${state.fileName}`);
                 }
             }
-        } catch (error) {
-            if (!this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration)) { return false; }
-            if (error instanceof PersistentLookupIndexError) {
-                this._recordPersistentIndexFailure(dictionaryName, error.kind, error.message);
-            } else {
-                this._recordPersistentIndexFailure(
-                    dictionaryName,
-                    'transient',
-                    error instanceof Error ? error.message : String(error),
-                );
-            }
-            return false;
+        } finally {
+            rangedReader?.close();
         }
-        if (!this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration)) { return false; }
+        if (!isCurrent()) { return null; }
         recordChunks.sort((a, b) => a.firstId - b.firstId);
         for (let i = 1; i < recordChunks.length; ++i) {
             if (recordChunks[i].firstId <= (recordChunks[i - 1].firstId + recordChunks[i - 1].count - 1)) {
-                this._recordPersistentIndexFailure(dictionaryName, 'invalid', 'Lookup index record ranges overlap');
-                return false;
+                throw new PersistentLookupIndexError('invalid', 'Lookup index record ranges overlap');
             }
         }
         if (
             this._importSessionActive ||
             states.some((state) => this._shardStateByFileName.get(state.fileName) !== state)
         ) {
-            this._recordPersistentIndexFailure(dictionaryName, 'transient', 'Lookup index generation changed while loading');
-            return false;
+            throw new PersistentLookupIndexError('transient', 'Lookup index generation changed while loading');
         }
-        if (!this._validatePersistentRecordIdOwnership(dictionaryName, recordChunks)) { return false; }
-        this._indexByDictionary.delete(dictionaryName);
-        this._persistentRecordChunksByDictionary.set(dictionaryName, recordChunks);
-        this._persistentIndexLoadedDictionaryNames.add(dictionaryName);
-        this._persistentIndexFailureByDictionary.delete(dictionaryName);
-        this._setDictionaryHealth(dictionaryName, 'available');
-        return true;
+        return recordChunks;
+    }
+
+    /**
+     * Makes the optional import route visible only after the dictionary's
+     * durable publication. A route never survives a different import session.
+     * @param {string} dictionaryName
+     */
+    publishExactLookupRoute(dictionaryName) {
+        const route = this._exactLookupRoute;
+        if (route === null) { return; }
+        if (route.dictionaryName !== dictionaryName || this._importSessionActive) {
+            this._exactLookupRoute = null;
+            return;
+        }
+        route.published = true;
+    }
+
+    /**
+     * @returns {string|null}
+     */
+    getExactLookupRouteOwner() {
+        return this._exactLookupRoute?.published === true ? this._exactLookupRoute.dictionaryName : null;
+    }
+
+    /**
+     * Prepare only the index ranges needed for one complete batch of exact
+     * queries. Missing, stale, dense and failed routes use the full reader.
+     * @param {string} dictionaryName
+     * @param {string[]} terms
+     * @returns {Promise<ExactLookupView|null>}
+     */
+    async prepareExactLookupView(dictionaryName, terms) {
+        const route = this._exactLookupRoute;
+        const directory = this._recordsDirectoryHandle;
+        if (
+            route === null || !route.published || route.dictionaryName !== dictionaryName || directory === null ||
+            this._importSessionActive || this._storageMutationActive ||
+            this._persistentIndexLoadedDictionaryNames.has(dictionaryName) ||
+            this._persistentIndexLoadPromiseByDictionary.has(dictionaryName) ||
+            this.getDictionaryHealth(dictionaryName).status !== 'available' ||
+            terms.length === 0 || terms.length > MAX_EXACT_LOOKUP_ROUTE_TERMS
+        ) { return null; }
+
+        const states = this._getDictionaryShardStates(dictionaryName);
+        if (states.length === 0 || route.shards.size !== states.length) { return null; }
+        const queryTerms = new Set(terms);
+        const hashes = [...new Set([...queryTerms].map((term) => hashTermLookupKeyBytes(this._textEncoder.encode(term))))];
+        /** @type {Map<TermRecordShardState, ExactLookupShardSelection>} */
+        const selection = new Map();
+        /** @type {PersistentRecordRange[]} */
+        const recordRanges = [];
+        let selectedBytes = 0;
+        let indexBodyBytes = 0;
+        for (const state of states) {
+            const shard = route.shards.get(state);
+            if (typeof shard === 'undefined') { return null; }
+            indexBodyBytes += shard.end - LOOKUP_INDEX_FILE_HEADER_BYTES;
+            /** @type {ExactLookupCachedChunk[]} */
+            const chunks = [];
+            for (const chunk of shard.chunks) {
+                const {firstId, count, start, end, header, filter} = chunk;
+                recordRanges.push({firstId, count});
+                if (!hashes.some((hash) => termLookupFilterMayContain(filter, hash))) { continue; }
+                selectedBytes += end - start;
+                if (selectedBytes > MAX_EXACT_LOOKUP_SELECTED_BYTES) { return null; }
+                chunks.push({firstId, count, start, end, header, bytes: chunk.bytes});
+            }
+            selection.set(state, {end: shard.end, generationId: shard.generationId, recordCount: shard.recordCount, chunkCount: shard.chunks.length, chunks});
+        }
+        // Dense queries benefit from the full reader's coalesced I/O and leave
+        // a complete lookup cache for subsequent requests.
+        if (selectedBytes > indexBodyBytes * MAX_EXACT_LOOKUP_SELECTED_FRACTION) { return null; }
+        recordRanges.sort((a, b) => a.firstId - b.firstId);
+        for (let i = 1; i < recordRanges.length; ++i) {
+            if (recordRanges[i].firstId < recordRanges[i - 1].firstId + recordRanges[i - 1].count) { return null; }
+        }
+
+        const globalGeneration = this._persistentLookupGeneration;
+        const dictionaryGeneration = this._getPersistentLookupGeneration(dictionaryName);
+        // These scopes own their response. Completing a parallel full-index
+        // read may release the routing filter while this scope is still valid.
+        const isCurrent = () => (
+            !this._importSessionActive && !this._storageMutationActive &&
+            !this._pendingDictionaryDeletionNames.has(dictionaryName) &&
+            this._isPersistentLookupGenerationCurrent(dictionaryName, globalGeneration, dictionaryGeneration) &&
+            this.getDictionaryHealth(dictionaryName).status === 'available'
+        );
+        let chunks;
+        try {
+            chunks = await this._readPersistentDictionaryIndex(directory, dictionaryName, states, isCurrent, selection);
+        } catch (_) {
+            if (this._exactLookupRoute === route) { this._exactLookupRoute = null; }
+            return null;
+        }
+        if (chunks === null || !isCurrent() || !this._validatePersistentRecordIdOwnership(dictionaryName, recordRanges)) { return null; }
+        return {dictionaryName, chunks, terms: queryTerms, isCurrent};
     }
 
     /**
@@ -4085,7 +4875,7 @@ export class TermRecordOpfsStore {
      * is authoritative enough to choose a winner, so quarantine both rather
      * than returning one dictionary's content for the other's lookup match.
      * @param {string} dictionaryName
-     * @param {PersistentRecordChunk[]} recordChunks Sorted, nonoverlapping ranges.
+     * @param {PersistentRecordRange[]} recordChunks Sorted, nonoverlapping ranges.
      * @returns {boolean}
      */
     _validatePersistentRecordIdOwnership(dictionaryName, recordChunks) {
@@ -4227,7 +5017,9 @@ export class TermRecordOpfsStore {
         return repair;
     }
 
-    /** @param {string} dictionaryName */
+    /**
+     * @param {string} dictionaryName
+     */
     _deferPersistentIndexRepair(dictionaryName) {
         const attempts = Math.min(6, (this._persistentIndexRepairRetryByDictionary.get(dictionaryName)?.attempts ?? 0) + 1);
         this._persistentIndexRepairRetryByDictionary.set(dictionaryName, {
@@ -4332,7 +5124,9 @@ export class TermRecordOpfsStore {
      * @throws {Error} If authoritative storage is invalid or the repair is superseded.
      */
     async _rebuildLookupIndexForShard(state, isCurrent = () => true) {
-        /** @throws {Error} If the repair no longer owns this dictionary generation. */
+        /**
+         * @throws {Error} If the repair no longer owns this dictionary generation.
+         */
         const assertCurrent = () => {
             if (!isCurrent()) { throw new Error('Term-record index repair was superseded'); }
         };
@@ -4756,15 +5550,20 @@ export class TermRecordOpfsStore {
      * and hashing, which are otherwise repeated for every enabled dictionary.
      * @param {string[]} dictionaryNames
      * @param {string} query
+     * @param {ExactLookupView|null} [view=null]
      * @returns {Array<{expression: number[], reading: number[]}>}
+     * @throws {Error} If a query is outside its exact lookup scope.
      */
-    findTermIdMatchesForDictionaries(dictionaryNames, query) {
+    findTermIdMatchesForDictionaries(dictionaryNames, query, view = null) {
+        if (view !== null && !view.terms.has(query)) { throw new Error('Term is outside the exact lookup scope'); }
         /** @type {Uint8Array|null} */
         let queryBytes = null;
         let queryHash = 0;
         return dictionaryNames.map((dictionaryName) => {
-            const chunks = this._persistentRecordChunksByDictionary.get(dictionaryName);
-            if (this._persistentIndexLoadedDictionaryNames.has(dictionaryName) && typeof chunks !== 'undefined') {
+            const chunks = view?.dictionaryName === dictionaryName ?
+view.chunks :
+                (this._persistentIndexLoadedDictionaryNames.has(dictionaryName) ? this._persistentRecordChunksByDictionary.get(dictionaryName) : void 0);
+            if (typeof chunks !== 'undefined') {
                 if (queryBytes === null) {
                     queryBytes = this._textEncoder.encode(query);
                     queryHash = hashTermLookupKeyBytes(queryBytes);
@@ -5166,7 +5965,9 @@ export class TermRecordOpfsStore {
         this._loadedDictionaryNames.delete(dictionaryName);
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async ensureAllDictionariesLoaded() {
         if (this._allShardContentsLoaded || this._recordsDirectoryHandle === null) {
             return;
@@ -5188,18 +5989,18 @@ export class TermRecordOpfsStore {
     /**
      * @param {string[]|null} [expectedDictionaryNames]
      * @returns {Promise<{
-     *   expectedShardCount: number,
-     *   actualShardCount: number,
-     *   missingShardCount: number,
-     *   missingShardFileNames: string[],
-     *   missingDictionaryNames: string[],
-     *   orphanShardCount: number,
-     *   orphanShardFileNames: string[],
-     *   orphanDictionaryNames: string[],
-     *   removedOrphanShardCount: number,
-     *   invalidShardPayloadCount: number,
-     *   invalidShardFileNames: string[],
-     *   rewroteAllShardsFromMemory: boolean
+     * expectedShardCount: number,
+     * actualShardCount: number,
+     * missingShardCount: number,
+     * missingShardFileNames: string[],
+     * missingDictionaryNames: string[],
+     * orphanShardCount: number,
+     * orphanShardFileNames: string[],
+     * orphanDictionaryNames: string[],
+     * removedOrphanShardCount: number,
+     * invalidShardPayloadCount: number,
+     * invalidShardFileNames: string[],
+     * rewroteAllShardsFromMemory: boolean
      * }>}
      */
     async verifyIntegrity(expectedDictionaryNames = null) {
@@ -5524,14 +6325,7 @@ export class TermRecordOpfsStore {
     _encodeArtifactRecordFields(chunk, contentOffsets, contentLengths, contentOffsetBase) {
         const count = chunk.rowCount;
         const useFixedContentSpan = hasFixedContentSpan(chunk, count);
-        const offsets = new Uint32Array(count);
-        const lengths = new Uint16Array(count);
-        const scoreKeys = new Uint16Array(count);
-        /** @type {number[]} */
-        const scores = [];
         const useFloat64Scores = !(chunk.scoreList instanceof Int32Array) && chunk.scoreList.some((score) => !isLosslessInt32Score(score ?? 0));
-        /** @type {Map<number, number>} */
-        const scoreIndexes = new Map();
         if (useFloat64Scores) {
             const output = new Uint8Array(count * FLOAT64_SCORE_RECORD_FIELDS_BYTES);
             const view = new DataView(output.buffer);
@@ -5545,6 +6339,16 @@ export class TermRecordOpfsStore {
             }
             return output;
         }
+        /* eslint-disable @stylistic/semi */
+        const directReferences = getSynchronousRecordFieldReferences(chunk, count)
+        const offsets = directReferences === null ? new Uint32Array(count) : null
+        const lengths = directReferences === null ? new Uint16Array(count) : null
+        /* eslint-enable @stylistic/semi */
+        const scoreKeys = new Uint16Array(count);
+        /** @type {number[]} */
+        const scores = [];
+        /** @type {Map<number, number>} */
+        const scoreIndexes = new Map();
         // Common integer scores use a bounded table. Store the key plus one
         // so zero can mark an unseen score without initializing the table.
         const inlineScoreIndexes = chunk.scoreList instanceof Int32Array && count >= COMPACT_SCORE_TABLE_MIN_ROWS ?
@@ -5552,14 +6356,19 @@ export class TermRecordOpfsStore {
             null;
         let compact = true;
         for (let i = 0; i < count; ++i) {
-            const contentOffset = getArtifactContentOffset(chunk, contentOffsets, i, useFixedContentSpan);
+            /* eslint-disable-next-line @stylistic/semi */
+            const contentOffset = directReferences === null ? getArtifactContentOffset(chunk, contentOffsets, i, useFixedContentSpan) : 0
             const contentLength = getArtifactContentLength(chunk, contentLengths, i);
             if (contentLength >= U16_NULL) {
                 compact = false;
                 break;
             }
-            offsets[i] = contentOffset < 0 ? U32_NULL : contentOffset - contentOffsetBase;
-            lengths[i] = contentLength < 0 ? U16_NULL : contentLength;
+            /* eslint-disable @stylistic/semi */
+            if (offsets !== null && lengths !== null) {
+                offsets[i] = contentOffset < 0 ? U32_NULL : contentOffset - contentOffsetBase
+                lengths[i] = contentLength < 0 ? U16_NULL : contentLength
+            }
+            /* eslint-enable @stylistic/semi */
             const score = chunk.scoreList[i] ?? 0;
             const inlineScore = score + COMPACT_SCORE_TABLE_RADIUS;
             const useInlineScore = inlineScoreIndexes !== null && inlineScore >= 0 && inlineScore < inlineScoreIndexes.length;
@@ -5585,6 +6394,8 @@ export class TermRecordOpfsStore {
         if (
             !compact ||
             scores.length === 0 ||
+            // The reader reserves this score count even though the last key fits u16.
+            scores.length >= U16_NULL ||
             compactByteLength >= count * LOOKUP_INDEX_RECORD_FIELDS_BYTES
         ) {
             const legacy = new Uint8Array(count * LOOKUP_INDEX_RECORD_FIELDS_BYTES);
@@ -5609,9 +6420,26 @@ export class TermRecordOpfsStore {
         let cursor = COMPACT_RECORD_FIELDS_HEADER_BYTES;
         new Int32Array(output.buffer, cursor, scores.length).set(scores);
         cursor += scores.length * 4;
-        new Uint32Array(output.buffer, cursor, count).set(offsets);
-        cursor += count * 4;
-        new Uint16Array(output.buffer, cursor, count).set(lengths);
+        /* eslint-disable @stylistic/semi */
+        const outputOffsets = new Uint32Array(output.buffer, cursor, count)
+        cursor += count * 4
+        const outputLengths = new Uint16Array(output.buffer, cursor, count)
+        if (directReferences !== null) {
+            // No await or caller-controlled getter separates these passes.
+            // Write final columns directly instead of allocating and copying
+            // another six bytes per row of offset/length staging.
+            const {uniqueIndexList, offsets: resolvedOffsets, lengths: resolvedLengths} = directReferences
+            for (let i = 0; i < count; ++i) {
+                const unique = uniqueIndexList[i]
+                const offset = resolvedOffsets[unique]
+                outputOffsets[i] = offset < 0 ? U32_NULL : offset - contentOffsetBase
+                outputLengths[i] = resolvedLengths[unique]
+            }
+        } else if (offsets !== null && lengths !== null) {
+            outputOffsets.set(offsets)
+            outputLengths.set(lengths)
+        }
+        /* eslint-enable @stylistic/semi */
         cursor += count * 2;
         new Uint16Array(output.buffer, cursor, count).set(scoreKeys);
         return output;
@@ -5713,6 +6541,7 @@ export class TermRecordOpfsStore {
      * @param {Uint8Array|null} [lookupIndexBytes=null]
      * @param {Uint8Array|null} [recordFields=null]
      * @param {number} [recordFieldsFormat=LOOKUP_INDEX_RECORD_FIELDS_FORMAT_LEGACY]
+     * @param {Uint32Array|null} [routeFilter=null]
      * @returns {Promise<void>}
      */
     async _appendEncodedChunk(
@@ -5724,6 +6553,7 @@ export class TermRecordOpfsStore {
         lookupIndexBytes = null,
         recordFields = null,
         recordFieldsFormat = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_LEGACY,
+        routeFilter = null,
     ) {
         if (count <= 0) { return; }
         await this._validateShardAppendFormat(state);
@@ -5762,6 +6592,12 @@ export class TermRecordOpfsStore {
                 recordFields,
                 recordFieldsFormat,
             );
+            if (
+                this._importSessionActive && !this._exactLookupRouteAbandoned &&
+                (this._rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES
+            ) {
+                this._recordExactLookupRouteChunk(state, firstId, count, lookupIndexChunk, lookupIndexBytes, routeFilter);
+            }
             state.pendingLookupIndexChunks.push(lookupIndexChunk);
             state.pendingLookupIndexBytes += lookupIndexChunk.byteLength;
             state.pendingLookupIndexRecordCount += count;
@@ -5786,6 +6622,58 @@ export class TermRecordOpfsStore {
                 await this._closeShardWritable(state);
             }
         }
+    }
+
+    /**
+     * Retain routing metadata from complete immutable bytes before a queued
+     * writer can transfer the chunk. The actual index file is unchanged.
+     * @param {TermRecordShardState} state
+     * @param {number} firstId
+     * @param {number} count
+     * @param {Uint8Array} chunk
+     * @param {Uint8Array} payload
+     * @param {Uint32Array|null} preparedFilter
+     */
+    _recordExactLookupRouteChunk(state, firstId, count, chunk, payload, preparedFilter) {
+        const dictionaryName = this._decodeDictionaryNameFromShardFileName(state.fileName);
+        if (dictionaryName === null) { return; }
+        /** @type {ExactLookupRoute} */
+        const route = this._exactLookupRoute ?? {
+            dictionaryName, shards: new Map(), bytes: 0, cachedBytes: 0, chunkCount: 0, published: false,
+        };
+        const base = splitPersistedTermLookupIndex(payload).base;
+        const filter = buildTermLookupFilterFromBase(base, preparedFilter);
+        if (
+            filter === null || route.dictionaryName !== dictionaryName ||
+            route.chunkCount >= MAX_EXACT_LOOKUP_ROUTE_CHUNKS ||
+            route.bytes + filter.byteLength > MAX_EXACT_LOOKUP_ROUTE_BYTES
+        ) {
+            this._exactLookupRoute = null;
+            this._exactLookupRouteAbandoned = true;
+            return;
+        }
+        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ? new Uint8Array(chunk) : null;
+        let shard = route.shards.get(state);
+        if (typeof shard === 'undefined') {
+            shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: []};
+            route.shards.set(state, shard);
+        }
+        const start = shard.end;
+        shard.end += chunk.byteLength;
+        shard.recordCount += count;
+        shard.chunks.push({
+            firstId,
+            count,
+            start,
+            end: shard.end,
+            header: (retainedChunk ?? chunk).slice(0, LOOKUP_INDEX_CHUNK_HEADER_BYTES),
+            filter,
+            bytes: retainedChunk,
+        });
+        route.bytes += filter.byteLength;
+        route.cachedBytes += retainedChunk?.byteLength ?? 0;
+        ++route.chunkCount;
+        this._exactLookupRoute = route;
     }
 
     /**
@@ -5824,7 +6712,9 @@ export class TermRecordOpfsStore {
         return output;
     }
 
-    /** @returns {Uint8Array} */
+    /**
+     * @returns {Uint8Array}
+     */
     _createShardGenerationId() {
         const generationId = new Uint8Array(SHARD_GENERATION_BYTES);
         const crypto = globalThis.crypto;
@@ -6073,7 +6963,9 @@ export class TermRecordOpfsStore {
         return writable;
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async _retireImportIndexWorker() {
         const promise = this._importIndexWorkerPromise;
         this._importIndexWorkerPromise = null;

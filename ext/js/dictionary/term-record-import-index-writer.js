@@ -84,7 +84,13 @@ export class SyncImportIndexWriter {
         /** @type {Promise<void>|null} */
         this._closePromise = null;
         /** @type {number} */
-        this._workStartedAt = safePerformance.now();
+        this._workStartedAt = 0;
+        /** @type {number} */
+        this._workElapsedMs = 0;
+        /** @type {MessageChannel|null} */
+        this._yieldChannel = null;
+        /** @type {(() => void)|null} */
+        this._pendingYield = null;
     }
 
     /** @param {number} offset */
@@ -191,6 +197,7 @@ export class SyncImportIndexWriter {
         this._aborted = abort;
         this._closePromise = (async () => {
             await this._queue;
+            this._closeYieldChannel();
             const errors = this._failure === null ? [] : [this._failure];
             if (!abort && errors.length === 0) {
                 try {
@@ -240,6 +247,11 @@ export class SyncImportIndexWriter {
         const promise = this._queue.then(async () => {
             if (this._failure !== null) { throw this._failure; }
             try {
+                // Charge only active writer work. Parser/compressor pauses and
+                // waits for the queue must not force a timer after a tiny write.
+                // Keep the accumulated budget across operations so a chain of
+                // short writes still yields instead of starving other tasks.
+                this._workStartedAt = safePerformance.now();
                 await operation();
                 await this._yieldIfNeeded();
             } catch (error) {
@@ -275,8 +287,51 @@ export class SyncImportIndexWriter {
 
     /** @returns {Promise<void>} */
     async _yieldIfNeeded() {
-        if (safePerformance.now() - this._workStartedAt < WRITE_TIME_BUDGET_MS) { return; }
-        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        const now = safePerformance.now();
+        this._workElapsedMs += now - this._workStartedAt;
+        this._workStartedAt = now;
+        if (this._workElapsedMs < WRITE_TIME_BUDGET_MS) { return; }
+        await this._yieldToNextTask();
+        this._workElapsedMs = 0;
         this._workStartedAt = safePerformance.now();
+    }
+
+    /** @returns {Promise<void>} */
+    _yieldToNextTask() {
+        if (typeof MessageChannel !== 'function') {
+            return new Promise((resolve) => { setTimeout(resolve, 0); });
+        }
+        if (this._yieldChannel === null) {
+            try {
+                this._yieldChannel = new MessageChannel();
+                this._yieldChannel.port1.onmessage = () => {
+                    const resolve = this._pendingYield;
+                    this._pendingYield = null;
+                    resolve?.();
+                };
+            } catch {
+                this._yieldChannel = null;
+                return new Promise((resolve) => { setTimeout(resolve, 0); });
+            }
+        }
+        return new Promise((resolve) => {
+            this._pendingYield = resolve;
+            try {
+                this._yieldChannel?.port2.postMessage(0);
+            } catch {
+                this._pendingYield = null;
+                this._closeYieldChannel();
+                setTimeout(resolve, 0);
+            }
+        });
+    }
+
+    /** Closes the per-writer task-yield channel after queued writes settle. */
+    _closeYieldChannel() {
+        if (this._yieldChannel === null) { return; }
+        this._yieldChannel.port1.onmessage = null;
+        this._yieldChannel.port1.close();
+        this._yieldChannel.port2.close();
+        this._yieldChannel = null;
     }
 }

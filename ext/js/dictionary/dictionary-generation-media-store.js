@@ -17,6 +17,7 @@
 
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {deferPromise} from '../core/utilities.js';
+import {safePerformance} from '../core/safe-performance.js';
 
 const DIRECTORY = 'manabitan-dictionary-media-v1';
 const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -48,23 +49,11 @@ export function createGenerationMediaIndex(records, dataBytes) {
     if (records.length === 0 || records.length > MAX_ROWS || !Number.isSafeInteger(dataBytes) || dataBytes <= 0 || dataBytes > MAX_DATA_BYTES) {
         return null;
     }
-    const match = /^(.*[^0-9])([1-9][0-9]*)(\.[A-Za-z0-9]+)$/.exec(records[0].path);
-    if (match === null) { return null; }
-    const [, prefix, , suffix] = match;
-    if (prefix.length > 128 || !isPrintableAscii(prefix) || suffix.length > 16 || getImageMediaTypeFromFileName(records[0].path) === null) { return null; }
-    const ids = new Uint32Array(records.length);
-    let firstId = Infinity;
-    let lastId = 0;
-    for (let i = 0; i < records.length; ++i) {
-        const id = getPathId(records[i].path, prefix, suffix);
-        if (id === null || id > 0xffffffff) { return null; }
-        ids[i] = id;
-        firstId = Math.min(firstId, id);
-        lastId = Math.max(lastId, id);
-    }
-    const slotCount = lastId - firstId + 1;
-    if (slotCount > Math.min(MAX_ROWS, records.length * 1.25)) { return null; }
-    const index = new Uint8Array(slotCount * ROW_BYTES);
+    /* eslint-disable @stylistic/semi */
+    const layout = createGenerationMediaIndexLayout(records.length, (i) => records[i].path)
+    if (layout === null) { return null }
+    const {prefix, suffix, ids, firstId, slotCount, index} = layout
+    /* eslint-enable @stylistic/semi */
     const view = new DataView(index.buffer);
     for (let i = 0; i < records.length; ++i) {
         const {packedOffset, packedLength, compressionMethod, uncompressedLength, signature} = records[i];
@@ -91,6 +80,99 @@ export function createGenerationMediaIndex(records, dataBytes) {
     return {index, descriptor: {version: 2, prefix, suffix, firstId, slotCount, count: records.length, dataBytes}};
 }
 
+/* eslint-disable @stylistic/semi */
+/**
+ * Reserve a bounded index before ZIP reads. Canonical paths are identified by
+ * their shared namespace and IDs; the caller's callback is never retained.
+ * The caller supplies each verified payload range exactly once, then seals
+ * the index against the actual immutable source span.
+ * @param {number} count
+ * @param {(index: number) => string} getPath
+ * @returns {{geometry: () => Omit<GenerationMediaDescriptor, 'dataBytes'>, write: (index: number, path: string, offset: number, length: number, outputLength: number, method: number, signature: number) => boolean, finish: (dataBytes: number) => GenerationMediaIndex|null}|null}
+ */
+export function createGenerationMediaIndexWriter(count, getPath) {
+    const layout = createGenerationMediaIndexLayout(count, getPath)
+    if (layout === null) { return null }
+    const {prefix, suffix, ids, firstId, slotCount, index} = layout
+    const view = new DataView(index.buffer)
+    for (const id of ids) {
+        const row = (id - firstId) * ROW_BYTES
+        if (view.getUint32(row, true) !== 0) { return null }
+        // A reservation rejects duplicate paths before any payload is read.
+        view.setUint32(row, 1, true)
+    }
+    let written = 0
+    let end = 0
+    let settled = false
+    return {
+        geometry() {
+            return {version: 2, prefix, suffix, firstId, slotCount, count};
+        },
+        write(i, path, offset, length, outputLength, method, signature) {
+            if (settled || !Number.isInteger(i) || i < 0 || i >= count ||
+            !isMediaRange(offset, length, outputLength, method, MAX_DATA_BYTES) ||
+            !Number.isInteger(signature) || signature < 0 || signature > 0xffffffff ||
+            typeof path !== 'string' || getPathId(path, prefix, suffix) !== ids[i]) {
+                settled = true
+                return false
+            }
+            const row = (ids[i] - firstId) * ROW_BYTES
+            // CRC slots are private completion markers until finish seals all
+            // occupied and empty rows with their final identity and checksum.
+            if (view.getUint32(row + ROW_CRC_OFFSET, true) !== 0) {
+                settled = true
+                return false
+            }
+            view.setUint32(row, offset + 1, true)
+            view.setUint32(row + 4, length | (method === 8 ? DEFLATE_FLAG : 0), true)
+            view.setUint32(row + 8, outputLength, true)
+            view.setUint32(row + 12, signature, true)
+            view.setUint32(row + ROW_CRC_OFFSET, 1, true)
+            end = Math.max(end, offset + length)
+            ++written
+            return true
+        },
+        finish(dataBytes) {
+            if (settled) { return null }
+            settled = true
+            if (written !== count || !Number.isSafeInteger(dataBytes) || dataBytes < end || dataBytes <= 0 || dataBytes > MAX_DATA_BYTES) { return null }
+            for (let i = 0; i < slotCount; ++i) {
+                const row = i * ROW_BYTES
+                view.setUint32(row + ROW_ID_OFFSET, firstId + i, true)
+                view.setUint32(row + ROW_CRC_OFFSET, computeGenerationMediaCrc(index, row, row + ROW_CRC_OFFSET), true)
+            }
+            return {index, descriptor: {version: 2, prefix, suffix, firstId, slotCount, count, dataBytes}}
+        },
+    }
+}
+
+/**
+ * @param {number} count
+ * @param {(index: number) => string} getPath
+ * @returns {{prefix: string, suffix: string, ids: Uint32Array<ArrayBuffer>, firstId: number, slotCount: number, index: Uint8Array<ArrayBuffer>}|null}
+ */
+function createGenerationMediaIndexLayout(count, getPath) {
+    if (!Number.isInteger(count) || count <= 0 || count > MAX_ROWS) { return null }
+    const match = /^(.*[^0-9])([1-9][0-9]*)(\.[A-Za-z0-9]+)$/.exec(getPath(0))
+    if (match === null) { return null }
+    const [, prefix, , suffix] = match
+    if (prefix.length > 128 || !isPrintableAscii(prefix) || suffix.length > 16 || getImageMediaTypeFromFileName(getPath(0)) === null) { return null }
+    const ids = new Uint32Array(count)
+    let firstId = Infinity
+    let lastId = 0
+    for (let i = 0; i < count; ++i) {
+        const id = getPathId(getPath(i), prefix, suffix)
+        if (id === null || id > 0xffffffff) { return null }
+        ids[i] = id
+        firstId = Math.min(firstId, id)
+        lastId = Math.max(lastId, id)
+    }
+    const slotCount = lastId - firstId + 1
+    if (slotCount > Math.min(MAX_ROWS, count * 1.25)) { return null }
+    return {prefix, suffix, ids, firstId, slotCount, index: new Uint8Array(slotCount * ROW_BYTES)}
+}
+/* eslint-enable @stylistic/semi */
+
 /**
  * Restrict a worker's verified index to the actual glossary references. Keep
  * the same slot range and its validated holes. Only dropped occupied slots
@@ -114,11 +196,18 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths) {
         ++count;
     }
     if (count === 0 || count > descriptor.count) { return null; }
-    const selected = new Uint8Array(index);
-    const target = new DataView(selected.buffer);
+    // Reuse the immutable index when all occupied slots remain. Copy only
+    // before dropping the first occupied slot so the prepared source stays
+    // unchanged while avoiding an unnecessary full-index allocation.
+    let selected = index;
+    let target = source;
     for (let slot = 0; slot < keep.length; ++slot) {
         const row = slot * ROW_BYTES;
-        if (keep[slot] !== 0 || target.getUint32(row, true) === 0) { continue; }
+        if (keep[slot] !== 0 || source.getUint32(row, true) === 0) { continue; }
+        if (selected === index) {
+            selected = new Uint8Array(index);
+            target = new DataView(selected.buffer);
+        }
         selected.fill(0, row, row + ROW_ID_OFFSET);
         target.setUint32(row + ROW_CRC_OFFSET, computeGenerationMediaCrc(selected, row, row + ROW_CRC_OFFSET), true);
     }
@@ -190,22 +279,24 @@ function createHeader(generationId, descriptorKey) {
  * @returns {number|null}
  */
 function getPathId(path, prefix, suffix) {
-    if (!path.startsWith(prefix) || !path.endsWith(suffix)) { return null; }
-    const start = prefix.length;
-    const end = path.length - suffix.length;
-    const length = end - start;
-    if (suffix.length === 0 || length < 1 || length > 16) { return null; }
+    /* eslint-disable @stylistic/semi */
+    if (!path.startsWith(prefix) || !path.endsWith(suffix)) { return null }
+    const start = prefix.length
+    const end = path.length - suffix.length
+    const length = end - start
+    if (suffix.length === 0 || length < 1 || length > 16) { return null }
     // The namespace uses canonical positive integer IDs. Scan those digits in
     // place so index construction, selection and reads need no temporary
     // substring or numeric string for every image path.
-    let id = path.charCodeAt(start) - 0x30;
-    if (id < 1 || id > 9) { return null; }
+    let id = path.charCodeAt(start) - 0x30
+    if (id < 1 || id > 9) { return null }
     for (let i = start + 1; i < end; ++i) {
-        const digit = path.charCodeAt(i) - 0x30;
-        if (digit < 0 || digit > 9) { return null; }
-        id = id * 10 + digit;
+        const digit = path.charCodeAt(i) - 0x30
+        if (digit < 0 || digit > 9) { return null }
+        id = id * 10 + digit
     }
-    return Number.isSafeInteger(id) ? id : null;
+    return Number.isSafeInteger(id) ? id : null
+    /* eslint-enable @stylistic/semi */
 }
 
 /**
@@ -342,6 +433,154 @@ export class DictionaryGenerationMediaStore {
         return {
             promise,
             select,
+            cancel: () => {
+                cancelled = true;
+                selection.resolve(null);
+            },
+        };
+    }
+
+    /**
+     * Stage consecutive source spans before their bytes have been validated.
+     * The generation remains journal-owned and unpublished until select() is
+     * called with the completed, CRC-checked index.
+     * @param {string} generationId
+     * @param {Omit<GenerationMediaDescriptor, 'dataBytes'>} geometry
+     * @returns {{promise: Promise<void>, appendRange: (offset: number, blob: Blob) => Promise<void>, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
+     * @throws {Error} If the staging geometry is invalid.
+     */
+    stageRanges(generationId, geometry) {
+        if (
+            !GENERATION_ID.test(generationId) || geometry.version !== 2 ||
+            typeof geometry.prefix !== 'string' || typeof geometry.suffix !== 'string' ||
+            !Number.isSafeInteger(geometry.firstId) || geometry.firstId < 0 ||
+            !Number.isSafeInteger(geometry.slotCount) || geometry.slotCount <= 0 || geometry.slotCount > MAX_ROWS ||
+            !Number.isSafeInteger(geometry.count) || geometry.count <= 0 || geometry.count > geometry.slotCount
+        ) {
+            throw new Error('Invalid generation media range staging geometry');
+        }
+        const payloadOffset = HEADER_BYTES + geometry.slotCount * ROW_BYTES;
+        const selection = /** @type {import('core').DeferredPromiseDetails<GenerationMediaPrefix|null>} */ (deferPromise());
+        let cancelled = false;
+        let selected = false;
+        let expectedOffset = 0;
+        const metrics = {setupMs: 0, payloadWriteMs: 0, indexWriteMs: 0, closeMs: 0, fileSnapshotMs: 0, headerValidationMs: 0, totalMs: 0};
+        const startedAt = safePerformance.now();
+        let writable = /** @type {FileSystemWritableFileStream|null} */ (null);
+        let closed = false;
+        let writeChain = Promise.resolve().then(async () => {
+            if (cancelled) { return; }
+            const directory = await this._getDirectory(true);
+            if (cancelled) { return; }
+            if (directory === null) { throw new Error('Dictionary media requires OPFS'); }
+            const handle = await directory.getFileHandle(generationId + '.bin', {create: true});
+            if (cancelled) { return; }
+            writable = await handle.createWritable();
+            metrics.setupMs = safePerformance.now() - startedAt;
+        });
+        // Setup starts before callers know whether range staging is usable. Keep
+        // a failed setup handled even if every attempted append is rejected
+        // before it can join the write chain.
+        writeChain.catch(() => {});
+        /**
+         * @param {number} offset
+         * @param {Blob} blob
+         * @returns {Promise<void>}
+         * @throws {Error} If this range is invalid or the writer fails.
+         */
+        const appendRange = (offset, blob) => {
+            if (
+                cancelled || selected || !Number.isSafeInteger(offset) || offset !== expectedOffset ||
+                !(blob instanceof Blob) || blob.size <= 0 || expectedOffset + blob.size > MAX_DATA_BYTES
+            ) {
+                return Promise.reject(new Error('Invalid generation media source range'));
+            }
+            expectedOffset += blob.size;
+            const queued = writeChain.then(async () => {
+                if (cancelled) { return; }
+                if (writable === null) { throw new Error('Generation media range writer is unavailable'); }
+                const start = safePerformance.now();
+                await writable.write({type: 'write', position: payloadOffset + offset, data: blob});
+                metrics.payloadWriteMs += safePerformance.now() - start;
+            });
+            writeChain = queued;
+            return queued;
+        };
+        const promise = (async () => {
+            try {
+                const selectedPrefix = await selection.promise;
+                if (selectedPrefix === null || cancelled) {
+                    await writeChain.catch(() => {});
+                    throw new DOMException('Generation media range staging cancelled', 'AbortError');
+                }
+                await writeChain;
+                if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                if (writable === null || expectedOffset !== selectedPrefix.descriptor.dataBytes) {
+                    throw new Error('Generation media source ranges do not match the validated span');
+                }
+                let t = safePerformance.now();
+                await writable.truncate(payloadOffset + selectedPrefix.descriptor.dataBytes);
+                await writable.write({type: 'write', position: 0, data: selectedPrefix.prefix});
+                metrics.indexWriteMs = safePerformance.now() - t;
+                t = safePerformance.now();
+                await writable.close();
+                metrics.closeMs = safePerformance.now() - t;
+                closed = true;
+                const directory = await this._getDirectory(false);
+                if (directory === null) { throw new Error('Missing generation media directory'); }
+                const handle = await directory.getFileHandle(generationId + '.bin');
+                t = safePerformance.now();
+                const file = await handle.getFile();
+                metrics.fileSnapshotMs = safePerformance.now() - t;
+                t = safePerformance.now();
+                await this._validateFile(file, generationId, selectedPrefix.descriptor, selectedPrefix.descriptorKey);
+                metrics.headerValidationMs = safePerformance.now() - t;
+                metrics.totalMs = safePerformance.now() - startedAt;
+            } catch (error) {
+                if (writable !== null && !closed) {
+                    closed = true;
+                    try {
+                        await writable.abort(error);
+                    } catch (abortError) {
+                        throw new AggregateError([error, abortError], 'Generation media range write and abort failed');
+                    }
+                }
+                throw error;
+            } finally {
+                if (writable !== null && !closed) {
+                    closed = true;
+                    await writable.abort();
+                }
+            }
+        })();
+        void promise.catch(() => {});
+        /**
+         * @param {GenerationMediaIndex} plan
+         * @returns {string}
+         * @throws {Error} If the selected plan does not match the staged geometry.
+         */
+        const select = (plan) => {
+            if (selected || cancelled) { throw new Error('Generation media range staging is already settled'); }
+            const next = plan.descriptor;
+            if (
+                !isGenerationMediaDescriptor(next) || next.version !== geometry.version ||
+                next.prefix !== geometry.prefix || next.suffix !== geometry.suffix ||
+                next.firstId !== geometry.firstId || next.slotCount !== geometry.slotCount ||
+                next.count > geometry.count || plan.index.byteLength !== geometry.slotCount * ROW_BYTES
+            ) {
+                throw new Error('Validated generation media index does not match staged geometry');
+            }
+            const descriptorKey = encodeGenerationMediaDescriptor(next);
+            const prefix = new Blob([createHeader(generationId, descriptorKey), plan.index]);
+            selected = true;
+            selection.resolve({descriptor: {...next}, descriptorKey, prefix});
+            return descriptorKey;
+        };
+        return {
+            promise,
+            appendRange,
+            select,
+            getTimings: () => ({...metrics}),
             cancel: () => {
                 cancelled = true;
                 selection.resolve(null);

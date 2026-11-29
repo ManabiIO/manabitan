@@ -33,6 +33,7 @@ import {chromium, expect} from '@playwright/test';
 import {ensureSelectedPinnedDictionaryCache} from '../../dev/perf/dictionary-fixtures.js';
 import {verifyBenchmarkMedia} from '../../dev/perf/import-media-validation.js';
 import {getHostEnvironment} from '../../dev/perf/host-environment.js';
+import {summarizeImportFailureDiagnostics} from '../../dev/perf/benchmark-support.js';
 import {parseJson} from '../../ext/js/core/json.js';
 import {safePerformance} from '../../ext/js/core/safe-performance.js';
 import {writeCombinedTabbedReport} from '../e2e/report-tabs.js';
@@ -421,6 +422,7 @@ function createReportJsonSummary(report) {
         startedAtIso: report.startedAtIso,
         status: report.status,
         failureReason: report.failureReason,
+        ...(report.importFailureDiagnostics ? {importFailureDiagnostics: report.importFailureDiagnostics} : {}),
         browserFlavor: report.browserFlavor,
         buildTarget: report.buildTarget,
         packageSha256: report.packageSha256,
@@ -2035,6 +2037,94 @@ async function getImportStepTimingHistory(page) {
     }
 }
 
+async function captureImportFailureDiagnostics(page, dictionaryName, state = null, reportForFailure = null) {
+    let pageSnapshot = {};
+    let pageSnapshotError = null;
+    try {
+        pageSnapshot = await page.evaluate(() => {
+            const boundedText = (value, maxLength = 2048) => {
+                if (typeof value !== 'string') { return null; }
+                const text = value.trim();
+                return text.length === 0 ? null : (text.length <= maxLength ? text : `${text.slice(0, maxLength)}…[truncated]`);
+            };
+            const compactError = (value, depth = 0) => {
+                if (typeof value === 'string') { return boundedText(value); }
+                if (depth > 2 || typeof value !== 'object' || value === null || Array.isArray(value)) { return null; }
+                const result = {};
+                for (const key of ['name', 'message', 'error', 'code']) {
+                    const item = boundedText(value[key], key === 'message' || key === 'error' ? 2048 : 128);
+                    if (item !== null) { result[key] = item; }
+                }
+                if (value.cause !== undefined) {
+                    const cause = compactError(value.cause, depth + 1);
+                    if (cause !== null) { result.cause = cause; }
+                }
+                return Object.keys(result).length > 0 ? result : null;
+            };
+            const errorNode = document.querySelector('#dictionary-error');
+            const labelNode = document.querySelector('#dictionaries-modal .dictionary-import-progress:not([hidden]) .progress-info, #recommended-dictionaries-modal .dictionary-import-progress:not([hidden]) .progress-info');
+            const debug = Reflect.get(globalThis, '__manabitanLastImportDebug');
+            const debugRecord = typeof debug === 'object' && debug !== null && !Array.isArray(debug) ? debug : null;
+            const phaseSummary = (value) => (Array.isArray(value) ? value.slice(-6).map((item) => ({
+                phase: boundedText(item?.phase ?? item?.label, 256),
+                elapsedMs: Number.isFinite(item?.elapsedMs) ? item.elapsedMs : null,
+            })) : []);
+            const debugErrors = debugRecord === null ? [] : [
+                ...(Array.isArray(debugRecord.errors) ? debugRecord.errors.slice(0, 1) : []),
+                debugRecord.firstError,
+                debugRecord.error,
+            ].map((value) => compactError(value)).filter((value) => value !== null).slice(0, 1);
+            const stepHistoryRaw = Reflect.get(globalThis, '__manabitanImportStepTimingHistory');
+            const stepTimingHistory = Array.isArray(stepHistoryRaw) ? stepHistoryRaw.slice(-6).map((step) => ({
+                dictionaryIndex: Number.isFinite(step?.dictionaryIndex) ? step.dictionaryIndex : null,
+                stepDisplay: boundedText(step?.stepDisplay, 128),
+                label: boundedText(step?.label, 256),
+                elapsedMs: Number.isFinite(step?.elapsedMs) ? step.elapsedMs : null,
+                heapDeltaBytes: Number.isFinite(step?.heapDeltaBytes) ? step.heapDeltaBytes : null,
+                finalOpenStep: step?.finalOpenStep === true,
+            })) : [];
+            return {
+                visibleErrorText: errorNode instanceof HTMLElement && !errorNode.hidden ? boundedText(errorNode.textContent) : null,
+                progressLabel: labelNode instanceof HTMLElement ? boundedText(labelNode.textContent, 256) : null,
+                lastImportDebug: debugRecord === null ? null : {
+                    dictionaryTitle: boundedText(debugRecord.dictionaryTitle, 256),
+                    hasResult: typeof debugRecord.hasResult === 'boolean' ? debugRecord.hasResult : null,
+                    resultTitle: boundedText(debugRecord.resultTitle, 256),
+                    errorCount: Number.isFinite(debugRecord.errorCount) ? debugRecord.errorCount : null,
+                    addSettingsErrorCount: Number.isFinite(debugRecord.addSettingsErrorCount) ? debugRecord.addSettingsErrorCount : null,
+                    usesFallbackStorage: typeof debugRecord.usesFallbackStorage === 'boolean' ? debugRecord.usesFallbackStorage : null,
+                    errors: debugErrors,
+                    importerPhaseTimings: phaseSummary(debugRecord.importerPhaseTimings),
+                    localPhaseTimings: phaseSummary(debugRecord.localPhaseTimings),
+                },
+                stepTimingHistory,
+            };
+        });
+    } catch (error) {
+        pageSnapshotError = errorMessage(error);
+    }
+    const openStorageDiagnostics = await getOpfsOpenDiagnostics(page);
+    const consoleErrors = Array.isArray(reportForFailure?.logs) ? reportForFailure.logs.filter((line) => (
+        typeof line === 'string' && (/\[pageerror\]/.test(line) || /\[console:error\]/.test(line))
+    )).slice(-6) : [];
+    const diagnostics = summarizeImportFailureDiagnostics({
+        dictionary: dictionaryName,
+        completion: state?.completion ?? null,
+        errorText: pageSnapshot.visibleErrorText ?? state?.errorText ?? '',
+        progressLabel: pageSnapshot.progressLabel ?? state?.label ?? '',
+        lastImportDebug: pageSnapshot.lastImportDebug ?? null,
+        stepTimingHistory: pageSnapshot.stepTimingHistory ?? [],
+        consoleErrors,
+        openStorageDiagnostics,
+    });
+    if (pageSnapshotError !== null) { diagnostics.pageSnapshotError = pageSnapshotError.slice(0, 1024); }
+    if (reportForFailure !== null) {
+        reportForFailure.importFailureDiagnostics = diagnostics;
+        appendLog(reportForFailure, 'failure', `Import failure diagnostics: ${JSON.stringify(diagnostics)}`);
+    }
+    return diagnostics;
+}
+
 function summarizeImportStepTimingHistory(historyRaw) {
     const records = Array.isArray(historyRaw) ? historyRaw : [];
     const byDictionary = new Map();
@@ -2186,7 +2276,7 @@ async function getSearchPageDebugState(page) {
     }
 }
 
-async function waitForImportCompletion(page, dictionaryName, timeoutMs = 300000, onStepChange = null) {
+async function waitForImportCompletion(page, dictionaryName, timeoutMs = 300000, onStepChange = null, reportForFailure = null) {
     const start = safePerformance.now();
     const deadline = start + timeoutMs;
     let sawStepText = false;
@@ -2197,9 +2287,8 @@ async function waitForImportCompletion(page, dictionaryName, timeoutMs = 300000,
         const state = await getImportWaitState(page);
         const {errorText, label} = state;
         if (errorText.length > 0) {
-            const opfsDiagnostics = await getOpfsOpenDiagnostics(page);
-            const lastImportDebug = await getLastImportDebug(page);
-            fail(`${dictionaryName} import reported error before completion: ${errorText}; opfsOpenDiagnostics=${JSON.stringify(opfsDiagnostics)}; lastImportDebug=${JSON.stringify(lastImportDebug)}`);
+            const diagnostics = await captureImportFailureDiagnostics(page, dictionaryName, state, reportForFailure);
+            fail(`${dictionaryName} import reported error before completion; importFailureDiagnostics=${JSON.stringify(diagnostics)}`);
         }
         const now = safePerformance.now();
         if (label !== previousLabel) {
@@ -2220,7 +2309,8 @@ async function waitForImportCompletion(page, dictionaryName, timeoutMs = 300000,
         state.browserTiming.sequence > state.browserTiming.sequenceBefore;
         if ((state.browserTiming !== null ? currentBrowserCompletion : completionEpochMs > lastObservedImportCompletionEpochMs) && state.uiIdle) {
             if (Number(state.completion?.errorCount ?? 0) > 0) {
-                fail(`${dictionaryName} import completion signal reported errors: ${JSON.stringify(state.completion)}`);
+                const diagnostics = await captureImportFailureDiagnostics(page, dictionaryName, state, reportForFailure);
+                fail(`${dictionaryName} import completion signal reported errors; importFailureDiagnostics=${JSON.stringify(diagnostics)}`);
             }
             lastObservedImportCompletionEpochMs = completionEpochMs;
             if (typeof onStepChange === 'function' && previousLabel.length > 0) {
@@ -2239,7 +2329,10 @@ async function waitForImportCompletion(page, dictionaryName, timeoutMs = 300000,
         }
         await page.waitForTimeout(importCompletionPollMs);
     }
-    fail(`Timed out waiting for ${dictionaryName} import completion`);
+    let finalState = null;
+    try { finalState = await getImportWaitState(page); } catch (_) { /* Keep a failure snapshot if the page closed. */ }
+    const diagnostics = await captureImportFailureDiagnostics(page, dictionaryName, finalState, reportForFailure);
+    fail(`Timed out waiting for ${dictionaryName} import completion; importFailureDiagnostics=${JSON.stringify(diagnostics)}`);
 }
 
 async function waitForImportProgressPhase(page, pattern, timeoutMs = 30000) {
@@ -4179,7 +4272,7 @@ async function main() {
             initialImportSpec.label,
             `Waited for progress clear for initial ${initialImportSpec.label} import`,
             async (onStepChange) => {
-                await waitForImportCompletion(page, initialImportSpec.label, quickImportBenchmarkDictionaryId === 'vndb' ? 900000 : 300000, onStepChange);
+                await waitForImportCompletion(page, initialImportSpec.label, quickImportBenchmarkDictionaryId === 'vndb' ? 900000 : 300000, onStepChange, report);
             },
             initialImportTriggerStart,
         );
@@ -4568,7 +4661,7 @@ async function main() {
                 'Jitendex',
                 'Monitored Jitendex import while the concurrent-search check was active',
                 async (onStepChange) => {
-                    await waitForImportCompletion(page, 'Jitendex', 300000, onStepChange);
+                    await waitForImportCompletion(page, 'Jitendex', 300000, onStepChange, report);
                 },
                 jitendexImportTriggerStart,
             );
@@ -4900,7 +4993,7 @@ async function main() {
                 'JMdict update',
                 'Monitored JMdict update while concurrent popup verification was active',
                 async (onStepChange) => {
-                    await waitForImportCompletion(page, 'JMdict', 300000, onStepChange);
+                    await waitForImportCompletion(page, 'JMdict', 300000, onStepChange, report);
                 },
                 updateTriggerStart,
             );
@@ -5357,7 +5450,7 @@ async function main() {
                     'JMdict + JMnedict batch import',
                     'Waited for progress clear for a multi-file batch import containing fresh JMdict and JMnedict archives after deleting JMdict.',
                     async (onStepChange) => {
-                        await waitForImportCompletion(page, 'JMdict + JMnedict batch import', 300000, onStepChange);
+                        await waitForImportCompletion(page, 'JMdict + JMnedict batch import', 300000, onStepChange, report);
                     },
                     multiImportTriggerStart,
                 );

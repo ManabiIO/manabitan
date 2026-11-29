@@ -1,0 +1,109 @@
+{
+  "baseline": "a8328cd9e62d61f5670db24164854d62fa0fa65f",
+  "runtimeSourceSha256": "950a9c807f00467f3051a735efc205d97666afde27a8d1c3399805bcb5152467",
+  "originalTestGitBlob": "759999b491e79981eb225217889967b52dd942ae",
+  "commands": [
+    {
+      "command": "node node_modules/eslint/bin/eslint.js ext/js/dictionary/dictionary-generation-media-store.js test/dictionary-generation-media-paths.test.js",
+      "exitCode": 0,
+      "log": "lint.log",
+      "logSha256": "1f751c107d84d3e8bfe0e9eb2a8f529a4389a81a702da4c99a206aa6c68267db",
+      "sourceLogSha256": "4f994f036ee2d279b8dbb51b82a0ab7fb6db7f94563bb05d870eff44f3023111",
+      "logNormalization": "Removed only redundant terminal blank lines for repository whitespace checks."
+    },
+    {
+      "command": "npm run test:ts:main",
+      "exitCode": 0,
+      "log": "types-main.log",
+      "logSha256": "304728a9f411c80317241b80cab57c423743cf128f3f58ae31c8bbd8ec4d1b4e"
+    },
+    {
+      "command": "npm run test:ts:test",
+      "exitCode": 0,
+      "log": "types-test.log",
+      "logSha256": "ed71f28b791089e878edaa1187542d01f6ac111563e12116acb4bbbca78df10a"
+    },
+    {
+      "command": "npm run test:unit -- --maxWorkers=2",
+      "outcome": "setup failure in two native suites",
+      "testFiles": {
+        "passed": 701,
+        "failed": 2,
+        "total": 703
+      },
+      "tests": {
+        "passed": 15977,
+        "skipped": 68,
+        "total": 16045
+      },
+      "failure": "Both native suites failed in beforeAll because no supported WASM compiler was discoverable.",
+      "log": "unit-initial.log",
+      "logSha256": "f325c1f666c4590b597c08dea12e71b1121695e6417ba01ea95752321ce693db",
+      "sourceLogSha256": "b287f981e9bf346749f854c0fbcdd5ce0f95c37239d1ffd4c1fd826e9d4a708f",
+      "logNormalization": "Removed only redundant terminal blank lines for repository whitespace checks."
+    },
+    {
+      "command": "npm run test:unit -- test/term-bank-crc.test.js test/term-bank-memory-page.test.js --maxWorkers=2",
+      "environmentSetup": "source /workspace/scratch/f34c9c9fae89/toolchains/llvm21-env.sh",
+      "exitCode": 0,
+      "testFiles": {
+        "passed": 2,
+        "total": 2
+      },
+      "tests": {
+        "passed": 21,
+        "total": 21
+      },
+      "log": "unit-native-recheck.log",
+      "logSha256": "7d1d99b8972a4ba89db05aa703002ca8ac38fe3f8540cd423e718c5dd65cb41e",
+      "sourceLogSha256": "8c53067826092ef0d547328d4a1a4be3e2d80917cb5a8f3c8e6e05e0bf2015d1",
+      "logNormalization": "Removed only redundant terminal blank lines for repository whitespace checks."
+    },
+    {
+      "command": "npm run test:build",
+      "outcome": "setup failure",
+      "failure": "The build rejected the checkout-local generated ext/lib output directory because it was a symlink.",
+      "log": "build-setup-failure.log",
+      "logSha256": "091fa92ffeede0a456ed8e698b5abe24062db4022811d8b006bcfaefb3e119c5"
+    },
+    {
+      "command": "npm run test:build",
+      "setupCorrection": "Replaced only this checkout's ext/lib symlink with real generated files. No runtime or test source changes.",
+      "exitCode": 0,
+      "targets": [
+        "chrome",
+        "chrome-dev",
+        "chrome-playwright",
+        "firefox",
+        "firefox-dev",
+        "firefox-android",
+        "edge"
+      ],
+      "log": "build.log",
+      "logSha256": "177a39e334338d228623f1b64257175099bfdac7961af1e6d1cce20784c1b85d"
+    },
+    {
+      "command": "npm run test:ts:dev",
+      "exitCode": 0,
+      "log": "types-dev.log",
+      "logSha256": "9058b5cf8339bbb4a11c2b3ef6f6c3dbcc2e52f0c4ccb74426229f8aba30ce10"
+    },
+    {
+      "command": "npm run test:ts:bench",
+      "exitCode": 0,
+      "log": "types-bench.log",
+      "logSha256": "314bfd8e7ccb0685e8ef58b3d780f80234e54e3cefdfacaf512d5e313aa28e17"
+    }
+  ],
+  "combinedUnitResult": {
+    "testFiles": 703,
+    "passedTests": 15998,
+    "intentionallySkippedTests": 47,
+    "note": "Combines the initial full run with the successful rerun of exactly the two compiler-discovery-blocked native suites."
+  },
+  "browserValidation": {
+    "status": "pending CI",
+    "reason": "No browser binary is available on the local host.",
+    "newBrowserPerformanceClaim": false
+  }
+}
