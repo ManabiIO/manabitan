@@ -104,6 +104,28 @@ describe('bounded immutable content layout', () => {
         });
     });
 
+    test('resolves exact raw-entry identities through an immutable replacement layout', () => {
+        const input = fixture();
+        Object.assign(input.manifests[0].blocks[0], {
+            kind: 'raw-entry',
+            recordLength: 6,
+            sourceStoredLength: 6,
+            expectedDecodedLength: 6,
+            originalEnvelope: 'none',
+            decodedLength: 6,
+        });
+        const resolver = createContentLayoutResolver(input);
+        const raw = identity({kind: 'raw-entry', recordLength: 6, expectedDecodedLength: 6});
+        expect(resolver.resolveFrame(raw)).toMatchObject({
+            identity: raw,
+            sourceStoredLength: 6,
+            spans: [{fileId: 'data', physicalOffset: 14, length: 4}],
+            codecId: 'custom',
+            decodedLength: 6,
+        });
+        expect(() => resolver.resolveFrame({...raw, originalCodecId: 'jmdict'})).toThrow(/Raw entry identity/);
+    });
+
     test.each([[8, 1], [7, 2], [0, 20], [13, 2]])('reports superseded bytes without calling healthy holes corruption (%s,%s)', (offset, length) => {
         const resolver = createContentLayoutResolver(fixture());
         expect(() => resolver.resolveLogical(offset, length)).toThrow(SupersededCompressedRangeError);

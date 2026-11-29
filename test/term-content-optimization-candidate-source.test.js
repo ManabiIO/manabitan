@@ -123,13 +123,28 @@ test('actual resolved codec excludes custom frames even when the legacy selector
     expect(f.describe[0].originalCodecId).toBeNull();
 });
 
-test.each(['raw', 'raw-v2', 'raw-v3', 'raw-v4', 'raw-v6'])('raw entry selector %s never becomes a compression frame', async (selector) => {
-    const f = fixture(new Uint8Array(0));
+test.each(['raw', 'raw-v2', 'raw-v3', 'raw-v4', 'raw-v6'])('raw entry selector %s becomes a canonical raw training frame', async (selector) => {
+    const f = fixture(new Uint8Array(64));
     await expect(inspectTermContentTrainingReference(f.source, reference(selector), new AbortController().signal))
-        .resolves.toEqual({kind: 'skip', reason: 'raw'});
+        .resolves.toMatchObject({kind: 'frame',
+            frame: {identity: {kind: 'raw-entry',
+                logicalOffset: 0,
+                recordLength: 64,
+                sourceStoredLength: 64,
+                originalCodecId: null,
+                expectedDecodedLength: 64,
+                originalEnvelope: 'none'}}});
     expect(f.readSlice).toHaveLength(0);
     expect(f.findOverride).toHaveLength(0);
-    expect(f.describe).toHaveLength(0);
+    expect(f.describe).toHaveLength(1);
+});
+
+test('mixed raw and precompressed references retain distinct source identities', async () => {
+    const f = blockFixture(encodeRawTermContentCompactBlockReference(200, 64, 256, 0));
+    const raw = await inspectTermContentTrainingReference(f.source, reference('raw-v2', 80, 32), new AbortController().signal);
+    const compressed = await inspectTermContentTrainingReference(f.source, reference('raw-block-v2', 32), new AbortController().signal);
+    expect(raw).toMatchObject({kind: 'frame', frame: {identity: {kind: 'raw-entry', logicalOffset: 80, sourceStoredLength: 32}}});
+    expect(compressed).toMatchObject({kind: 'frame', frame: {identity: {kind: 'block', logicalOffset: 200, sourceStoredLength: 64}}});
 });
 
 test('invalid compact reference bounds fail before any frame can be checkpointed', async () => {

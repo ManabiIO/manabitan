@@ -61,7 +61,6 @@ import {
 import {TermContentIntegrityError, TermContentOpfsStore} from './term-content-opfs-store.js';
 import {TermContentImmutableFileStore} from './term-content-immutable-file-store.js';
 import {skipLegacyEligibilitySelector} from './term-content-legacy-eligibility.js';
-import {isRawTermContentTrainingSelector} from './term-content-optimization-candidate-source.js';
 import {assertTermContentOptimizationHeadroom} from './term-content-optimization-headroom.js';
 import {ContentPhysicalFileIntegrityError, parseContentPhysicalFile, TermContentPhysicalFileStore} from './term-content-physical-file-store.js';
 import {createContentLayoutResolver} from './term-content-layout.js';
@@ -5115,7 +5114,7 @@ void 0 :
      */
     createOnlineContentOptimizationRunner(batch = {}) {
         /** @typedef {import('./term-content-optimization-controller.js').OptimizationJob} Job */
-        const strategyVersion = 'fastcover-f18-level3-16k-w64k-v2';
+        const strategyVersion = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
         /** @type {import('./term-content-optimization-controller.js').OptimizationHost['getJob']} */
         const getJob = (jobId) => {
             this._assertOnlineContentMutationReady();
@@ -5192,6 +5191,7 @@ void 0 :
             strategy: 2,
             level: 3,
             strategyVersion,
+            compatibleStrategyVersions: ['fastcover-f18-level3-16k-w64k-v2'],
             host: {
                 getJob,
                 nextRetryAt: () => this._asNullableNumber(this._requireDb().selectValue(
@@ -5314,13 +5314,34 @@ void 0 :
                 Array.isArray(summary) || Reflect.get(summary, 'importSuccess') !== true) { continue; }
                 const generation = this._getSummaryStorageGenerationId(summary, title);
                 if (generation.length === 0 || generation.length > 256) { continue; }
-                const exists = db.selectValue(
-                    'SELECT 1 FROM termContentOptimizationJobs WHERE dictionaryGeneration = $generation AND strategyVersion = $version',
-                    {$generation: generation, $version: strategyVersion},
+                const history = db.selectObjects(
+                    'SELECT strategyVersion, phase, checkpointJson FROM termContentOptimizationJobs WHERE dictionaryGeneration = $generation',
+                    {$generation: generation},
                 );
-                if (exists !== 1) {
-                    return {jobId: 'zstd-' + crypto.randomUUID(), dictionaryTitle: title, dictionaryGeneration: generation};
+                if (history.some((job) => job.strategyVersion === strategyVersion)) { continue; }
+                if (history.length > 0) {
+                    // A completed generation has already been optimized. Only
+                    // reconsider old v2 no-gain jobs that found no trainable
+                    // frames; v2 skipped raw references before discovery.
+                    if (history.some((job) => job.phase === 'completed' || job.phase === 'failed')) { continue; }
+                    const reconsiderable = history.some((job) => {
+                        if (job.strategyVersion !== 'fastcover-f18-level3-16k-w64k-v2' || job.phase !== 'no-gain') { return false; }
+                        const checkpoint = /** @type {unknown} */ (this._safeParseJson(this._asString(job.checkpointJson), null));
+                        if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) { return false; }
+                        const sampler = /** @type {unknown} */ (Reflect.get(checkpoint, 'sampler'));
+                        const samplerSummary = sampler && typeof sampler === 'object' ? /** @type {unknown} */ (Reflect.get(sampler, 'summary')) : null;
+                        const entries = samplerSummary && typeof samplerSummary === 'object' ? /** @type {unknown} */ (Reflect.get(samplerSummary, 'entries')) : null;
+                        const samples = /** @type {unknown} */ (Reflect.get(checkpoint, 'samples'));
+                        // Existing v2 jobs may omit the optional inactive flag.
+                        const legacyProbe = /** @type {unknown} */ (Reflect.get(checkpoint, 'legacyProbe'));
+                        return (typeof legacyProbe === 'undefined' || legacyProbe === false) &&
+                        Reflect.get(checkpoint, 'publishedBatches') === 0 &&
+                        Reflect.get(checkpoint, 'sampleMode') === 'summary' && entries === 0 &&
+                        Array.isArray(samples) && samples.length === 0;
+                    });
+                    if (!reconsiderable) { continue; }
                 }
+                return {jobId: 'zstd-' + crypto.randomUUID(), dictionaryTitle: title, dictionaryGeneration: generation};
             }
         }
     }
@@ -5818,7 +5839,7 @@ null :
             signal,
             ...(legacyProbe ?
 {skipSelector: skipLegacyEligibilitySelector} :
-                {skipSelector: isRawTermContentTrainingSelector, maxBlockReferences: blockRangeRows}),
+                {maxBlockReferences: blockRangeRows}),
             isGenerationCurrent: () => this._getOnlineContentOptimizationTarget({dictionaryTitle: target.title,
                 dictionaryGeneration: job.dictionaryGeneration}) !== null,
         });
@@ -6344,6 +6365,11 @@ db.selectObjects(
      * @returns {Promise<import('./term-content-layout.js').FrameIdentity|null>}
      */
     async _findOnlineContentFrameOverride(query, snapshot, readResources = null) {
+        // Import-owned references may be read just beyond the leased root's
+        // committed high-water mark. They still live in the staging store and
+        // have no immutable frame metadata yet.
+        if (!Number.isSafeInteger(query.logicalOffset) || query.logicalOffset < 0 ||
+        query.logicalOffset >= snapshot.logicalHighWater) { return null; }
         const window = await this.getOnlineContentLayoutWindow(query.logicalOffset, snapshot, readResources);
         if (window === null) { throw new Error('Immutable content frame metadata is unavailable'); }
         /** @type {import('./term-content-layout.js').Frame|null} */

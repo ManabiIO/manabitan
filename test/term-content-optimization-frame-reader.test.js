@@ -93,6 +93,23 @@ test('reads an owned decoded window through private streamed input and a disposa
     expect(f.state).toMatchObject({acquired: 1, released: 1, created: 1, closed: 1});
 });
 
+test('reads raw-entry training bytes as canonical bytes without invoking Zstd', async () => {
+    const f = fixture();
+    f.frame.identity = {kind: 'raw-entry',
+        logicalOffset: 0,
+        recordLength: 32,
+        sourceStoredLength: 32,
+        originalCodecId: null,
+        expectedDecodedLength: 32,
+        originalEnvelope: 'none'};
+    f.frame.storedLength = 32;
+    f.state.observed = {...f.frame};
+    f.state.chunks = [f.decoded];
+    const bytes = await f.reader.readWindow(f.job, f.frame, 5, 4, new AbortController().signal);
+    expect(bytes).toEqual(new Uint8Array([5, 6, 7, 8]));
+    expect(f.state).toMatchObject({acquired: 1, released: 1, created: 0, closed: 0});
+});
+
 test.each(['unknown-length', 'giant-input', 'giant-decoded'])('defers %s before allocating input or acquiring a source lease', async (kind) => {
     const f = fixture();
     if (kind === 'unknown-length') { f.frame.decodedLength = null; }

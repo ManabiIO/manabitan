@@ -136,6 +136,7 @@ export class TermContentOptimizationFrameReader {
             }
             check();
             if (cursor !== input.byteLength) { throw new Error('Private frame stream ended before its immutable observation'); }
+            if (expected.identity.kind === 'raw-entry') { return input; }
             codec = this._createCodec();
             const decoded = await codec.run({id: 0,
                 action: 'decode',

@@ -47,12 +47,19 @@ test('proves the stored codec from the frame header before activation', async ()
     }, signal)).resolves.toEqual({kind: 'eligible'});
 });
 
-test('skips preset and raw references but separately checks the shared artifact extent', async () => {
+test('skips preset references, admits bounded raw references, and checks shared artifact extent', async () => {
     const signal = new AbortController().signal;
-    for (const name of ['jmdict', 'raw-block-v2:jmdict', 'raw-v4']) {
+    for (const name of ['jmdict', 'raw-block-v2:jmdict']) {
         const matched = {...legacy, reference: {...legacy.reference, entryContentDictName: name}};
         await expect(probeLegacyTermContentFrame(source(new Uint8Array(0)), matched, signal)).resolves.toEqual({kind: 'skip'});
     }
+    for (const name of ['raw', 'raw-v2', 'raw-v3', 'raw-v4', 'raw-v6']) {
+        const matched = {...legacy, reference: {...legacy.reference, entryContentDictName: name}};
+        await expect(probeLegacyTermContentFrame(source(new Uint8Array(3)), matched, signal)).resolves.toEqual({kind: 'eligible'});
+    }
+    await expect(probeLegacyTermContentFrame(source(new Uint8Array(2)), {
+        ...legacy, reference: {...legacy.reference, entryContentDictName: 'raw-v2'},
+    }, signal)).rejects.toThrow(/exceeds its source/);
     const artifact = {kind: /** @type {const} */ ('artifact'),
         artifact: {
             contentOffset: 0, contentLength: generic.length, contentDictName: 'raw-v4', uncompressedLength: 3,

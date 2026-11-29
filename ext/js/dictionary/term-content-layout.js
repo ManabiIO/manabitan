@@ -18,8 +18,13 @@
 const MAX_REGIONS = 2;
 const MAX_REGION_BYTES = 128 * 1024 * 1024;
 const MAX_DICTIONARY_BYTES = 112640;
-const MAX_ROWS = 16384;
-const MAX_TOTAL_ROWS = 32768;
+
+export const MAX_CONTENT_LAYOUT_ROWS = 16384;
+
+export const MAX_CONTENT_LAYOUT_TOTAL_ROWS = 32768;
+
+const MAX_ROWS = MAX_CONTENT_LAYOUT_ROWS;
+const MAX_TOTAL_ROWS = MAX_CONTENT_LAYOUT_TOTAL_ROWS;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_METADATA_BYTES = 2 * MAX_MANIFEST_BYTES;
 const FRAME_FIELDS = 'kind logicalOffset recordLength sourceStoredLength originalCodecId expectedDecodedLength originalEnvelope fileId physicalOffset storedLength codecId envelope decodedLength decodedDigest';
@@ -42,7 +47,7 @@ export class SupersededCompressedRangeError extends Error {
 }
 
 /** @typedef {{fileId: string, physicalOffset: number, length: number}} PhysicalSpan */
-/** @typedef {{kind: 'block'|'legacy-entry'|'shared-glossary', logicalOffset: number, recordLength: number, sourceStoredLength: number, originalCodecId: string|null, expectedDecodedLength: number|null, originalEnvelope: 'mbc2'|'none'}} FrameIdentity */
+/** @typedef {{kind: 'block'|'legacy-entry'|'raw-entry'|'shared-glossary', logicalOffset: number, recordLength: number, sourceStoredLength: number, originalCodecId: string|null, expectedDecodedLength: number|null, originalEnvelope: 'mbc2'|'none'}} FrameIdentity */
 /** @typedef {{logicalOffset: number, length: number, fileId: string, physicalOffset: number}} Extent */
 /** @typedef {{logicalOffset: number, length: number, frameLogicalOffset: number}} RemovedRange */
 /** @typedef {FrameIdentity & {fileId: string, physicalOffset: number, storedLength: number, codecId: string, envelope: 'mbc2'|'none', decodedLength: number, decodedDigest: string}} Frame */
@@ -418,7 +423,7 @@ function envelope(value) {
  */
 function copyIdentity(row) {
     const kind = row.kind;
-    if (kind !== 'block' && kind !== 'legacy-entry' && kind !== 'shared-glossary') { throw new TypeError('Unknown frame kind'); }
+    if (kind !== 'block' && kind !== 'legacy-entry' && kind !== 'raw-entry' && kind !== 'shared-glossary') { throw new TypeError('Unknown frame kind'); }
     /** @type {FrameIdentity} */
     const result = {
         kind,
@@ -430,6 +435,7 @@ function copyIdentity(row) {
         originalEnvelope: envelope(row.originalEnvelope),
     };
     if (kind !== 'legacy-entry' && result.recordLength !== result.sourceStoredLength) { throw new TypeError('Exact source length differs from original block or artifact record length'); }
+    if (kind === 'raw-entry' && (result.originalCodecId !== null || result.originalEnvelope !== 'none' || result.expectedDecodedLength !== result.sourceStoredLength)) { throw new TypeError('Raw entry identity has compressed source metadata'); }
     if (result.originalEnvelope === 'mbc2' && result.sourceStoredLength <= 12) { throw new TypeError('Original MBC2 envelope has no compressed frame'); }
     end(result.logicalOffset, result.sourceStoredLength);
     return result;

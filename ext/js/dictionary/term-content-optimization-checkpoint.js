@@ -104,7 +104,7 @@ export function parseOnlineContentFrameDescriptor(value) {
     const frame = record(value, ['identity', 'physicalKey', 'storedLength', 'codecId', 'envelope', 'decodedLength', 'decodedDigest']);
     const source = record(frame.identity, ['kind', 'logicalOffset', 'recordLength', 'sourceStoredLength', 'originalCodecId', 'expectedDecodedLength', 'originalEnvelope']);
     const kind = source.kind;
-    if (kind !== 'block' && kind !== 'legacy-entry' && kind !== 'shared-glossary') { throw new TypeError('Invalid optimization frame kind'); }
+    if (kind !== 'block' && kind !== 'legacy-entry' && kind !== 'raw-entry' && kind !== 'shared-glossary') { throw new TypeError('Invalid optimization frame kind'); }
     const logicalOffset = integer(source.logicalOffset);
     const recordLength = integer(source.recordLength, 1);
     const sourceStoredLength = integer(source.sourceStoredLength, 1);
@@ -115,6 +115,7 @@ export function parseOnlineContentFrameDescriptor(value) {
     const storedLength = integer(frame.storedLength, 1);
     const decodedLength = frame.decodedLength === null ? null : integer(frame.decodedLength, 1);
     if ((kind !== 'legacy-entry' && recordLength !== sourceStoredLength) ||
+    (kind === 'raw-entry' && (originalCodecId !== null || originalEnvelope !== 'none' || expectedDecodedLength !== sourceStoredLength)) ||
     (expectedDecodedLength !== null && expectedDecodedLength !== decodedLength) ||
     typeof frame.physicalKey !== 'string' || frame.physicalKey.length === 0 || frame.physicalKey.length > ONLINE_CONTENT_FRAME_ROW_BYTES ||
     (frame.decodedDigest !== null && (typeof frame.decodedDigest !== 'string' || !/^[a-f0-9]{64}$/.test(frame.decodedDigest))) ||
