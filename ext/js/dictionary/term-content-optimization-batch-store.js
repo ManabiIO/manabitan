@@ -19,6 +19,7 @@ import {parseJson} from '../core/json.js';
 import {arrayBufferDigest} from '../core/utilities.js';
 import {parseOnlineContentFrameDescriptor} from './term-content-optimization-checkpoint.js';
 import {TermContentOptimizationIntegrityError, TermContentOptimizationUnsupportedFrameError} from './term-content-optimization-controller.js';
+import {MAX_CONTENT_LAYOUT_ROWS, MAX_CONTENT_LAYOUT_TOTAL_ROWS} from './term-content-layout.js';
 import {iterateContentRepackCopyChunks, planContentRegionRepack} from './term-content-region-repack-planner.js';
 
 /** @typedef {import('./term-content-optimization-controller.js').OptimizationJob} Job */
@@ -54,6 +55,8 @@ import {iterateContentRepackCopyChunks, planContentRegionRepack} from './term-co
  */
 
 const MAX_FRAMES = 255;
+const MAX_LAYOUT_ADDED_ROWS_PER_FRAME = 5;
+const MAX_LAYOUT_BATCH_OVERHEAD_ROWS = 8;
 const MAX_CODEC_BYTES = 16 * 1024 * 1024;
 // Canonical frames are decoded one at a time. The retained in-memory spool
 // consists only of compressed improvements, bounded by admitted stored bytes.
@@ -109,6 +112,25 @@ export class TermContentOptimizationBatchStore {
             this._check(job, signal);
             const first = source.regions[0];
             const second = source.regions[1];
+            const rowCount = source.window.manifests.length + source.window.externalFrames.length + source.window.files.length +
+            source.window.physicalFiles.length + source.window.codecs.length + source.window.manifests.reduce((total, manifest) => total + manifest.extents.length + manifest.blocks.length + manifest.removed.length, 0);
+            let frameCapacity = Math.floor((MAX_CONTENT_LAYOUT_TOTAL_ROWS - rowCount - MAX_LAYOUT_BATCH_OVERHEAD_ROWS) /
+            MAX_LAYOUT_ADDED_ROWS_PER_FRAME);
+            frameCapacity = Math.min(
+                frameCapacity,
+                MAX_CONTENT_LAYOUT_ROWS - source.window.files.length - 3,
+                MAX_CONTENT_LAYOUT_ROWS - source.window.physicalFiles.length - 3,
+                8 - source.window.codecs.length,
+            );
+            for (const manifest of source.window.manifests) {
+                frameCapacity = Math.min(
+                    frameCapacity,
+                    MAX_CONTENT_LAYOUT_ROWS - manifest.extents.length,
+                    MAX_CONTENT_LAYOUT_ROWS - manifest.blocks.length,
+                    MAX_CONTENT_LAYOUT_ROWS - manifest.removed.length,
+                );
+            }
+            if (frameCapacity <= 0) { return null; }
             const firstEnd = first.logicalStart + first.logicalLength;
             const maximumEnd = second ? second.logicalStart + second.logicalLength : firstEnd;
             let count = 0;
@@ -118,7 +140,7 @@ export class TermContentOptimizationBatchStore {
             for (const frame of observed) {
                 const {logicalOffset, sourceStoredLength} = frame.identity;
                 if (logicalOffset < first.logicalStart) { throw new TermContentOptimizationIntegrityError('Repack frame precedes its source region'); }
-                if (count === MAX_FRAMES || logicalOffset >= firstEnd) { break; }
+                if (count === MAX_FRAMES || count === frameCapacity || logicalOffset >= firstEnd) { break; }
                 const end = logicalOffset + sourceStoredLength;
                 if (end > maximumEnd || frame.decodedLength === null ||
                 frame.decodedLength > MAX_CODEC_BYTES || frame.storedLength > MAX_CODEC_BYTES) {

@@ -52,7 +52,7 @@ export {wrapCompressedTermContentBlock} from './term-content-block-envelope.js';
  * @property {(requests: Array<{offset: number, length: number}>) => Promise<TermContentSliceResult[]>} readSlicesDetailed
  * @property {(identity: TermContentFrameIdentity) => Promise<TermContentResolvedFrame|null>} resolveFrame
  * @property {number} [logicalHighWater] Committed end under the leased root.
- * @property {(query: {kind: 'legacy-entry', logicalOffset: number, recordLength: number, originalCodecId: string|null}) => Promise<TermContentFrameIdentity|null>} [findFrameOverride] Looks up replacement identity before inspecting retired source bytes.
+ * @property {(query: {kind: 'legacy-entry'|'raw-entry', logicalOffset: number, recordLength: number, originalCodecId: string|null}) => Promise<TermContentFrameIdentity|null>} [findFrameOverride] Looks up replacement identity before reading retired source bytes.
  * @property {() => TermContentReadContext} fork
  * @property {() => void} release
  * @property {string} [rootKey] Stable immutable root identity for sharing pending I/O.
@@ -493,6 +493,8 @@ RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES;
         /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}, compact: boolean|null, compressionDictName: string|null|undefined, sliceLength: number}>} */
         const sliceRequests = [];
         /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}}>} */
+        const rawRequests = [];
+        /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}}>} */
         const legacyRequests = [];
         for (let index = 0; index < requests.length; ++index) {
             const request = requests[index];
@@ -503,13 +505,12 @@ RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES;
                     legacyRequests.push({index, request});
                     continue;
                 }
-                sliceRequests.push({
-                    index,
-                    request,
-                    compact: null,
-                    compressionDictName,
-                    sliceLength: contentLength,
-                });
+                if (readContext === null) {
+                    // Preserve the existing bulk read path when no immutable root is active.
+                    sliceRequests.push({index, request, compact: null, compressionDictName, sliceLength: contentLength});
+                    continue;
+                }
+                rawRequests.push({index, request});
                 continue;
             }
             const compact = contentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX ||
@@ -583,7 +584,7 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
         }
 
         const groupList = [...groups.values()];
-        const [groupSettled, legacySettled] = await Promise.all([Promise.allSettled(groupList.map(async ({cacheKey, reference, compressionDictName, context}) => {
+        const [groupSettled, legacySettled, rawResults] = await Promise.all([Promise.allSettled(groupList.map(async ({cacheKey, reference, compressionDictName, context}) => {
             const cached = this._cache.get(cacheKey);
             if (typeof cached !== 'undefined') { return cached; }
             const block = await this._getOrLoadBlock(cacheKey, reference, compressionDictName, context, readContext);
@@ -591,7 +592,9 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
                 throw new TermContentReadError('temporarilyUnavailable', 'Term content block could not be loaded');
             }
             return block;
-        })), Promise.allSettled(legacyRequests.map(async ({request}) => await this._readLegacyEntry(request.contentOffset, request.contentLength, request.contentDictName, readContext)))]);
+        })),
+        Promise.allSettled(legacyRequests.map(async ({request}) => await this._readLegacyEntry(request.contentOffset, request.contentLength, request.contentDictName, readContext))),
+        this._readRawEntryBatch(rawRequests, readContext)]);
         if (generation !== this._cacheGeneration) {
             return requests.map(() => this._createInvalidatedReadFailure());
         }
@@ -600,6 +603,9 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
             results[legacyRequests[i].index] = settled.status === 'rejected' ?
                 this._createReadFailure(settled.reason) :
 {status: 'ok', bytes: settled.value};
+        }
+        for (let i = 0; i < rawRequests.length; ++i) {
+            results[rawRequests[i].index] = rawResults[i];
         }
         for (let i = 0; i < groupList.length; ++i) {
             const group = groupList[i];
@@ -625,6 +631,77 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
     }
 
     /**
+     * Keeps ordinary raw batch reads in one root-backed I/O batch. Only spans
+     * with a published raw-entry override enter the frame decoder path.
+     * @param {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}}>} requests
+     * @param {TermContentReadContext|null} readContext
+     * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'temporarilyUnavailable'|'corrupt', reason: string}>>}
+     */
+    async _readRawEntryBatch(requests, readContext) {
+        if (requests.length === 0) { return []; }
+        if (readContext === null || typeof readContext.findFrameOverride !== 'function') {
+            return await Promise.all(requests.map(async ({request}) => {
+                try {
+                    const bytes = await this._readRawEntry(request.contentOffset, request.contentLength, request.contentDictName, readContext);
+                    return {status: 'ok', bytes};
+                } catch (error) { return this._createReadFailure(error); }
+            }));
+        }
+
+        const matches = await Promise.allSettled(requests.map(({request}) => readContext.findFrameOverride({kind: 'raw-entry',
+            logicalOffset: request.contentOffset,
+            recordLength: request.contentLength,
+            originalCodecId: null})));
+        /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}}>} */
+        const direct = [];
+        /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}, identity: TermContentFrameIdentity}>} */
+        const overridden = [];
+        const results = new Array(requests.length);
+        for (let i = 0; i < matches.length; ++i) {
+            const match = matches[i];
+            if (match.status === 'rejected') {
+                results[i] = this._createReadFailure(match.reason);
+            } else if (match.value === null) {
+                direct.push(requests[i]);
+            } else {
+                overridden.push({...requests[i], identity: match.value});
+            }
+        }
+        const directSlices = direct.length === 0 ?
+[] :
+await readContext.readSlicesDetailed(direct.map(({request}) => ({
+    offset: request.contentOffset,
+    length: request.contentLength,
+})));
+        if (directSlices.length !== direct.length) { throw new Error('Raw content batch read returned an invalid result count'); }
+        for (let i = 0; i < direct.length; ++i) {
+            const slice = directSlices[i];
+            results[direct[i].index] = slice.status === 'error' ?
+                this._createReadFailure(slice.error) :
+                (slice.status === 'unavailable' ?
+                    {status: 'temporarilyUnavailable', reason: 'Term content could not be read from OPFS'} :
+                    {status: 'ok', bytes: slice.bytes});
+        }
+        const settledOverrides = await Promise.allSettled(overridden.map(async ({request, identity}) => {
+            const bytes = await this._getOrLoadFrame(
+                JSON.stringify(['raw-entry', request.contentOffset, request.contentLength]),
+                identity,
+                {contentOffset: request.contentOffset, contentLength: request.contentLength, contentDictName: request.contentDictName},
+                readContext,
+            );
+            if (!(bytes instanceof Uint8Array)) { throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS'); }
+            return bytes;
+        }));
+        for (let i = 0; i < settledOverrides.length; ++i) {
+            const settled = settledOverrides[i];
+            results[overridden[i].index] = settled.status === 'rejected' ?
+                this._createReadFailure(settled.reason) :
+{status: 'ok', bytes: settled.value};
+        }
+        return results;
+    }
+
+    /**
      * @param {number} contentOffset
      * @param {number} contentLength
      * @param {string} contentDictName
@@ -638,7 +715,8 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
             if (!RAW_CONTENT_SELECTORS.has(contentDictName)) {
                 return {status: 'ok', bytes: await this._readLegacyEntry(contentOffset, contentLength, contentDictName, readContext)};
             }
-            const bytes = await (readContext ?? this._contentStore).readSlice(contentOffset, contentLength);
+            const bytes = await this._readRawEntry(contentOffset, contentLength, contentDictName, readContext);
+            this._assertReadGeneration(generation);
             if (!(bytes instanceof Uint8Array)) {
                 throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
             }
@@ -679,6 +757,58 @@ await (readContext ?? this._contentStore).readSlicesDetailed(sliceRequests.map((
             throw new TermContentReadError('corrupt', 'Term content block entry is outside the decoded block');
         }
         return {status: 'ok', bytes: block.subarray(reference.entryOffset, entryEnd)};
+    }
+
+    /**
+     * Reads a raw selector under the same immutable root lease as compressed
+     * frames. An unchanged root returns the original bytes; an online override
+     * is decoded by _loadFrame before it reaches the existing raw parser.
+     * @param {number} contentOffset
+     * @param {number} contentLength
+     * @param {string} contentDictName
+     * @param {TermContentReadContext|null} readContext
+     * @returns {Promise<Uint8Array>}
+     */
+    async _readRawEntry(contentOffset, contentLength, contentDictName, readContext) {
+        if (readContext === null) {
+            const bytes = await this._contentStore.readSlice(contentOffset, contentLength);
+            if (!(bytes instanceof Uint8Array)) {
+                throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
+            }
+            return bytes;
+        }
+        /** @type {TermContentFrameIdentity} */
+        const identity = {kind: 'raw-entry',
+            logicalOffset: contentOffset,
+            recordLength: contentLength,
+            sourceStoredLength: contentLength,
+            originalCodecId: null,
+            expectedDecodedLength: contentLength,
+            originalEnvelope: 'none'};
+        if (readContext !== null && typeof readContext.findFrameOverride === 'function') {
+            const override = await readContext.findFrameOverride({kind: 'raw-entry',
+                logicalOffset: contentOffset,
+                recordLength: contentLength,
+                originalCodecId: null});
+            if (override === null) {
+                const bytes = await readContext.readSlice(contentOffset, contentLength);
+                if (!(bytes instanceof Uint8Array)) {
+                    throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
+                }
+                return bytes;
+            }
+            Object.assign(identity, override);
+        }
+        const bytes = await this._getOrLoadFrame(
+            JSON.stringify(['raw-entry', contentOffset, contentLength]),
+            identity,
+            {contentOffset, contentLength, contentDictName},
+            readContext,
+        );
+        if (!(bytes instanceof Uint8Array)) {
+            throw new TermContentReadError('temporarilyUnavailable', 'Term content could not be read from OPFS');
+        }
+        return bytes;
     }
 
     /**
@@ -981,7 +1111,7 @@ await readContext.resolveFrame(identity) :
                 if (onlineFrame !== null && codecId !== null && codecId !== 'jmdict') {
                     options.codecSource = 'immutable-layout';
                 }
-                block = decompressTermContentZstd(compressed, codecId, options);
+                block = identity.kind === 'raw-entry' && codecId === null ? new Uint8Array(compressed) : decompressTermContentZstd(compressed, codecId, options);
                 if (!(block instanceof Uint8Array)) { throw new TypeError('Zstd decoder returned non-byte data'); }
             } catch (error) {
                 this._recordError('term-content-block-decompress-error', {

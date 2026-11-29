@@ -420,10 +420,10 @@ function matchesReceipt(actual, expected) {
  */
 export class TermContentOptimizationController {
     /**
-     * @param {{host: OptimizationHost, strategyVersion: string, dictionaryCapacity: number, strategy: number, level: number, createTrainer?: () => Trainer, now?: () => number}} options
+     * @param {{host: OptimizationHost, strategyVersion: string, compatibleStrategyVersions?: string[], dictionaryCapacity: number, strategy: number, level: number, createTrainer?: () => Trainer, now?: () => number}} options
      * @throws {TypeError} If required adapters or resource bounds are missing.
      */
-    constructor({host, strategyVersion, dictionaryCapacity, strategy, level, createTrainer = () => new ZstdTrainerWorkerOwner(), now = Date.now}) {
+    constructor({host, strategyVersion, compatibleStrategyVersions = [], dictionaryCapacity, strategy, level, createTrainer = () => new ZstdTrainerWorkerOwner(), now = Date.now}) {
         const methods = ['getJob',
             'findCandidate',
             'createJob',
@@ -442,7 +442,9 @@ export class TermContentOptimizationController {
             'measureBatch',
             'publishBatch',
             'reclaimStep'];
-        if (!host || methods.some((key) => typeof Reflect.get(host, key) !== 'function') ||
+        if (!Array.isArray(compatibleStrategyVersions) || compatibleStrategyVersions.some((value) => typeof value !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(value)) ||
+        new Set(compatibleStrategyVersions).size !== compatibleStrategyVersions.length || compatibleStrategyVersions.includes(strategyVersion) ||
+        !host || methods.some((key) => typeof Reflect.get(host, key) !== 'function') ||
         typeof strategyVersion !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(strategyVersion) ||
         !Number.isSafeInteger(dictionaryCapacity) || dictionaryCapacity < 1024 || dictionaryCapacity > MAX_DICTIONARY_BYTES ||
         !Number.isSafeInteger(strategy) || strategy < 0 || strategy > 2 ||
@@ -453,6 +455,8 @@ export class TermContentOptimizationController {
         this._host = host;
         /** @type {string} */
         this._strategyVersion = strategyVersion;
+        /** @type {Set<string>} */
+        this._compatibleStrategyVersions = new Set(compatibleStrategyVersions);
         /** @type {number} */
         this._dictionaryCapacity = dictionaryCapacity;
         /** @type {number} */
@@ -532,7 +536,7 @@ export class TermContentOptimizationController {
                 throw new TypeError('Durable training sampler belongs to a different job');
             }
             const effectivePhase = job.phase === 'deferred' ? state.resumePhase : job.phase;
-            const strategyCurrent = job.strategyVersion === this._strategyVersion &&
+            const strategyCurrent = (job.strategyVersion === this._strategyVersion || this._compatibleStrategyVersions.has(job.strategyVersion)) &&
             state.parameters.dictionaryCapacity === this._dictionaryCapacity && state.parameters.strategy === this._strategy && state.parameters.level === this._level;
             if (!strategyCurrent && (effectivePhase !== 'reclaim' || state.afterReclaim === 'recompress')) {
                 // An unsupported strategy cannot become available through

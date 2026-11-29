@@ -90,7 +90,13 @@ export async function inspectTermContentTrainingReference(source, reference, sig
     }
     if (isRawTermContentTrainingSelector(selector)) {
         if (cursor !== null) { throw new TypeError('Unexpected legacy cursor on raw content'); }
-        return {kind: 'skip', reason: 'raw'};
+        return await eligible(source, {kind: 'raw-entry',
+            logicalOffset: offset,
+            recordLength: length,
+            sourceStoredLength: length,
+            originalCodecId: null,
+            expectedDecodedLength: length,
+            originalEnvelope: 'none'}, signal, length);
     }
     const blockCodec = getRawTermContentBlockCompressionDictName(selector);
     if (typeof blockCodec !== 'undefined') {

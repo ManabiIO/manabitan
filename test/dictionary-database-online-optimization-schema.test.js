@@ -1713,6 +1713,59 @@ test('matched generations complete with no layout activation and a replacement g
     expect(connection.selectValue('PRAGMA user_version')).toBe(11);
 });
 
+test('raw-only strategy re-admits v2 no-gain generations only when discovery found no frames', async () => {
+    const {database, connection} = await createLayoutDatabase(0);
+    const strategy = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
+    const v2 = 'fastcover-f18-level3-16k-w64k-v2';
+    const putDictionary = (title, generation) => connection.exec({
+        sql: 'INSERT INTO dictionaries(title, version, summaryJson) VALUES (?, 1, ?)',
+        bind: [title, JSON.stringify({title, importSuccess: true, storageGenerationId: generation})],
+    });
+    const putHistory = (generation, phase, checkpoint, version = v2) => connection.exec({
+        sql: 'INSERT INTO termContentOptimizationJobs(jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, cursorJson, checkpointJson, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+        bind: ['history-' + generation, 'Corpus-' + generation, generation, version, phase, 'null', JSON.stringify(checkpoint)],
+    });
+    const emptyV2Discovery = {legacyProbe: false, publishedBatches: 0, sampleMode: 'summary', sampler: {summary: {entries: 0}}, samples: []};
+
+    putDictionary('Corpus-empty', 'generation-empty');
+    putHistory('generation-empty', 'no-gain', emptyV2Discovery);
+    expect(database._findOnlineContentOptimizationCandidate(strategy)).toMatchObject({
+        dictionaryTitle: 'Corpus-empty', dictionaryGeneration: 'generation-empty',
+    });
+    connection.exec({sql: 'DELETE FROM dictionaries WHERE title = ?', bind: ['Corpus-empty']});
+
+    putDictionary('Corpus-completed', 'generation-completed');
+    putHistory('generation-completed', 'completed', emptyV2Discovery);
+    expect(database._findOnlineContentOptimizationCandidate(strategy)).toBeNull();
+
+    putDictionary('Corpus-sampled', 'generation-sampled');
+    putHistory('generation-sampled', 'no-gain', {...emptyV2Discovery, sampler: {summary: {entries: 4}}});
+    expect(database._findOnlineContentOptimizationCandidate(strategy)).toBeNull();
+
+    putDictionary('Corpus-current', 'generation-current');
+    putHistory('generation-current', 'no-gain', emptyV2Discovery, strategy);
+    expect(database._findOnlineContentOptimizationCandidate(strategy)).toBeNull();
+});
+
+test('production discovery retains bounded raw-selector references after an earlier v2 no-gain receipt', async () => {
+    const {database, connection, job} = await createJobFixture();
+    connection.exec({
+        sql: 'INSERT INTO termContentOptimizationJobs(jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, cursorJson, checkpointJson, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+        bind: ['old-v2-no-gain', job.dictionaryTitle, job.dictionaryGeneration, 'fastcover-f18-level3-16k-w64k-v2', 'no-gain', 'null', JSON.stringify({legacyProbe: false, publishedBatches: 0, sampleMode: 'summary', sampler: {summary: {entries: 0}}, samples: []})],
+    });
+    const reference = {recordId: 12, entryContentOffset: 0, entryContentLength: 3, entryContentDictName: 'raw-v2'};
+    const iterate = vi.spyOn(database._termRecordStore, 'iterateContentReferences').mockImplementation(async (_name, _generation, _cursor, options) => {
+        expect(options.skipSelector).toBeUndefined();
+        return {references: [reference], cursor: null, done: true, bytesRead: 3};
+    });
+    const currentJob = database.getOnlineContentOptimizationJobs().find((entry) => entry.jobId === job.jobId);
+    if (!currentJob) { throw new Error('Missing discovery owner'); }
+    const page = await database.readOnlineContentOptimizationDiscoveryPage(currentJob, null, new AbortController().signal);
+    expect(page.items).toEqual([{kind: 'reference', reference}]);
+    expect(page.done).toBe(false);
+    expect(iterate).toHaveBeenCalledOnce();
+});
+
 test('a replaced dictionary invalidates its legacy proof inside the activation transaction', async () => {
     const {database, connection, job} = await createJobFixture();
     connection.exec('PRAGMA user_version = 10');
@@ -1729,6 +1782,17 @@ test('a replaced dictionary invalidates its legacy proof inside the activation t
     expect(connection.selectValue('PRAGMA user_version')).toBe(10);
     expect(connection.selectValue('SELECT count(*) FROM termContentStorageFiles')).toBe(0);
     expect(adopt).not.toHaveBeenCalled();
+});
+
+test('frame override lookup falls back to import staging at the leased root high-water mark', async () => {
+    const {database} = await createLayoutDatabase(4);
+    const getWindow = vi.spyOn(database, 'getOnlineContentLayoutWindow');
+    const snapshot = {rootId: 'root-fixture', epoch: 1, logicalHighWater: 4};
+    for (const logicalOffset of [4, 8]) {
+        await expect(database._findOnlineContentFrameOverride({kind: 'raw-entry', logicalOffset, recordLength: 3, originalCodecId: null}, snapshot))
+            .resolves.toBeNull();
+    }
+    expect(getWindow).not.toHaveBeenCalled();
 });
 
 

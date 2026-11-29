@@ -37,6 +37,21 @@ test('generalized frames preserve decoded versus physical length and exact repla
     expect(owned.identity.sourceStoredLength).toBe(100);
 });
 
+test('raw-entry frame identity survives durable checkpoint replay with exact raw length', () => {
+    const original = frame();
+    original.identity = {kind: 'raw-entry',
+        logicalOffset: 2 ** 34,
+        recordLength: 512,
+        sourceStoredLength: 512,
+        originalCodecId: null,
+        expectedDecodedLength: 512,
+        originalEnvelope: 'none'};
+    original.storedLength = 512;
+    original.decodedLength = 512;
+    const row = encodeOnlineContentFrameCheckpoint(original);
+    expect(decodeOnlineContentFrameCheckpoint(row)).toEqual(original);
+});
+
 test('encoded byte admission counts UTF-8 rather than JavaScript code units', () => {
     expect(() => encodeOnlineContentFrameCheckpoint({...frame(), physicalKey: 'あ'.repeat(7000)})).toThrow(RangeError);
 });

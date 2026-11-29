@@ -661,6 +661,21 @@ test('deferred reclaim survives a strategy and parameter update without retraini
     expect(f.state.writes).toBe(0);
 });
 
+test('compatible in-flight strategy can finish under the raw-entry upgrade', async () => {
+    const f = fixture();
+    if (f.state.job === null) { throw new Error('Missing fixture job'); }
+    const previousStrategy = 'fastcover-f18-level3-16k-w64k-v2';
+    f.state.job.strategyVersion = previousStrategy;
+    f.state.job.checkpoint.sampler.identity = f.state.job.dictionaryGeneration + ':' + previousStrategy;
+    const controller = new TermContentOptimizationController({host: f.host,
+        strategyVersion: 'fastcover-f18-level3-16k-w64k-v3-raw-entry',
+        compatibleStrategyVersions: ['fastcover-f18-level3-16k-w64k-v2'],
+        ...parameters,
+        now: () => f.state.now});
+    await controller.runStep(signal());
+    expect(f.state.job?.phase).toBe('sample');
+});
+
 test('an awaited stale callback cannot defer a successor checkpoint of the same job', async () => {
     const f = fixture();
     f.host.readDiscovery = async (job) => {

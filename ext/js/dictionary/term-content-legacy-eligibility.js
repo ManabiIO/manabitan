@@ -35,7 +35,7 @@ const RAW_SELECTORS = new Set(['raw', 'raw-v2', 'raw-v3', 'raw-v4', 'raw-v6']);
  */
 export function skipLegacyEligibilitySelector(selector) {
     const blockCodec = getRawTermContentBlockCompressionDictName(selector);
-    return RAW_SELECTORS.has(selector) || getLegacyTermContentZstdCodecId(blockCodec ?? selector) !== null;
+    return getLegacyTermContentZstdCodecId(blockCodec ?? selector) !== null;
 }
 
 /**
@@ -67,10 +67,19 @@ export async function probeLegacyTermContentFrame(source, item, signal, cursor =
         exactExtent = true;
     } else {
         const {entryContentOffset, entryContentLength, entryContentDictName} = item.reference;
-        if (skipLegacyEligibilitySelector(entryContentDictName)) { return {kind: 'skip'}; }
         if (!Number.isSafeInteger(entryContentOffset) || entryContentOffset < 0 ||
         !Number.isSafeInteger(entryContentLength) || entryContentLength <= 0) {
             throw new ZstdFrameInspectionError('Invalid legacy term content reference');
+        }
+        if (RAW_SELECTORS.has(entryContentDictName)) {
+            if (entryContentOffset > source.logicalHighWater - entryContentLength) {
+                throw new ZstdFrameInspectionError('Raw legacy term content reference exceeds its source');
+            }
+            // Raw bytes can be trained directly after immutable-root activation.
+            return {kind: 'eligible'};
+        }
+        if (skipLegacyEligibilitySelector(entryContentDictName)) {
+            return {kind: 'skip'};
         }
         frameOffset = entryContentOffset;
         if (typeof getRawTermContentBlockCompressionDictName(entryContentDictName) !== 'undefined') {
