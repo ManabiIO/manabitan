@@ -2029,14 +2029,15 @@ describe('term-bank WASM parser', () => {
         }
     });
 
-    maybeTest.each(['cancel', 'shared-prewarm', 'callback-error', 'ready-race'])(
-        'settles cancellation during parser worker startup: %s',
+    maybeTest.each(['cancel', 'shared-prewarm', 'callback-error', 'ready-race', 'source-error', 'startup-error', 'oversize'])(
+        'settles compressed startup overlap and cleanup: %s',
         async (mode) => {
             /** @type {StartupWorker[]} */
             const instances = [];
             let initialized = () => {};
             const initializationStarted = new Promise((resolve) => { initialized = () => resolve(void 0); });
             let ready = false;
+            let startupFailureOnce = true;
             let cancelled = false;
             let sourceLoads = 0;
             let sinkCalls = 0;
@@ -2064,7 +2065,14 @@ describe('term-bank WASM parser', () => {
                 postMessage(/** @type {WorkerMessage} */ message) {
                     if (message.type !== 'initialize') { throw new Error('Dispatched parse before startup finished'); }
                     initialized();
-                    if (ready || mode === 'ready-race') {
+                    if (mode === 'startup-error' && startupFailureOnce) {
+                        queueMicrotask(() => {
+                            startupFailureOnce = false;
+                            emitWorkerMessage(this.listeners, {type: 'initialization-error', error: {message: 'Injected startup failure'}});
+                        });
+                        return;
+                    }
+                    if (ready || mode === 'ready-race' || mode === 'source-error') {
                         queueMicrotask(() => {
                             emitWorkerMessage(this.listeners, {type: 'ready'});
                             if (mode === 'ready-race') { cancelled = true; }
@@ -2078,9 +2086,20 @@ describe('term-bank WASM parser', () => {
             vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']});
             vi.stubGlobal('Worker', StartupWorker);
             const prewarm = mode === 'shared-prewarm' ? prewarmParallelTermBankParser() : null;
-            const parse = parseTermBankWithWasmColumnChunksParallelLazy(
-                Array.from({length: 4}, () => async () => { ++sourceLoads; return textEncoder.encode('[]'); }),
-                [2, 2, 2, 2],
+            const parse = parseTermBankWithWasmColumnChunksParallelCompressedLazy(
+                Array.from({length: 4}, () => async () => {
+                    ++sourceLoads;
+                    if (mode === 'source-error') { throw new Error('Prefetched source failed'); }
+                    return {
+                        bytes: textEncoder.encode('[]'),
+                        compressionMethod: 0,
+                        compressedSize: 2,
+                        uncompressedSize: 2,
+                        signature: 0,
+                        filename: 'term_bank_1.json',
+                    };
+                }),
+                [mode === 'oversize' ? 25 * 1024 * 1024 : 2, 2, 2, 2],
                 3,
                 () => { ++sinkCalls; },
                 {emitContentSlab: true},
@@ -2094,13 +2113,38 @@ describe('term-bank WASM parser', () => {
             });
             try {
                 await initializationStarted;
-                cancelled = true;
-                await vi.advanceTimersByTimeAsync(250);
+                if (mode === 'oversize') {
+                    expect(sourceLoads).toBe(0);
+                } else {
+                    expect(sourceLoads).toBeGreaterThan(0);
+                    expect(sourceLoads).toBeLessThan(4);
+                }
+                if (mode === 'source-error') {
+                    await parse;
+                } else {
+                    cancelled = true;
+                    await vi.advanceTimersByTimeAsync(250);
+                }
                 expect(settled).toBe(true);
-                expect(failure).toMatchObject(mode === 'callback-error' ? {message: callbackError.message} : {name: 'AbortError'});
+                switch (mode) {
+                    case 'source-error':
+                        expect(failure).toMatchObject({message: 'Prefetched source failed'});
+                        break;
+                    case 'startup-error':
+                        expect(failure).toBeInstanceOf(Error);
+                        break;
+                    case 'callback-error':
+                        expect(failure).toMatchObject({message: callbackError.message});
+                        break;
+                    default:
+                        expect(failure).toMatchObject({name: 'AbortError'});
+                        break;
+                }
                 await parse;
                 if (prewarm !== null) { await expect(prewarm).resolves.toBe(false); }
-                expect(sourceLoads).toBe(0);
+                // Cancellation prevents parse dispatch and sink calls. An
+                // oversized group has not started reading during startup.
+                if (mode === 'oversize') { expect(sourceLoads).toBe(0); }
                 expect(sinkCalls).toBe(0);
                 expect(instances.length).toBeGreaterThanOrEqual(2);
                 expect(instances.every((worker) => worker.terminated)).toBe(true);

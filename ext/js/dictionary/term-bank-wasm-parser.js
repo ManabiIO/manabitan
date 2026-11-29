@@ -2890,8 +2890,9 @@ class ParallelTermBankPipelineRun {
      * @param {() => boolean} shouldCancel
      * @param {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}} poolLease
      * @param {number} pipelineGroupsPerWorker
+     * @param {boolean} overlapFirstCompressedGroup
      */
-    constructor(sources, groups, totalBytes, version, onChunk, options, shouldCancel, poolLease, pipelineGroupsPerWorker) {
+    constructor(sources, groups, totalBytes, version, onChunk, options, shouldCancel, poolLease, pipelineGroupsPerWorker, overlapFirstCompressedGroup) {
         /** @type {ParallelTermBankSource[]} */
         this._sources = sources;
         /** @type {ParallelTermBankSource[][]} */
@@ -2914,6 +2915,8 @@ class ParallelTermBankPipelineRun {
         this._shouldCancel = shouldCancel;
         /** @type {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}} */
         this._poolLease = poolLease;
+        /** @type {boolean} */
+        this._overlapFirstCompressedGroup = overlapFirstCompressedGroup;
         /** @type {number} */
         this._pipelineGroupsPerWorker = pipelineGroupsPerWorker;
         /** @type {Array<{promise: Promise<{chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}>, resolve: (value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}) => void}>} */
@@ -2951,6 +2954,15 @@ class ParallelTermBankPipelineRun {
     /** @returns {Promise<boolean>} */
     async run() {
         try {
+            this._createSlots();
+            // Begin just the first byte-balanced group before worker startup.
+            // This overlaps bounded ZIP reads with module compilation and
+            // worker readiness without opening the wider lead window early.
+            if (this._overlapFirstCompressedGroup) {
+                this._throwIfStopped();
+                this._maxLeadGroups = 1;
+                this._activateLeadSources();
+            }
             const [{workers}] = await waitForParallelWork([this._poolLease.getWorkers()], this._shouldCancel);
             this._throwIfStopped();
             await this._runPipeline(workers);
@@ -2969,7 +2981,6 @@ class ParallelTermBankPipelineRun {
 
     /** @param {Worker[]} workers */
     async _runPipeline(workers) {
-        this._createSlots();
         this._maxLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
         if (this._groups.length >= this._maxLeadGroups * MIN_WINDOWS_FOR_INCREMENTAL_SOURCE_ACTIVATION) {
             this._nextSourceActivationGroupIndex = 0;
@@ -3327,7 +3338,7 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
         estimatedBytes: estimatedByteLengths[index],
         resolvedAt: 0,
     }));
-    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true);
+    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, true);
 }
 
 /**
@@ -3337,9 +3348,10 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
  * @param {TermBankColumnParserOptions} options
  * @param {() => boolean} shouldCancel
  * @param {boolean} [lazy=false]
+ * @param {boolean} [overlapFirstCompressedGroup=false]
  * @returns {Promise<boolean>}
  */
-async function parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, lazy = false) {
+async function parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, lazy = false, overlapFirstCompressedGroup = false) {
     lastParallelParserSkipReason = null;
     if (sources.length < 4) {
         lastParallelParserSkipReason = 'source-count';
@@ -3395,6 +3407,8 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         return false;
     }
 
+    const prefetchFirstCompressedGroup = overlapFirstCompressedGroup &&
+    groups[0].reduce((size, {estimatedBytes}) => size + estimatedBytes, 0) <= LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES;
     const run = new ParallelTermBankPipelineRun(
         sources,
         groups,
@@ -3405,6 +3419,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         shouldCancel,
         poolLease,
         pipelineGroupsPerWorker,
+        prefetchFirstCompressedGroup,
     );
     return await run.run();
 }
