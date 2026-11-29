@@ -187,12 +187,12 @@ test('an in-flight raw read keeps its old root while later reads observe cutover
         originalCodecId: null,
         expectedDecodedLength: canonical.byteLength,
         originalEnvelope: 'none'};
-    const start = deferPromise();
-    const releaseOld = deferPromise();
+    const start = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());
+    const releaseOld = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());
     /** @type {import('../ext/js/dictionary/term-content-block-store.js').TermContentReadContext} */
     const oldContext = {
         findFrameOverride: async () => {
-            start.resolve(undefined);
+            start.resolve();
             await releaseOld.promise;
             return null;
         },
@@ -223,7 +223,7 @@ test('an in-flight raw read keeps its old root while later reads observe cutover
     const oldRead = store.readDetailed(identity.logicalOffset, identity.recordLength, 'raw-v6');
     await start.promise;
     store.setReadContextProvider(() => newContext);
-    releaseOld.resolve(undefined);
+    releaseOld.resolve();
     await expect(oldRead).resolves.toEqual({status: 'ok', bytes: canonical});
 
     store.clearCache();
