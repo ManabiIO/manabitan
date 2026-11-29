@@ -6566,6 +6566,81 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         );
     });
 
+    /* eslint-disable @stylistic/semi */
+    test('publishes and queries an adopted synchronous envelope after durable finalization', async () => {
+        const {SyncImportIndexWriter} = await import('../ext/js/dictionary/term-record-import-index-writer.js')
+        const dictionaryName = 'Adopted route'
+        /** @type {Map<string, Uint8Array>} */
+        const files = new Map()
+        const store = new TermRecordOpfsStore()
+        store._recordsDirectoryHandle = createFakeDirectoryHandle(files, {
+            fileFactory: (name, bytes) => new File([bytes], name),
+            syncAccessHandleFactory(name) {
+                return {
+                    write(bytes, {at = 0} = {}) {
+                        const previous = files.get(name) ?? new Uint8Array()
+                        const next = new Uint8Array(Math.max(previous.byteLength, at + bytes.byteLength))
+                        next.set(previous)
+                        next.set(bytes, at)
+                        files.set(name, next)
+                        return bytes.byteLength
+                    },
+                    truncate(size) { files.set(name, (files.get(name) ?? new Uint8Array()).slice(0, size)) },
+                    flush() {},
+                    close() {},
+                }
+            },
+        })
+        const encoded = vi.spyOn(store, '_createLookupIndexChunk')
+        store.setRawTermBankSourceBytes(128 * 1024 * 1024)
+        await store.beginImportSession()
+        for (const [i, expression] of ['猫', '犬'].entries()) {
+            await store.appendBatch([{
+                dictionary: dictionaryName,
+                expression,
+                reading: expression,
+                expressionReverse: null,
+                readingReverse: null,
+                entryContentOffset: i * 8,
+                entryContentLength: 8,
+                entryContentDictName: 'raw',
+                score: i,
+                sequence: i,
+            }])
+            if (i === 0) {
+                const state = [...store._shardStateByFileName.values()][0]
+                await store._flushPendingLookupIndexChunks(state)
+                expect(state.lookupIndexWritable).toBeInstanceOf(SyncImportIndexWriter)
+            }
+        }
+        const state = [...store._shardStateByFileName.values()][0]
+        const retained = store._exactLookupRoute?.shards.get(state)?.chunks
+        assert.ok(retained)
+        const firstEnvelope = encoded.mock.results[0].value
+        const adoptedEnvelope = encoded.mock.results[1].value
+        expect(retained[0].bytes).not.toBe(firstEnvelope)
+        expect(retained[1].bytes).toBe(adoptedEnvelope)
+        const snapshot = new Uint8Array(adoptedEnvelope)
+        await store.endImportSession()
+        const indexBytes = files.get(`${state.fileName}.mbti`)
+        assert.ok(indexBytes)
+        expect(indexBytes.subarray(40, 40 + firstEnvelope.byteLength)).toEqual(firstEnvelope)
+        expect(indexBytes.subarray(40 + firstEnvelope.byteLength)).toEqual(snapshot)
+        expect(retained[1].bytes).toEqual(snapshot)
+        store.publishExactLookupRoute(dictionaryName)
+        const readRange = vi.spyOn(store, '_readFileRange')
+        const view = await store.prepareExactLookupView(dictionaryName, ['犬'])
+        assert.ok(view)
+        expect(readRange.mock.calls.some(([file, start]) => file.name.endsWith('.mbti') && start >= 40)).toBe(false)
+        expect((await store.getByIdsAsync([2], view)).get(2)).toMatchObject({expression: '犬', entryContentOffset: 8, score: 1, sequence: 1})
+        await store.beginImportSession()
+        expect(store.getExactLookupRouteOwner()).toBeNull()
+        expect(store._exactLookupRoute).toBeNull()
+        expect(view.isCurrent()).toBe(false)
+        await store.endImportSession()
+    })
+    /* eslint-enable @stylistic/semi */
+
     test('falls back to ranged reads when routed chunk bodies are not retained', async () => {
         const {store, dictionaryName} = await importFixture({
             fileFactory: (name, bytes) => new File([bytes], name),

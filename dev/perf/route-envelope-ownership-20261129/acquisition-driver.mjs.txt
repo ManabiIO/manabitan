@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+// Fixed six balanced ABC blocks: A/C exact same source, B ownership candidate.
+import assert from 'node:assert/strict'
+import {createServer} from 'node:http'
+import {readFile, readdir, mkdir, writeFile} from 'node:fs/promises'
+import {createReadStream} from 'node:fs'
+import {resolve, join, extname} from 'node:path'
+import {createHash} from 'node:crypto'
+import {chromium} from '/workspace/scratch/f1d0a69a7048/current/node_modules/playwright-core/index.mjs'
+
+const [outputArg] = process.argv.slice(2)
+const output = resolve(outputArg)
+await mkdir(output)
+const roots = {baseline: '/workspace/scratch/f1d0a69a7048/current', candidate: '/workspace/scratch/f1d0a69a7048/pipeline'}
+const fixtureDirectory = '/workspace/scratch/f1d0a69a7048/pipeline-diagnostic/jmdict-attempt1/opfs/root/manabitan-term-records'
+const fixtureName = (await readdir(fixtureDirectory)).find((name) => name.endsWith('.mbti'))
+const fixture = join(fixtureDirectory, fixtureName)
+const fixtureSha256 = createHash('sha256').update(await readFile(fixture)).digest('hex')
+const server = createServer(async (request, response) => {
+    try {
+        const pathname = new URL(request.url, 'http://localhost').pathname
+        const parts = pathname.split('/')
+        let filename
+        if (pathname === '/') {
+            response.writeHead(200, {'Content-Type': 'text/html', 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp'})
+            response.end('<!doctype html><meta charset="utf-8"><title>Route component</title>')
+            return
+        } else if (pathname === '/fixture') filename = fixture
+        else if (pathname === '/runner-worker.js') filename = '/workspace/scratch/f1d0a69a7048/pipeline-diagnostic/route-worker.js'
+        else if (roots[parts[1]]) {
+            const root = roots[parts[1]]
+            filename = resolve(root, parts.slice(2).join('/'))
+            if (!filename.startsWith(root + '/ext/')) throw new Error('Invalid path')
+        } else throw new Error('Unknown path')
+        const extension = extname(filename)
+        const type = extension === '.js' ? 'text/javascript' : extension === '.wasm' ? 'application/wasm' : 'application/octet-stream'
+        response.writeHead(200, {'Content-Type': type, 'Cache-Control': 'no-store', 'Cross-Origin-Embedder-Policy': 'require-corp'})
+        const stream = createReadStream(filename)
+        stream.on('error', () => response.destroy())
+        stream.pipe(response)
+    } catch (error) { response.writeHead(404); response.end(String(error)) }
+})
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+const base = `http://127.0.0.1:${server.address().port}`
+const observations = []
+const browser = await chromium.launch({headless: true})
+try {
+    const orders = ['ABC', 'BCA', 'CAB', 'CBA', 'ACB', 'BAC']
+    for (let block = 0; block < orders.length; ++block) {
+        for (const arm of orders[block]) {
+            const context = await browser.newContext()
+            try {
+                const page = await context.newPage()
+                await page.goto(base)
+                const result = await page.evaluate((arm) => new Promise((resolve, reject) => {
+                    const worker = new Worker(`/runner-worker.js?arm=${arm}`, {type: 'module'})
+                    worker.onmessage = ({data}) => { worker.terminate(); resolve(data) }
+                    worker.onerror = (error) => { worker.terminate(); reject(new Error(error.message)) }
+                }), arm)
+                assert.equal(result.ok, true, result.stack)
+                assert.equal(result.crossOriginIsolated, true)
+                assert.equal(result.adoptedBytes > 0, arm === 'B')
+                const observation = {block, ...result}
+                observations.push(observation)
+                await writeFile(join(output, `${block}-${arm}.json`), JSON.stringify(observation, null, 2) + '\n')
+                console.log(JSON.stringify({block, arm, ms: result.elapsedMs, copiedBytes: result.copiedBytes, adoptedBytes: result.adoptedBytes}))
+            } finally { await context.close() }
+        }
+    }
+    const median = (values) => { const sorted = [...values].sort((a, b) => a - b); return (sorted[2] + sorted[3]) / 2 }
+    const contrasts = (arm) => orders.map((_, block) => {
+        const values = Object.fromEntries(observations.filter((r) => r.block === block).map((r) => [r.arm, r.elapsedMs]))
+        return {block, deltaMs: values[arm] - values.A, deltaPct: (values[arm] / values.A - 1) * 100}
+    })
+    const comparison = Object.fromEntries(['B', 'C'].map((arm) => {
+        const paired = contrasts(arm)
+        const total = (letter) => observations.filter((r) => r.arm === letter).reduce((sum, r) => sum + r.elapsedMs, 0)
+        return [arm, {paired, medianDeltaMs: median(paired.map((r) => r.deltaMs)), medianDeltaPct: median(paired.map((r) => r.deltaPct)),
+            equalWorkPct: (total(arm) / total('A') - 1) * 100, fasterBlocks: paired.filter((r) => r.deltaMs < 0).length}]
+    }))
+    const summary = {node: process.version, browser: browser.version(), fixtureSha256, orders, comparison, observations}
+    await writeFile(join(output, 'summary.json'), JSON.stringify(summary, null, 2) + '\n')
+    console.log(JSON.stringify({comparison}))
+} finally { await browser.close(); await new Promise((resolve) => server.close(resolve)) }

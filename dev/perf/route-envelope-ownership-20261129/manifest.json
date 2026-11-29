@@ -1,0 +1,192 @@
+{
+    "format": 1,
+    "provenanceCapturedAt": "2026-11-29T22:40:06.067Z",
+    "sourceHashScope": "Captured after the original cohort from the unchanged reviewed runtime diff; the original runner did not capture or compare pre/post hashes.",
+    "baseline": {
+        "commit": "a8328cd9e62d61f5670db24164854d62fa0fa65f",
+        "originalCheckout": "/workspace/scratch/f1d0a69a7048/current",
+        "path": "ext/js/dictionary/term-record-opfs-store.js",
+        "sha256": "271e0c463ff297f9b0c25d9b7c502e3c9954e52d04f9ed57de66e787b6f389af"
+    },
+    "candidate": {
+        "parentCommit": "a8328cd9e62d61f5670db24164854d62fa0fa65f",
+        "originalCheckout": "/workspace/scratch/f1d0a69a7048/pipeline",
+        "path": "ext/js/dictionary/term-record-opfs-store.js",
+        "sha256": "140a573aae3b679463100bc1ebd6d4f79c88ae8b2623634461b4a94ec5b7d4fd",
+        "runtimePatchSha256": "0ff4a7a761621670b6235c9cec738d66118d2e42f8e0820bc5703aa3e776a31f"
+    },
+    "unchangedInputs": {
+        "ext/js/dictionary/term-record-import-index-writer.js": "ec650fdf525642cf5340ca1da7a928d65b9a68e770847c3b08b17a2d3a5c1585",
+        "ext/js/dictionary/term-record-import-index-worker-client.js": "789cc3e561b3d0dee8b2392686e3d8fb5bc4ee9c37b79d71968685b7f9168afd",
+        "ext/js/dictionary/term-lookup-index.js": "318255522dedde50c0090a0364b04d6aa4985853d49bedf2715c0f626607751b",
+        "ext/js/dictionary/term-lookup-route.js": "20941239d1699c196dee96a5145059593da59a0b6f5ef032994ef3a807875543",
+        "ext/js/dictionary/term-key-hash.js": "351962548f1d73096b85a53cbbe387d6fab165d43591cd7e426d4ab583cae7ba",
+        "package-lock.json": "01e065503317a90b43a5bc60cd9f874238762c75a13c8115a9c484a626960a96"
+    },
+    "acquisition": {
+        "acquisition-driver.mjs.txt": {
+            "originalPath": "/workspace/scratch/f1d0a69a7048/pipeline-diagnostic/run-route-browser.mjs",
+            "sha256": "9a34238ce177ad2f4f1b072e85b7912d2b2414c529d23a6ac8738800a0032a1b"
+        },
+        "acquisition-worker.mjs.txt": {
+            "originalPath": "/workspace/scratch/f1d0a69a7048/pipeline-diagnostic/route-worker.js",
+            "sha256": "31cfb8f4a03254de08c228644c77ee6b4f5d15d9f502fe74c77f3050461bd7a1"
+        }
+    },
+    "browserCohort": {
+        "node": "v24.20.0",
+        "chromium": "153.0.8010.12",
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/153.0.8010.12 Safari/537.36",
+        "orders": [
+            "ABC",
+            "BCA",
+            "CAB",
+            "CBA",
+            "ACB",
+            "BAC"
+        ],
+        "observations": 18,
+        "candidateSamples": 6,
+        "matchedComparisons": 12,
+        "allOraclesPassed": true,
+        "minObservedMatchedSavingsMs": 10.159999999217689,
+        "limitations": [
+            "Component only; no whole-import timing claim",
+            "Large same-source A/C drift; no stable percentage or magnitude claim",
+            "The first two unresolved writers and following ten synchronous writers replay the Node-backed import trace; full-browser scheduling may vary"
+        ]
+    },
+    "fixture": {
+        "dictionary": "jmdict",
+        "archiveSha256": "3a614c92cfa747946de8422fc408d6d93926ba76541df66e434b24976a10160f",
+        "archiveBytes": 15645766,
+        "title": "JMdict [2026-11-22]",
+        "rows": 528299,
+        "bytes": 23748952,
+        "exactSha256": "fdc550cda869bb8b03b3cf068fc85191152f251c0f586a613db5aad0336682bd",
+        "bodyOffset": 40,
+        "bodySha256": "97394abac774d7042fc07d3651dfa3190f3fed8cb4ff44df935b4567b6530252",
+        "candidateExactSha256": "91fdcd90bdf2d108fd8ecf7c2b937bbed9bd92c8338d5787f9165b771839ff6e",
+        "candidateBodySha256": "97394abac774d7042fc07d3651dfa3190f3fed8cb4ff44df935b4567b6530252"
+    },
+    "activation": {
+        "environment": "Real production importer/workers; memory SQLite and disk-backed Node OPFS adapter; attribution only",
+        "node": "v24.22.3",
+        "publishedRows": 528299,
+        "routeCalls": [
+            {
+                "firstId": 1,
+                "count": 50000,
+                "bytes": 1828796,
+                "writer": null,
+                "retained": 1828796,
+                "adopted": false
+            },
+            {
+                "firstId": 50001,
+                "count": 40000,
+                "bytes": 1658820,
+                "writer": null,
+                "retained": 1658820,
+                "adopted": false
+            },
+            {
+                "firstId": 90001,
+                "count": 40000,
+                "bytes": 1660364,
+                "writer": "SyncImportIndexWriter",
+                "retained": 1660364,
+                "adopted": true
+            },
+            {
+                "firstId": 130001,
+                "count": 40000,
+                "bytes": 1407976,
+                "writer": "SyncImportIndexWriter",
+                "retained": 1407976,
+                "adopted": true
+            },
+            {
+                "firstId": 170001,
+                "count": 50000,
+                "bytes": 2230436,
+                "writer": "SyncImportIndexWriter",
+                "retained": 2230436,
+                "adopted": true
+            },
+            {
+                "firstId": 220001,
+                "count": 50000,
+                "bytes": 2430348,
+                "writer": "SyncImportIndexWriter",
+                "retained": 2430348,
+                "adopted": true
+            },
+            {
+                "firstId": 270001,
+                "count": 40000,
+                "bytes": 1812676,
+                "writer": "SyncImportIndexWriter",
+                "retained": 1812676,
+                "adopted": true
+            },
+            {
+                "firstId": 310001,
+                "count": 50000,
+                "bytes": 2484908,
+                "writer": "SyncImportIndexWriter",
+                "retained": 2484908,
+                "adopted": true
+            },
+            {
+                "firstId": 360001,
+                "count": 40000,
+                "bytes": 1889996,
+                "writer": "SyncImportIndexWriter",
+                "retained": 1889996,
+                "adopted": true
+            },
+            {
+                "firstId": 400001,
+                "count": 40000,
+                "bytes": 1868044,
+                "writer": "SyncImportIndexWriter",
+                "retained": 1868044,
+                "adopted": true
+            },
+            {
+                "firstId": 440001,
+                "count": 40000,
+                "bytes": 1930848,
+                "writer": "SyncImportIndexWriter",
+                "retained": 1930848,
+                "adopted": true
+            },
+            {
+                "firstId": 480001,
+                "count": 48299,
+                "bytes": 2545700,
+                "writer": "SyncImportIndexWriter",
+                "retained": 2545700,
+                "adopted": true
+            }
+        ],
+        "cumulativeAvoidedCopyAllocationBytes": 20261296,
+        "caveat": "Observed trace and replay schedule, not a guaranteed byte saving in every browser import; not a peak-memory measurement"
+    },
+    "finalFormatting": {
+        "measuredSha256": "140a573aae3b679463100bc1ebd6d4f79c88ae8b2623634461b4a94ec5b7d4fd",
+        "finalSha256": "702d7a1590dc1da1efc4397330dee81ec3eca06df1afacd32a2074d089b17d35",
+        "change": "One newline before the outer ternary alternate for existing lint style",
+        "verification": {
+            "lexer": "TypeScript parser-backed getChildren token traversal; getText excludes trivia, JSDoc nodes excluded",
+            "version": "5.7.2",
+            "skipTrivia": true,
+            "tokenCount": 46774,
+            "tokenSha256": "3d167774eee0019ebb5871d4f4e41ec16f584d3b11bd48e5d1978a6a2fc53e54",
+            "bothParseWithoutDiagnostics": true,
+            "tokenStreamsIdentical": true
+        },
+        "retimed": false
+    }
+}

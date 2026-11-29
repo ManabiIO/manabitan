@@ -1,0 +1,107 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> yomitan@0.0.0 test:unit
+> vitest run
+
+
+ RUN  v4.1.12 /workspace/scratch/f1d0a69a7048/pipeline
+
+Sourcemap for "/workspace/scratch/f1d0a69a7048/pipeline/ext/lib/linkedom.js" points to missing source files
+Sourcemap for "/workspace/scratch/f1d0a69a7048/pipeline/ext/lib/parse5.js" points to missing source files
+5:26:58 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/utils.js.
+Error: An error occurred while trying to read the map file at utils.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/utils.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:26:58 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/ripemd128.js.
+Error: An error occurred while trying to read the map file at ripemd128.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/ripemd128.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:27:40 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdict-base.js.
+Error: An error occurred while trying to read the map file at mdict-base.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdict-base.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:27:40 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/lzo1x-wrapper.js.
+Error: An error occurred while trying to read the map file at lzo1x-wrapper.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/lzo1x-wrapper.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:27:40 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/lzo1x.js.
+Error: An error occurred while trying to read the map file at lzo1x.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/lzo1x.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:27:41 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdx.js.
+Error: An error occurred while trying to read the map file at mdx.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdx.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:27:42 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdict.js.
+Error: An error occurred while trying to read the map file at mdict.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdict.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+5:27:42 PM [vite] (ssr) Failed to load source map for /workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdd.js.
+Error: An error occurred while trying to read the map file at mdd.js.map
+Error: ENOENT: no such file or directory, open '/workspace/scratch/f1d0a69a7048/pipeline/ext/js/dictionary/mdx/vendor/js-mdict/mdd.js.map'
+    at open (node:internal/fs/promises:1345:25)
+    at Object.readFile (node:internal/fs/promises:2003:14)
+    at extractSourcemapFromFile (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:11154:53)
+    at loadAndTransform (file:///workspace/scratch/f1d0a69a7048/current/node_modules/vite/dist/node/chunks/dep-CkSfqg8D.js:36015:27)
+Fenix did not produce a valid map in /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml within 30 seconds after launch; last snapshot: invalid XML: no element found: line 1, column 0.
+Fenix did not produce a valid map in /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml within 30 seconds after launch; last snapshot: invalid XML: no element found: line 1, column 27.
+Fenix did not produce a valid map in /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml within 30 seconds after launch; last snapshot: unexpected XML root 'preferences'; expected 'map'.
+Unexpected ownership or mode for /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml: 10002 10001 600; expected app UID 10001.
+Version: 26.11.16.0...
+Building firefox-android...
+
+Version: 26.11.16.0...
+Building firefox-android...
+
+Version: 26.11.16.0...
+Building firefox-android...
+
+
+Version: 26.11.16.0...
+Building firefox-android...
+Version: 26.11.16.0...
+Building firefox-android...
+Version: 26.11.16.0...
+Building firefox-android...
+
+Version: 26.11.16.0...
+Building firefox-android...
+Version: 26.11.16.0...
+Building firefox-android...
+
+
+
+
+
+ ❯ test/term-bank-crc.test.js (4 tests | 4 skipped) 28ms
+Failed to restore org.mozilla.firefox to its default enabled state.
+Failed to restore org.mozilla.firefox to its default enabled state.
+Unexpected ownership or mode for /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml: 10002 10001 600; expected app UID 10001.
+Failed to restore org.mozilla.firefox to its default enabled state.
+Firefox process remained alive after disabling org.mozilla.firefox; refusing to edit cached preferences.
+Invalid authoritative Fenix preferences XML at /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml.bak: no element found: line 1, column 0
+Invalid authoritative Fenix preferences XML at /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml.bak: no element found: line 1, column 13
+ ❯ test/term-bank-memory-page.test.js (17 tests | 17 skipped) 49ms
+Unexpected authoritative Fenix preferences XML root at /data/data/org.mozilla.firefox/shared_prefs/fenix_preferences.xml.bak: 'preferences'
+Killed

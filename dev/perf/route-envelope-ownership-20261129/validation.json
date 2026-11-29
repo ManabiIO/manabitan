@@ -1,0 +1,434 @@
+{
+    "format": 1,
+    "runtimeSha256": "702d7a1590dc1da1efc4397330dee81ec3eca06df1afacd32a2074d089b17d35",
+    "nodeForLocalChecks": "v24.22.3",
+    "targeted": {
+        "command": "node node_modules/vitest/vitest.mjs run test/term-record-route-ownership.test.js test/term-record-opfs-store.test.js test/term-record-import-index-writer.test.js test/term-record-import-index-worker.test.js",
+        "filesPassed": 4,
+        "testsPassed": 256,
+        "status": "passed after final snapshot/lint fixes"
+    },
+    "types": {
+        "command": "npm run test:ts",
+        "projects": [
+            "main",
+            "dev",
+            "test",
+            "bench"
+        ],
+        "status": "all passed; subsequent runtime edit was token-identical formatting, test snapshot edits preserve Uint8Array copies"
+    },
+    "lint": {
+        "command": "NODE_OPTIONS=--max-old-space-size=3072 node node_modules/eslint/bin/eslint.js ext/js/dictionary/term-record-opfs-store.js test/term-record-route-ownership.test.js test/term-record-opfs-store.test.js test/perf/route-envelope-ownership-20261129/replay.mjs test/perf/route-envelope-ownership-20261129/worker.mjs",
+        "status": "passed"
+    },
+    "dryBuild": {
+        "command": "npm run test:build",
+        "targets": [
+            "chrome",
+            "chrome-dev",
+            "chrome-playwright",
+            "firefox",
+            "firefox-dev",
+            "firefox-android",
+            "edge"
+        ],
+        "status": "passed"
+    },
+    "fullUnit": {
+        "initial": {
+            "command": "npm run test:unit",
+            "exitCode": 137,
+            "status": "Killed without an aggregate verdict; preserved, not counted as a product failure or a pass"
+        },
+        "bounded": {
+            "command": "source /workspace/scratch/f34c9c9fae89/toolchains/llvm21-env.sh\nNODE_OPTIONS=--max-old-space-size=1536 npm run test:unit -- --maxWorkers=1",
+            "exitCode": 1,
+            "filesPassed": 701,
+            "filesFailed": 2,
+            "testsPassed": 15949,
+            "testsSkipped": 47,
+            "testsTimedOut": 5,
+            "assertionFailures": 0,
+            "originalTimeoutMs": 5000
+        },
+        "failedCases": [
+            "term-bank-wasm-parser: grows the metadata buffer in place without dropping rows",
+            "term-bank-wasm-parser: keeps native lookup encoding byte-identical across dense mixed columns",
+            "display-anki: new aborts on a secondary field error before media injection",
+            "display-anki: quick duplicate check keeps merge expression parity and filters card formats by entry type",
+            "display-anki: preserves the existing duplicates-disabled path"
+        ],
+        "followup": {
+            "scope": "Exactly the five timeout cases, once each on candidate and frozen baseline; same pinned LLVM21.1.8, 1536MB heap and maxWorkers=1; no timeout or assertion changes",
+            "candidate": {
+                "passed": 5,
+                "failed": 0
+            },
+            "baseline": {
+                "passed": 5,
+                "failed": 0
+            },
+            "command": "source /workspace/scratch/f34c9c9fae89/toolchains/llvm21-env.sh\nNODE_OPTIONS=--max-old-space-size=1536 node node_modules/vitest/vitest.mjs run test/term-bank-wasm-parser.test.js test/display-anki.test.js --maxWorkers=1 --testNamePattern 'grows the metadata buffer in place without dropping rows|keeps native lookup encoding byte-identical across dense mixed columns|new aborts on a secondary field error before media injection|quick duplicate check keeps merge expression parity and filters card formats by entry type|preserves the existing duplicates-disabled path'"
+        },
+        "status": "Full run retains its five timeouts; hosted CI must close the full-suite gate. No third full run."
+    },
+    "portableSmoke": {
+        "purpose": "Functional smoke; timings are not qualification evidence",
+        "node": "v24.20.0",
+        "browser": "153.0.8010.12",
+        "orders": [
+            "ABC"
+        ],
+        "fixtureSha256": "fdc550cda869bb8b03b3cf068fc85191152f251c0f586a613db5aad0336682bd",
+        "fixtureBodySha256": "97394abac774d7042fc07d3651dfa3190f3fed8cb4ff44df935b4567b6530252",
+        "harnessBefore": {
+            "workerSha256": "a08a18d547b3b6f99a9aa73c7e0701be849801a34e2f6d41bb6ed9449fa2b252",
+            "replaySha256": "de7e79a34008db09a68c8224d916cf240b5fc28ade34733c2a83c4fa26a6a01c"
+        },
+        "harnessAfter": {
+            "workerSha256": "a08a18d547b3b6f99a9aa73c7e0701be849801a34e2f6d41bb6ed9449fa2b252",
+            "replaySha256": "de7e79a34008db09a68c8224d916cf240b5fc28ade34733c2a83c4fa26a6a01c"
+        },
+        "before": {
+            "baseline": {
+                "files": 400,
+                "sha256": "a07224c90d28c336086090f67d9e4f2070f0437f82c64ebce27c95353dd6751f",
+                "storeSha256": "271e0c463ff297f9b0c25d9b7c502e3c9954e52d04f9ed57de66e787b6f389af"
+            },
+            "candidate": {
+                "files": 400,
+                "sha256": "7abf3125bace8146f3ec5f561f2bf1e41986d1b60f342d1809a39c9c9c1c46c2",
+                "storeSha256": "702d7a1590dc1da1efc4397330dee81ec3eca06df1afacd32a2074d089b17d35"
+            }
+        },
+        "after": {
+            "baseline": {
+                "files": 400,
+                "sha256": "a07224c90d28c336086090f67d9e4f2070f0437f82c64ebce27c95353dd6751f",
+                "storeSha256": "271e0c463ff297f9b0c25d9b7c502e3c9954e52d04f9ed57de66e787b6f389af"
+            },
+            "candidate": {
+                "files": 400,
+                "sha256": "7abf3125bace8146f3ec5f561f2bf1e41986d1b60f342d1809a39c9c9c1c46c2",
+                "storeSha256": "702d7a1590dc1da1efc4397330dee81ec3eca06df1afacd32a2074d089b17d35"
+            }
+        },
+        "observations": [
+            {
+                "block": 0,
+                "ok": true,
+                "arm": "A",
+                "elapsedMs": 72.93999999947846,
+                "chunkMs": [
+                    5.604999999515712,
+                    4.794999999925494,
+                    4.854999999515712,
+                    4.474999999627471,
+                    6.480000000447035,
+                    7.230000000447035,
+                    5.75,
+                    8.529999999329448,
+                    5.59499999973923,
+                    5.370000000111759,
+                    5.684999999590218,
+                    8.424999999813735
+                ],
+                "rows": 528299,
+                "chunks": 12,
+                "copiedBytes": 23748912,
+                "adoptedBytes": 0,
+                "cachedBytes": 23748912,
+                "routeBytes": 1220096,
+                "firstChunkBytes": 1828796,
+                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/153.0.8010.12 Safari/537.36",
+                "crossOriginIsolated": true
+            },
+            {
+                "block": 0,
+                "ok": true,
+                "arm": "B",
+                "elapsedMs": 11.610000000335276,
+                "chunkMs": [
+                    6.294999999925494,
+                    5.084999999962747,
+                    0.02500000037252903,
+                    0.014999999664723873,
+                    0.010000000707805157,
+                    0.009999999776482582,
+                    0.004999999888241291,
+                    0.004999999888241291,
+                    0.0400000000372529,
+                    0.03000000026077032,
+                    0.014999999664723873,
+                    0.010000000707805157
+                ],
+                "rows": 528299,
+                "chunks": 12,
+                "copiedBytes": 3487616,
+                "adoptedBytes": 20261296,
+                "cachedBytes": 23748912,
+                "routeBytes": 1220096,
+                "firstChunkBytes": 1828796,
+                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/153.0.8010.12 Safari/537.36",
+                "crossOriginIsolated": true
+            },
+            {
+                "block": 0,
+                "ok": true,
+                "arm": "C",
+                "elapsedMs": 11.929999999701977,
+                "chunkMs": [
+                    1.2050000000745058,
+                    0.9399999994784594,
+                    0.7450000001117587,
+                    0.6650000000372529,
+                    1.0499999998137355,
+                    1.175000000745058,
+                    0.8549999995157123,
+                    1.3100000005215406,
+                    0.9450000002980232,
+                    0.8850000007078052,
+                    0.8799999998882413,
+                    1.1399999996647239
+                ],
+                "rows": 528299,
+                "chunks": 12,
+                "copiedBytes": 23748912,
+                "adoptedBytes": 0,
+                "cachedBytes": 23748912,
+                "routeBytes": 1220096,
+                "firstChunkBytes": 1828796,
+                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/153.0.8010.12 Safari/537.36",
+                "crossOriginIsolated": true
+            }
+        ],
+        "matchedSavingsMs": [
+            {
+                "block": 0,
+                "control": "A",
+                "savingsMs": 61.32999999914318
+            },
+            {
+                "block": 0,
+                "control": "C",
+                "savingsMs": 0.31999999936670065
+            }
+        ],
+        "interpretation": "All functional oracles passed. The 0.320 ms C-minus-B difference reinforces that no reliable per-run saving floor is established. These observations remain separate from the earlier fixed qualification cohort."
+    },
+    "remainingCorpusChecks": {
+        "purpose": "Single-pass correctness and path activation; no performance comparison",
+        "environment": "Production importer/parser/codec/I/O worker modules; memory SQLite and disk-backed Node OPFS-shaped adapter",
+        "options": {
+            "skipImageMetadata": true,
+            "skipMediaImport": false,
+            "zipUseWebWorkers": false
+        },
+        "oracle": "SHA-256 of every fresh lookup envelope before caching/queueing equals persisted body after publication; every retained cache body also matches, and sidecar headers/counts/row totals are checked",
+        "adapterSourceHashesCapturedAfterRuns": {
+            "diagnose.mjs": "57fd07c3d9d5d4ecd87615f0e8fa0507c34a212cae37dc667490a37d07721ad5",
+            "node-runtime.mjs": "abf6635e7064375248a50d46701ad82c3d5d44cb90fe06d13a8db74b1ea40781",
+            "node-import-worker-bridge.mjs": "b5c7911a80ebd2fcda042c5f9755a29bf3ccf1e9d5b4ae9036ee7b5ee9003210",
+            "node-opfs-disk.mjs": "6bb9d0912c5a7af714bc1456688c7f58a7ed2f4a7c98ac4fea18eafe96491621"
+        },
+        "corpora": {
+            "jitendex": {
+                "node": "v24.22.3",
+                "fixture": {
+                    "label": "Jitendex",
+                    "cacheFile": "jitendex-yomitan.zip",
+                    "release": "2026.10.03.0",
+                    "url": "https://github.com/stephenmk/stephenmk.github.io/releases/download/2026.10.03.0/jitendex-yomitan.zip",
+                    "sha256": "e914c76596220dffc6ee0c069cd05992f03adb2988c12c3cebe817a3ac271356",
+                    "sizeBytes": 38831822,
+                    "expectedTitle": "Jitendex.org [2026-10-03]",
+                    "revision": "2026.10.03.0",
+                    "termRows": 436555,
+                    "mediaFiles": 236,
+                    "mediaBytes": 4992155,
+                    "unreferencedMediaPaths": [
+                        "jitendex/HanaMinA/05167.svg",
+                        "jitendex/HanaMinA/05641.svg",
+                        "jitendex/HanaMinA/0576b.svg",
+                        "jitendex/HanaMinA/05bda.svg",
+                        "jitendex/HanaMinA/06207.svg",
+                        "jitendex/HanaMinA/07055.svg",
+                        "jitendex/HanaMinA/07575.svg",
+                        "jitendex/HanaMinA/076a5.svg",
+                        "jitendex/HanaMinA/0793d.svg",
+                        "jitendex/HanaMinA/080ed.svg",
+                        "jitendex/HanaMinA/09093.svg",
+                        "jitendex/HanaMinA/09c81.svg",
+                        "jitendex/HanaMinA/20bb7.svg"
+                    ]
+                },
+                "status": "published",
+                "errorCount": 0,
+                "counts": {
+                    "terms": {
+                        "total": 436555
+                    },
+                    "termMeta": {
+                        "total": 0
+                    },
+                    "kanji": {
+                        "total": 0
+                    },
+                    "kanjiMeta": {
+                        "total": 0
+                    },
+                    "tagMeta": {
+                        "total": 8
+                    },
+                    "media": {
+                        "total": 236
+                    }
+                },
+                "byteVerification": {
+                    "rows": 436555,
+                    "encodedChunks": 22,
+                    "persistedChunks": 22,
+                    "encodedBytes": 23590812,
+                    "verifiedCachedChunks": 22,
+                    "indexFiles": [
+                        {
+                            "name": "dict-31|Jitendex.org%20%5B2026-10-03%5Draw-block-v2%3Ajmdict.mbtr.mbti",
+                            "bytes": 23590852,
+                            "chunks": 22,
+                            "rows": 436555
+                        }
+                    ]
+                },
+                "routeOwnership": {
+                    "writers": {
+                        "unresolved": 3,
+                        "SyncImportIndexWriter": 19
+                    },
+                    "adoptedChunks": 19,
+                    "adoptedBytes": 21074156,
+                    "copiedBytes": 2516656
+                },
+                "encodedEnvelopeListSha256": "93be6576c8e2173cc4d04086811091245cb3814f04da8954f48047a354dea0b6"
+            },
+            "vndb": {
+                "node": "v24.22.3",
+                "fixture": {
+                    "label": "VNDB",
+                    "cacheFile": "vndb_characters_by_bee.zip",
+                    "release": "1.0.0",
+                    "url": "https://github.com/bee-san/VNDB-Character-Names-by-Bee/releases/download/1.0.0/vndb_characters_by_bee.zip",
+                    "sha256": "da5baed5332761513dcef8d0b07ad0d9201cdd7f37831dea37e7162994ec3792",
+                    "sizeBytes": 291705969,
+                    "expectedTitle": "VNDB Characters by Bee",
+                    "revision": "395525135651",
+                    "termRows": 6648310,
+                    "mediaFiles": 146570,
+                    "mediaBytes": 188131284,
+                    "mediaRows": 146570,
+                    "optional": true
+                },
+                "status": "published",
+                "errorCount": 0,
+                "counts": {
+                    "terms": {
+                        "total": 6648310
+                    },
+                    "termMeta": {
+                        "total": 0
+                    },
+                    "kanji": {
+                        "total": 0
+                    },
+                    "kanjiMeta": {
+                        "total": 0
+                    },
+                    "tagMeta": {
+                        "total": 5
+                    },
+                    "media": {
+                        "total": 146570
+                    }
+                },
+                "byteVerification": {
+                    "rows": 6648310,
+                    "encodedChunks": 192,
+                    "persistedChunks": 192,
+                    "encodedBytes": 401899752,
+                    "verifiedCachedChunks": 28,
+                    "indexFiles": [
+                        {
+                            "name": "dict-28|VNDB%20Characters%20by%20Beeraw-block-v2.mbtr.mbti",
+                            "bytes": 399513708,
+                            "chunks": 181,
+                            "rows": 6608135
+                        },
+                        {
+                            "name": "dict-28|VNDB%20Characters%20by%20Beeraw-v6.mbtr.mbti",
+                            "bytes": 2386124,
+                            "chunks": 11,
+                            "rows": 40175
+                        }
+                    ]
+                },
+                "routeOwnership": {
+                    "writers": {
+                        "unresolved": 11,
+                        "WorkerImportIndexWriter": 181
+                    },
+                    "adoptedChunks": 0,
+                    "adoptedBytes": 0,
+                    "copiedBytes": 33468760
+                },
+                "encodedEnvelopeListSha256": "e6f34efcf241fb0a5c75d344f01e105bea8488114c06bdf7dab43e298093bfeb"
+            }
+        }
+    },
+    "logs": {
+        "unit-full": {
+            "path": "validation-logs/unit-full.log.txt",
+            "sha256": "2ea48718b82d127ace20c0aeec41da225f5f210e17bc1a47349115ce16bc0ea2"
+        },
+        "unit-full-bounded": {
+            "path": "validation-logs/unit-full-bounded.log.txt",
+            "sha256": "76b554cc746111ca3c1a34976a15c6141b450233b5877c9f0870ade00bc995f1"
+        },
+        "candidate-timeout-followup": {
+            "path": "validation-logs/candidate-timeout-followup.log.txt",
+            "sha256": "a71757d5921621a023d91834fe9dfa693b1b0d74606a7bd924b7a30d9cf61714"
+        },
+        "baseline-timeout-control": {
+            "path": "validation-logs/baseline-timeout-control.log.txt",
+            "sha256": "bb54a210218c4d4d3ec13caf982965d3b7dd7c5e9bd203987ac80be7f9c44a46"
+        },
+        "targeted-tests-final": {
+            "path": "validation-logs/targeted-tests-final.log.txt",
+            "sha256": "c48060148b8026e96cf4ad8b87641a67643572c615b81a1dda724c1c62b85376"
+        },
+        "types": {
+            "path": "validation-logs/types.log.txt",
+            "sha256": "2e0234b6862446c799a60fb08ea3ff92ab32776abf30b8c019b3f01fb0759657"
+        },
+        "lint-final": {
+            "path": "validation-logs/lint-final.log.txt",
+            "sha256": "4f994f036ee2d279b8dbb51b82a0ab7fb6db7f94563bb05d870eff44f3023111"
+        },
+        "build-dry": {
+            "path": "validation-logs/build-dry.log.txt",
+            "sha256": "177a39e334338d228623f1b64257175099bfdac7961af1e6d1cce20784c1b85d"
+        },
+        "jitendex-correctness": {
+            "path": "validation-logs/jitendex-correctness.log.txt",
+            "sha256": "969fa03a46866b4730c3b05b886ab348288255a25c5dabef37a25ab00862d4f9"
+        },
+        "vndb-correctness": {
+            "path": "validation-logs/vndb-correctness.log.txt",
+            "sha256": "2986f6bbceeee055cab2667e60ad1159014e51cb5e66f59d66170dbd3a3b2a77"
+        }
+    },
+    "evidenceFormatting": {
+        "jsonCommand": "node node_modules/eslint/bin/eslint.js dev/perf/route-envelope-ownership-20261129/manifest.json dev/perf/route-envelope-ownership-20261129/observations.json dev/perf/route-envelope-ownership-20261129/validation.json",
+        "markdownCommand": "node_modules/.bin/prettier dev/perf/route-envelope-ownership-20261129/README.md --check",
+        "status": "passed"
+    }
+}

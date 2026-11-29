@@ -1,0 +1,11 @@
+
+ RUN  v4.1.12 /workspace/scratch/f1d0a69a7048/current
+
+Sourcemap for "/workspace/scratch/f1d0a69a7048/current/ext/lib/linkedom.js" points to missing source files
+Sourcemap for "/workspace/scratch/f1d0a69a7048/current/ext/lib/parse5.js" points to missing source files
+
+ Test Files  2 passed (2)
+      Tests  5 passed | 259 skipped (264)
+   Start at  17:49:27
+   Duration  5.39s (transform 2.71s, setup 32ms, import 4.03s, tests 960ms, environment 0ms)
+

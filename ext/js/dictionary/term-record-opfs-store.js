@@ -6652,7 +6652,12 @@ view.chunks :
             this._exactLookupRouteAbandoned = true;
             return;
         }
-        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ? new Uint8Array(chunk) : null;
+        // Once the synchronous writer owns this shard, queued writes only read
+        // these fresh, complete envelopes. The route can retain the same bytes.
+        // Keep independent storage before writer selection and for transfers.
+        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ?
+            (state.lookupIndexWritable instanceof SyncImportIndexWriter ? chunk : new Uint8Array(chunk)) :
+            null;
         let shard = route.shards.get(state);
         if (typeof shard === 'undefined') {
             shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: []};

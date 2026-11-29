@@ -1,0 +1,11 @@
+
+ RUN  v4.1.12 /workspace/scratch/f1d0a69a7048/pipeline
+
+Sourcemap for "/workspace/scratch/f1d0a69a7048/pipeline/ext/lib/linkedom.js" points to missing source files
+Sourcemap for "/workspace/scratch/f1d0a69a7048/pipeline/ext/lib/parse5.js" points to missing source files
+
+ Test Files  2 passed (2)
+      Tests  5 passed | 259 skipped (264)
+   Start at  17:48:12
+   Duration  5.56s (transform 2.99s, setup 32ms, import 4.24s, tests 927ms, environment 0ms)
+
