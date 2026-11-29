@@ -425,12 +425,22 @@ typedef struct {
     uint32_t table[8][16];
 } Crc32Shift;
 
+// These powers depend only on the CRC polynomial, not on imported content.
+// Build them once instead of repeating the same squarings for every length.
+static uint32_t crc32_shift_powers[32];
+static uint32_t crc32_shift_powers_initialized;
+
 static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
-    uint32_t power = 0x00800000u; /* x^8: advance one byte. */
+    if (crc32_shift_powers_initialized == 0u) {
+        crc32_shift_powers[0] = 0x00800000u; /* x^8: advance one byte. */
+        for (uint32_t i = 1u; i < 32u; ++i) {
+            crc32_shift_powers[i] = crc32_multiply_mod(crc32_shift_powers[i - 1u], crc32_shift_powers[i - 1u]);
+        }
+        crc32_shift_powers_initialized = 1u;
+    }
     uint32_t factor = 0x80000000u;
-    for (uint32_t remaining = length; remaining != 0u; remaining >>= 1u) {
-        if ((remaining & 1u) != 0u) { factor = crc32_multiply_mod(factor, power); }
-        power = crc32_multiply_mod(power, power);
+    for (uint32_t remaining = length, bit = 0u; remaining != 0u; remaining >>= 1u, ++bit) {
+        if ((remaining & 1u) != 0u) { factor = crc32_multiply_mod(factor, crc32_shift_powers[bit]); }
     }
     uint32_t basis[32];
     basis[31] = factor;
