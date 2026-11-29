@@ -147,6 +147,26 @@ describe('direct source ZIP media entries', () => {
         expect(Buffer.from(await new Blob(streamed.map(({blob}) => blob)).arrayBuffer()).equals(Buffer.from(await indexed.blob.arrayBuffer()))).toBe(true)
     })
 
+    test('does not stage an archive range outside the admitted span', async () => {
+        const {archive, files} = fixture()
+        const reader = new RawZipPayloadReader(archive)
+        const readBatch = reader.readBatch.bind(reader)
+        vi.spyOn(reader, 'readBatch').mockImplementation(async (...args) => {
+            const batch = await readBatch(...args)
+            if (batch !== null) {
+                const source = batch.sources.at(-1)
+                if (source === void 0) { throw new Error('Expected a source ZIP batch') }
+                const compressedTotal = files.reduce((total, file) => total + file.compressedSize, 0)
+                source.archiveOffset = Math.floor(Math.min(256 * 1024 * 1024, compressedTotal * 1.125)) + 1
+                source.compressedSize = 1
+            }
+            return batch
+        })
+        const onRangeReady = vi.fn()
+        expect(await preparePackedSourceZipMediaIndex(archive, files, reader, () => {}, onRangeReady)).toBeNull()
+        expect(onRangeReady).not.toHaveBeenCalled()
+    })
+
     test.each(['duplicate-name', 'duplicate-offset', 'wrong-namespace', 'sparse-namespace'])('declines a %s direct index before payload reads', async (mode) => {
         const {archive, files} = fixture({duplicate: mode === 'duplicate-name'})
         if (mode === 'duplicate-offset') { files[1].offset = files[0].offset }

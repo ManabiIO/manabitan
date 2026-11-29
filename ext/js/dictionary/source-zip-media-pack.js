@@ -271,7 +271,10 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
             const rangePosition = stagedRangeEnd;
             if (rangePosition === null) { return null; }
             const nextRangeEnd = last.archiveOffset + last.compressedSize;
-            if (!Number.isSafeInteger(nextRangeEnd) || nextRangeEnd <= rangePosition || nextRangeEnd > archive.size) { return null; }
+            if (
+                !Number.isSafeInteger(nextRangeEnd) || nextRangeEnd <= rangePosition || nextRangeEnd > archive.size ||
+                nextRangeEnd - rangeStart > maxSpan
+            ) { return null; }
             const offset = rangePosition - stagedRangeStart;
             onRangeReady(indexGeometry, offset, archive.slice(rangePosition, nextRangeEnd));
             stagedRangeEnd = nextRangeEnd;

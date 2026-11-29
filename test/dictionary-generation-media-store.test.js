@@ -507,6 +507,18 @@ describe('Dictionary generation media storage', () => {
         expect(files.size).toBe(1);
     });
 
+    test('handles failed range setup when every append is rejected before joining the write chain', async () => {
+        const files = stubOpfs({async onOpen() { throw new Error('Range setup failed'); }});
+        const database = createStagingDatabase();
+        const {plan} = createPack();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        await expect(staged.appendRange(0, new Blob())).rejects.toThrow('Invalid generation media source range');
+        await staged.discard();
+        expect(files.size).toBe(0);
+        expect(database.canWriteGenerationMedia()).toBe(true);
+    });
+
     test('cancels and joins an in-flight source range before rollback removes its file', async () => {
         const entered = deferPromise();
         const resume = deferPromise();

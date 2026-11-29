@@ -464,6 +464,10 @@ export class DictionaryGenerationMediaStore {
             writable = await handle.createWritable();
             metrics.setupMs = safePerformance.now() - startedAt;
         });
+        // Setup starts before callers know whether range staging is usable. Keep
+        // a failed setup handled even if every attempted append is rejected
+        // before it can join the write chain.
+        writeChain.catch(() => {});
         /**
          * @param {number} offset
          * @param {Blob} blob
