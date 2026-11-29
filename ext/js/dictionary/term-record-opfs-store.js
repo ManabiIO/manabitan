@@ -961,8 +961,9 @@ class DenseIdRecordStore {
 
 /** @typedef {Pick<PersistentRecordChunk, 'firstId'|'count'>} PersistentRecordRange */
 /** @typedef {PersistentRecordRange & {start: number, end: number, header: Uint8Array}} ExactLookupChunkRange */
-/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: (ExactLookupChunkRange & {bytes?: Uint8Array})[]}} ExactLookupShardSelection */
-/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupChunkRange & {filter: Uint32Array, bytes: Uint8Array})[]}} ExactLookupShardRoute */
+/** @typedef {ExactLookupChunkRange & {bytes: Uint8Array}} ExactLookupCachedChunk */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[]}} ExactLookupShardSelection */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array})[]}} ExactLookupShardRoute */
 /** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, chunkCount: number, published: boolean}} ExactLookupRoute */
 /** @typedef {{dictionaryName: string, chunks: PersistentRecordChunk[], terms: Set<string>, isCurrent: () => boolean}} ExactLookupView */
 
@@ -4503,7 +4504,7 @@ COMPACT_RECORD_FIELDS_BYTES_PER_ROW :
                     rangedReader = await this._openRangedLookupIndexReader(indexFileHandle, indexFile);
                 }
                 const readIndexBytes = (/** @type {number} */ start, /** @type {number} */ end) => {
-                    /** @type {ExactLookupChunkRange & {bytes?: Uint8Array}|null} */
+                    /** @type {ExactLookupCachedChunk|null} */
                     let cachedChunk = null;
                     if (hasCachedSelection) {
                         cachedChunk = selectedShard?.chunks.find((chunk) => (
@@ -4823,7 +4824,7 @@ COMPACT_RECORD_FIELDS_BYTES_PER_ROW :
             const shard = route.shards.get(state);
             if (typeof shard === 'undefined') { return null; }
             indexBodyBytes += shard.end - LOOKUP_INDEX_FILE_HEADER_BYTES;
-            /** @type {ExactLookupChunkRange[]} */
+            /** @type {ExactLookupCachedChunk[]} */
             const chunks = [];
             for (const chunk of shard.chunks) {
                 const {firstId, count, start, end, header, filter} = chunk;
