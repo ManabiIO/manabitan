@@ -1,0 +1,245 @@
+{
+  "outputPath": "/workspace/scratch/02666b89f7f2/media-path-index-reverse.json",
+  "summary": {
+    "writer-finish-restrict": {
+      "wallMs": {
+        "medians": {
+          "A": 61.76170550000006,
+          "B": 49.242732499999875,
+          "C": 61.53638150000006
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -12.726447000000007,
+            "medianChangePercent": -20.73126046179153,
+            "fasterBlocks": 18
+          },
+          "B/C": {
+            "medianDifferenceMs": -12.357439500000055,
+            "medianChangePercent": -20.077321990739875,
+            "fasterBlocks": 18
+          },
+          "C/A": {
+            "medianDifferenceMs": -0.29270799999949304,
+            "medianChangePercent": -0.4617596058657025,
+            "fasterBlocks": 10
+          }
+        }
+      },
+      "threadCpuMs": {
+        "medians": {
+          "A": 60.539,
+          "B": 47.584,
+          "C": 59.884
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -13.838999999999999,
+            "medianChangePercent": -22.512540094197668,
+            "fasterBlocks": 18
+          },
+          "B/C": {
+            "medianDifferenceMs": -12.483,
+            "medianChangePercent": -20.880531526586488,
+            "fasterBlocks": 18
+          },
+          "C/A": {
+            "medianDifferenceMs": -0.1039999999999992,
+            "medianChangePercent": -0.17554779472844784,
+            "fasterBlocks": 10
+          }
+        }
+      },
+      "processCpuMs": {
+        "medians": {
+          "A": 100.97550000000001,
+          "B": 98.7375,
+          "C": 106.161
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -2.9309999999999974,
+            "medianChangePercent": -2.9184765155684635,
+            "fasterBlocks": 13
+          },
+          "B/C": {
+            "medianDifferenceMs": -8.942999999999998,
+            "medianChangePercent": -8.360255324054826,
+            "fasterBlocks": 17
+          },
+          "C/A": {
+            "medianDifferenceMs": 3.7635000000000005,
+            "medianChangePercent": 3.8559754595191342,
+            "fasterBlocks": 3
+          }
+        }
+      }
+    },
+    "restrict-reverse": {
+      "wallMs": {
+        "medians": {
+          "A": 18.155619999999544,
+          "B": 8.196418500000618,
+          "C": 18.353366999999707
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -9.959436999999525,
+            "medianChangePercent": -54.88333413451504,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -9.814006500000687,
+            "medianChangePercent": -54.70831941603177,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": 0.30070599999999104,
+            "medianChangePercent": 1.6675203032866959,
+            "fasterBlocks": 4
+          }
+        }
+      },
+      "threadCpuMs": {
+        "medians": {
+          "A": 15.58,
+          "B": 6.6754999999999995,
+          "C": 17.0325
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -9.631,
+            "medianChangePercent": -59.06046671576474,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -10.536,
+            "medianChangePercent": -60.400812000884144,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": 0.8304999999999989,
+            "medianChangePercent": 4.950938746259991,
+            "fasterBlocks": 1
+          }
+        }
+      },
+      "processCpuMs": {
+        "medians": {
+          "A": 38.841,
+          "B": 22.179499999999997,
+          "C": 39.5355
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -16.631999999999998,
+            "medianChangePercent": -42.80043306219088,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -16.4635,
+            "medianChangePercent": -42.33894070224045,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": 0.9905000000000008,
+            "medianChangePercent": 2.5400562219468292,
+            "fasterBlocks": 2
+          }
+        }
+      }
+    },
+    "restrict-shuffle": {
+      "wallMs": {
+        "medians": {
+          "A": 21.742420499999753,
+          "B": 11.554616000000351,
+          "C": 21.500022000000172
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -10.340736499998457,
+            "medianChangePercent": -47.53242843983338,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -9.87742149999849,
+            "medianChangePercent": -46.3270312567998,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": -0.4554470000002766,
+            "medianChangePercent": -2.104969187198802,
+            "fasterBlocks": 8
+          }
+        }
+      },
+      "threadCpuMs": {
+        "medians": {
+          "A": 18.889499999999998,
+          "B": 9.672,
+          "C": 20.529000000000003
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -9.6345,
+            "medianChangePercent": -49.217878989256455,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -10.183499999999999,
+            "medianChangePercent": -52.25058297987121,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": 1.737,
+            "medianChangePercent": 9.230514141415203,
+            "fasterBlocks": 5
+          }
+        }
+      },
+      "processCpuMs": {
+        "medians": {
+          "A": 43.166,
+          "B": 25.274,
+          "C": 42.120999999999995
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -17.216,
+            "medianChangePercent": -40.56090636288057,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -16.9985,
+            "medianChangePercent": -40.479588225319986,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": -1.309000000000001,
+            "medianChangePercent": -3.030297108301183,
+            "fasterBlocks": 7
+          }
+        }
+      }
+    }
+  },
+  "fixture": {
+    "mediaFiles": 146570,
+    "mediaBytes": 188131284,
+    "packedSpanBytes": 195649882,
+    "recordDigest": "5c1067218107f1580d8625d2811db31752156201f3cd9d0afe47fd4ab2126f93",
+    "descriptor": {
+      "version": 2,
+      "prefix": "img/cc",
+      "suffix": ".webp",
+      "firstId": 1,
+      "slotCount": 163034,
+      "count": 146570,
+      "dataBytes": 195649882
+    },
+    "indexSha256": "a385fd324da2f40f1f414f5db4c1ffe4f624076fce240eee8ccbb3426cf3aca5",
+    "indexBytes": 3912816,
+    "subsetIndexSha256": "2081eb1a6c2f12c699b989be1e6987c2539b5b0a64ff8618c7c7f7c8a6cc454d"
+  }
+}

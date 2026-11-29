@@ -1,0 +1,13 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> yomitan@0.0.0 test:unit
+> vitest run test/term-bank-crc.test.js test/term-bank-memory-page.test.js --maxWorkers=2
+
+
+ RUN  v4.1.12 /workspace/scratch/02666b89f7f2/media-path
+
+
+ Test Files  2 passed (2)
+      Tests  21 passed (21)
+   Start at  17:13:34
+   Duration  1.96s (transform 56ms, setup 36ms, import 58ms, tests 3.35s, environment 0ms)
