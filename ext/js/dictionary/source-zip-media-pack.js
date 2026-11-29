@@ -37,7 +37,8 @@ const MAX_RELATIVE_RANGE_OVERHEAD = 1 / 8;
 /**
  * Admit only a dense run of referenced, exact-name ZIP images. The output
  * keeps the request order and points into an immutable span of the original
- * archive. Each selected payload is verified before any media sink write.
+ * archive. Optional journal-owned range staging can overlap payload validation;
+ * publication still waits for validation and the final exact range plan.
  * @param {Blob} archive
  * @param {Array<{type: string, source: {path: string}}>} requirements
  * @param {import('dictionary-importer').ArchiveFileMap} fileMap
@@ -72,9 +73,10 @@ export async function preparePackedSourceZipMediaEntries(archive, files, reader,
  * @param {import('@zip.js/zip.js').Entry[]} files
  * @param {import('./term-bank-source-pipeline.js').RawZipPayloadReader} reader
  * @param {() => void} checkCancellation
+ * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, blob: Blob) => void} [onRangeReady]
  * @returns {Promise<SourceMediaIndexPack|null>}
  */
-export async function preparePackedSourceZipMediaIndex(archive, files, reader, checkCancellation) {
+export async function preparePackedSourceZipMediaIndex(archive, files, reader, checkCancellation, onRangeReady) {
     let orderedFiles = files
     for (let i = 1; i < files.length; ++i) {
         if (files[i].offset < files[i - 1].offset) {
@@ -82,7 +84,7 @@ export async function preparePackedSourceZipMediaIndex(archive, files, reader, c
             break
         }
     }
-    return await preparePackedSourceZipMediaFiles(archive, orderedFiles, null, reader, checkCancellation, true)
+    return await preparePackedSourceZipMediaFiles(archive, orderedFiles, null, reader, checkCancellation, true, onRangeReady)
 }
 
 /* eslint-enable @stylistic/semi */
@@ -95,6 +97,7 @@ export async function preparePackedSourceZipMediaIndex(archive, files, reader, c
  * @param {import('./term-bank-source-pipeline.js').RawZipPayloadReader} reader
  * @param {() => void} checkCancellation
  * @param {true} indexOutput
+ * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, blob: Blob) => void} [onRangeReady]
  * @returns {Promise<SourceMediaIndexPack|null>}
  */
 /**
@@ -114,9 +117,10 @@ export async function preparePackedSourceZipMediaIndex(archive, files, reader, c
  * @param {import('./term-bank-source-pipeline.js').RawZipPayloadReader} reader
  * @param {() => void} checkCancellation
  * @param {boolean} [indexOutput]
+ * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, blob: Blob) => void} [onRangeReady]
  * @returns {Promise<SourceMediaPack|SourceMediaIndexPack|null>}
  */
-async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reader, checkCancellation, indexOutput = false) {
+async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reader, checkCancellation, indexOutput = false, onRangeReady) {
     // eslint-disable-next-line @stylistic/semi
     if (sources.length < MIN_SOURCE_ZIP_IMAGE_COUNT || archive.size <= MIN_ARCHIVE_BYTES || !reader.supportsBatchReads()) { return null }
 
@@ -124,6 +128,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     const indexFiles = indexOutput ? /** @type {import('@zip.js/zip.js').Entry[]} */ (sources) : null
     const indexWriter = indexFiles === null ? null : createGenerationMediaIndexWriter(indexFiles.length, (i) => indexFiles[i].filename)
     if (indexFiles !== null && indexWriter === null) { return null }
+    const indexGeometry = indexWriter?.geometry() ?? null
     const records = []
     const paths = indexFiles === null ? new Set() : null
     let previousOffset = -1
@@ -215,6 +220,8 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     let rangeReadCount = 0;
     let rangeReadBytes = 0;
     let uncompressedBytes = 0;
+    let stagedRangeStart = null;
+    let stagedRangeEnd = null;
     const checkRawReadCancelled = () => {
         checkCancellation();
         return false;
@@ -253,6 +260,22 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         readMs += Math.max(0, Date.now() - readStart);
         rangeReadCount += batch.rangeReadCount;
         rangeReadBytes += batch.rangeReadBytes;
+        if (onRangeReady !== void 0 && indexGeometry !== null) {
+            const first = batch.sources[0];
+            const last = batch.sources[batch.sources.length - 1];
+            if (first === void 0 || last === void 0 || (stagedRangeEnd !== null && first.archiveOffset < stagedRangeEnd)) { return null; }
+            if (stagedRangeStart === null) {
+                stagedRangeStart = rangeStart;
+                stagedRangeEnd = rangeStart;
+            }
+            const rangePosition = stagedRangeEnd;
+            if (rangePosition === null) { return null; }
+            const nextRangeEnd = last.archiveOffset + last.compressedSize;
+            if (!Number.isSafeInteger(nextRangeEnd) || nextRangeEnd <= rangePosition || nextRangeEnd > archive.size) { return null; }
+            const offset = rangePosition - stagedRangeStart;
+            onRangeReady(indexGeometry, offset, archive.slice(rangePosition, nextRangeEnd));
+            stagedRangeEnd = nextRangeEnd;
+        }
         const validationStart = Date.now();
         await validateCompressedZipMediaBatchWasm(batch.sources);
         checkCancellation();

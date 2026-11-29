@@ -26,9 +26,10 @@ const CHECK_CANCEL_MS = 50;
  * The worker only reads the immutable ZIP. It cannot publish or write to OPFS.
  * @param {Blob} archive
  * @param {() => boolean} isCancelled
+ * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, blob: Blob) => void} [onPayloadRange]
  * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void}|null}
  */
-export function startSourceZipMediaPreparation(archive, isCancelled) {
+export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange) {
     if (typeof Worker !== 'function') { return null; }
     /** @type {Worker} */
     let worker;
@@ -65,8 +66,26 @@ export function startSourceZipMediaPreparation(archive, isCancelled) {
             finish(null);
             return;
         }
-        const value = /** @type {SpeculativeSourceMedia} */ (data);
-        const valid = value.blob instanceof Blob && value.plan?.index instanceof Uint8Array &&
+        const message = /** @type {{type?: unknown, value?: unknown, geometry?: unknown, offset?: unknown, blob?: unknown}} */ (data);
+        if (message.type === 'payload-range') {
+            if (
+                typeof message.offset === 'number' && Number.isSafeInteger(message.offset) && message.offset >= 0 &&
+                message.blob instanceof Blob && typeof onPayloadRange === 'function'
+            ) {
+                try {
+                    onPayloadRange(
+                        /** @type {Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>} */ (message.geometry),
+                        message.offset,
+                        message.blob,
+                    );
+                } catch (_) {
+                    // A staging failure does not bypass ZIP validation or the ordinary media fallback.
+                }
+            }
+            return;
+        }
+        const value = /** @type {SpeculativeSourceMedia|null} */ (message.type === 'result' ? message.value : data);
+        const valid = value !== null && value.blob instanceof Blob && value.plan?.index instanceof Uint8Array &&
         isGenerationMediaDescriptor(value.plan.descriptor) &&
         value.plan.descriptor.dataBytes === value.blob.size &&
         typeof value.metrics === 'object' && value.metrics !== null;

@@ -126,6 +126,27 @@ describe('direct source ZIP media entries', () => {
         expect(indexed.uncompressedBytes).toBe(packed.uncompressedBytes)
     })
 
+    test('streams the exact final archive span including local headers and inter-batch gaps', async () => {
+        const {archive, files} = fixture()
+        /** @type {Array<{offset: number, blob: Blob}>} */
+        const streamed = []
+        const indexed = await preparePackedSourceZipMediaIndex(
+            archive,
+            files,
+            new RawZipPayloadReader(archive),
+            () => {},
+            (_geometry, offset, blob) => streamed.push({offset, blob}),
+        )
+        if (indexed === null) { throw new Error('Expected directly indexed source media') }
+        let expectedOffset = 0
+        for (const {offset, blob} of streamed) {
+            expect(offset).toBe(expectedOffset)
+            expectedOffset += blob.size
+        }
+        expect(expectedOffset).toBe(indexed.blob.size)
+        expect(Buffer.from(await new Blob(streamed.map(({blob}) => blob)).arrayBuffer()).equals(Buffer.from(await indexed.blob.arrayBuffer()))).toBe(true)
+    })
+
     test.each(['duplicate-name', 'duplicate-offset', 'wrong-namespace', 'sparse-namespace'])('declines a %s direct index before payload reads', async (mode) => {
         const {archive, files} = fixture({duplicate: mode === 'duplicate-name'})
         if (mode === 'duplicate-offset') { files[1].offset = files[0].offset }

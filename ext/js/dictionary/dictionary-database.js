@@ -8261,6 +8261,46 @@ db.selectObjects(`
     }
 
     /**
+     * Begin a journal-owned media range write before source CRC validation
+     * completes. Publication still requires the completed validated index.
+     * @param {Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>} geometry
+     * @returns {{appendRange: (offset: number, blob: Blob) => Promise<void>, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
+     * @throws {Error} If there is no active journal-owned media import.
+     */
+    stageGenerationMediaPayloadRanges(geometry) {
+        if (!this.canWriteGenerationMedia() || this._bulkImportJournalRecord === null) {
+            throw new Error('No active owner for staged generation media ranges');
+        }
+        const {sessionId: generationId} = this._bulkImportJournalRecord;
+        const staged = this._generationMediaStore.stageRanges(generationId, geometry);
+        /** @type {NonNullable<DictionaryDatabase['_generationMediaWrite']>} */
+        const write = {generationId, descriptorKey: null, promise: staged.promise, cancel: staged.cancel, cleanup: null};
+        this._generationMediaWrite = write;
+        void write.promise.catch(() => {});
+        return {
+            appendRange: staged.appendRange,
+            getTimings: staged.getTimings,
+            seal: async (selectedPlan) => {
+                if (
+                    this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE ||
+                    write.cleanup !== null || this._bulkImportJournalRecord?.sessionId !== generationId
+                ) {
+                    throw new Error('Staged generation media ranges no longer own this import');
+                }
+                write.descriptorKey = staged.select(selectedPlan);
+                await write.promise;
+            },
+            discard: async () => {
+                if (this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE) { return; }
+                await this._rollbackGenerationMedia(generationId);
+                if (this._generationMediaWrite === write && this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
+                    this._generationMediaWrite = null;
+                }
+            },
+        };
+    }
+
+    /**
      * @param {import('./dictionary-generation-media-store.js').GenerationMediaDescriptor|undefined} descriptor
      */
     async _awaitGenerationMediaPublication(descriptor) {

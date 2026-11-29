@@ -27,7 +27,7 @@ function stubOpfs(hooks = {}) {
         /**
          * @param {string} name
          * @param {{create?: boolean}} [options]
-         * @returns {Promise<{getFile: () => Promise<File>, createWritable: () => Promise<{write: (input: Blob|{position: number, data: Blob}) => Promise<void>, close: () => Promise<void>, abort: () => Promise<void>}>}>}
+         * @returns {Promise<{getFile: () => Promise<File>, createWritable: () => Promise<{write: (input: Blob|{position: number, data: Blob}) => Promise<void>, truncate: (size: number) => Promise<void>, close: () => Promise<void>, abort: () => Promise<void>}>}>}
          */
         async getFileHandle(name, {create = false} = {}) {
             if (!files.has(name)) {
@@ -55,6 +55,7 @@ function stubOpfs(hooks = {}) {
                                 buffer.slice(position + data.size),
                             ]);
                         },
+                        async truncate(size) { buffer = buffer.slice(0, size); },
                         async close() {
                             files.set(name, new File([buffer], name));
                             hooks.onClose?.();
@@ -453,6 +454,26 @@ describe('Dictionary generation media storage', () => {
         } finally {
             await staged.discard();
         }
+    });
+
+    test('stages source ranges before validation and publishes only after the checked index arrives', async () => {
+        const {blob, plan, inline} = createPack();
+        const files = stubOpfs();
+        const database = createStagingDatabase();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        const split = Math.floor(blob.size / 2);
+        await Promise.all([
+            staged.appendRange(0, blob.slice(0, split)),
+            staged.appendRange(split, blob.slice(split)),
+        ]);
+        expect(files.get(generation + '.bin')?.size).toBe(0);
+        await expect(database._awaitGenerationMediaPublication(plan.descriptor)).rejects.toThrow('does not match the owned write');
+        await staged.seal(plan);
+        await database._awaitGenerationMediaPublication(plan.descriptor);
+        const reopened = new DictionaryGenerationMediaStore();
+        await expect(reopened.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({content: inline.buffer});
+        await staged.discard();
     });
 
     test('cancels a delayed open and joins the single cleanup without selecting an index', async () => {
