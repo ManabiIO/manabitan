@@ -3,7 +3,7 @@ name: Shared Zstd assets browser qualification
 on:
   pull_request:
     # The control must finish before the complete paired cohort starts.
-    types: [opened]
+    types: [opened, synchronize]
 
 permissions:
   contents: read
@@ -42,6 +42,7 @@ jobs:
           --baseline "$PERF_BASELINE" --candidate "$PERF_CANDIDATE"
           --dictionary "$PERF_DICTIONARY" --initial-order "$PERF_ORDER" --pairs 1
           --expected-package-entry lib/zstd-wasm.js
+          --expected-package-entry lib/zstd-wasm.js.map
           --expected-package-entry js/dictionary/zstd-term-content.js
           --expected-package-entry js/dictionary/zstd-term-content-compression-worker.js
           --evidence "$PERF_EVIDENCE"
@@ -99,6 +100,7 @@ jobs:
             --baseline "$PERF_BASELINE" --candidate "$PERF_CANDIDATE" \
             --dictionary "$PERF_DICTIONARY" --initial-order "$PERF_ORDER" --pairs 12 \
             --expected-package-entry lib/zstd-wasm.js \
+            --expected-package-entry lib/zstd-wasm.js.map \
             --expected-package-entry js/dictionary/zstd-term-content.js \
             --expected-package-entry js/dictionary/zstd-term-content-compression-worker.js \
             "${storage_policy[@]}" --evidence "$PERF_EVIDENCE"
