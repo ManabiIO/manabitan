@@ -6552,6 +6552,29 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         return {dictionaryName, store, files};
     }
 
+    /* eslint-disable @stylistic/semi */
+    test('retains private encoder output through asynchronous writes and exact reads', async () => {
+        const encode = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk')
+        try {
+            const {store, dictionaryName} = await importFixture({
+                fileFactory: (name, bytes) => new File([bytes], name),
+            })
+            const originalChunks = encode.mock.results.map(({value}) => value)
+            const route = store._exactLookupRoute
+            if (route === null) { throw new Error('Expected retained route') }
+            const cachedChunks = [...route.shards.values()].flatMap(({chunks}) => chunks)
+            expect(cachedChunks).toHaveLength(originalChunks.length)
+            for (const [i, chunk] of cachedChunks.entries()) { expect(chunk.bytes).toBe(originalChunks[i]) }
+            store.publishExactLookupRoute(dictionaryName)
+            const view = await store.prepareExactLookupView(dictionaryName, ['猫'])
+            expect(view).not.toBeNull()
+            expect(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view)).toEqual([{expression: [1], reading: []}])
+        } finally {
+            encode.mockRestore()
+        }
+    })
+    /* eslint-enable @stylistic/semi */
+
     test('reuses retained route chunks for native File snapshots', async () => {
         const {store, dictionaryName} = await importFixture({
             fileFactory: (name, bytes) => new File([bytes], name),
