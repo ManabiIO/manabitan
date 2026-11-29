@@ -26,7 +26,49 @@ export const MIN_SOURCE_ZIP_IMAGE_COUNT = 8192;
 const MIN_ARCHIVE_BYTES = 128 * 1024 * 1024;
 const MAX_PACKED_MEDIA_BYTES = 256 * 1024 * 1024;
 const ZIP_LOCAL_HEADER_BYTES = 30;
+const ZIP_LOCAL_HEADER_SIGNATURE = 0x04034b50;
 const MAX_RELATIVE_RANGE_OVERHEAD = 1 / 8;
+
+/**
+ * Read only the final image's local header and name to bound a speculative
+ * complete media span before payload CRC validation begins.
+ * @param {Blob} archive
+ * @param {import('@zip.js/zip.js').Entry} file
+ * @param {number} rangeStart
+ * @param {number} maxSpan
+ * @returns {Promise<number|null>}
+ */
+async function getEarlySourceMediaSpanEnd(archive, file, rangeStart, maxSpan) {
+    const {offset, rawFilename, compressedSize, compressionMethod} = file;
+    if (!(rawFilename instanceof Uint8Array)) { return null; }
+    const headerEnd = offset + ZIP_LOCAL_HEADER_BYTES + rawFilename.byteLength;
+    if (!Number.isSafeInteger(headerEnd) || headerEnd > archive.size) { return null; }
+    let headerBuffer;
+    try {
+        headerBuffer = await archive.slice(offset, headerEnd).arrayBuffer();
+    } catch (_) {
+        return null;
+    }
+    if (headerBuffer.byteLength !== headerEnd - offset) { return null; }
+    const header = new DataView(headerBuffer);
+    if (
+        header.getUint32(0, true) !== ZIP_LOCAL_HEADER_SIGNATURE ||
+        (header.getUint16(6, true) & 0x1) !== 0 ||
+        header.getUint16(8, true) !== compressionMethod
+    ) {
+        return null;
+    }
+    const filenameLength = header.getUint16(26, true);
+    const extraFieldLength = header.getUint16(28, true);
+    if (filenameLength !== rawFilename.byteLength) { return null; }
+    const filename = new Uint8Array(headerBuffer, ZIP_LOCAL_HEADER_BYTES, filenameLength);
+    for (let i = 0; i < filenameLength; ++i) {
+        if (filename[i] !== rawFilename[i]) { return null; }
+    }
+    const end = offset + ZIP_LOCAL_HEADER_BYTES + filenameLength + extraFieldLength + compressedSize;
+    if (!Number.isSafeInteger(end) || end <= rangeStart || end > archive.size || end - rangeStart > maxSpan) { return null; }
+    return end;
+}
 
 /** @typedef {{readMs: number, validationMs: number, rangeReadCount: number, rangeReadBytes: number, compressedBytes: number, uncompressedBytes: number}} SourceMediaMetrics */
 /** @typedef {{blob: Blob, records: import('./dictionary-generation-media-store.js').SourceMediaRange[]} & SourceMediaMetrics} SourceMediaPack */
@@ -222,6 +264,30 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     let uncompressedBytes = 0;
     let stagedRangeStart = null;
     let stagedRangeEnd = null;
+    let earlySpanEnd = null;
+    let earlySpanBlob = null;
+    let earlySpanReady = false;
+    if (onRangeReady !== void 0 && indexGeometry !== null && indexFiles !== null) {
+        const lastFile = indexFiles[indexFiles.length - 1];
+        if (lastFile !== void 0) {
+            checkCancellation();
+            const headerReadStart = Date.now();
+            const earlySpan = await getEarlySourceMediaSpanEnd(archive, lastFile, rangeStart, maxSpan);
+            readMs += Math.max(0, Date.now() - headerReadStart);
+            ++rangeReadCount;
+            rangeReadBytes += ZIP_LOCAL_HEADER_BYTES + lastFile.rawFilename.byteLength;
+            checkCancellation();
+            if (earlySpan !== null) {
+                const blob = archive.slice(rangeStart, earlySpan);
+                if (blob.size === earlySpan - rangeStart) {
+                    earlySpanEnd = earlySpan;
+                    earlySpanBlob = blob;
+                    earlySpanReady = true;
+                    onRangeReady(indexGeometry, 0, blob);
+                }
+            }
+        }
+    }
     const checkRawReadCancelled = () => {
         checkCancellation();
         return false;
@@ -260,7 +326,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         readMs += Math.max(0, Date.now() - readStart);
         rangeReadCount += batch.rangeReadCount;
         rangeReadBytes += batch.rangeReadBytes;
-        if (onRangeReady !== void 0 && indexGeometry !== null) {
+        if (!earlySpanReady && onRangeReady !== void 0 && indexGeometry !== null) {
             const first = batch.sources[0];
             const last = batch.sources[batch.sources.length - 1];
             if (first === void 0 || last === void 0 || (stagedRangeEnd !== null && first.archiveOffset < stagedRangeEnd)) { return null; }
@@ -317,7 +383,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     }
 
     /* eslint-disable @stylistic/semi */
-    const blob = archive.slice(rangeStart, rangeEnd)
+    const blob = earlySpanBlob !== null && earlySpanEnd === rangeEnd ? earlySpanBlob : archive.slice(rangeStart, rangeEnd)
     const metrics = {
         readMs,
         validationMs,

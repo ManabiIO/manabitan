@@ -130,14 +130,30 @@ describe('direct source ZIP media entries', () => {
         const {archive, files} = fixture()
         /** @type {Array<{offset: number, blob: Blob}>} */
         const streamed = []
+        const reader = new RawZipPayloadReader(archive)
+        const readBatch = reader.readBatch.bind(reader)
+        /** @type {string[]} */
+        const events = []
+        vi.spyOn(reader, 'readBatch').mockImplementation(async (...args) => {
+            events.push('read')
+            return await readBatch(...args)
+        })
         const indexed = await preparePackedSourceZipMediaIndex(
             archive,
             files,
-            new RawZipPayloadReader(archive),
+            reader,
             () => {},
-            (_geometry, offset, blob) => streamed.push({offset, blob}),
+            (_geometry, offset, blob) => {
+                events.push('stage')
+                streamed.push({offset, blob})
+            },
         )
         if (indexed === null) { throw new Error('Expected directly indexed source media') }
+        expect(streamed).toHaveLength(1)
+        expect(events[0]).toBe('stage')
+        expect(events[1]).toBe('read')
+        expect(streamed[0].offset).toBe(0)
+        expect(streamed[0].blob).toBe(indexed.blob)
         let expectedOffset = 0
         for (const {offset, blob} of streamed) {
             expect(offset).toBe(expectedOffset)
@@ -145,6 +161,36 @@ describe('direct source ZIP media entries', () => {
         }
         expect(expectedOffset).toBe(indexed.blob.size)
         expect(Buffer.from(await new Blob(streamed.map(({blob}) => blob)).arrayBuffer()).equals(Buffer.from(await indexed.blob.arrayBuffer()))).toBe(true)
+    })
+
+    test('falls back to bounded batch staging when the tail local header is malformed', async () => {
+        const {archive, files} = fixture({badHeader: FILE_COUNT - 1})
+        const reader = new RawZipPayloadReader(archive)
+        const readBatch = reader.readBatch.bind(reader)
+        /** @type {string[]} */
+        const events = []
+        vi.spyOn(reader, 'readBatch').mockImplementation(async (...args) => {
+            events.push('read')
+            return await readBatch(...args)
+        })
+        const onRangeReady = vi.fn(() => events.push('range'))
+        await expect(preparePackedSourceZipMediaIndex(archive, files, reader, () => {}, onRangeReady)).rejects.toMatchObject({
+            name: 'DictionarySourceIntegrityError', message: expect.stringContaining('local header'),
+        })
+        expect(events[0]).toBe('read')
+        expect(onRangeReady.mock.calls.length).toBeGreaterThan(1)
+    })
+
+    test('does not stage the early span if cancellation arrives after the tail header read', async () => {
+        const {archive, files} = fixture()
+        const cancellation = new Error('Cancelled after tail header')
+        let checkCount = 0
+        const onRangeReady = vi.fn()
+        await expect(preparePackedSourceZipMediaIndex(archive, files, new RawZipPayloadReader(archive), () => {
+            if (++checkCount === 2) { throw cancellation }
+        }, onRangeReady)).rejects.toBe(cancellation)
+        expect(onRangeReady).not.toHaveBeenCalled()
+        expect(archive.ranges).toHaveLength(1)
     })
 
     test('does not stage an archive range outside the admitted span', async () => {
@@ -158,13 +204,14 @@ describe('direct source ZIP media entries', () => {
                 if (source === void 0) { throw new Error('Expected a source ZIP batch') }
                 const compressedTotal = files.reduce((total, file) => total + file.compressedSize, 0)
                 source.archiveOffset = Math.floor(Math.min(256 * 1024 * 1024, compressedTotal * 1.125)) + 1
-                source.compressedSize = 1
             }
             return batch
         })
         const onRangeReady = vi.fn()
         expect(await preparePackedSourceZipMediaIndex(archive, files, reader, () => {}, onRangeReady)).toBeNull()
-        expect(onRangeReady).not.toHaveBeenCalled()
+        expect(onRangeReady).toHaveBeenCalledOnce()
+        expect(onRangeReady.mock.calls[0][1]).toBe(0)
+        expect(onRangeReady.mock.calls[0][2].size).toBeLessThanOrEqual(Math.min(256 * 1024 * 1024, files.reduce((total, file) => total + file.compressedSize, 0) * 1.125))
     })
 
     test.each(['duplicate-name', 'duplicate-offset', 'wrong-namespace', 'sparse-namespace'])('declines a %s direct index before payload reads', async (mode) => {
