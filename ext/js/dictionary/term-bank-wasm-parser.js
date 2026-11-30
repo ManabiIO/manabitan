@@ -30,6 +30,7 @@ import {MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS} from './term-lookup-index-preparati
 import {getTermBankExperimentMask, snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 import {registerOwnedTermContent} from './term-content-ownership.js';
+import {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
 
 const META_U32_FIELDS = 17;
 const U8_BACKSLASH = 0x5c;
@@ -2988,6 +2989,11 @@ class ParallelTermBankPipelineRun {
             }
             const [{workers}] = await waitForParallelWork([this._poolLease.getWorkers()], this._shouldCancel);
             this._throwIfStopped();
+            // The compressed source path is admitted and its workers are ready.
+            // Overlap the best-effort scanner load with the first parse group.
+            if (this._overlapFirstCompressedGroup) {
+                void compileCanonicalScanModule().catch(() => {});
+            }
             await this._runPipeline(workers);
             this._keepWorkers = true;
             return true;

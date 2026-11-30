@@ -20,29 +20,13 @@
 /* eslint-disable unicorn/prefer-spread -- TypedArray.slice must return owned typed columns, never number arrays. */
 
 import {CANONICAL_SCAN_ABI_VERSION, CANONICAL_SCAN_LAYOUT as layout} from './term-content-canonical-layout.js';
+import {compileCanonicalScanModule as loadCanonicalScanModule} from './term-content-canonical-scan-module.js';
+
+export {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
 
 const {MAX, PREFIX, META, IDENT, ROWS, SIGS, FLAGS, OUT, JOURNAL, EXACT} = layout;
-/** @type {Promise<WebAssembly.Module>|null} */
-let modulePromise = null;
 /** @type {WeakMap<WebAssembly.Memory, {module: WebAssembly.Module, scan: (slotIndexMask: number) => number}>} */
 const instances = new WeakMap();
-
-/** @returns {Promise<WebAssembly.Module>} */
-export function compileCanonicalScanModule() {
-    if (modulePromise === null) {
-        modulePromise = (async () => {
-            const response = await fetch(new URL('../../lib/term-content-canonical-scan-v1.wasm', import.meta.url));
-            if (!response.ok) {
-                throw new Error(`Failed to load canonical scan WASM: ${response.status}`);
-            }
-            return await WebAssembly.compile(await response.arrayBuffer());
-        })().catch((error) => {
-            modulePromise = null;
-            throw error;
-        });
-    }
-    return modulePromise;
-}
 
 /**
  * @typedef {import('./term-content-metadata-arena.js').TermContentMetadataArena} Arena
@@ -101,7 +85,7 @@ export const CANONICAL_SCAN_METRICS = Object.freeze({
  */
 export class NativeCanonicalScanner {
     /** @param {{loadModule?: () => Promise<WebAssembly.Module>, hooks?: ScanHooks}} [dependencies] */
-    constructor({loadModule = compileCanonicalScanModule, hooks = {}} = {}) {
+    constructor({loadModule = loadCanonicalScanModule, hooks = {}} = {}) {
         /** @type {() => Promise<WebAssembly.Module>} */
         this._loadModule = loadModule;
         /** @type {ScanHooks} */
