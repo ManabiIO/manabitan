@@ -344,7 +344,7 @@ function collideHashes(chunk) {
 
 describe('bounded group-local import policy', () => {
 
-    test.each([NaN, Infinity, -Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid deferred-column byte budget %s', (limit) => {
+    test.each([Number.NaN, Infinity, -Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid deferred-column byte budget %s', (limit) => {
         expect(() => new TermContentGroupLocalBudget(0, limit)).toThrow('deferred column byte budget');
     });
 
@@ -403,7 +403,7 @@ describe('bounded group-local import policy', () => {
         expect(database.getLastBulkAddTermsMetrics()?.dedupGroupLocalChunkCount).toBe(1);
         expect(budget.deferredColumnBytes).toBe(32);
     });
-    test.each([NaN, Infinity, -Infinity, -1, 1.5])('rejects invalid prospective byte budget %s', (limit) => {
+    test.each([Number.NaN, Infinity, -Infinity, -1, 1.5])('rejects invalid prospective byte budget %s', (limit) => {
         expect(() => new TermContentGroupLocalBudget(limit)).toThrow('duplicate byte budget');
     });
 
@@ -578,9 +578,10 @@ describe('bounded group-local import policy', () => {
         const {database, records, stored} = harness();
         installBudget(database, 0);
         const first = await nativeChunk(['repeated']);
+        const firstPlan = /** @type {Plan} */ (first.contentDedupPlan);
         await database._bulkAddArtifactTermsChunkWithContentDedup(first);
         /** @type {Uint32Array} */ (first.contentMetaList).fill(0);
-        /** @type {Uint32Array} */ (first.contentDedupPlan?.uniqueSignatures).fill(0);
+        /** @type {Uint32Array} */ (firstPlan.uniqueSignatures).fill(0);
         /** @type {Uint8Array} */ (first.contentBytesBuffer).fill(0);
         first.contentDedupPlan?.resolvedOffsets.fill(999999);
         first.contentDedupPlan?.resolvedLengths.fill(999999);

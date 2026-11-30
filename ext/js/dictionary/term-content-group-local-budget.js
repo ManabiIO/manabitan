@@ -21,8 +21,11 @@
 /** @typedef {{hash1s: Uint32Array, hash2s: Uint32Array, signatures: Uint32Array, offsets: Float64Array, lengths: Uint32Array, dictNames: string|string[]}} DeferredContentPage */
 
 export const GROUP_LOCAL_MAX_POTENTIAL_DUPLICATE_BYTES = 1024 * 1024;
+
 export const GROUP_LOCAL_BLOOM_BYTES = 2 * 1024 * 1024;
+
 export const GROUP_LOCAL_MAX_DEFERRED_COLUMN_BYTES = 16 * 1024 * 1024;
+
 const DEFERRED_COLUMN_BYTES_PER_VALUE = 32;
 const BLOOM_BIT_MASK = GROUP_LOCAL_BLOOM_BYTES * 8 - 1;
 

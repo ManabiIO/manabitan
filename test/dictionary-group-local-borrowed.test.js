@@ -295,6 +295,7 @@ describe('bounded group-local admission with an active parser lease', () => {
         const {database, append, records, stored, persist, resolveGlobal} = harness();
         const budget = installBudget(database, 0);
         const {chunk, source, release, revoke} = await leasedNativeChunk(['repeated', 'distinct', 'repeated']);
+        const plan = /** @type {Plan} */ (chunk.contentDedupPlan);
         const expected = snapshotRows(chunk);
         const content = deferred();
         const record = deferred();
@@ -326,7 +327,7 @@ describe('bounded group-local admission with an active parser lease', () => {
             expect(settled).toBe(false);
             source.fill(0);
             /** @type {Uint32Array} */ (chunk.contentMetaList).fill(0);
-            /** @type {Uint32Array} */ (chunk.contentDedupPlan?.uniqueSignatures).fill(0);
+            /** @type {Uint32Array} */ (plan.uniqueSignatures).fill(0);
             record.resolve();
             await run;
             expect(records.map(({bytes}) => bytes)).toEqual(expected);
