@@ -188,7 +188,7 @@ export class Backend {
         /** @type {ClipboardReader|ClipboardReaderProxy} */
         let clipboardReader;
         if (!chrome.offscreen) {
-            localDictionaryRuntime = new DictionaryRuntimeWorkerProxy('/js/background/offscreen-dictionary-worker.js');
+            localDictionaryRuntime = new DictionaryRuntimeWorkerProxy('/js/background/offscreen-dictionary-worker.js?opfs-disable');
             dictionaryDatabase = new DictionaryDatabaseProxy(localDictionaryRuntime);
             translator = new TranslatorProxy(localDictionaryRuntime);
             clipboardReader = new ClipboardReader(
