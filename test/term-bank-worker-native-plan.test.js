@@ -1,0 +1,375 @@
+/*
+ * Copyright (C) 2026  Yomitan Authors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+/* eslint @stylistic/semi: ["error", "never"] */
+
+import {readFile} from 'node:fs/promises'
+import {createHash} from 'node:crypto'
+import {Worker} from 'node:worker_threads'
+import {crc32, deflateRawSync} from 'node:zlib'
+import {beforeAll, describe, expect, test} from 'vitest'
+import {
+    copyWasmBackedColumnChunk,
+    parseTermBankWithWasmColumnChunks,
+    setTermBankWasmModule,
+} from '../ext/js/dictionary/term-bank-wasm-parser.js'
+import {encodePersistedTermLookupIndexFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index.js'
+import {hasCompletePreparedTermLookupIndexes} from '../ext/js/dictionary/term-lookup-index-preparation.js'
+import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js'
+
+/** @typedef {[string, string, string, string, number, unknown[], number, string]} TermRow */
+/** @typedef {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankColumnParserOptions} ParserOptions */
+/** @typedef {ReturnType<typeof copyWasmBackedColumnChunk>} Chunk */
+/** @typedef {{type: string, chunk?: Chunk, borrowsWorkerMemory?: boolean, error?: unknown, transferObservation?: {count: number, uniqueCount: number, indexOccurrences: number[], previousViewsDetached: boolean}}} WorkerReply */
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+/** @type {WebAssembly.Module} */
+let wasmModule
+/** @type {ParserOptions} */
+const parserOptions = {
+    singleChunk: true,
+    emitTermByteLists: false,
+    computeContentHashes: true,
+    emitContentSlab: true,
+    emitTokenBinaryContent: true,
+    prepareLookupIndexes: true,
+    validateGlossaryTypes: true,
+}
+
+beforeAll(async () => {
+    wasmModule = await WebAssembly.compile(await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url)))
+    setTermBankWasmModule(wasmModule)
+})
+
+/**
+ * @param {number} count
+ * @returns {TermRow[]}
+ */
+function makeRows(count) {
+    return Array.from({length: count}, (_, i) => [
+        `単語${i}`,
+        i % 3 === 0 ? '' : (i % 3 === 1 ? `単語${i}` : `よみ${i}`),
+        '',
+        '',
+        i % 7,
+        [`definition ${i % 4}`],
+        i % 31,
+        '',
+    ])
+}
+
+/**
+ * @param {Worker} worker
+ * @param {unknown} request
+ * @returns {Promise<WorkerReply>}
+ */
+function requestWorker(worker, request) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            cleanup()
+            reject(new Error('Native-plan worker request timed out'))
+        }, 15000)
+        const cleanup = () => {
+            clearTimeout(timer)
+            worker.off('message', message)
+            worker.off('error', error)
+        }
+        /** @param {WorkerReply} reply */
+        const message = (reply) => {
+            cleanup()
+            resolve(reply)
+        }
+        /** @param {Error} value */
+        const error = (value) => {
+            cleanup()
+            reject(value)
+        }
+        worker.once('message', message)
+        worker.once('error', error)
+        if (request !== null) { worker.postMessage(request) }
+    })
+}
+
+/**
+ * @param {boolean} [disableSharedArrayBuffer=false]
+ * @returns {Promise<Worker>}
+ */
+async function createWorker(disableSharedArrayBuffer = false) {
+    const url = new URL('../ext/js/dictionary/term-bank-wasm-parser-worker.js', import.meta.url).href
+    const bridge = `import {parentPort} from 'node:worker_threads'
+        if (${disableSharedArrayBuffer}) { Reflect.set(globalThis, 'SharedArrayBuffer', undefined) }
+        let previousViews = []
+        globalThis.self = {
+            addEventListener: (_, callback) => parentPort.on('message', data => callback({data})),
+            postMessage: (data, transfer = []) => {
+                if (data.type === 'result' && data.chunk) {
+                    const plan = data.chunk.termRecordPreinternedPlan
+                    const indexes = [...(data.chunk.preparedLookupIndexes?.values() ?? [])]
+                    data.transferObservation = {
+                        count: transfer.length,
+                        uniqueCount: new Set(transfer).size,
+                        indexOccurrences: indexes.map(({bytes}) => transfer.filter(buffer => buffer === bytes.buffer).length),
+                        previousViewsDetached: previousViews.every(view => view.byteLength === 0),
+                    }
+                    const views = [plan.stringsBuffer, plan.stringLengths, plan.expressionIndexes,
+                        plan.readingIndexes, ...indexes.map(({bytes}) => bytes)]
+                    parentPort.postMessage(data, transfer)
+                    previousViews = views
+                    return
+                }
+                parentPort.postMessage(data, transfer)
+            },
+        }
+        await import(${JSON.stringify(url)})
+        parentPort.postMessage({type: 'loaded'})`
+    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(bridge)}`))
+    try {
+        expect((await requestWorker(worker, null)).type).toBe('loaded')
+        expect((await requestWorker(worker, {type: 'initialize', module: wasmModule})).type).toBe('ready')
+        return worker
+    } catch (error) {
+        await worker.terminate()
+        throw error
+    }
+}
+
+/**
+ * @param {Worker} worker
+ * @param {TermRow[]} rows
+ * @param {ParserOptions} [options]
+ * @param {boolean} [compressed=false]
+ * @returns {Promise<WorkerReply & {chunk: Chunk}>}
+ */
+async function parseWorker(worker, rows, options = {}, compressed = false) {
+    const sourceBuffers = []
+    const sourceMetadata = []
+    for (let start = 0; start < rows.length; start += 10000) {
+        const raw = encoder.encode(JSON.stringify(rows.slice(start, start + 10000)))
+        const source = compressed ? Uint8Array.from(deflateRawSync(raw)) : raw
+        sourceBuffers.push(source.buffer)
+        sourceMetadata.push({compressionMethod: 8, compressedSize: source.length, uncompressedSize: raw.length, signature: crc32(raw)})
+    }
+    const reply = await requestWorker(worker, {
+        type: 'parse',
+        id: 1,
+        version: 3,
+        sourceBuffers,
+        ...(compressed ? {sourceMetadata} : {}),
+        options: {...parserOptions, ...options},
+    })
+    expect(reply.type, JSON.stringify(reply.error)).toBe('result')
+    if (!reply.chunk) { throw new Error('Worker returned no column chunk') }
+    return {...reply, chunk: reply.chunk}
+}
+
+/**
+ * @param {Chunk['termRecordPreinternedPlan']} plan
+ * @returns {{lengths: number[], strings: number[], expressions: number[], readings: number[]}}
+ */
+function snapshotPlan(plan) {
+    return {lengths: [...plan.stringLengths],
+        strings: [...plan.stringsBuffer],
+        expressions: [...plan.expressionIndexes],
+        readings: [...plan.readingIndexes]}
+}
+
+/**
+ * @param {Chunk} chunk
+ * @param {TermRow[]} rows
+ */
+function expectRows(chunk, rows) {
+    const plan = chunk.termRecordPreinternedPlan
+    let offset = 0
+    const keys = [...plan.stringLengths].map((length) => {
+        const key = decoder.decode(plan.stringsBuffer.subarray(offset, offset + length))
+        offset += length
+        return key
+    })
+    expect(offset).toBe(plan.stringsBuffer.byteLength)
+    expect([...plan.expressionIndexes].map((index) => keys[index])).toEqual(rows.map((row) => row[0]))
+    expect([...plan.readingIndexes].map((index) => keys[index])).toEqual(rows.map((row) => row[1] || row[0]))
+    expect([...chunk.readingEqualsExpressionList]).toEqual(rows.map((row) => Number(row[1] === '' || row[1] === row[0])))
+}
+
+/**
+ * @param {Chunk} chunk
+ */
+function expectPreparedParity(chunk) {
+    expect(hasCompletePreparedTermLookupIndexes(chunk.preparedLookupIndexes, chunk.rowCount)).toBe(true)
+    for (const [range, prepared] of chunk.preparedLookupIndexes ?? []) {
+        const [start, count] = range.split(':').map(Number)
+        const oracle = encodePersistedTermLookupIndexFromPreinternedPlan(
+            prepared.preinternedPlan,
+            chunk.readingEqualsExpressionList.subarray(start, start + count),
+            chunk.sequenceList.subarray(start, start + count),
+            count,
+        )
+        expect(prepared.bytes.byteLength).toBe(oracle.byteLength)
+        expect(createHash('sha256').update(prepared.bytes).digest('hex')).toBe(createHash('sha256').update(oracle).digest('hex'))
+    }
+}
+
+/**
+ * @param {Chunk} chunk
+ * @returns {Uint8Array}
+ */
+function expectWholeOwnedPlan(chunk) {
+    const prepared = chunk.preparedLookupIndexes?.get(`0:${chunk.rowCount}`)
+    if (!prepared) { throw new Error('Missing whole prepared index') }
+    const plan = chunk.termRecordPreinternedPlan
+    expect(prepared.preinternedPlan).toBe(plan)
+    expect(prepared.bytes.buffer).toBeInstanceOf(ArrayBuffer)
+    expect(plan.stringsBuffer.buffer).toBe(prepared.bytes.buffer)
+    expect(plan.stringLengths.buffer).toBe(prepared.bytes.buffer)
+    expect(plan.expressionIndexes).toBeInstanceOf(Uint16Array)
+    expect(plan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+    expect(plan.readingIndexes).toBeInstanceOf(Uint32Array)
+    expect(plan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
+    // Equal readings are represented by a sentinel only in the persisted index.
+    const persistedReadings = new Uint16Array(
+        prepared.bytes.buffer,
+        plan.expressionIndexes.byteOffset + plan.expressionIndexes.byteLength,
+        chunk.rowCount,
+    )
+    for (let i = 0; i < chunk.rowCount; ++i) {
+        if (chunk.readingEqualsExpressionList[i] === 1) {
+            expect(persistedReadings[i]).toBe(0xffff)
+            expect(plan.readingIndexes[i]).toBe(plan.expressionIndexes[i])
+        } else {
+            expect(persistedReadings[i]).toBe(plan.readingIndexes[i])
+        }
+    }
+    return prepared.bytes
+}
+
+describe('worker-owned whole native lookup plans', () => {
+    test.each([false, true])('shares owned columns and survives the next heap reset; private-only=%s', async (disableSharedArrayBuffer) => {
+        const worker = await createWorker(disableSharedArrayBuffer)
+        try {
+            const rows = makeRows(12)
+            const first = await parseWorker(worker, rows)
+            const bytes = expectWholeOwnedPlan(first.chunk)
+            expectRows(first.chunk, rows)
+            expectPreparedParity(first.chunk)
+            expect(first.transferObservation?.count).toBe(first.transferObservation?.uniqueCount)
+            expect(first.transferObservation?.indexOccurrences).toEqual([1])
+            const planSnapshot = snapshotPlan(first.chunk.termRecordPreinternedPlan)
+            const indexSnapshot = Uint8Array.from(bytes)
+            const second = await parseWorker(worker, makeRows(1000))
+            expect(second.transferObservation?.previousViewsDetached).toBe(true)
+            expect(snapshotPlan(first.chunk.termRecordPreinternedPlan)).toEqual(planSnapshot)
+            expect(bytes).toEqual(indexSnapshot)
+
+            // The storage owner transfers its new envelope, never this aliased payload.
+            const store = new TermRecordOpfsStore()
+            const envelope = store._createLookupIndexChunk(1, rows.length, 0, bytes, new Uint8Array(rows.length * 12))
+            expect(envelope.buffer).not.toBe(bytes.buffer)
+            const transferred = structuredClone(envelope, {transfer: [envelope.buffer]})
+            expect(envelope.byteLength).toBe(0)
+            expect(transferred.byteLength).toBeGreaterThan(bytes.byteLength)
+            expect(bytes).toEqual(indexSnapshot)
+            expect(snapshotPlan(first.chunk.termRecordPreinternedPlan)).toEqual(planSnapshot)
+        } finally { await worker.terminate() }
+    })
+
+    test('retains projected media and routing while borrowed content is released for another parse', async () => {
+        const worker = await createWorker()
+        try {
+            const rows = makeRows(3)
+            for (let i = 0; i < rows.length; ++i) {
+                rows[i][5] = [{type: 'image', path: `画像/${i}.png`}, 'text'.repeat(1024)]
+            }
+            const reply = await parseWorker(worker, rows, {
+                ownContentBytes: true, projectImagePaths: true, mediaHintFastScan: true, prepareLookupRoute: true,
+            }, true)
+            const bytes = expectWholeOwnedPlan(reply.chunk)
+            expectRows(reply.chunk, rows)
+            expectPreparedParity(reply.chunk)
+            expect(reply.borrowsWorkerMemory).toBe(true)
+            expect(reply.chunk.mediaRows).toHaveLength(0)
+            expect(reply.chunk.projectedMedia?.paths).toEqual(['画像/0.png', '画像/1.png', '画像/2.png'])
+            const prepared = reply.chunk.preparedLookupIndexes?.get(`0:${rows.length}`)
+            expect(prepared?.routeFilter).toBeInstanceOf(Uint32Array)
+            const planSnapshot = snapshotPlan(reply.chunk.termRecordPreinternedPlan)
+            const indexSnapshot = Uint8Array.from(bytes)
+            const filterSnapshot = prepared?.routeFilter?.slice()
+            const mediaSnapshot = structuredClone(reply.chunk.projectedMedia)
+            // As in the production lease, inspect borrowed content before advancing.
+            expect(reply.chunk.contentBytesBuffer?.byteLength).toBeGreaterThan(0)
+            const next = await parseWorker(worker, makeRows(20), {ownContentBytes: true})
+            expect(next.transferObservation?.previousViewsDetached).toBe(true)
+            expect(snapshotPlan(reply.chunk.termRecordPreinternedPlan)).toEqual(planSnapshot)
+            expect(bytes).toEqual(indexSnapshot)
+            expect(prepared?.routeFilter).toEqual(filterSnapshot)
+            expect(reply.chunk.projectedMedia).toEqual(mediaSnapshot)
+        } finally { await worker.terminate() }
+    })
+
+    test('keeps generic snapshots independent of a caller-modified prepared index', async () => {
+        let calls = 0
+        await parseTermBankWithWasmColumnChunks(encoder.encode(JSON.stringify(makeRows(6))), 3, (chunk) => {
+            ++calls
+            const plan = chunk.termRecordPreinternedPlan
+            const snapshot = snapshotPlan(plan)
+            // The public helper must copy the live plan, without trusting a caller's payload.
+            chunk.preparedLookupIndexes = new Map([[`0:${chunk.rowCount}`, {
+                bytes: new Uint8Array([0x7f]), preinternedPlan: plan,
+            }]])
+            const copied = copyWasmBackedColumnChunk(chunk)
+            expect(copied.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(copied.termRecordPreinternedPlan.stringsBuffer.buffer).not.toBe(plan.stringsBuffer.buffer)
+            expect(snapshotPlan(copied.termRecordPreinternedPlan)).toEqual(snapshot)
+            plan.stringsBuffer.fill(0)
+            plan.stringLengths.fill(0)
+            plan.expressionIndexes.fill(0)
+            plan.readingIndexes.fill(0)
+            chunk.preparedLookupIndexes.clear()
+            expect(snapshotPlan(copied.termRecordPreinternedPlan)).toEqual(snapshot)
+            expect(copied.preparedLookupIndexes?.size).toBe(1)
+        }, 64, parserOptions)
+        expect(calls).toBe(1)
+    })
+
+    test('preserves the copied global plan for a JS fallback and native segmented indexes', async () => {
+        const worker = await createWorker()
+        try {
+            const wideRows = makeRows(6)
+            wideRows[0][6] = 2147483648
+            const fallback = await parseWorker(worker, wideRows)
+            expectRows(fallback.chunk, wideRows)
+            expectPreparedParity(fallback.chunk)
+            expect(fallback.chunk.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            for (const prepared of fallback.chunk.preparedLookupIndexes?.values() ?? []) {
+                expect(prepared.bytes.buffer).not.toBe(fallback.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
+            }
+
+            const segmentedRows = makeRows(65535)
+            const segmented = await parseWorker(worker, segmentedRows)
+            expectRows(segmented.chunk, segmentedRows)
+            expectPreparedParity(segmented.chunk)
+            expect(segmented.chunk.preparedLookupIndexes?.size).toBe(3)
+            expect(segmented.chunk.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(segmented.transferObservation?.indexOccurrences).toEqual([1, 1, 1])
+            for (const prepared of segmented.chunk.preparedLookupIndexes?.values() ?? []) {
+                expect(prepared.preinternedPlan).not.toBe(segmented.chunk.termRecordPreinternedPlan)
+                expect(prepared.bytes.buffer).not.toBe(segmented.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
+                expect(prepared.preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
+                expect(prepared.preinternedPlan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+            }
+        } finally { await worker.terminate() }
+    })
+})
