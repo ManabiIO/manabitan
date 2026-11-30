@@ -2573,8 +2573,10 @@ export class TermContentOpfsStore {
         const pageSize = READ_PAGE_SIZE_BYTES;
         const startPage = Math.floor(localOffset / pageSize);
         const endPage = Math.floor((localOffset + length - 1) / pageSize);
+        const coldRead = this._importSessionActive ? null : this._readColdPageSpan(state, startPage, endPage);
+        const coldPages = coldRead === null ? null : await coldRead;
         for (let pageIndex = startPage; pageIndex <= endPage; ++pageIndex) {
-            const page = await this._getReadPage(state, pageIndex);
+            const page = coldPages === null ? await this._getReadPage(state, pageIndex) : coldPages[pageIndex - startPage];
             if (page === null) {
                 throw new Error('Missing term-content page');
             }
@@ -2590,6 +2592,68 @@ export class TermContentOpfsStore {
             output.set(page.subarray(pageStart, pageStart + copyLength), outputOffset);
             outputOffset += copyLength;
         }
+    }
+
+    /**
+     * Read a short contiguous span of entirely cold pages from the same snapshot.
+     * Publish an in-flight promise for each page using the existing generation
+     * fence. Cached or pending pages stay on the ordinary per-page path.
+     * @param {{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}} state
+     * @param {number} startPage
+     * @param {number} endPage
+     * @returns {Promise<Uint8Array[]>|null}
+     */
+    _readColdPageSpan(state, startPage, endPage) {
+        const count = endPage - startPage + 1;
+        const file = state.readFile;
+        if (
+            count < 2 || count > 4 || count > this._readPageCacheMaxPages ||
+            endPage * READ_PAGE_SIZE_BYTES >= state.fileLength ||
+            typeof File === 'undefined' || !(file instanceof File)
+        ) { return null; }
+        const generation = this._readStateGeneration;
+        /** @type {string[]} */
+        const keys = [];
+        for (let index = startPage; index <= endPage; ++index) {
+            const key = state.index + ':' + index;
+            if (this._readPageCache.has(key) || this._readPageOperations.get(key)?.generation === generation) {
+                return null;
+            }
+            keys.push(key);
+        }
+        /** @type {Array<{generation: number, promise: Promise<Uint8Array>}>} */
+        const operations = [];
+        const group = (async () => {
+            const start = startPage * READ_PAGE_SIZE_BYTES;
+            const end = Math.min(state.fileLength, (endPage + 1) * READ_PAGE_SIZE_BYTES);
+            const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+            // Separate page allocations keep LRU accounting independent of the
+            // lifetime of the temporary aggregate read.
+            const pages = keys.map((_, i) => bytes.slice(i * READ_PAGE_SIZE_BYTES, (i + 1) * READ_PAGE_SIZE_BYTES));
+            if (
+                generation === this._readStateGeneration && state.readFile === file &&
+                this._segmentStates.includes(state)
+            ) {
+                for (let i = 0; i < keys.length; ++i) { this._setReadPage(keys[i], pages[i]); }
+            }
+            return pages;
+        })().finally(() => {
+            for (let i = 0; i < keys.length; ++i) {
+                if (this._readPageOperations.get(keys[i]) === operations[i]) {
+                    this._readPageOperations.delete(keys[i]);
+                }
+            }
+        });
+        for (let i = 0; i < keys.length; ++i) {
+            const promise = group.then((pages) => pages[i]);
+            // A page can be cached without another caller awaiting its promise.
+            // The group retains the original rejection for the owning read.
+            void promise.catch(() => {});
+            const operation = {generation, promise};
+            operations.push(operation);
+            this._readPageOperations.set(keys[i], operation);
+        }
+        return group;
     }
 
     /**

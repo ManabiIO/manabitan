@@ -54,6 +54,30 @@ function createReadableFile(bytes) {
 }
 
 /**
+ * @param {Uint8Array} bytes
+ * @param {() => Promise<void>} [beforeArrayBuffer]
+ * @returns {{file: File, sliceSpy: import('vitest').MockInstance, getArrayBufferReadCount: () => number}}
+ */
+function createNativeReadableFile(bytes, beforeArrayBuffer = async () => {}) {
+    const file = new File([bytes], 'manabitan-term-content.bin');
+    const nativeSlice = file.slice.bind(file);
+    let arrayBufferReadCount = 0;
+    const sliceSpy = vi.spyOn(file, 'slice').mockImplementation((start, end) => {
+        const blob = nativeSlice(start, end);
+        const nativeArrayBuffer = blob.arrayBuffer.bind(blob);
+        Object.defineProperty(blob, 'arrayBuffer', {
+            value: async () => {
+                ++arrayBufferReadCount;
+                await beforeArrayBuffer();
+                return await nativeArrayBuffer();
+            },
+        });
+        return blob;
+    });
+    return {file, sliceSpy, getArrayBufferReadCount: () => arrayBufferReadCount};
+}
+
+/**
  * @param {Map<string, Uint8Array>} fileBytesByName
  * @param {{removeEntryFailures?: Map<string, number>}} [options]
  * @returns {MutableDirectory}
@@ -281,6 +305,91 @@ describe('TermContentOpfsStore', () => {
         await expect(second).resolves.toStrictEqual(new Uint8Array([3, 4]));
         expect(arrayBuffer).toHaveBeenCalledOnce();
         expect(Reflect.get(store, '_readPageOperations')).toHaveLength(0);
+    });
+
+    test('coalesces native cold File spans, joins overlaps, and reuses warm pages', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 5);
+        for (let page = 0; page < 5; ++page) {
+            bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+        }
+        const readStarted = deferPromise();
+        const releaseRead = deferPromise();
+        const nativeFile = createNativeReadableFile(bytes, async () => {
+            readStarted.resolve(void 0);
+            await releaseRead.promise;
+        });
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({}));
+        const state = {
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        };
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_segmentStates', [state]);
+        const firstOutput = new Uint8Array(pageSize * 3);
+        const secondOutput = new Uint8Array(pageSize * 3);
+        const copyRange = Reflect.get(store, '_copyFileRangeIntoOutput');
+
+        try {
+            const first = copyRange.call(store, state, pageSize, pageSize * 3, firstOutput, 0);
+            await readStarted.promise;
+            const second = copyRange.call(store, state, pageSize, pageSize * 3, secondOutput, 0);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledOnce();
+            expect(nativeFile.getArrayBufferReadCount()).toBe(1);
+            releaseRead.resolve(void 0);
+            await Promise.all([first, second]);
+
+            const expected = bytes.slice(pageSize, pageSize * 4);
+            expect(firstOutput).toStrictEqual(expected);
+            expect(secondOutput).toStrictEqual(expected);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledOnce();
+            expect(nativeFile.getArrayBufferReadCount()).toBe(1);
+            expect(Reflect.get(store, '_readPageOperations').size).toBe(0);
+
+            const warmOutput = new Uint8Array(pageSize * 3);
+            await copyRange.call(store, state, pageSize, pageSize * 3, warmOutput, 0);
+            expect(warmOutput).toStrictEqual(expected);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledOnce();
+            expect(nativeFile.getArrayBufferReadCount()).toBe(1);
+        } finally {
+            releaseRead.resolve(void 0);
+            nativeFile.sliceSpy.mockRestore();
+        }
+    });
+
+    test('keeps native File reads scalar while an import session is active', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 5);
+        for (let page = 0; page < 5; ++page) {
+            bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+        }
+        const nativeFile = createNativeReadableFile(bytes);
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({}));
+        const state = {
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        };
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_segmentStates', [state]);
+        Reflect.set(store, '_importSessionActive', true);
+        const output = new Uint8Array(pageSize * 3);
+
+        try {
+            await Reflect.get(store, '_copyFileRangeIntoOutput').call(store, state, pageSize, pageSize * 3, output, 0);
+            expect(output).toStrictEqual(bytes.slice(pageSize, pageSize * 4));
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(3);
+            expect(nativeFile.getArrayBufferReadCount()).toBe(3);
+        } finally {
+            nativeFile.sliceSpy.mockRestore();
+        }
     });
 
     test('reads an import-overlay batch without entering the scalar async reader', async () => {
