@@ -1676,19 +1676,21 @@ export class TermContentOpfsStore {
     /**
      * @param {number} offset
      * @param {number} length
+     * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
      * @returns {Promise<Uint8Array|null>}
      */
-    async readSlice(offset, length) {
+    async readSlice(offset, length, preferExactFrame = false) {
         if (this._committedRoot !== null) { return null; }
-        return await this._readSlice(offset, length);
+        return await this._readSlice(offset, length, preferExactFrame);
     }
 
     /**
      * @param {number} offset
      * @param {number} length
+     * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
      * @returns {Promise<Uint8Array|null>}
      */
-    async _readSlice(offset, length) {
+    async _readSlice(offset, length, preferExactFrame = false) {
         if (
             !Number.isSafeInteger(offset) || offset < 0 ||
             !Number.isSafeInteger(length) || length <= 0 ||
@@ -1731,7 +1733,7 @@ export class TermContentOpfsStore {
                 await this.ensureLoadedForRead();
             }
             try {
-                result = await this._readSliceFromFile(offset, length);
+                result = await this._readSliceFromFile(offset, length, preferExactFrame);
             } catch (error) {
                 const state = this._findSegmentStateForOffset(offset);
                 this._lastReadErrorDetails = {
@@ -2024,17 +2026,19 @@ export class TermContentOpfsStore {
     /**
      * @param {number} offset
      * @param {number} length
+     * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
      * @returns {Promise<Uint8Array|null>}
      */
-    async _readSliceFromFile(offset, length) {
+    async _readSliceFromFile(offset, length, preferExactFrame = false) {
         if (this._segmentStates.length === 0) {
             return null;
         }
         for (let attempt = 0; attempt < 2; ++attempt) {
             const generation = this._readStateGeneration;
             try {
-                const output = new Uint8Array(length);
-                let outputOffset = 0;
+                const exactFrame = preferExactFrame ? this._tryReadColdFrameFromFile(offset, length) : null;
+                const output = exactFrame === null ? new Uint8Array(length) : await exactFrame;
+                let outputOffset = exactFrame === null ? 0 : length;
                 let cursor = offset;
                 let unavailable = false;
                 while (outputOffset < length) {
@@ -2078,6 +2082,36 @@ export class TermContentOpfsStore {
             }
         }
         return null;
+    }
+
+    /**
+     * Reads one entirely cold compressed frame without copying through the page
+     * cache. The block store owns single-flight loads and the decoded cache.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array>|null}
+     */
+    _tryReadColdFrameFromFile(offset, length) {
+        if (this._importSessionActive || typeof File === 'undefined') { return null; }
+        const state = this._findSegmentStateForOffset(offset);
+        if (state === null || !(state.readFile instanceof File)) { return null; }
+        const file = state.readFile;
+        const start = offset - state.startOffset;
+        const end = start + length;
+        if (start < 0 || end > state.fileLength || end > file.size) { return null; }
+        const firstPage = Math.floor(start / READ_PAGE_SIZE_BYTES);
+        const lastPage = Math.floor((end - 1) / READ_PAGE_SIZE_BYTES);
+        const pages = lastPage - firstPage + 1;
+        if (pages < 2 || pages > 4) { return null; }
+        const generation = this._readStateGeneration;
+        for (let page = firstPage; page <= lastPage; ++page) {
+            const key = state.index + ':' + page;
+            if (this._readPageCache.has(key) || this._readPageOperations.get(key)?.generation === generation) { return null; }
+        }
+        return file.slice(start, end).arrayBuffer().then((buffer) => {
+            if (buffer.byteLength !== length) { throw new TermContentIntegrityError('Truncated term-content frame'); }
+            return new Uint8Array(buffer);
+        });
     }
 
     /**

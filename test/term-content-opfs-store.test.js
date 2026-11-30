@@ -361,6 +361,90 @@ describe('TermContentOpfsStore', () => {
         }
     });
 
+    test('reads cold compressed frames exactly and keeps the warm page path', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 4);
+        bytes.fill(17, 0, pageSize * 2);
+        bytes.fill(23, pageSize * 2);
+        const nativeFile = createNativeReadableFile(bytes);
+        const store = new TermContentOpfsStore();
+        const fileHandle = {};
+        store.setExactSliceCacheEnabled(false);
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', bytes.byteLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        }]);
+        const offset = 1511;
+        const length = pageSize * 2;
+        const expected = bytes.slice(offset, offset + length);
+        try {
+            await expect(store.readSlice(offset, length, true)).resolves.toStrictEqual(expected);
+            expect(nativeFile.sliceSpy.mock.calls[0]?.slice(0, 2)).toEqual([offset, offset + length]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(0);
+            await expect(store.readSlice(offset, length)).resolves.toStrictEqual(expected);
+            const calls = nativeFile.sliceSpy.mock.calls.length;
+            await expect(store.readSlice(offset, length, true)).resolves.toStrictEqual(expected);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(calls);
+        } finally {
+            nativeFile.sliceSpy.mockRestore();
+        }
+    });
+
+    test('adjacent cold frames preserve shared-page reuse for later reference reads', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 4);
+        for (let page = 0; page < 4; ++page) {
+            bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+        }
+        const nativeFile = createNativeReadableFile(bytes);
+        const store = new TermContentOpfsStore();
+        const fileHandle = {};
+        store.setExactSliceCacheEnabled(false);
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', bytes.byteLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        }]);
+        const firstOffset = pageSize - 4096;
+        const frameLength = pageSize + 8192;
+        const secondOffset = firstOffset + frameLength;
+        const sharedPageOffset = pageSize * 2;
+        const pageThreeOffset = pageSize * 3;
+        try {
+            await expect(store.readSlice(firstOffset, frameLength, true)).resolves.toStrictEqual(bytes.slice(firstOffset, firstOffset + frameLength));
+            await expect(store.readSlice(secondOffset, frameLength, true)).resolves.toStrictEqual(bytes.slice(secondOffset, secondOffset + frameLength));
+            expect(nativeFile.sliceSpy.mock.calls.slice(0, 2).map((call) => call.slice(0, 2))).toEqual([
+                [firstOffset, firstOffset + frameLength],
+                [secondOffset, secondOffset + frameLength],
+            ]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(0);
+
+            await expect(store.readSlice(sharedPageOffset + 16, 32)).resolves.toStrictEqual(bytes.slice(sharedPageOffset + 16, sharedPageOffset + 48));
+            expect(nativeFile.sliceSpy.mock.calls[2]?.slice(0, 2)).toEqual([sharedPageOffset, pageThreeOffset]);
+
+            // A later exact-frame request must reuse the shared page and load only its uncached neighbor.
+            await expect(store.readSlice(secondOffset, frameLength, true)).resolves.toStrictEqual(bytes.slice(secondOffset, secondOffset + frameLength));
+            expect(nativeFile.sliceSpy.mock.calls[3]?.slice(0, 2)).toEqual([pageThreeOffset, pageSize * 4]);
+            await expect(store.readSlice(pageThreeOffset + 128, 32)).resolves.toStrictEqual(bytes.slice(pageThreeOffset + 128, pageThreeOffset + 160));
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(4);
+        } finally {
+            nativeFile.sliceSpy.mockRestore();
+        }
+    });
+
     test('keeps native File reads scalar while an import session is active', async () => {
         const pageSize = 64 * 1024;
         const bytes = new Uint8Array(pageSize * 5);

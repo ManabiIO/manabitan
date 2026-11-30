@@ -1037,7 +1037,11 @@ await (readContext ?? this._contentStore).readSlicesDetailed(direct.map(({reques
 await readContext.resolveFrame(identity) :
                 (this._onlineFrameResolver === null ? null : await this._onlineFrameResolver(identity));
             this._assertReadGeneration(generation);
-            const storedBlock = onlineFrame?.bytes ?? await (readContext ?? this._contentStore).readSlice(identity.logicalOffset, identity.sourceStoredLength);
+            const storedBlock = onlineFrame?.bytes ?? (
+                readContext === null && identity.kind === 'block' ?
+                    await this._contentStore.readSlice(identity.logicalOffset, identity.sourceStoredLength, true) :
+                    await (readContext ?? this._contentStore).readSlice(identity.logicalOffset, identity.sourceStoredLength)
+            );
             // Check before integrity validation or publication: these bytes may belong
             // to a removed import whose offsets have already been reused.
             this._assertReadGeneration(generation);
