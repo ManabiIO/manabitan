@@ -116,7 +116,7 @@ function storeWithPendingIndex(file, bytes) {
 /**
  * Native file-handle methods are not enumerable data in a worker message.
  * @param {ReturnType<typeof fixture>} file
- * @returns {{flush: import('vitest').Mock, close: import('vitest').Mock}}
+ * @returns {{write: import('vitest').Mock, flush: import('vitest').Mock, close: import('vitest').Mock}}
  */
 function localFallback(file) {
     const access = {
@@ -143,6 +143,134 @@ afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
 });
+
+/* eslint-disable @stylistic/semi */
+describe('retained lookup envelope ownership', () => {
+    /**
+     * @param {import('./util/import-index-test-worker.js').FileOptions} [options]
+     * @param {number} [sourceBytes]
+     * @param {boolean} [workerStarted]
+     * @returns {Promise<{file: ReturnType<typeof fixture>, store: TermRecordOpfsStore, state: ReturnType<TermRecordOpfsStore['_createShardState']>, original: Uint8Array, route: NonNullable<TermRecordOpfsStore['_exactLookupRoute']>, cached: NonNullable<ReturnType<NonNullable<TermRecordOpfsStore['_exactLookupRoute']>['shards']['get']>>['chunks'][number], encoded: Awaited<ReturnType<TermRecordOpfsStore['_encodeRecords']>>}>}
+     */
+    async function retainedFixture(options = {}, sourceBytes = 128 * 1024 * 1024, workerStarted = false) {
+        const file = fixture(options)
+        const {store, state} = storeWithPendingIndex(file, new Uint8Array())
+        store.setRawTermBankSourceBytes(sourceBytes)
+        if (workerStarted) { store._importIndexWorkerPromise = Promise.resolve(null) }
+        state.pendingLookupIndexChunks = []
+        state.pendingLookupIndexBytes = 0
+        state.pendingLookupIndexRecordCount = 0
+        const encoded = await store._encodeRecords([{
+            id: 1,
+            dictionary: 'Worker test',
+            expression: '猫',
+            reading: 'ねこ',
+            entryContentOffset: 0,
+            entryContentLength: 8,
+            entryContentDictName: 'raw',
+            score: 1,
+            sequence: 1,
+        }])
+        const {contentOffsetBase, lookupIndexBytes, recordFields, recordFieldsFormat} = encoded
+        await store._appendEncodedChunk(state, 1, 1, 'raw', contentOffsetBase, lookupIndexBytes, recordFields, recordFieldsFormat)
+        const original = state.pendingLookupIndexChunks[0]
+        const route = store._exactLookupRoute
+        if (route === null) { throw new Error('Expected retained route') }
+        const cached = route.shards.get(state)?.chunks[0]
+        if (typeof cached === 'undefined') { throw new Error('Expected retained chunk') }
+        return {file, store, state, original, route, cached, encoded}
+    }
+
+    test('shares immutable envelopes with the local synchronous writer', async () => {
+        const {file, store, state, original, cached} = await retainedFixture()
+        const access = localFallback(file)
+        const expected = new Uint8Array(original)
+        expect(cached.bytes).toBe(original)
+        await store._flushPendingLookupIndexChunks(state)
+        expect(state.lookupIndexWritable).toBeInstanceOf(SyncImportIndexWriter)
+        expect(access.write.mock.calls.some(([bytes]) => bytes.buffer === original.buffer)).toBe(true)
+        expect(cached.bytes).toEqual(expected)
+        await state.lookupIndexWritable?.close()
+        expect(cached.bytes).toEqual(expected)
+    })
+
+    test.each([
+        {sourceBytes: 1024 ** 3, workerStarted: false},
+        {sourceBytes: 128 * 1024 ** 2, workerStarted: true},
+    ])('copies before waiting for earlier worker writes: $sourceBytes / $workerStarted', async ({sourceBytes, workerStarted}) => {
+        const {file, store, state, original, cached} = await retainedFixture({}, sourceBytes, workerStarted)
+        const expected = new Uint8Array(original)
+        expect(cached.bytes === original).toBe(false)
+        expect(cached.bytes).toEqual(expected)
+        const {client, writer} = await openWorker(file)
+        state.lookupIndexWritable = writer
+        const transfer = vi.spyOn(writer, 'writeOwnedChunks')
+        /** @type {() => void} */
+        let acknowledge = () => {}
+        state.lookupIndexWritePromise = new Promise((resolve) => { acknowledge = resolve })
+        await store._flushPendingLookupIndexChunks(state, false)
+        expect(transfer).not.toHaveBeenCalled()
+        expect(cached.bytes).toEqual(expected)
+        acknowledge()
+        await store._awaitLookupIndexWritesForShard(state)
+        expect(transfer.mock.calls[0][0][0] === original).toBe(true)
+        expect(original.byteLength).toBe(0)
+        expect(cached.bytes).toEqual(expected)
+        await writer.close()
+        expect(digest(readFileSync(file.filePath))).toBe(digest(expected))
+        client.dispose()
+    })
+
+    test.each([false, true])('preserves retained bytes across route invalidation and worker write failure=%s', async (failWrite) => {
+        const {file, store, state, original, cached} = await retainedFixture(failWrite ? {writeErrorAt: 1} : {})
+        const {client, writer} = await openWorker(file)
+        state.lookupIndexWritable = writer
+        const expected = new Uint8Array(original)
+        const transfer = vi.spyOn(writer, 'writeOwnedChunks')
+        store._invalidatePersistentLookupState('Worker test')
+        store.setRawTermBankSourceBytes(null)
+        expect(store._exactLookupRoute).toBeNull()
+        if (failWrite) {
+            await expect(store._flushPendingLookupIndexChunks(state)).rejects.toThrow('Worker write witness')
+            await store._abandonImportWritesForRollback()
+        } else {
+            await store._flushPendingLookupIndexChunks(state)
+            await writer.close()
+            expect(digest(readFileSync(file.filePath))).toBe(digest(expected))
+        }
+        const transferred = transfer.mock.calls[0][0][0]
+        expect(transferred === original).toBe(false)
+        expect(transferred.byteLength).toBe(0)
+        expect(cached.bytes).toBe(original)
+        expect(cached.bytes).toEqual(expected)
+        expect(state.lookupIndexQueuedBytes).toBe(0)
+        client.dispose()
+    })
+
+    test('transfers uncached envelopes directly after the cache budget is exhausted', async () => {
+        const {file, store, state, original, route, encoded} = await retainedFixture()
+        // Model the remaining cache budget being consumed by earlier shards.
+        route.cachedBytes = 32 * 1024 * 1024
+        const {contentOffsetBase, lookupIndexBytes, recordFields, recordFieldsFormat} = encoded
+        await store._appendEncodedChunk(state, 2, 1, 'raw', contentOffsetBase, lookupIndexBytes, recordFields, recordFieldsFormat)
+        const uncached = state.pendingLookupIndexChunks[1]
+        expect(route.shards.get(state)?.chunks[1].bytes).toBeNull()
+        const expected = new Uint8Array(original.byteLength + uncached.byteLength)
+        expected.set(original)
+        expected.set(uncached, original.byteLength)
+        const {client, writer} = await openWorker(file)
+        state.lookupIndexWritable = writer
+        const transfer = vi.spyOn(writer, 'writeOwnedChunks')
+        await store._flushPendingLookupIndexChunks(state)
+        await writer.close()
+        expect(transfer.mock.calls[0][0][1] === uncached).toBe(true)
+        expect(uncached.byteLength).toBe(0)
+        expect(original.byteLength).toBeGreaterThan(0)
+        expect(digest(readFileSync(file.filePath))).toBe(digest(expected))
+        client.dispose()
+    })
+})
+/* eslint-enable @stylistic/semi */
 
 describe('production import index worker', () => {
     test('preserves positional byte parity across owned transfer, short writes and periodic/final flush', async () => {

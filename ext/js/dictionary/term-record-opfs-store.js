@@ -1030,6 +1030,10 @@ export class TermRecordOpfsStore {
         this._importSessionActive = false;
         /** @type {ExactLookupRoute|null} */
         this._exactLookupRoute = null;
+        /* eslint-disable @stylistic/semi */
+        /** @type {WeakSet<Uint8Array>} */
+        this._retainedLookupIndexChunks = new WeakSet()
+        /* eslint-enable @stylistic/semi */
         /** @type {boolean} */
         this._exactLookupRouteAbandoned = false;
         /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
@@ -6625,8 +6629,8 @@ view.chunks :
     }
 
     /**
-     * Retain routing metadata from complete immutable bytes before a queued
-     * writer can transfer the chunk. The actual index file is unchanged.
+     * Reuse complete immutable encoder output for local read-only writers.
+     * Keep worker-eligible copies here so they can overlap earlier worker I/O.
      * @param {TermRecordShardState} state
      * @param {number} firstId
      * @param {number} count
@@ -6652,7 +6656,13 @@ view.chunks :
             this._exactLookupRouteAbandoned = true;
             return;
         }
-        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ? new Uint8Array(chunk) : null;
+        /* eslint-disable @stylistic/semi */
+        const workerMayOwnChunk = (this._rawTermBankSourceBytes ?? 0) >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null
+        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ?
+            (workerMayOwnChunk ? new Uint8Array(chunk) : chunk) :
+            null
+        if (retainedChunk === chunk) { this._retainedLookupIndexChunks.add(chunk) }
+        /* eslint-enable @stylistic/semi */
         let shard = route.shards.get(state);
         if (typeof shard === 'undefined') {
             shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: []};
@@ -6889,8 +6899,16 @@ view.chunks :
                     await state.lookupIndexWritable.write(new Uint8Array(LOOKUP_INDEX_FILE_HEADER_BYTES));
                 }
                 if (state.lookupIndexWritable instanceof WorkerImportIndexWriter) {
-                    // _createLookupIndexChunk owns each complete buffer. The
-                    // existing queue budget remains charged until this worker
+                    // Cached chunks must survive transfer, including when the
+                    // route was invalidated after these writes were queued.
+                    /* eslint-disable @stylistic/semi */
+                    for (let i = 0; i < chunks.length; ++i) {
+                        if (this._retainedLookupIndexChunks.has(chunks[i])) {
+                            chunks[i] = new Uint8Array(chunks[i])
+                        }
+                    }
+                    /* eslint-enable @stylistic/semi */
+                    // The existing queue budget remains charged until this worker
                     // acknowledges the write, including any periodic flush.
                     await state.lookupIndexWritable.writeOwnedChunks(chunks);
                 } else if (state.lookupIndexWritable instanceof SyncImportIndexWriter) {
