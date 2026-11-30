@@ -3259,7 +3259,9 @@ class ParallelTermBankPipelineRun {
     }
 }
 
-const parallelTermBankParserPool = new ParallelTermBankParserPool();
+// Keep this constructor free of side effects so packaged parser workers can
+// discard the parent pool and its unused worker orchestration.
+const parallelTermBankParserPool = /* #__PURE__ */ new ParallelTermBankParserPool();
 
 /**
  * Starts parser workers while source ZIP entries are still being inflated.
