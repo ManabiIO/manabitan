@@ -617,6 +617,51 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
         expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
     });
 
+    test('reuses the synchronous contiguous publication proof for recent source caching', () => {
+        const database = new DictionaryDatabase();
+        const source = Uint8Array.of(1, 2, 3, 4);
+        const spans = {buffer: source, offsets: Uint32Array.of(0, 2), lengths: Uint32Array.of(2, 2)};
+        const hash1s = Uint32Array.of(10, 11);
+        const hash2s = Uint32Array.of(20, 21);
+        const stage = Reflect.get(database, '_stageArtifactTermContentMetadata').bind(database);
+        const staged = stage(hash1s, hash2s, [], spans);
+        const internDictionaryName = Reflect.get(database, '_internTermEntryContentMetaDictName').bind(database);
+        const publishContiguous = Reflect.get(database, '_tryPublishContiguousArtifactTermContentMetadata').bind(database);
+        const publishedContiguous = publishContiguous(
+            staged,
+            hash1s,
+            hash2s,
+            Float64Array.of(100, 102),
+            Uint32Array.of(2, 2),
+            internDictionaryName('raw'),
+            false,
+        );
+        expect(publishedContiguous).toBe(true);
+
+        const stateTable = Reflect.get(database, '_termEntryContentMetaStateTable');
+        const stateTableWithReadGuard = new Proxy(stateTable, {
+            get(target, property) {
+                if (typeof property === 'string' && /^\d+$/.test(property)) {
+                    throw new Error('published-range proof should skip per-row state reads');
+                }
+                return Reflect.get(target, property, target);
+            },
+        });
+        Reflect.set(database, '_termEntryContentMetaStateTable', stateTableWithReadGuard);
+        const cacheRecent = Reflect.get(database, '_cacheRecentPublishedTermContentSources').bind(database);
+
+        expect(cacheRecent(staged, spans, null, publishedContiguous)).toBe(source.byteLength);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').get(1)).toEqual(source);
+        expect(
+            Reflect.get(database, '_termEntryContentMetaRecentSourceBatchIdTable')
+                .slice(staged.indexes[0], staged.indexes[0] + 2),
+        ).toEqual(Uint32Array.of(1, 1));
+        expect(
+            Reflect.get(database, '_termEntryContentMetaRecentSourceOffsetTable')
+                .slice(staged.indexes[0], staged.indexes[0] + 2),
+        ).toEqual(Uint32Array.of(0, 2));
+    });
+
     /* eslint-disable @stylistic/semi */
     test('retains a detached boundary snapshot for a large definition', () => {
         const database = new DictionaryDatabase();
