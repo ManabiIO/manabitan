@@ -314,6 +314,8 @@ export class TermContentCompressionPool {
                     contentBytes,
                     dictName,
                     wrap: true,
+                    // Completion covers a non-tail input before the next job on this worker.
+                    notifySourceConsumed: blockIndex + this._workers.length >= blockLengths.length,
                     compressionExperiments,
                 },
             );
@@ -464,7 +466,7 @@ export class TermContentCompressionPool {
      */
     _onMessage(event) {
         const rawData = /** @type {unknown} */ (event.data);
-        const data = /** @type {{type?: unknown, id?: unknown, compressed?: unknown, envelopeMs?: unknown, error?: unknown}} */ (rawData);
+        const data = /** @type {{type?: unknown, id?: unknown, compressed?: unknown, envelopeMs?: unknown, error?: unknown, sourceConsumed?: unknown}} */ (rawData);
         const id = typeof data?.id === 'number' ? data.id : -1;
         const pending = this._pending.get(id);
         if (typeof pending === 'undefined') { return; }
@@ -479,7 +481,14 @@ export class TermContentCompressionPool {
         clearTimeout(pending.timeoutId);
         if (typeof data.error === 'string') {
             const error = new Error(data.error);
-            if (!pending.sourceConsumedSettled) { pending.rejectSourceConsumed?.(error); }
+            if (!pending.sourceConsumedSettled) {
+                if (data.sourceConsumed === true) {
+                    pending.sourceConsumedSettled = true;
+                    pending.resolveSourceConsumed?.();
+                } else {
+                    pending.rejectSourceConsumed?.(error);
+                }
+            }
             pending.reject(error);
             return;
         }
