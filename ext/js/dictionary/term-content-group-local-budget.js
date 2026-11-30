@@ -124,6 +124,7 @@ export class TermContentGroupLocalBudget {
         const plan = chunk.contentDedupPlan;
         if (
             plan === null || typeof plan === 'undefined' ||
+            typeof plan.uniqueCount !== 'number' ||
             !(plan.uniqueRowIndexes instanceof Uint32Array) ||
             !(plan.uniqueSignatures instanceof Uint32Array) ||
             plan.uniqueSignatures.length !== plan.uniqueCount * 3 ||

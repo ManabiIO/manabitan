@@ -466,14 +466,14 @@ describe('bounded group-local import policy', () => {
             }], 0, 1);
         } else {
             const next = await nativeChunk(['repeated']);
-            await database.bulkAddArtifactTermsChunk({
+            await database.bulkAddArtifactTermsChunk(/** @type {Chunk} */ (/** @type {unknown} */ ({
                 ...next,
                 contentBytesBuffer: void 0,
                 contentMetaList: void 0,
                 contentHash1List: void 0,
                 contentHash2List: void 0,
                 contentBytesList: [bytes],
-            });
+            })));
         }
         expect(insert).toHaveBeenCalledOnce();
         expect(stored.size).toBe(1);

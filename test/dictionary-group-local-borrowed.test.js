@@ -271,7 +271,7 @@ describe('bounded group-local admission with an active parser lease', () => {
         try {
             if (kind === 'base-offset') { chunk.contentBytesBaseOffset = 1; }
             if (kind === 'row-window') { chunk.contentRowStart = 1; }
-            if (kind === 'source-row-count') { /** @type {Plan} */ (chunk.contentDedupPlan).sourceRowCount += 1; }
+            if (kind === 'source-row-count') { /** @type {Plan} */ (chunk.contentDedupPlan).sourceRowCount = chunk.rowCount + 1; }
             const admit = vi.fn(() => true);
             expect(takeGroupLocalTermContent(chunk, admit)).toBeNull();
             expect(admit).not.toHaveBeenCalled();
@@ -306,7 +306,18 @@ describe('bounded group-local admission with an active parser lease', () => {
         }
         vi.mocked(database._tryBeginPersistArtifactTermContent).mockImplementationOnce((dictionary, spans) => ({
             initialSelection: false,
-            storage: originalPersist(dictionary, [], null, RAW_TERM_CONTENT_TOKEN_DICT_NAME, spans),
+            storage: originalPersist(dictionary, [], null, RAW_TERM_CONTENT_TOKEN_DICT_NAME, spans).then((result) => {
+                if (
+                    !(result.pendingOffsets instanceof Float64Array) ||
+                    !(result.pendingLengths instanceof Uint32Array) ||
+                    typeof result.pendingResolvedDictNames !== 'string'
+                ) { throw new Error('Expected typed reservation columns'); }
+                return {
+                    pendingOffsets: result.pendingOffsets,
+                    pendingLengths: result.pendingLengths,
+                    pendingResolvedDictNames: result.pendingResolvedDictNames,
+                };
+            }),
             completion: content.promise.then(() => ({packMs: 0, compressMs: 0, envelopeMs: 0, referenceMs: 0, opfsAppendMs: 0, initialSelectionSavingsMiss: false})),
         }));
         append.mockImplementationOnce(async (...args) => {
