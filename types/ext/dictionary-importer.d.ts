@@ -64,6 +64,8 @@ export type ImportExperiments = {
     experimentalGenericSpanCompression?: boolean;
     /** Default off: persist repeated term-content references using per-chunk u16 keys. */
     experimentalReferenceTableFields?: boolean;
+    /** Default true: bounded complete-group dedup (at most 2 MiB / 2% extra raw bytes). Explicit false retains exact global dedup. */
+    experimentalGroupLocalContentDedup?: boolean;
     experimentalSkipFusedParse?: boolean;
     /** Qualified production default: true. Explicit false retains the allocation oracle. */
     experimentalLookupScratchReuse?: boolean;
