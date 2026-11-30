@@ -1,0 +1,120 @@
+{
+    "format": 1,
+    "archive": "evidence.tar.gz",
+    "files": {
+        "analysis/binary-identity.json": {
+            "sha256": "0385fbda70d275fa22c0b00566ddc1b1a4c564cff946887f014b5c76a1f597d5",
+            "bytes": 21493
+        },
+        "crc/compressed-audit/capture-verifier.mjs": {
+            "sha256": "8e412629d26b09d88b388332e14e51dd3d816fa997f4284d526b50b12ea8a07d",
+            "bytes": 4320
+        },
+        "crc/compressed-audit/common-measured-crc-replay.mjs": {
+            "sha256": "91f40d16f89228bb7deb551f81042a220eb659ecffb1b72ad499782362950673",
+            "bytes": 3700
+        },
+        "crc/compressed-audit/common.mjs": {
+            "sha256": "91f40d16f89228bb7deb551f81042a220eb659ecffb1b72ad499782362950673",
+            "bytes": 3700
+        },
+        "crc/native-evidence/ordinary-crc-control.mjs": {
+            "sha256": "319b0edfc58d23e215260c4ef5af70d2897cdffa50ee88f600efa901ec208385",
+            "bytes": 8508
+        },
+        "crc/native-evidence/replay-crc-full-attempt1.mjs": {
+            "sha256": "8f7194e07930392e593686c3b18f1c04d15003a3b25f75b1683984deae0827bf",
+            "bytes": 11970
+        },
+        "crc/native-evidence/replay-crc-full.mjs": {
+            "sha256": "b2b8bfe0a4e5bfad2ffbef2dac7e93c852f8abab9ac79b4bbdf2343467c666d1",
+            "bytes": 12307
+        },
+        "crc/native-evidence/replay-crc.mjs": {
+            "sha256": "c9827e1729b1e4c816ac63267599e9ac3087d8ea8cf70f8053270e537de01d57",
+            "bytes": 10087
+        },
+        "logs/attempt1.log": {
+            "sha256": "966ca215c69d5835d336f503982e1d547d749a387b44b7cc3732196f570f2d6b",
+            "bytes": 3333
+        },
+        "logs/focused-tests.log": {
+            "sha256": "f3fd307cdb7291666e356a204778d5bc21617f976449f6f1a7b296a2ce55b7a8",
+            "bytes": 233
+        },
+        "logs/forward.log": {
+            "sha256": "5891ed7648784bbdedd5949b6e3de77323df0636c4fabde81195ed6d16d1a03c",
+            "bytes": 16267
+        },
+        "logs/ordinary.log": {
+            "sha256": "320184f130742eb9b56e965a85bd68f6f49e3b3513e0c3d7f81b357d655ea32f",
+            "bytes": 3124
+        },
+        "logs/pilot.log": {
+            "sha256": "4cca9c62a27e39a4e6a10386afcc057f7a4de0f717dec17df1cf89d5c05e4b2a",
+            "bytes": 2787
+        },
+        "logs/reverse.log": {
+            "sha256": "16f1ae4c7410c471d93fc94ee671ab8189b85a1c363eab1eab8aa501f0ba3e2e",
+            "bytes": 16268
+        },
+        "notes/independent-audit.md": {
+            "sha256": "08876732bee7110057bac6b978e92e8828a8d36fefda049717ec3625bf826750",
+            "bytes": 4834
+        },
+        "notes/source-ownership-review.md": {
+            "sha256": "478ffbbf236fd6bcdb257e9afddb797aea4308b4e8f81ce1656b8f9a9582fc93",
+            "bytes": 5559
+        },
+        "parity/compressed-audit/common.mjs": {
+            "sha256": "f7043813000f423a87ea3f7380c1f3d195a4785d7968a99062f7ed0c531edf98",
+            "bytes": 3969
+        },
+        "parity/compressed-audit/parser-parity.mjs": {
+            "sha256": "e0535172110dc4559306a4f45430093116677c254cdeeb52efeb424d3133e470",
+            "bytes": 11786
+        },
+        "reports/attempt1.json": {
+            "sha256": "0b85c6802d96a2b14a836611fa2fd89fec719b2bcfe7f63184ed258810c5846f",
+            "bytes": 115466
+        },
+        "reports/forward.json": {
+            "sha256": "11ad45937e54dfa2fb0954793a88425687cb9a7ad5e527453625876cda03a14d",
+            "bytes": 838993
+        },
+        "reports/independent-audit.json": {
+            "sha256": "92a1722c569b1875fefda5f81e1972cb6c8067e12c028fbcdc6bdb1a39a11463",
+            "bytes": 7057
+        },
+        "reports/ordinary.json": {
+            "sha256": "f607bb9ea660d37366ef5db9b4cc4c0d913c2d645c9d2f2c052879c61ef95eeb",
+            "bytes": 193593
+        },
+        "reports/parity.json": {
+            "sha256": "864a06738a20af1193cc6f584f4ac031ebd916b61c5ea8b864a7d169d566eb63",
+            "bytes": 681159
+        },
+        "reports/pilot-capture-manifest.json": {
+            "sha256": "af89c1f43c07985bf8fd734198cb2d532a343fa36c77dbe3b98c6c46d9f4664d",
+            "bytes": 3526
+        },
+        "reports/pilot.json": {
+            "sha256": "68d9d6d477cdcab671ef819eaba00d9cf86f50a8f0b6fc65e69ca481d1b8a6cb",
+            "bytes": 81324
+        },
+        "reports/reverse.json": {
+            "sha256": "c29c3261fba71cb0a59e746c5131641250b40372baf9ae29fd8a7c3e075b5745",
+            "bytes": 838839
+        }
+    },
+    "archiveSha256": "94170868b331f054d524e3e13525bc7813ab96a5dda9170bca276f2d8445c16b",
+    "archiveBytes": 289998,
+    "uncompressedFileBytes": 2904202,
+    "notes": [
+        "All report/log/runner bytes are preserved unchanged, including recorded absolute paths.",
+        "CRC and parity helpers intentionally differ; CRC has the recorded 91f40d16... helper, parity has f7043813....",
+        "The pilot capture helper is the later support version that accepts rowCount=0 and records parsedRows; its resulting binary inputs can be checked against the retained pilot manifest.",
+        "The pilot runner/report predates self-hashing; its preserved source is included but the report does not contain a runner hash.",
+        "The failed attempt is retained and is not used in any reported performance summary."
+    ]
+}

@@ -1,0 +1,2609 @@
+{
+  "scope": "Synchronous current production media index writer creation, every write, finish, and complete referenced-path restriction. Full locked VNDB image corpus in archive order, with separately decoded restriction strings. Excludes ZIP preparation, payload validation, workers, OPFS, database and UI. Six warmup blocks and eighteen measured balanced A/B/C blocks; identical baseline source in C; forced GC before each arm outside timing. All arms perform one identical untimed createGenerationMediaIndex call before warmups; this is a warm component replay, not cold worker startup or complete import. Separate restriction-only reverse/shuffle controls each use two warmup and twelve measured balanced blocks; their orders are synthetic, their path contents are unchanged.",
+  "originalCandidate": {
+    "pr": 846,
+    "head": "32c13e05c1a7fda88fd531dab40648c1978565f2"
+  },
+  "runtime": {
+    "node": "v24.22.3",
+    "v8": "13.6.233.17-node.63",
+    "model": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "cpuCount": 9,
+    "orderMode": "forward"
+  },
+  "provenance": {
+    "sources": {
+      "A": "b4db4a325c344f517144d2215109cb0cc9a8588f0e2fdaa6661940fe5765a070",
+      "B": "950a9c807f00467f3051a735efc205d97666afde27a8d1c3399805bcb5152467",
+      "C": "b4db4a325c344f517144d2215109cb0cc9a8588f0e2fdaa6661940fe5765a070"
+    },
+    "lockSha256": "60aa981791f3b60ca17588212aea5bd3536fb8f59288855e5accd019c6e4cf89",
+    "wasmSha256": "5d216041823936521f8a70b721472fb8c42052d165d771a92b59ed967d8d2695",
+    "fixtureSha256": "da5baed5332761513dcef8d0b07ad0d9201cdd7f37831dea37e7162994ec3792",
+    "scriptSha256": "a56041b61c2a50454415af57a76429dbfdcf4923070be32a663b42714053990e"
+  },
+  "fixture": {
+    "mediaFiles": 146570,
+    "mediaBytes": 188131284,
+    "packedSpanBytes": 195649882,
+    "recordDigest": "5c1067218107f1580d8625d2811db31752156201f3cd9d0afe47fd4ab2126f93",
+    "descriptor": {
+      "version": 2,
+      "prefix": "img/cc",
+      "suffix": ".webp",
+      "firstId": 1,
+      "slotCount": 163034,
+      "count": 146570,
+      "dataBytes": 195649882
+    },
+    "indexSha256": "a385fd324da2f40f1f414f5db4c1ffe4f624076fce240eee8ccbb3426cf3aca5",
+    "indexBytes": 3912816,
+    "subsetIndexSha256": "2081eb1a6c2f12c699b989be1e6987c2539b5b0a64ff8618c7c7f7c8a6cc454d"
+  },
+  "observations": [
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 136.07179499999984,
+      "threadCpuMs": 132.476,
+      "processCpuMs": 191.048,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 54.2187899999999,
+      "threadCpuMs": 52.538,
+      "processCpuMs": 114.408,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 75.82549000000017,
+      "threadCpuMs": 72.308,
+      "processCpuMs": 122.893,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 64.80483299999969,
+      "threadCpuMs": 62.502,
+      "processCpuMs": 98.63,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 57.224317000000156,
+      "threadCpuMs": 55.719,
+      "processCpuMs": 99.2,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 69.56437199999982,
+      "threadCpuMs": 67.516,
+      "processCpuMs": 117.008,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 3,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 53.01447599999983,
+      "threadCpuMs": 51.401,
+      "processCpuMs": 95.571,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 3,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 67.80424600000015,
+      "threadCpuMs": 66.604,
+      "processCpuMs": 109.273,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 3,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 67.58998199999996,
+      "threadCpuMs": 63.712,
+      "processCpuMs": 112.144,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 4,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 65.36179300000003,
+      "threadCpuMs": 63.635,
+      "processCpuMs": 108.844,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 4,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 71.77680299999975,
+      "threadCpuMs": 70.086,
+      "processCpuMs": 119.492,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 4,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 53.01198700000032,
+      "threadCpuMs": 50.692,
+      "processCpuMs": 106.216,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 5,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 66.561917,
+      "threadCpuMs": 64.321,
+      "processCpuMs": 111.679,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 5,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 66.8888609999999,
+      "threadCpuMs": 65.339,
+      "processCpuMs": 109.176,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 5,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 50.53813200000013,
+      "threadCpuMs": 50.373,
+      "processCpuMs": 90.57,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 6,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 53.855523000000176,
+      "threadCpuMs": 52.121,
+      "processCpuMs": 105.333,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 6,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 72.50058399999989,
+      "threadCpuMs": 69.26,
+      "processCpuMs": 126.367,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 6,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 68.17543000000023,
+      "threadCpuMs": 65.849,
+      "processCpuMs": 116.88,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 79.95581099999981,
+      "threadCpuMs": 76.515,
+      "processCpuMs": 133.692,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 60.97553599999992,
+      "threadCpuMs": 58.527,
+      "processCpuMs": 122.692,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 67.62720599999966,
+      "threadCpuMs": 64.515,
+      "processCpuMs": 114.274,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 142.6472590000003,
+      "threadCpuMs": 142.249,
+      "processCpuMs": 199.88,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 63.3105029999997,
+      "threadCpuMs": 62.849,
+      "processCpuMs": 116.407,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 74.57593900000029,
+      "threadCpuMs": 74.226,
+      "processCpuMs": 126.698,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 52.70453799999996,
+      "threadCpuMs": 51.409,
+      "processCpuMs": 108.194,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 68.84723899999972,
+      "threadCpuMs": 68.88,
+      "processCpuMs": 116.168,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 68.71899200000007,
+      "threadCpuMs": 68.331,
+      "processCpuMs": 118.236,
+      "loadBefore": [
+        3.08,
+        3.37,
+        2.32
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 69.12394899999981,
+      "threadCpuMs": 68.545,
+      "processCpuMs": 115.892,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 72.84058200000072,
+      "threadCpuMs": 71.631,
+      "processCpuMs": 122.973,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 54.40529999999944,
+      "threadCpuMs": 52.511,
+      "processCpuMs": 99.517,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 71.20018100000016,
+      "threadCpuMs": 70.616,
+      "processCpuMs": 120.853,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 68.36667699999998,
+      "threadCpuMs": 65.257,
+      "processCpuMs": 117.885,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 55.8830539999999,
+      "threadCpuMs": 54.762,
+      "processCpuMs": 110.631,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 53.291769000000386,
+      "threadCpuMs": 50.022,
+      "processCpuMs": 97.52,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 66.3218539999998,
+      "threadCpuMs": 63.172,
+      "processCpuMs": 113.611,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 65.74885100000029,
+      "threadCpuMs": 65.402,
+      "processCpuMs": 112.384,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 71.26797500000066,
+      "threadCpuMs": 68.964,
+      "processCpuMs": 120.073,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 57.45777400000043,
+      "threadCpuMs": 54.985,
+      "processCpuMs": 116.827,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 70.0904730000002,
+      "threadCpuMs": 69.572,
+      "processCpuMs": 119.759,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 71.83025499999985,
+      "threadCpuMs": 70.555,
+      "processCpuMs": 114.708,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 53.911033000000316,
+      "threadCpuMs": 51.86,
+      "processCpuMs": 97.245,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 66.04464999999982,
+      "threadCpuMs": 65.445,
+      "processCpuMs": 111.026,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 50.569470999999794,
+      "threadCpuMs": 48.889,
+      "processCpuMs": 101.628,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 156.37055400000008,
+      "threadCpuMs": 152.574,
+      "processCpuMs": 206.061,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 67.915704,
+      "threadCpuMs": 66.937,
+      "processCpuMs": 115.885,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 64.50450400000045,
+      "threadCpuMs": 62.337,
+      "processCpuMs": 108.277,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 64.9680529999996,
+      "threadCpuMs": 64.424,
+      "processCpuMs": 113.886,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 49.20340699999997,
+      "threadCpuMs": 45.397,
+      "processCpuMs": 89.931,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 63.410908999999265,
+      "threadCpuMs": 62.307,
+      "processCpuMs": 111.452,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 64.70977399999992,
+      "threadCpuMs": 62.925,
+      "processCpuMs": 109.105,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 59.72093599999971,
+      "threadCpuMs": 56.349,
+      "processCpuMs": 115.04,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 52.136451999999736,
+      "threadCpuMs": 48.628,
+      "processCpuMs": 102.341,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 66.67896699999983,
+      "threadCpuMs": 65.064,
+      "processCpuMs": 113.32,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 65.00816399999985,
+      "threadCpuMs": 63.528,
+      "processCpuMs": 111.767,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 13,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 64.62310199999956,
+      "threadCpuMs": 64.195,
+      "processCpuMs": 110.331,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 13,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 51.55637299999944,
+      "threadCpuMs": 50.805,
+      "processCpuMs": 103.742,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 13,
+      "order": "ABC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 65.484512,
+      "threadCpuMs": 62.695,
+      "processCpuMs": 111.444,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 14,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 67.51229799999965,
+      "threadCpuMs": 64.366,
+      "processCpuMs": 116.174,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 14,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 50.073897999999645,
+      "threadCpuMs": 47.618,
+      "processCpuMs": 100.737,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 14,
+      "order": "CBA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 73.03531399999974,
+      "threadCpuMs": 69.781,
+      "processCpuMs": 119.439,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 15,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 54.12355000000025,
+      "threadCpuMs": 52.815,
+      "processCpuMs": 104.141,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 15,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 74.13393600000018,
+      "threadCpuMs": 74.024,
+      "processCpuMs": 120.231,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 15,
+      "order": "BCA",
+      "workload": "writer-finish-restrict",
+      "wallMs": 74.14193400000022,
+      "threadCpuMs": 72.768,
+      "processCpuMs": 119.385,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 16,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 74.01183300000048,
+      "threadCpuMs": 71.257,
+      "processCpuMs": 120.205,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 16,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 77.00768599999992,
+      "threadCpuMs": 73.413,
+      "processCpuMs": 119.793,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 16,
+      "order": "ACB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 59.81708699999945,
+      "threadCpuMs": 56.942,
+      "processCpuMs": 107.048,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 17,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 213.45471499999985,
+      "threadCpuMs": 211.779,
+      "processCpuMs": 288.008,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 17,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 106.17524199999934,
+      "threadCpuMs": 103.41,
+      "processCpuMs": 153.142,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 17,
+      "order": "CAB",
+      "workload": "writer-finish-restrict",
+      "wallMs": 76.10876300000018,
+      "threadCpuMs": 75.058,
+      "processCpuMs": 121.244,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 18,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 70.54943600000115,
+      "threadCpuMs": 70.387,
+      "processCpuMs": 112.636,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 18,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 107.53357499999947,
+      "threadCpuMs": 106.755,
+      "processCpuMs": 151.508,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 18,
+      "order": "BAC",
+      "workload": "writer-finish-restrict",
+      "wallMs": 110.06833400000141,
+      "threadCpuMs": 106.9,
+      "processCpuMs": 154.98,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 32.519859,
+      "threadCpuMs": 31.005,
+      "processCpuMs": 56.755,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 18.79826200000025,
+      "threadCpuMs": 18.441,
+      "processCpuMs": 42.037,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 32.521898000000874,
+      "threadCpuMs": 30.568,
+      "processCpuMs": 54.468,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 26.29312299999947,
+      "threadCpuMs": 23.796,
+      "processCpuMs": 48.016,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 21.758272999999463,
+      "threadCpuMs": 21.002,
+      "processCpuMs": 43.962,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 32.62193400000069,
+      "threadCpuMs": 31.328,
+      "processCpuMs": 53.588,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 34.27716700000019,
+      "threadCpuMs": 33.132,
+      "processCpuMs": 57.071,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 21.12959899999987,
+      "threadCpuMs": 17.704,
+      "processCpuMs": 45.169,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 30.24125400000048,
+      "threadCpuMs": 26.965,
+      "processCpuMs": 51.146,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 30.749150999999983,
+      "threadCpuMs": 27.37,
+      "processCpuMs": 51.365,
+      "loadBefore": [
+        3.4,
+        3.43,
+        2.34
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 19.67971099999886,
+      "threadCpuMs": 18.926,
+      "processCpuMs": 41.837,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 33.94963800000005,
+      "threadCpuMs": 33.384,
+      "processCpuMs": 56.023,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "restrict-reverse",
+      "wallMs": 21.18594099999973,
+      "threadCpuMs": 17.568,
+      "processCpuMs": 43.628,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "restrict-reverse",
+      "wallMs": 32.600531000000046,
+      "threadCpuMs": 29.968,
+      "processCpuMs": 54.148,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "restrict-reverse",
+      "wallMs": 31.370312000000922,
+      "threadCpuMs": 29.374,
+      "processCpuMs": 53.209,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "restrict-reverse",
+      "wallMs": 32.495183999999426,
+      "threadCpuMs": 31.181,
+      "processCpuMs": 56.776,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "restrict-reverse",
+      "wallMs": 31.174613000001045,
+      "threadCpuMs": 28.118,
+      "processCpuMs": 53.528,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "restrict-reverse",
+      "wallMs": 18.89508299999943,
+      "threadCpuMs": 16.42,
+      "processCpuMs": 40.887,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "restrict-reverse",
+      "wallMs": 32.66268299999865,
+      "threadCpuMs": 31.289,
+      "processCpuMs": 55.423,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "restrict-reverse",
+      "wallMs": 31.195308999998815,
+      "threadCpuMs": 27.952,
+      "processCpuMs": 52.798,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "restrict-reverse",
+      "wallMs": 19.090095999999903,
+      "threadCpuMs": 16.066,
+      "processCpuMs": 40.344,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "restrict-reverse",
+      "wallMs": 20.573576000000685,
+      "threadCpuMs": 17.974,
+      "processCpuMs": 46.308,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "restrict-reverse",
+      "wallMs": 32.83901999999944,
+      "threadCpuMs": 29.655,
+      "processCpuMs": 55.314,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "restrict-reverse",
+      "wallMs": 32.95228099999986,
+      "threadCpuMs": 32.426,
+      "processCpuMs": 55.229,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 48.374078000000736,
+      "threadCpuMs": 46.03,
+      "processCpuMs": 71.716,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 19.38965300000018,
+      "threadCpuMs": 18.885,
+      "processCpuMs": 42.695,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "restrict-reverse",
+      "wallMs": 30.196148999999423,
+      "threadCpuMs": 29.815,
+      "processCpuMs": 51.688,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 31.17673400000058,
+      "threadCpuMs": 30.255,
+      "processCpuMs": 52.258,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 19.357453000000532,
+      "threadCpuMs": 17.53,
+      "processCpuMs": 43.764,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "restrict-reverse",
+      "wallMs": 31.488177999999607,
+      "threadCpuMs": 29.033,
+      "processCpuMs": 52.154,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "restrict-reverse",
+      "wallMs": 19.596580999999787,
+      "threadCpuMs": 16.17,
+      "processCpuMs": 42.673,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "restrict-reverse",
+      "wallMs": 31.21246699999938,
+      "threadCpuMs": 27.792,
+      "processCpuMs": 51.919,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "restrict-reverse",
+      "wallMs": 30.962086999999883,
+      "threadCpuMs": 29.074,
+      "processCpuMs": 52.981,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "restrict-reverse",
+      "wallMs": 30.504300000000512,
+      "threadCpuMs": 28.494,
+      "processCpuMs": 51.998,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "restrict-reverse",
+      "wallMs": 32.602780999999595,
+      "threadCpuMs": 31.043,
+      "processCpuMs": 54.92,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "restrict-reverse",
+      "wallMs": 18.46310900000026,
+      "threadCpuMs": 16.676,
+      "processCpuMs": 39.356,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "restrict-reverse",
+      "wallMs": 33.550436999999874,
+      "threadCpuMs": 30.12,
+      "processCpuMs": 57.709,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "restrict-reverse",
+      "wallMs": 30.64928399999917,
+      "threadCpuMs": 29.594,
+      "processCpuMs": 55.861,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "restrict-reverse",
+      "wallMs": 19.95826599999964,
+      "threadCpuMs": 18.366,
+      "processCpuMs": 43.677,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "restrict-reverse",
+      "wallMs": 17.298322000000553,
+      "threadCpuMs": 16.589,
+      "processCpuMs": 39.107,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "restrict-reverse",
+      "wallMs": 31.99514199999976,
+      "threadCpuMs": 29.645,
+      "processCpuMs": 55.731,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "restrict-reverse",
+      "wallMs": 32.217169999999896,
+      "threadCpuMs": 30.892,
+      "processCpuMs": 54.678,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 43.1522989999994,
+      "threadCpuMs": 40.261,
+      "processCpuMs": 67.417,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 24.358712000001105,
+      "threadCpuMs": 24.29,
+      "processCpuMs": 45.984,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 39.845992999999,
+      "threadCpuMs": 39.658,
+      "processCpuMs": 60.315,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 38.26887800000077,
+      "threadCpuMs": 37.715,
+      "processCpuMs": 59.682,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 28.313575000000128,
+      "threadCpuMs": 27.977,
+      "processCpuMs": 50.962,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "warmup",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 40.4584360000008,
+      "threadCpuMs": 38.596,
+      "processCpuMs": 61.735,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 42.88916100000097,
+      "threadCpuMs": 40.985,
+      "processCpuMs": 67.715,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 24.703779999999824,
+      "threadCpuMs": 23.782,
+      "processCpuMs": 52.965,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 1,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 41.85693100000026,
+      "threadCpuMs": 41.239,
+      "processCpuMs": 62.053,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 36.212508000000525,
+      "threadCpuMs": 33.367,
+      "processCpuMs": 56.487,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 27.656629999999495,
+      "threadCpuMs": 27.298,
+      "processCpuMs": 52.181,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 2,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 38.42864000000009,
+      "threadCpuMs": 35.186,
+      "processCpuMs": 58.588,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "restrict-shuffle",
+      "wallMs": 16.963432999998986,
+      "threadCpuMs": 13.789,
+      "processCpuMs": 38.15,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "restrict-shuffle",
+      "wallMs": 38.85604400000011,
+      "threadCpuMs": 37.045,
+      "processCpuMs": 59.979,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 3,
+      "order": "BCA",
+      "workload": "restrict-shuffle",
+      "wallMs": 26.79457100000036,
+      "threadCpuMs": 23.084,
+      "processCpuMs": 49.275,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "restrict-shuffle",
+      "wallMs": 42.277523000000656,
+      "threadCpuMs": 41.269,
+      "processCpuMs": 64.593,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "restrict-shuffle",
+      "wallMs": 39.20250800000031,
+      "threadCpuMs": 36.728,
+      "processCpuMs": 59.476,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 4,
+      "order": "ACB",
+      "workload": "restrict-shuffle",
+      "wallMs": 76.02052600000025,
+      "threadCpuMs": 65.539,
+      "processCpuMs": 93.011,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "restrict-shuffle",
+      "wallMs": 26.484198999998625,
+      "threadCpuMs": 23.17,
+      "processCpuMs": 51.326,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "restrict-shuffle",
+      "wallMs": 134.2912580000011,
+      "threadCpuMs": 131.996,
+      "processCpuMs": 159.176,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 5,
+      "order": "CAB",
+      "workload": "restrict-shuffle",
+      "wallMs": 46.13804199999868,
+      "threadCpuMs": 45.579,
+      "processCpuMs": 77.514,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "restrict-shuffle",
+      "wallMs": 21.080518000000666,
+      "threadCpuMs": 20.043,
+      "processCpuMs": 46.593,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "restrict-shuffle",
+      "wallMs": 24.033760000000257,
+      "threadCpuMs": 22.624,
+      "processCpuMs": 47.508,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 6,
+      "order": "BAC",
+      "workload": "restrict-shuffle",
+      "wallMs": 23.729081999999835,
+      "threadCpuMs": 21.326,
+      "processCpuMs": 44.79,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 22.968002999999953,
+      "threadCpuMs": 21.934,
+      "processCpuMs": 43.523,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 18.795640000000276,
+      "threadCpuMs": 15.296,
+      "processCpuMs": 40.549,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 7,
+      "order": "ABC",
+      "workload": "restrict-shuffle",
+      "wallMs": 26.244572999999946,
+      "threadCpuMs": 23.885,
+      "processCpuMs": 49.571,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 22.893778999999995,
+      "threadCpuMs": 20.848,
+      "processCpuMs": 43.461,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 18.759162999998807,
+      "threadCpuMs": 15.519,
+      "processCpuMs": 41.62,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 8,
+      "order": "CBA",
+      "workload": "restrict-shuffle",
+      "wallMs": 23.717615999999907,
+      "threadCpuMs": 23.755,
+      "processCpuMs": 46.959,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "restrict-shuffle",
+      "wallMs": 20.706122999999934,
+      "threadCpuMs": 20.158,
+      "processCpuMs": 44.974,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "restrict-shuffle",
+      "wallMs": 22.466566999999486,
+      "threadCpuMs": 19.27,
+      "processCpuMs": 42.815,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 9,
+      "order": "BCA",
+      "workload": "restrict-shuffle",
+      "wallMs": 22.734481999999844,
+      "threadCpuMs": 21.61,
+      "processCpuMs": 43.085,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "restrict-shuffle",
+      "wallMs": 22.690558000000237,
+      "threadCpuMs": 18.756,
+      "processCpuMs": 42.814,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "restrict-shuffle",
+      "wallMs": 25.170084000001225,
+      "threadCpuMs": 24.786,
+      "processCpuMs": 46.846,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 10,
+      "order": "ACB",
+      "workload": "restrict-shuffle",
+      "wallMs": 18.10797199999979,
+      "threadCpuMs": 17.207,
+      "processCpuMs": 42.417,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "restrict-shuffle",
+      "wallMs": 24.004821000000447,
+      "threadCpuMs": 22.866,
+      "processCpuMs": 44.663,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "restrict-shuffle",
+      "wallMs": 22.93731300000036,
+      "threadCpuMs": 21.938,
+      "processCpuMs": 45.683,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 11,
+      "order": "CAB",
+      "workload": "restrict-shuffle",
+      "wallMs": 17.432039999999688,
+      "threadCpuMs": 15.743,
+      "processCpuMs": 39.704,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "B",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "restrict-shuffle",
+      "wallMs": 20.75228099999913,
+      "threadCpuMs": 19.891,
+      "processCpuMs": 45.303,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "A",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "restrict-shuffle",
+      "wallMs": 23.06308899999931,
+      "threadCpuMs": 19.395,
+      "processCpuMs": 44.469,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    },
+    {
+      "arm": "C",
+      "phase": "measured",
+      "block": 12,
+      "order": "BAC",
+      "workload": "restrict-shuffle",
+      "wallMs": 26.508890999999494,
+      "threadCpuMs": 23.466,
+      "processCpuMs": 49.771,
+      "loadBefore": [
+        3.45,
+        3.44,
+        2.35
+      ]
+    }
+  ],
+  "summary": {
+    "writer-finish-restrict": {
+      "wallMs": {
+        "medians": {
+          "A": 68.92147049999994,
+          "B": 54.26442499999985,
+          "C": 70.64532700000018
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -14.630582000000231,
+            "medianChangePercent": -21.551436843462085,
+            "fasterBlocks": 18
+          },
+          "B/C": {
+            "medianDifferenceMs": -16.666650000000118,
+            "medianChangePercent": -23.856178398266298,
+            "fasterBlocks": 18
+          },
+          "C/A": {
+            "medianDifferenceMs": 0.6624794999997903,
+            "medianChangePercent": 1.0258028787655027,
+            "fasterBlocks": 7
+          }
+        }
+      },
+      "threadCpuMs": {
+        "medians": {
+          "A": 68.438,
+          "B": 52.663,
+          "C": 70.0635
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -16.234999999999996,
+            "medianChangePercent": -23.45052408343939,
+            "fasterBlocks": 18
+          },
+          "B/C": {
+            "medianDifferenceMs": -17.109499999999997,
+            "medianChangePercent": -25.692175139138783,
+            "fasterBlocks": 18
+          },
+          "C/A": {
+            "medianDifferenceMs": 1.6715000000000018,
+            "medianChangePercent": 2.3758505374941286,
+            "fasterBlocks": 5
+          }
+        }
+      },
+      "processCpuMs": {
+        "medians": {
+          "A": 118.0605,
+          "B": 105.59450000000001,
+          "C": 117.9665
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -13.468999999999994,
+            "medianChangePercent": -11.624091027980372,
+            "fasterBlocks": 17
+          },
+          "B/C": {
+            "medianDifferenceMs": -15.150500000000008,
+            "medianChangePercent": -13.256954442462465,
+            "fasterBlocks": 16
+          },
+          "C/A": {
+            "medianDifferenceMs": 1.7299999999999969,
+            "medianChangePercent": 1.5799607371571711,
+            "fasterBlocks": 7
+          }
+        }
+      }
+    },
+    "restrict-reverse": {
+      "wallMs": {
+        "medians": {
+          "A": 31.741659999999683,
+          "B": 19.493116999999984,
+          "C": 31.714818499999637
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -12.198084499998913,
+            "medianChangePercent": -38.66464523028015,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -12.04940550000083,
+            "medianChangePercent": -37.738064602936184,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": 0.16764450000027864,
+            "medianChangePercent": 0.5194202370191414,
+            "fasterBlocks": 5
+          }
+        }
+      },
+      "threadCpuMs": {
+        "medians": {
+          "A": 29.619500000000002,
+          "B": 17.549,
+          "C": 30.044
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -12.395000000000001,
+            "medianChangePercent": -42.9155339865088,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -12.077,
+            "medianChangePercent": -41.71051638290692,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": 0.5600000000000005,
+            "medianChangePercent": 1.8997919042722744,
+            "fasterBlocks": 5
+          }
+        }
+      },
+      "processCpuMs": {
+        "medians": {
+          "A": 55.5225,
+          "B": 42.684,
+          "C": 53.838
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -12.318999999999999,
+            "medianChangePercent": -22.699648135716544,
+            "fasterBlocks": 12
+          },
+          "B/C": {
+            "medianDifferenceMs": -10.024000000000001,
+            "medianChangePercent": -18.98891487910084,
+            "fasterBlocks": 12
+          },
+          "C/A": {
+            "medianDifferenceMs": -0.5690000000000026,
+            "medianChangePercent": -1.0215506595806667,
+            "fasterBlocks": 7
+          }
+        }
+      }
+    },
+    "restrict-shuffle": {
+      "wallMs": {
+        "medians": {
+          "A": 23.875688000000082,
+          "B": 20.729201999999532,
+          "C": 26.364385999999286
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -4.770519500000773,
+            "medianChangePercent": -20.55110360734593,
+            "fasterBlocks": 11
+          },
+          "B/C": {
+            "medianDifferenceMs": -6.164695500000562,
+            "medianChangePercent": -22.67131459513694,
+            "fasterBlocks": 10
+          },
+          "C/A": {
+            "medianDifferenceMs": -0.28629650000038964,
+            "medianChangePercent": -1.2230803045133742,
+            "fasterBlocks": 7
+          }
+        }
+      },
+      "threadCpuMs": {
+        "medians": {
+          "A": 22.854,
+          "B": 19.967,
+          "C": 23.6755
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -6.4165,
+            "medianChangePercent": -25.328339892392805,
+            "fasterBlocks": 10
+          },
+          "B/C": {
+            "medianDifferenceMs": -5.698999999999999,
+            "medianChangePercent": -21.87491719798153,
+            "fasterBlocks": 9
+          },
+          "C/A": {
+            "medianDifferenceMs": -0.5220000000000002,
+            "medianChangePercent": -2.274965413069896,
+            "fasterBlocks": 6
+          }
+        }
+      },
+      "processCpuMs": {
+        "medians": {
+          "A": 47.23350000000001,
+          "B": 45.13849999999999,
+          "C": 49.671
+        },
+        "paired": {
+          "B/A": {
+            "medianDifferenceMs": -4.156500000000005,
+            "medianChangePercent": -8.884427579069964,
+            "fasterBlocks": 9
+          },
+          "B/C": {
+            "medianDifferenceMs": -4.3675,
+            "medianChangePercent": -8.300054044290256,
+            "fasterBlocks": 8
+          },
+          "C/A": {
+            "medianDifferenceMs": -1.560500000000001,
+            "medianChangePercent": -2.9094183180157995,
+            "fasterBlocks": 8
+          }
+        }
+      }
+    }
+  }
+}
