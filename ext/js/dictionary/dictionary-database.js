@@ -90,6 +90,8 @@ import {
 import {getTermRecordPreinternedPlan, sliceTermRecordPreinternedPlan} from './term-record-preinterned-plan.js';
 import {takeOwnedTermContent, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES} from './term-content-ownership.js';
 import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
+import {takeGroupLocalTermContent} from './term-content-group-local.js';
+import {TermContentGroupLocalBudget} from './term-content-group-local-budget.js';
 
 const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
 const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
@@ -746,6 +748,10 @@ export class DictionaryDatabase {
         this._onlineContentLayoutManifestCache = new Map();
         /** @type {'baseline'|'raw-bytes'} */
         this._termContentStorageMode = TERM_CONTENT_STORAGE_MODE_BASELINE;
+        /** @type {boolean} */
+        this._experimentalGroupLocalContentDedup = false;
+        /** @type {TermContentGroupLocalBudget} */
+        this._groupLocalTermContentBudget = new TermContentGroupLocalBudget();
         /** @type {Map<string, boolean>} */
         this._termExactPresenceCache = new Map();
         /** @type {number} */
@@ -2088,6 +2094,7 @@ export class DictionaryDatabase {
      * @param {import('dictionary-importer').ImportExperiments & {termContentStorageMode?: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows?: number|null, queueTermContentWrites?: boolean, termContentBlockTargetBytes?: number|null}} [options]
      */
     setImportOptimizationFlags(options = {}) {
+        this._experimentalGroupLocalContentDedup = options.experimentalGroupLocalContentDedup === true;
         this._termContentBlockStore.setCompressionExperiments(options);
         this._termRecordStore.setImportExperiments(options);
         this._adaptiveTermBulkAddBatchSize = true;
@@ -8737,6 +8744,10 @@ db.selectObjects(`
             await this._bulkAddTermsWithoutContentDedup(items, start, count);
             return;
         }
+        this._groupLocalTermContentBudget.throwIfFailed();
+        if (this._groupLocalTermContentBudget.active) {
+            this._publishDeferredGroupLocalTermContentMetadata();
+        }
         if (!this._termContentZstdInitialized) {
             await initializeTermContentZstd();
             this._termContentZstdInitialized = true;
@@ -9169,8 +9180,76 @@ db.selectObjects(`
         this._termsVirtualTableDirty = count > 0;
     }
 
+    /**
+     * Restore every previously published local value before returning to the
+     * exact global resolver. Hashes/signatures never merge metadata candidates.
+     * A failed seed keeps its journal and poisons admission until import cleanup.
+     * @returns {number} Number of restored content references.
+     * @throws {Error} If a journal column is invalid or index publication fails.
+     */
+    _publishDeferredGroupLocalTermContentMetadata() {
+        const budget = this._groupLocalTermContentBudget;
+        budget.throwIfFailed();
+        const pages = budget.pages;
+        let count = 0;
+        try {
+            // Validate the complete journal before making any entry visible.
+            for (const page of pages) {
+                const size = page.hash1s.length;
+                if (
+                    page.hash2s.length !== size || page.signatures.length !== size * 3 ||
+                    page.offsets.length !== size || page.lengths.length !== size ||
+                    (Array.isArray(page.dictNames) && page.dictNames.length !== size)
+                ) { throw new Error('Deferred group-local metadata columns disagree'); }
+                for (let i = 0; i < size; ++i) {
+                    const dictName = typeof page.dictNames === 'string' ? page.dictNames : page.dictNames[i];
+                    if (
+                        !Number.isSafeInteger(page.offsets[i]) || page.offsets[i] < 0 ||
+                        page.lengths[i] >= TERM_CONTENT_META_U32_NULL || typeof dictName !== 'string'
+                    ) { throw new Error('Deferred group-local content reference is invalid'); }
+                }
+                count += size;
+            }
+            if (count > 0) {
+                this._ensureTermEntryContentMetaHashPairCapacity(this._termEntryContentMetaHashPairCount + count);
+            }
+            for (const page of pages) {
+                for (let i = 0; i < page.hash1s.length; ++i) {
+                    const hash1 = page.hash1s[i];
+                    const hash2 = page.hash2s[i];
+                    const meta = {
+                        id: 0,
+                        offset: page.offsets[i],
+                        length: page.lengths[i],
+                        dictName: typeof page.dictNames === 'string' ? page.dictNames : page.dictNames[i],
+                        signature1: page.signatures[i * 3],
+                        signature2: page.signatures[i * 3 + 1],
+                        signature3: page.signatures[i * 3 + 2],
+                    };
+                    if (typeof this._getTermEntryContentMetaByHashPair(hash1, hash2) === 'undefined') {
+                        this._setTermEntryContentMetaByHashPair(hash1, hash2, meta);
+                    } else {
+                        const key = `${hash1}:${hash2}`;
+                        let collisions = this._termEntryContentMetaCollisionsByHashPair.get(key);
+                        if (typeof collisions === 'undefined') {
+                            collisions = [];
+                            this._termEntryContentMetaCollisionsByHashPair.set(key, collisions);
+                        }
+                        collisions.push(meta);
+                    }
+                }
+            }
+            budget.finishGlobalFallback();
+            return count;
+        } catch (error) {
+            budget.failGlobalFallback(toError(error));
+            throw error;
+        }
+    }
+
     /** */
     _clearTermEntryContentMetaCaches() {
+        this._groupLocalTermContentBudget.reset();
         this._termContentMetadataArena = null;
         this._termEntryContentMetaByHash.clear();
         this._termContentBlockStore.clearCache();
@@ -11381,7 +11460,43 @@ this._readTermContentSignature(
         }
         try {
             const tContentAppendStart = safePerformance.now();
-            const dedup = await this._resolveArtifactTermContentDedup(chunk, true);
+            const groupLocalBudget = this._groupLocalTermContentBudget;
+            groupLocalBudget.throwIfFailed();
+            /** @type {{value: import('./term-content-group-local-budget.js').GroupReservation|null}} */
+            const groupLocalReservation = {value: null};
+            let groupLocalBudgetRejected = false;
+            let groupLocalMetadataBudgetRejected = false;
+            const groupLocalDedup = (
+                this._experimentalGroupLocalContentDedup && this._bulkImportTransactionOpen &&
+                this._termContentStorageMode === TERM_CONTENT_STORAGE_MODE_RAW_BYTES &&
+                groupLocalBudget.active && this._termEntryContentMetaHashPairCount === 0
+            ) ?
+                takeGroupLocalTermContent(chunk, (candidate) => {
+                    const spans = candidate.pendingContentSpans;
+                    groupLocalReservation.value = spans === null ?
+                        null :
+                        groupLocalBudget.prepare(chunk, spans.lengths);
+                    groupLocalBudgetRejected = groupLocalBudget.lastRejectionReason === 'budget';
+                    groupLocalMetadataBudgetRejected = groupLocalBudget.lastRejectionReason === 'metadata-budget';
+                    return groupLocalReservation.value !== null;
+                }) :
+                null;
+            if (groupLocalDedup === null && groupLocalBudget.active) {
+                const tSeedStart = safePerformance.now();
+                const seeded = this._publishDeferredGroupLocalTermContentMetadata();
+                if (this._experimentalGroupLocalContentDedup || seeded > 0) {
+                    importMetrics.dedupGroupLocalFallbackCount = 1;
+                    importMetrics.dedupGroupLocalBudgetExceededCount = groupLocalBudgetRejected ? 1 : 0;
+                    importMetrics.dedupGroupLocalMetadataBudgetExceededCount = groupLocalMetadataBudgetRejected ? 1 : 0;
+                    importMetrics.dedupGroupLocalFallbackSeedCount = seeded;
+                    importMetrics.dedupGroupLocalFallbackSeedMs = safePerformance.now() - tSeedStart;
+                }
+            }
+            const dedup = groupLocalDedup ?? await this._resolveArtifactTermContentDedup(chunk, true);
+            if (groupLocalDedup !== null) {
+                importMetrics.dedupGroupLocalChunkCount = 1;
+                importMetrics.dedupGroupLocalRowCount = count;
+            }
             const {
                 contentOffsets,
                 contentLengths,
@@ -11470,7 +11585,7 @@ this._readTermContentSignature(
                     }
                 };
                 try {
-                    if (stagedContentMetadata === null) {
+                    if (groupLocalDedup === null && stagedContentMetadata === null) {
                         const tContentMetadataPrepareStart = safePerformance.now();
                         this._ensureTermEntryContentMetaHashPairCapacity(
                             this._getArtifactTermContentMetaCapacityHint(chunk, pendingContentCount),
@@ -11526,7 +11641,7 @@ this._readTermContentSignature(
                         )
                         /* eslint-enable @stylistic/semi */
                     }
-                    if (earlyContentPersistence !== null) {
+                    if (groupLocalDedup === null && earlyContentPersistence !== null) {
                         unregisterInFlightContentSources = this._registerInFlightTermContentSources(
                             pendingOffsets,
                             pendingLengths,
@@ -11536,26 +11651,32 @@ this._readTermContentSignature(
                             persistenceResult[IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS] ?? null,
                         );
                     }
-                    resolvedContentDictNames = this._publishArtifactTermContentMetadata({
-                        count,
-                        contentOffsets,
-                        contentLengths,
-                        resolvedContentDictNames,
-                        pendingRowToUniqueIndex,
-                        pendingContentBytes,
-                        pendingContentHash1s,
-                        pendingContentHash2s,
-                        pendingOffsets,
-                        pendingLengths,
-                        pendingResolvedDictNames,
-                        pendingContentSpans,
-                        contentDedupPlan,
-                        contentUniqueIndexList: chunk.contentUniqueIndexList,
-                        stagedContentMetadata,
-                        importMetrics,
-                        metadataValidated: persistenceResult[VALIDATED_TERM_CONTENT_METADATA] === true,
-                        useResolvedContentReferences,
-                    });
+                    resolvedContentDictNames = groupLocalDedup === null ?
+                        this._publishArtifactTermContentMetadata({
+                            count,
+                            contentOffsets,
+                            contentLengths,
+                            resolvedContentDictNames,
+                            pendingRowToUniqueIndex,
+                            pendingContentBytes,
+                            pendingContentHash1s,
+                            pendingContentHash2s,
+                            pendingOffsets,
+                            pendingLengths,
+                            pendingResolvedDictNames,
+                            pendingContentSpans,
+                            contentDedupPlan,
+                            contentUniqueIndexList: chunk.contentUniqueIndexList,
+                            stagedContentMetadata,
+                            importMetrics,
+                            metadataValidated: persistenceResult[VALIDATED_TERM_CONTENT_METADATA] === true,
+                            useResolvedContentReferences,
+                        }) :
+                        resolveArtifactTermContentPlanDictNames(
+                            groupLocalDedup.contentDedupPlan,
+                            /** @type {Uint32Array} */ (chunk.contentUniqueIndexList),
+                            count,
+                        );
                     const contentMetadataPublishMs = safePerformance.now() - tContentMetadataStart;
                     importMetrics.contentMetadataPublishMs += contentMetadataPublishMs;
                     importMetrics.contentMetadataMs += contentMetadataPublishMs;
@@ -11649,6 +11770,13 @@ this._readTermContentSignature(
             }
             if (useLocalTransaction) {
                 this._requireDb().exec('COMMIT');
+            }
+            if (groupLocalDedup !== null && groupLocalReservation.value !== null) {
+                importMetrics.dedupGroupLocalDeferredMetadataBytes = groupLocalBudget.publish(
+                    groupLocalReservation.value,
+                    groupLocalDedup.contentDedupPlan,
+                );
+                importMetrics.dedupGroupLocalPotentialDuplicateBytes = groupLocalReservation.value.potentialDuplicateBytes;
             }
             stagedContentMetadata = null;
             dedupPlanRollbackState = null;

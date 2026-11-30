@@ -99,3 +99,17 @@ export function takeOwnedTermContent(source) {
     ) { return false }
     return ownedContentBuffers.delete(source.buffer)
 }
+
+/**
+ * Tests the private witness before a bounded policy decides whether to claim it.
+ * No source lifetime or cache ownership changes until takeOwnedTermContent.
+ * @param {Uint8Array} source
+ * @returns {boolean}
+ */
+export function peekOwnedTermContent(source) {
+    return (
+        source.byteOffset === 0 &&
+        source.byteLength > 0 && source.byteLength === source.buffer.byteLength &&
+        ownedContentBuffers.has(source.buffer)
+    )
+}

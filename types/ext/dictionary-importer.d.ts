@@ -64,6 +64,8 @@ export type ImportExperiments = {
     experimentalGenericSpanCompression?: boolean;
     /** Default off: persist repeated term-content references using per-chunk u16 keys. */
     experimentalReferenceTableFields?: boolean;
+    /** Bound omitted global reuse to 1 MiB of potential duplicate raw bytes and 16 MiB of deferred typed columns; false retains the global resolver. */
+    experimentalGroupLocalContentDedup?: boolean;
     experimentalSkipFusedParse?: boolean;
     /** Qualified production default: true. Explicit false retains the allocation oracle. */
     experimentalLookupScratchReuse?: boolean;

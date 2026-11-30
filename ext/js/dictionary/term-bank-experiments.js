@@ -18,8 +18,8 @@
 /* eslint @stylistic/semi: ["error", "never"] */
 
 /**
- * Per-import implementation switches. Qualified native lookup construction,
- * generic shared-span compression, bounded validated glossary reuse, and the
+ * Per-import implementation switches. Native lookup construction, generic
+ * shared-span compression, bounded glossary and group-local reuse, and the
  * middle-CPU parser policy default on. Snapshot before asynchronous work and
  * copy effective values into each worker request.
  * Explicit false opts out for diagnostics; no toggle survives an import.
@@ -30,6 +30,7 @@ export function snapshotTermBankExperiments(options = {}) {
     return Object.freeze({
         experimentalGenericSpanCompression: typeof options.experimentalGenericSpanCompression === 'undefined' || options.experimentalGenericSpanCompression === true,
         experimentalReferenceTableFields: options.experimentalReferenceTableFields === true,
+        experimentalGroupLocalContentDedup: typeof options.experimentalGroupLocalContentDedup === 'undefined' || options.experimentalGroupLocalContentDedup === true,
         experimentalParserWorkers3: typeof options.experimentalParserWorkers3 === 'undefined' || options.experimentalParserWorkers3 === true,
         experimentalSkipFusedParse: options.experimentalSkipFusedParse === true,
         experimentalLookupScratchReuse: typeof options.experimentalLookupScratchReuse === 'undefined' || options.experimentalLookupScratchReuse === true,
