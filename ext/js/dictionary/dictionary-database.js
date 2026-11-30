@@ -9643,9 +9643,10 @@ db.selectObjects(`
      * @param {{indexes: Int32Array, active: boolean}|null} staged
      * @param {{buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null} spans
      * @param {Record<string, number>|null} [importMetrics]
+     * @param {boolean} [publishedContiguous] Result of publishing these same reservations in this synchronous call.
      * @returns {number} Number of owned source bytes retained.
      */
-    _cacheRecentPublishedTermContentSources(staged, spans, importMetrics = null) {
+    _cacheRecentPublishedTermContentSources(staged, spans, importMetrics = null, publishedContiguous = false) {
         if (staged === null || spans === null || staged.indexes.length === 0) { return 0; }
         if (
             !(spans.buffer instanceof Uint8Array) ||
@@ -9662,6 +9663,11 @@ db.selectObjects(`
             this._recentTermContentSourceBatchBytes -= previousBoundary.buffer.byteLength
         }
         this._recentTermContentBoundaryBatchId = 0
+        // Reuse the synchronous publication check only while the reservation
+        // indices cannot be overwritten by cache identifier wrap or mapping writes.
+        const reusePublishedRange = publishedContiguous &&
+        staged.indexes.buffer !== this._termEntryContentMetaRecentSourceBatchIdTable.buffer &&
+        staged.indexes.buffer !== this._termEntryContentMetaRecentSourceOffsetTable.buffer;
         const averageSampleCount = Math.min(
             staged.indexes.length,
             TERM_CONTENT_RECENT_SOURCE_CACHE_AVERAGE_SAMPLE_COUNT,
@@ -9672,8 +9678,10 @@ db.selectObjects(`
             const sourceIndex = averageSampleCount === 1 ?
                 0 :
                 Math.floor(i * (staged.indexes.length - 1) / (averageSampleCount - 1));
-            const index = staged.indexes[sourceIndex];
-            if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            if (!reusePublishedRange) {
+                const index = staged.indexes[sourceIndex];
+                if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            }
             ++sampledPublishedCount;
             sampledContentBytes += spans.lengths[sourceIndex];
         }
@@ -9702,8 +9710,10 @@ db.selectObjects(`
         let publishedContentBytes = 0;
         let lastPublishedSource = -1
         for (let i = sourceStart; i < sourceEnd; ++i) {
-            const index = staged.indexes[i];
-            if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            if (!reusePublishedRange) {
+                const index = staged.indexes[i];
+                if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            }
             const offset = spans.offsets[i];
             const length = spans.lengths[i];
             if (offset > spans.buffer.byteLength || length > spans.buffer.byteLength - offset) { return 0; }
@@ -9777,7 +9787,7 @@ db.selectObjects(`
             endIndex <= this._termEntryContentMetaRecentSourceBatchIdTable.length &&
             endIndex <= this._termEntryContentMetaRecentSourceOffsetTable.length
         );
-        if (contiguousPublished) {
+        if (contiguousPublished && !reusePublishedRange) {
             for (let i = 1; i < staged.indexes.length; ++i) {
                 if (staged.indexes[i] !== firstIndex + i) {
                     contiguousPublished = false;
@@ -13057,6 +13067,7 @@ null :
             stagedContentMetadata,
             pendingContentSpans,
             importMetrics,
+            publishedContiguous,
         );
         if (importMetrics !== null) {
             importMetrics.dedupRecentSourceCacheMs += safePerformance.now() - recentSourceCacheStart;
