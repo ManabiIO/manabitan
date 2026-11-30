@@ -25,6 +25,7 @@ import path from 'path';
 import readline from 'readline';
 import {parseArgs} from 'util';
 import {buildLibs} from '../build-libs.js';
+import {TERM_BANK_PARSER_WORKER_FILE, bundleTermBankParserWorker} from '../bundle-term-bank-parser-worker.js';
 import {ManifestUtil} from '../manifest-util.js';
 import {getAllFiles} from '../util.js';
 
@@ -108,9 +109,10 @@ async function writePackageOutput(outputFileName, isDirectory, write) {
  * @param {string[]} excludeFiles
  * @param {string} outputDirectory
  * @param {boolean} dryRun
+ * @param {Map<string, Uint8Array>|null} [fileOverrides]
  * @returns {Promise<void>}
  */
-export async function createDirectory(directory, excludeFiles, outputDirectory, dryRun) {
+export async function createDirectory(directory, excludeFiles, outputDirectory, dryRun, fileOverrides = null) {
     if (dryRun) { return; }
     const files = getPackageFiles(directory, excludeFiles);
     await writePackageOutput(outputDirectory, true, (stagedPath) => {
@@ -118,7 +120,12 @@ export async function createDirectory(directory, excludeFiles, outputDirectory, 
         for (const name of files) {
             const destination = path.join(stagedPath, name);
             fs.mkdirSync(path.dirname(destination), {recursive: true});
-            fs.copyFileSync(path.join(directory, name), destination);
+            const replacement = fileOverrides?.get(name.replace(/\\/g, '/'));
+            if (typeof replacement === 'undefined') {
+                fs.copyFileSync(path.join(directory, name), destination);
+            } else {
+                fs.writeFileSync(destination, replacement);
+            }
         }
     });
 }
@@ -130,20 +137,22 @@ export async function createDirectory(directory, excludeFiles, outputDirectory, 
  * @param {string[]} sevenZipExes
  * @param {?import('jszip').OnUpdateCallback} onUpdate
  * @param {boolean} dryRun
+ * @param {Map<string, Uint8Array>|null} [fileOverrides]
  */
-export async function createZip(directory, excludeFiles, outputFileName, sevenZipExes, onUpdate, dryRun) {
+export async function createZip(directory, excludeFiles, outputFileName, sevenZipExes, onUpdate, dryRun, fileOverrides = null) {
     if (dryRun) {
-        await createJSZip(directory, excludeFiles, outputFileName, onUpdate, true);
+        await createJSZip(directory, excludeFiles, outputFileName, onUpdate, true, fileOverrides);
         return;
     }
     await writePackageOutput(outputFileName, false, async (stagedPath) => {
-        if (!hasLinkedLibraries(directory)) {
+        if (sevenZipExes.length > 0 && !hasLinkedLibraries(directory)) {
+            const overrides = stageNativeZipOverrides(directory, excludeFiles, fileOverrides, path.dirname(stagedPath));
+            const excludeArguments = [...excludeFiles, ...overrides.files].map((file) => `-x!${file}`);
             for (const [index, exe] of sevenZipExes.entries()) {
                 // `7z a` updates an existing archive. Isolate attempts so a
                 // failed writer cannot leave entries in a successful retry.
                 const nativePath = path.join(path.dirname(stagedPath), `${index}-${path.basename(stagedPath)}`);
                 try {
-                    const excludeArguments = excludeFiles.map((excludeFilePath) => `-x!${excludeFilePath}`);
                     childProcess.execFileSync(
                         exe,
                         [
@@ -156,6 +165,9 @@ export async function createZip(directory, excludeFiles, outputFileName, sevenZi
                             cwd: directory,
                         },
                     );
+                    if (overrides.files.length > 0) {
+                        childProcess.execFileSync(exe, ['a', nativePath, ...overrides.files], {cwd: overrides.directory});
+                    }
                     fs.renameSync(nativePath, stagedPath);
                     return;
                 } catch (e) {
@@ -163,8 +175,33 @@ export async function createZip(directory, excludeFiles, outputFileName, sevenZi
                 }
             }
         }
-        await createJSZip(directory, excludeFiles, stagedPath, onUpdate, false);
+        await createJSZip(directory, excludeFiles, stagedPath, onUpdate, false, fileOverrides);
     });
+}
+
+/**
+ * Only stage overrides for members selected by the original package rules.
+ * @param {string} source
+ * @param {string[]} excludeFiles
+ * @param {Map<string, Uint8Array>|null} fileOverrides
+ * @param {string} stagingDirectory
+ * @returns {{directory: string, files: string[]}}
+ */
+function stageNativeZipOverrides(source, excludeFiles, fileOverrides, stagingDirectory) {
+    const directory = path.join(stagingDirectory, 'overrides');
+    const files = [];
+    if (fileOverrides?.size) {
+        for (const file of getPackageFiles(source, excludeFiles)) {
+            const name = file.replace(/\\/g, '/');
+            const bytes = fileOverrides.get(name);
+            if (typeof bytes === 'undefined') { continue; }
+            const filename = path.join(directory, name);
+            fs.mkdirSync(path.dirname(filename), {recursive: true});
+            fs.writeFileSync(filename, bytes);
+            files.push(name);
+        }
+    }
+    return {directory, files};
 }
 
 /**
@@ -173,14 +210,16 @@ export async function createZip(directory, excludeFiles, outputFileName, sevenZi
  * @param {string} outputFileName
  * @param {?import('jszip').OnUpdateCallback} onUpdate
  * @param {boolean} dryRun
+ * @param {Map<string, Uint8Array>|null} fileOverrides
  */
-async function createJSZip(directory, excludeFiles, outputFileName, onUpdate, dryRun) {
+async function createJSZip(directory, excludeFiles, outputFileName, onUpdate, dryRun, fileOverrides) {
     const files = getPackageFiles(directory, excludeFiles);
     const zip = new JSZip();
     for (const fileName of files) {
+        const name = fileName.replace(/\\/g, '/');
         zip.file(
-            fileName.replace(/\\/g, '/'),
-            fs.readFileSync(path.join(directory, fileName), {encoding: null, flag: 'r'}),
+            name,
+            fileOverrides?.get(name) ?? fs.readFileSync(path.join(directory, fileName), {encoding: null, flag: 'r'}),
             {},
         );
     }
@@ -266,8 +305,9 @@ function getBuildVariants(manifestUtil, names) {
  * @param {boolean} dryRun
  * @param {boolean} dryRunBuildZip
  * @param {string} yomitanVersion
+ * @param {Map<string, Uint8Array>|null} [fileOverrides]
  */
-export async function build(buildDir, extDir, manifestUtil, variantNames, manifestPath, dryRun, dryRunBuildZip, yomitanVersion) {
+export async function build(buildDir, extDir, manifestUtil, variantNames, manifestPath, dryRun, dryRunBuildZip, yomitanVersion, fileOverrides = null) {
     const variants = getBuildVariants(manifestUtil, variantNames);
     const sevenZipExes = ['7za', '7z'];
 
@@ -312,7 +352,7 @@ export async function build(buildDir, extDir, manifestUtil, variantNames, manife
 
             if (fileName.endsWith('.zip')) {
                 if (!dryRun || dryRunBuildZip) {
-                    await createZip(extDir, excludeFiles, fullFileName, sevenZipExes, onUpdate, dryRun);
+                    await createZip(extDir, excludeFiles, fullFileName, sevenZipExes, onUpdate, dryRun, fileOverrides);
                 }
 
                 if (!dryRun && Array.isArray(fileCopies)) {
@@ -322,7 +362,7 @@ export async function build(buildDir, extDir, manifestUtil, variantNames, manife
                     }
                 }
             } else {
-                await createDirectory(extDir, excludeFiles, fullFileName, dryRun);
+                await createDirectory(extDir, excludeFiles, fullFileName, dryRun, fileOverrides);
             }
         }
 
@@ -414,7 +454,8 @@ export async function main(argv = process.argv.slice(2)) {
     try {
         await buildLibs();
         if (variantNames.length > 0) {
-            await build(buildDir, extDir, manifestUtil, variantNames, manifestPath, dryRun, dryRunBuildZip, yomitanVersion);
+            const fileOverrides = new Map([[TERM_BANK_PARSER_WORKER_FILE, await bundleTermBankParserWorker(extDir)]]);
+            await build(buildDir, extDir, manifestUtil, variantNames, manifestPath, dryRun, dryRunBuildZip, yomitanVersion, fileOverrides);
         }
     } finally {
         // Restore manifest
