@@ -30,6 +30,7 @@ import {MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS} from './term-lookup-index-preparati
 import {getTermBankExperimentMask, snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 import {registerOwnedTermContent} from './term-content-ownership.js';
+import {registerBorrowedTermContent} from './term-content-borrowed-lease.js';
 import {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
 
 const META_U32_FIELDS = 17;
@@ -2947,6 +2948,8 @@ class ParallelTermBankPipelineRun {
         this._resultSlots = [];
         /** @type {Set<() => void>} */
         this._pendingResultConsumers = new Set();
+        /** @type {{consume: () => void, revoke: () => void}|null} */
+        this._activeBorrowedContentLease = null;
         /** @type {Promise<void>[]} */
         this._workerLoops = [];
         /** @type {Error|null} */
@@ -3050,7 +3053,13 @@ class ParallelTermBankPipelineRun {
                 // the chunk alive only through its ordered sink callback.
                 result.chunk = null;
                 result.consume = null;
-                if (chunk !== null && consume !== null) { chunk.releaseBorrowedContent = consume; }
+                if (chunk !== null && consume !== null) {
+                    chunk.releaseBorrowedContent = consume;
+                    this._activeBorrowedContentLease = {
+                        consume,
+                        revoke: registerBorrowedTermContent(chunk.contentBytesBuffer, consume),
+                    };
+                }
                 result.profile.orderedSinkWaitMs = Math.max(0, safePerformance.now() - result.finishedAt);
                 profiles.push(result.profile);
                 workersFinishedAt = Math.max(workersFinishedAt, result.finishedAt);
@@ -3168,6 +3177,11 @@ class ParallelTermBankPipelineRun {
                     const consumeResult = () => {
                         if (!pending) { return; }
                         pending = false;
+                        const lease = this._activeBorrowedContentLease;
+                        if (lease?.consume === consumeResult) {
+                            this._activeBorrowedContentLease = null;
+                            lease.revoke();
+                        }
                         this._pendingResultConsumers.delete(consumeResult);
                         resolveConsumed();
                     };

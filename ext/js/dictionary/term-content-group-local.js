@@ -16,6 +16,7 @@
  */
 
 import {RAW_TERM_CONTENT_TOKEN_DICT_NAME} from './raw-term-content.js';
+import {peekBorrowedTermContent, takeBorrowedTermContent} from './term-content-borrowed-lease.js';
 import {peekOwnedTermContent, takeOwnedTermContent} from './term-content-ownership.js';
 import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
 
@@ -26,12 +27,13 @@ import {initializeTermContentPlanResolution} from './term-content-plan-resolutio
  * A bounded storage tradeoff: keep every exact native-group identity, without
  * registering values in the import's cross-group lookup index. The ordinary
  * content and record writers still own persistence, validation and rollback.
- * A fresh immutable worker result owns every byte until those writes settle.
+ * The exact source is either privately owned or held by the ordered parser's
+ * active borrowed lease. Its existing release barrier remains unchanged.
  * No hash is used as evidence that two definitions are equal.
  * @param {import('./dictionary-database.js').ArtifactTermContentChunk} chunk
  * @param {(candidate: GroupLocalDedup) => boolean} [admit]
  * @returns {GroupLocalDedup|null}
- * @throws {RangeError} If an owned native plan has inconsistent columns.
+ * @throws {RangeError} If a witnessed native plan has inconsistent columns.
  */
 export function takeGroupLocalTermContent(chunk, admit = () => true) {
     const plan = chunk.contentDedupPlan;
@@ -54,9 +56,12 @@ export function takeGroupLocalTermContent(chunk, admit = () => true) {
         !Number.isSafeInteger(plan.uniqueCount) || plan.uniqueCount <= 0 || plan.uniqueCount > count ||
         plan.uniqueRowIndexes.length !== plan.uniqueCount
     ) { return null; }
-    // Ordinary caller buffers and borrowed parser heaps have no such witness.
-    // A bounded decision must precede the one-time claim and plan mutation.
-    if (!peekOwnedTermContent(source)) { return null; }
+    // A public callback alone does not establish a live parser lease. Keep the
+    // exact view; an alias cannot inherit its private ownership or lease witness.
+    // The bounded decision must precede the one-time claim and plan mutation.
+    const ownsSource = peekOwnedTermContent(source);
+    const release = chunk.releaseBorrowedContent;
+    if (!ownsSource && !peekBorrowedTermContent(source, release)) { return null; }
     const uniqueCount = plan.uniqueCount;
     const uniqueRows = plan.uniqueRowIndexes;
     const uniqueMetadata = chunk.contentMetaByUniqueIndex === true;
@@ -76,7 +81,7 @@ export function takeGroupLocalTermContent(chunk, admit = () => true) {
         const offset = metadata[index];
         const length = metadata[index + 1];
         if (offset > source.byteLength || length > source.byteLength - offset) {
-            throw new RangeError('Group-local content span exceeds its owned buffer');
+            throw new RangeError('Group-local content span exceeds its source buffer');
         }
         offsets[i] = offset;
         lengths[i] = length;
@@ -116,7 +121,10 @@ export function takeGroupLocalTermContent(chunk, admit = () => true) {
         pendingPlanUniqueIndexes: [],
         pendingPlanUniqueStart: 0,
     };
-    if (!admit(candidate) || !takeOwnedTermContent(source)) { return null; }
+    if (
+        !admit(candidate) ||
+        !(ownsSource ? takeOwnedTermContent(source) : takeBorrowedTermContent(source, release))
+    ) { return null; }
     initializeTermContentPlanResolution(plan);
     plan.nextUnresolvedUniqueIndex = uniqueCount;
     return candidate;
