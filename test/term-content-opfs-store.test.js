@@ -188,6 +188,35 @@ describe('TermContentOpfsStore', () => {
         expect(Reflect.get(store, '_loadedForRead')).toBe(true);
     });
 
+    test.each([false, true])('reuses the finalized native snapshot when available (open fails: %s)', async (firstOpenFails) => {
+        const bytes = new Uint8Array([12, 34, 56]);
+        const {file} = createNativeReadableFile(bytes);
+        const close = vi.fn(async () => {});
+        const getFile = vi.fn(async () => {
+            expect(close).toHaveBeenCalledOnce();
+            return file;
+        });
+        if (firstOpenFails) { getFile.mockRejectedValueOnce(createNotReadableError()); }
+        const fileHandle = {getFile};
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_length', bytes.byteLength);
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_writable', {close});
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: null,
+        }]);
+
+        await store.endImportSession();
+        await expect(store.readSlice(0, bytes.byteLength)).resolves.toStrictEqual(bytes);
+        expect(getFile).toHaveBeenCalledTimes(firstOpenFails ? 2 : 1);
+    });
+
     test('discards an in-flight snapshot invalidated by a newer generation', async () => {
         /** @type {() => void} */
         let releaseOldGetFile = () => {};

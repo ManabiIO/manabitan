@@ -818,14 +818,17 @@ export class TermContentOpfsStore {
             const tCloseWritableStart = safePerformance.now();
             await this._closeWritable();
             const closeWritableMs = safePerformance.now() - tCloseWritableStart;
+            /** @type {File|null} */
+            let persistedFile = null;
             let persistedLengthAfterClose = -1;
             const logicalLengthAfterClose = this._length;
             if (this._fileHandle !== null) {
                 try {
-                    const persistedFile = await this._fileHandle.getFile();
-                    persistedLengthAfterClose = persistedFile.size;
+                    const file = await this._fileHandle.getFile();
+                    persistedLengthAfterClose = file.size;
+                    persistedFile = file;
                 } catch (_) {
-                    persistedLengthAfterClose = -1;
+                    // The normal reader can retry opening the snapshot.
                 }
             }
             this._lastEndImportSessionMetrics = {
@@ -839,6 +842,18 @@ export class TermContentOpfsStore {
             };
             this._clearImportReadOverlay();
             this._invalidateReadState();
+            // Reuse the finalized physical snapshot when the logical map is
+            // still exactly one legacy segment. Mutations invalidate it normally.
+            const segment = this._segmentStates.length === 1 ? this._segmentStates[0] : null;
+            if (
+                this._committedRoot === null && segment !== null && segment.fileHandle === this._fileHandle &&
+                typeof File !== 'undefined' && persistedFile instanceof File &&
+                segment.startOffset === this._logicalBase && segment.fileLength === persistedLengthAfterClose &&
+                segment.startOffset + persistedLengthAfterClose === logicalLengthAfterClose && persistedLengthAfterClose > 0
+            ) {
+                segment.readFile = persistedFile;
+                this._loadedForRead = true;
+            }
         });
     }
 
