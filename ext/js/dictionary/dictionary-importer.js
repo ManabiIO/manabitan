@@ -1576,6 +1576,10 @@ export class DictionaryImporter {
             write: /** @type {ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayload']>|ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayloadRanges']>|null} */ (null),
             failure: /** @type {Error|null} */ (null),
         };
+        /** @type {Promise<import('dictionary-database').Tag[]>|null} */
+        let prefetchedTagBank = null;
+        const convertTag = this._convertTagBankEntry.bind(this);
+        const firstTagBank = tagFiles[0];
         const discardStagedSourceMedia = async () => {
             await stagedSourceMedia.preparation;
             await stagedSourceMedia.write?.discard();
@@ -1617,6 +1621,20 @@ export class DictionaryImporter {
                 void prewarmParallelTermBankParser(this._termBankExperiments);
             }
             await importSession.startBulkImport();
+            if (compressedImportRunPlan !== null && !useMediaPipeline && tagFiles.length === 1) {
+                const tagBankMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (firstTagBank));
+                const uncompressedSize = tagBankMetadata.uncompressedSize;
+                const compressedSize = tagBankMetadata.compressedSize;
+                if (
+                    typeof uncompressedSize === 'number' && Number.isSafeInteger(uncompressedSize) &&
+                    uncompressedSize >= 0 && uncompressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES &&
+                    typeof compressedSize === 'number' && Number.isSafeInteger(compressedSize) &&
+                    compressedSize >= 0 && compressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES
+                ) {
+                    prefetchedTagBank = this._readFileSequence([firstTagBank], convertTag, dictionaryTitle);
+                    void prefetchedTagBank.catch(() => {});
+                }
+            }
             if (sharedGlossaryArtifactBytes instanceof Uint8Array && sharedGlossaryArtifactBytes.byteLength > 0) {
                 const tSharedGlossaryAppendStart = Date.now();
                 const sharedGlossarySpan = await dictionaryDatabase.appendRawSharedGlossaryArtifact(
@@ -2734,7 +2752,7 @@ export class DictionaryImporter {
 
             for (const tagFile of tagFiles) {
                 const tTagFile = Date.now();
-                let tagList = /** @type {import('dictionary-database').Tag[]} */ (await this._readFileSequence([tagFile], this._convertTagBankEntry.bind(this), dictionaryTitle));
+                let tagList = await (prefetchedTagBank ?? this._readFileSequence([tagFile], convertTag, dictionaryTitle));
                 step4TimingBreakdown.tagReadMs += Math.max(0, Date.now() - tTagFile);
 
                 const tTagWriteStart = Date.now();
@@ -2802,6 +2820,7 @@ export class DictionaryImporter {
                 step4KanjiReadMs: Math.max(0, step4TimingBreakdown.kanjiReadMs),
                 step4KanjiMetaReadMs: Math.max(0, step4TimingBreakdown.kanjiMetaReadMs),
                 step4TagReadMs: Math.max(0, step4TimingBreakdown.tagReadMs),
+                step4TagPrefetchUsed: prefetchedTagBank !== null,
                 step4AccountedMs: Math.max(0, step4AccountedMs),
                 step4OtherMs: Math.max(0, importDataBanksElapsedMs - step4AccountedMs),
                 fastPathChunkCount: lastFastTermBankReadProfile?.chunkCount ?? null,
@@ -2936,6 +2955,7 @@ export class DictionaryImporter {
             // A failed sink can leave media decoders pending. Abort and join
             // direct reads before waiting for prefetch or closing the archive.
             await this._directZipReads?.dispose();
+            await prefetchedTagBank?.catch(() => {});
             await mediaPrefetch;
             prefetchedNoMetadataMedia.length = 0;
             eventLoopYielder.close();
