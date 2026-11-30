@@ -17,6 +17,7 @@
 
 import {deferPromise} from '../core/utilities.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
+import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 
 const SOURCE_TERM_BANK_BATCH_MAX_FILES = 80;
 const SOURCE_TERM_BANK_BATCH_MAX_BYTES = 192 * 1024 * 1024;
@@ -31,7 +32,7 @@ const RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES = 128 * 1024 * 1024;
 const RAW_ZIP_BATCH_MAX_RANGE_BYTES = 16 * 1024 * 1024;
 const RAW_ZIP_BATCH_MAX_GAP_BYTES = 256 * 1024;
 
-export const RAW_ZIP_BATCH_MAX_FILES = 1024;
+export {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 
 export const RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 
