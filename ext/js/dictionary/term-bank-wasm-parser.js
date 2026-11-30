@@ -3259,7 +3259,17 @@ class ParallelTermBankPipelineRun {
     }
 }
 
-const parallelTermBankParserPool = new ParallelTermBankParserPool();
+/** @type {ParallelTermBankParserPool|null} */
+let parallelTermBankParserPool = null;
+
+/**
+ * Worker entry points use only the serial parser. Construct the pool when its
+ * owner first requests parallel work so worker bundles can omit that machinery.
+ * @returns {ParallelTermBankParserPool}
+ */
+function getParallelTermBankParserPool() {
+    return parallelTermBankParserPool ??= new ParallelTermBankParserPool();
+}
 
 /**
  * Starts parser workers while source ZIP entries are still being inflated.
@@ -3269,12 +3279,12 @@ const parallelTermBankParserPool = new ParallelTermBankParserPool();
  */
 export async function prewarmParallelTermBankParser(options = {}) {
     if (!canUseParallelTermBankParser()) { return false; }
-    return await parallelTermBankParserPool.prewarm(options);
+    return await getParallelTermBankParserPool().prewarm(options);
 }
 
 /** Releases parser heaps after import so lookup workloads do not retain them. */
 export async function disposeParallelTermBankParser() {
-    await parallelTermBankParserPool.dispose();
+    await parallelTermBankParserPool?.dispose();
 }
 
 /**
@@ -3430,7 +3440,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         return false;
     }
     if (shouldCancel()) { throw createParallelParserCancellationError(); }
-    const poolLease = parallelTermBankParserPool.acquireRun(workerCount);
+    const poolLease = getParallelTermBankParserPool().acquireRun(workerCount);
     if (poolLease === null) {
         lastParallelParserSkipReason = 'parser-busy';
         return false;
