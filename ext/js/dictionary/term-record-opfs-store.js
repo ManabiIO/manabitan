@@ -4695,6 +4695,11 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
      * @throws {Error} If any required part of the index cannot be verified.
      */
     async _readPersistentDictionaryIndex(directory, dictionaryName, states, isCurrent, selection = null) {
+        const nativeValidator = selection !== null && [...selection.values()].some(({chunks}) => chunks.length > 0) ?
+            import('./term-lookup-native-validation.js').then(({loadCompactIndexValidator}) => loadCompactIndexValidator()).catch(() => null) :
+            null;
+        /** @type {import('./term-lookup-native-validation.js').ValidateCompactIndex|null|undefined} */
+        let validateCompact = nativeValidator === null ? null : void 0;
         /** @type {PersistentRecordChunk[]} */
         const recordChunks = [];
         /** @type {Awaited<ReturnType<TermRecordOpfsStore['_openRangedLookupIndexReader']>>} */
@@ -4980,7 +4985,11 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     }
                     let lookupIndex;
                     try {
-                        lookupIndex = parseChecksummedPersistedTermLookupIndex(payload);
+                        if (typeof validateCompact === 'undefined') {
+                            validateCompact = await nativeValidator;
+                            if (!isCurrent()) { return null; }
+                        }
+                        lookupIndex = parseChecksummedPersistedTermLookupIndex(payload, validateCompact);
                     } catch (error) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index payload is invalid for ${state.fileName}`, error);
                     }

@@ -687,20 +687,22 @@ export function parsePersistedTermLookupIndex(bytes) {
  * checksum. Structural validation remains strict, but recalculating every key
  * hash would duplicate the immediately preceding full-payload integrity pass.
  * @param {Uint8Array} bytes
+ * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
-export function parseChecksummedPersistedTermLookupIndex(bytes) {
-    return parsePersistedTermLookupIndexInternal(bytes, false);
+export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null) {
+    return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact);
 }
 
 /**
  * @param {Uint8Array} bytes
  * @param {boolean} validateKeyHashBuckets
+ * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
-function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets) {
+function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, validateCompact = null) {
     if (bytes.byteLength < (CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES + DERIVED_HEADER_BYTES) || (bytes.byteOffset & 3) !== 0) {
         throw new Error('Invalid persisted term lookup index header');
     }
@@ -836,7 +838,9 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets) {
         forwardReady: false,
         reverseReady: false,
     };
-    validateIndex(index, validateKeyHashBuckets);
+    if (validateCompact === null || !validateCompact(bytes, index)) {
+        validateIndex(index, validateKeyHashBuckets);
+    }
     return index;
 }
 
