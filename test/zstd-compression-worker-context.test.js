@@ -23,12 +23,14 @@ afterEach(async () => {
     await Promise.allSettled(workerInitializations.splice(0))
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+    vi.doUnmock('../ext/js/dictionary/zstd-term-content.js')
 })
 
 /**
  * Runs the production worker entry point and codec against the checked native
  * module. Only browser event transport and file fetching are replaced.
  * @param {boolean} [failFirstContext]
+ * @param {boolean} [failSpanFinish]
  * @returns {Promise<{
  * api: typeof import('../ext/js/dictionary/zstd-term-content.js'),
  * native: typeof import('../dev/lib/zstd-wasm.js'),
@@ -39,7 +41,7 @@ afterEach(async () => {
  * bridge: {messages: WorkerResponse[]},
  * }>}
  */
-async function loadWorker(failFirstContext = false) {
+async function loadWorker(failFirstContext = false, failSpanFinish = false) {
     const {default: create} = /** @type {typeof import('../dev/lib/zstd-simd-module.js')} */ (await vi.importActual('../dev/lib/zstd-simd-module.js'))
     const wasmBinary = await readFile(new URL('../dev/data/zstd-simd.wasm', import.meta.url))
     const module = await create({wasmBinary})
@@ -48,6 +50,12 @@ async function loadWorker(failFirstContext = false) {
     if (failFirstContext) { createEncoder.mockReturnValueOnce(0) }
     state.create.mockResolvedValue(module)
     vi.doMock('../ext/lib/zstd-wasm.js', async () => await import('../dev/lib/zstd-wasm.js'))
+    if (failSpanFinish) {
+        vi.doMock('../ext/js/dictionary/zstd-term-content.js', async () => {
+            const api = await vi.importActual('../ext/js/dictionary/zstd-term-content.js')
+            return {...api, finishWrappedTermContentZstdSpans() { throw new Error('injected span finish failure') }}
+        })
+    }
     const dictionary = await readFile(new URL('../dev/data/zstd-dicts/jmdict.zdict', import.meta.url))
     const bridge = {
         listener: /** @type {((event: MessageEvent) => void)|null} */ (null),
@@ -151,6 +159,25 @@ describe('compression worker native contexts', {timeout: 10_000}, () => {
         expect(createDecoder).toHaveBeenCalledOnce()
         expect(api.decompressTermContentZstd(compressed.subarray(12), 'jmdict')).toEqual(content)
         expect(createDecoder).toHaveBeenCalledOnce()
+    })
+
+    test('reports a source copy on an error when the early acknowledgement was suppressed', async () => {
+        const {send, bridge} = await loadWorker(false, true)
+        const source = new Uint8Array(new SharedArrayBuffer(64))
+
+        await expect(send({
+            id: 1,
+            source,
+            sourceOffsets: Uint32Array.of(0),
+            sourceLengths: Uint32Array.of(8),
+            contentBytes: 8,
+            dictName: 'jmdict',
+            wrap: true,
+            notifySourceConsumed: false,
+        })).rejects.toThrow('injected span finish failure')
+
+        expect(bridge.messages).toContainEqual({id: 1, error: 'Error: injected span finish failure', sourceConsumed: true})
+        expect(bridge.messages.some(({type}) => type === 'source-consumed')).toBe(false)
     })
 
     test.each(['zero', 'throw'])('retries a deferred decoder after %s allocation failure without breaking compression', async (failure) => {

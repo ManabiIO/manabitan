@@ -54,8 +54,9 @@ self.addEventListener('message', (event) => {
 /** @param {MessageEvent} event */
 async function compressContent(event) {
     const rawData = /** @type {unknown} */ (event.data);
-    const data = /** @type {{id?: unknown, content?: unknown, source?: unknown, sourceOffsets?: unknown, sourceLengths?: unknown, contentBytes?: unknown, dictName?: unknown, wrap?: unknown, compressionExperiments?: import('dictionary-importer').ImportExperiments}} */ (rawData);
+    const data = /** @type {{id?: unknown, content?: unknown, source?: unknown, sourceOffsets?: unknown, sourceLengths?: unknown, contentBytes?: unknown, dictName?: unknown, wrap?: unknown, notifySourceConsumed?: unknown, compressionExperiments?: import('dictionary-importer').ImportExperiments}} */ (rawData);
     const id = typeof data?.id === 'number' ? data.id : -1;
+    let sourceConsumed = false;
     try {
         // eslint-disable-next-line @stylistic/semi
         if (initialization === null) { throw new Error('Compression worker is not initialized') }
@@ -87,7 +88,8 @@ async function compressContent(event) {
                 dictName,
                 options,
             );
-            self.postMessage({type: 'source-consumed', id});
+            sourceConsumed = true;
+            if (data.notifySourceConsumed !== false) { self.postMessage({type: 'source-consumed', id}); }
             result = finishWrappedTermContentZstdSpans(prepared);
         } else {
             if (!(data.content instanceof Uint8Array)) {
@@ -107,6 +109,6 @@ async function compressContent(event) {
             Uint8Array.from(bytes).buffer;
         self.postMessage({id, compressed, envelopeMs}, [compressed]);
     } catch (error) {
-        self.postMessage({id, error: `${error}`});
+        self.postMessage({id, error: `${error}`, sourceConsumed});
     }
 }

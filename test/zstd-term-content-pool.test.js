@@ -38,7 +38,7 @@ class MockCompressionWorker {
         this.calls.push({message, transfer});
         const response = this.respond(message, transfer);
         queueMicrotask(() => {
-            if (response.sourceConsumed === true) {
+            if (response.sourceConsumed === true && message.notifySourceConsumed !== false) {
                 for (const listener of this.listeners.get('message') ?? []) {
                     listener(/** @type {MessageEvent<unknown>} */ ({data: {type: 'source-consumed', id: message.id}}));
                 }
@@ -123,6 +123,31 @@ describe('TermContentCompressionPool', () => {
         pool.close();
     });
 
+    test('requests source acknowledgements only for each worker final job', async () => {
+        const workers = Array.from({length: 2}, () => new MockCompressionWorker((message) => ({
+            compressed: Uint8Array.of(/** @type {number} */ (message.contentBytes)).buffer,
+            sourceConsumed: true,
+        })));
+        const pool = new TermContentCompressionPool(/** @type {Worker[]} */ (/** @type {unknown} */ (workers)));
+        try {
+            const operation = pool.beginCompressWrappedSpans(
+                new Uint8Array(new SharedArrayBuffer(64)),
+                Uint32Array.of(0, 2, 5, 9, 14, 20, 27),
+                Uint32Array.of(2, 3, 4, 5, 6, 7, 8),
+                Uint32Array.of(0, 2, 3, 5, 6, 7),
+                Uint32Array.of(5, 4, 11, 7, 17),
+                'jmdict',
+            );
+
+            await expect(operation.sourceConsumed).resolves.toBeUndefined();
+            await expect(operation.completion).resolves.toMatchObject({wrapped: true});
+            expect(workers.map(({calls}) => calls.map(({message}) => message.notifySourceConsumed))).toStrictEqual([
+                [false, false, true],
+                [false, true],
+            ]);
+        } finally { pool.close(); }
+    });
+
     test('does not transfer a backing buffer shared by multiple inputs', async () => {
         const worker = new MockCompressionWorker((message) => ({
             compressed: Uint8Array.from(/** @type {Uint8Array} */ (message.content)).buffer,
@@ -194,22 +219,24 @@ describe('TermContentCompressionPool', () => {
     });
 
     test('preserves source acknowledgement when compression fails afterward', async () => {
-        const worker = new MockCompressionWorker(() => ({
-            sourceConsumed: true,
-            error: 'injected post-ack failure',
+        const workers = Array.from({length: 4}, () => new MockCompressionWorker((message) => {
+            return message.id === 1 ?
+                {sourceConsumed: true, error: 'injected post-copy failure'} :
+                {sourceConsumed: true, compressed: Uint8Array.of(1).buffer};
         }));
-        const pool = new TermContentCompressionPool(/** @type {Worker[]} */ (/** @type {unknown} */ ([worker])));
+        const pool = new TermContentCompressionPool(/** @type {Worker[]} */ (/** @type {unknown} */ (workers)));
         const operation = pool.beginCompressWrappedSpans(
-            new Uint8Array(new SharedArrayBuffer(4)),
-            Uint32Array.of(0),
-            Uint32Array.of(4),
-            Uint32Array.of(0, 1),
-            Uint32Array.of(4),
+            new Uint8Array(new SharedArrayBuffer(32)),
+            Uint32Array.of(0, 4, 8, 12, 16),
+            Uint32Array.of(4, 4, 4, 4, 4),
+            Uint32Array.of(0, 1, 2, 3, 4, 5),
+            Uint32Array.of(4, 4, 4, 4, 4),
             'jmdict',
         );
 
         await expect(operation.sourceConsumed).resolves.toBeUndefined();
-        await expect(operation.completion).rejects.toThrow('post-ack failure');
+        await expect(operation.completion).rejects.toThrow('post-copy failure');
+        expect(workers[0].calls[0].message.notifySourceConsumed).toBe(false);
         pool.close();
     });
 });
