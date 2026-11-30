@@ -97,6 +97,7 @@ const manabitanHeaderFiles = [
     'dev/bin/build-zstd-wasm.js',
     'dev/bin/audit-release-packages.js',
     'dev/bin/build-dictionary-wasm.js',
+    'dev/bundle-term-bank-parser-worker.js',
     'dev/dictionary-wasm.js',
     'dev/bin/verify-release-destination.js',
     'dev/perf/**/*.js',

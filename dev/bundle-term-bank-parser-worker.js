@@ -1,0 +1,56 @@
+/*
+ * Copyright (C) 2026  Manabitan authors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+import {equal} from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {build} from 'esbuild';
+
+export const TERM_BANK_PARSER_WORKER_FILE = 'js/dictionary/term-bank-wasm-parser-worker.js';
+
+/**
+ * Generates the packaged worker at its original URL. The unpacked source
+ * target continues to load the same worker's source modules directly.
+ * @param {string} extensionDirectory
+ * @returns {Promise<Uint8Array>}
+ */
+export async function bundleTermBankParserWorker(extensionDirectory) {
+    const result = await build({
+        absWorkingDir: extensionDirectory,
+        entryPoints: [TERM_BANK_PARSER_WORKER_FILE],
+        outfile: join(extensionDirectory, '..', 'builds', '.term-bank-parser-worker.js'),
+        bundle: true,
+        platform: 'browser',
+        format: 'esm',
+        target: 'es2022',
+        write: false,
+        metafile: true,
+        legalComments: 'inline',
+    });
+    equal(result.outputFiles.length, 1);
+    equal(Object.values(result.metafile.outputs)[0].imports.length, 0);
+
+    // The project source notices are plain block comments, so esbuild does
+    // not recognize them as legal comments by default.
+    const notices = new Set();
+    for (const name of Object.keys(result.metafile.inputs).sort()) {
+        const source = await readFile(join(extensionDirectory, name), 'utf8');
+        const notice = /^\s*(\/\*[\s\S]*?\*\/)/.exec(source)?.[1];
+        if (notice?.includes('Copyright')) { notices.add(notice); }
+    }
+    return Buffer.from([...notices, result.outputFiles[0].text].join('\n\n'));
+}

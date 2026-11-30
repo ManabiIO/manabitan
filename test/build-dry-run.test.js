@@ -83,6 +83,42 @@ test('native archiving receives an absolute staging path and preserves the old Z
     expect(await readFile(output)).toEqual(bytes);
 });
 
+test('native archiving omits and replaces the selected packaged file', async () => {
+    const {source, output} = await fixture();
+    await writeFile(output, 'last good package');
+    const bytes = await new JSZip().file('included.txt', 'bundled worker').generateAsync({type: 'nodebuffer'});
+    const fileOverrides = new Map([
+        ['included.txt', Buffer.from('bundled worker')],
+        ['excluded.txt', Buffer.from('still excluded')],
+    ]);
+    const archive = vi.spyOn(childProcess, 'execFileSync').mockImplementation((
+        /** @type {unknown} */ _command,
+        /** @type {unknown} */ args,
+        /** @type {unknown} */ options,
+    ) => {
+        if (!Array.isArray(args) || typeof args[1] !== 'string' ||
+        typeof options !== 'object' || options === null || !('cwd' in options) || typeof options.cwd !== 'string') {
+            throw new Error('Missing archive arguments');
+        }
+        expect(fs.readFileSync(output, 'utf8')).toBe('last good package');
+        const stage = args[1];
+        if (options.cwd === source) {
+            expect(args).toEqual(['a', stage, '.', '-x!excluded.txt', '-x!included.txt']);
+            fs.writeFileSync(stage, 'native first pass');
+        } else {
+            expect(args).toEqual(['a', stage, 'included.txt']);
+            expect(fs.readFileSync(stage, 'utf8')).toBe('native first pass');
+            expect(fs.readFileSync(join(options.cwd, 'included.txt'), 'utf8')).toBe('bundled worker');
+            fs.writeFileSync(stage, bytes);
+        }
+        return Buffer.alloc(0);
+    });
+    await createZip(source, ['excluded.txt'], output, ['fixture-archiver'], null, false, fileOverrides);
+    expect(archive).toHaveBeenCalledTimes(2);
+    expect(await readFile(output)).toEqual(bytes);
+    expect(await readFile(join(source, 'included.txt'), 'utf8')).toBe('current source');
+});
+
 test('failed native archiving and fallback leave the previous ZIP untouched', async () => {
     const {source, output} = await fixture();
     await writeFile(output, 'last good package');
