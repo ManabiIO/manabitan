@@ -545,11 +545,13 @@ export function consumeLastParallelParserSkipReason() {
 /**
  * @param {Uint32Array} rowToUniqueIndex
  * @param {number} uniqueCount
+ * @param {{metas: Uint32Array, rows: number[]}|null} media
  * @returns {Uint32Array}
  * @throws {Error} If the native dedupe projection is incomplete or unordered.
  */
-function buildContentUniqueRowIndexes(rowToUniqueIndex, uniqueCount) {
+function buildContentUniqueRowIndexes(rowToUniqueIndex, uniqueCount, media) {
     const uniqueRowIndexes = new Uint32Array(uniqueCount);
+    const seenMediaContent = media === null ? null : new Uint8Array(uniqueCount);
     let nextUniqueIndex = 0;
     for (let rowIndex = 0; rowIndex < rowToUniqueIndex.length; ++rowIndex) {
         const uniqueIndex = rowToUniqueIndex[rowIndex];
@@ -560,6 +562,11 @@ function buildContentUniqueRowIndexes(rowToUniqueIndex, uniqueCount) {
                 throw new RangeError(`Native term content unique index is invalid at row ${rowIndex}`);
             }
             throw new Error(`Native term content unique index ${uniqueIndex} is out of order`);
+        }
+        if (media !== null && seenMediaContent !== null && media.metas[rowIndex * META_U32_FIELDS + 14] === 1 && seenMediaContent[uniqueIndex] === 0) {
+            // The first raw hint can appear after an equivalent canonical row.
+            seenMediaContent[uniqueIndex] = 1;
+            media.rows.push(rowIndex);
         }
     }
     if (nextUniqueIndex !== uniqueCount) {
@@ -2292,11 +2299,20 @@ null :
     const contentUniqueIndexes = parsed.contentUniqueIndexesPtr === 0 || parsed.wasm === null ?
         parsed.contentUniqueIndexes :
         new Uint32Array(parsed.wasm.memory.buffer, parsed.contentUniqueIndexesPtr, rowCount);
-    const contentDedupPlan = contentUniqueIndexes.length === rowCount && contentUniqueCount > 0 ?
+    const hasContentDedupPlan = contentUniqueIndexes.length === rowCount && contentUniqueCount > 0;
+    const mediaHintPresent = parsed.mediaHintPresent !== false;
+    const projectMediaHintsOnly = fusedStringPlan !== null && !emitTermByteLists && emitContentSlab;
+    // Whole fused groups already have their term field columns. Collect their
+    // sparse media representatives as part of mandatory ID validation.
+    /** @type {{metas: Uint32Array, rows: number[]}|null} */
+    const fusedMedia = hasContentDedupPlan && projectMediaHintsOnly && mediaHintFastScan && mediaHintPresent && normalizedChunkSize >= rowCount ?
+        {metas, rows: []} :
+        null;
+    const contentDedupPlan = hasContentDedupPlan ?
         {
             uniqueCount: contentUniqueCount,
             sourceRowCount: rowCount,
-            uniqueRowIndexes: buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount),
+            uniqueRowIndexes: buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount, fusedMedia),
             uniqueSignatures: parsed.contentUniqueSignatures,
             // Queued parser results need no storage-resolution scratch. The
             // ordered sink allocates all three columns together on admission.
@@ -2318,12 +2334,10 @@ null :
     // Exact canonical-content IDs already include glossary, rules and tags.
     // A media requirement needs one representative of that content, while all
     // term rows and their individual expression/reading/score remain intact.
-    const mediaHintPresent = parsed.mediaHintPresent !== false;
-    const seenMediaContent = mediaHintFastScan && mediaHintPresent && contentDedupPlan !== null ?
+    const seenMediaContent = fusedMedia === null && mediaHintFastScan && mediaHintPresent && contentDedupPlan !== null ?
         new Uint8Array(contentDedupPlan.uniqueCount) :
         null;
-    const projectMediaHintsOnly = fusedStringPlan !== null && !emitTermByteLists && emitContentSlab;
-    const needsRowProjection = !projectMediaHintsOnly || (mediaHintFastScan && mediaHintPresent);
+    const needsRowProjection = fusedMedia === null && (!projectMediaHintsOnly || (mediaHintFastScan && mediaHintPresent));
     const mediaHintRowsSkipped = projectMediaHintsOnly && mediaHintFastScan && !mediaHintPresent ? rowCount : 0;
     let rowDecodeMs = 0;
     let nativeStringPlanMs = 0;
@@ -2405,7 +2419,16 @@ null :
             /** @type {Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>}>} */
             const mediaRows = [];
 
-            const tRowDecodeStart = needsRowProjection ? Date.now() : 0;
+            const tRowDecodeStart = needsRowProjection || fusedMedia !== null ? Date.now() : 0;
+            // Decode only after validation has accepted every canonical ID.
+            if (fusedMedia !== null) {
+                for (const rowIndex of fusedMedia.rows) {
+                    mediaRows.push({
+                        index: rowIndex,
+                        row: decodeParsedTermRowMinimal(source, metas, contentMetas, heap, contentOutPtr, version, rowIndex, false, true, true, true, true),
+                    });
+                }
+            }
             for (let sourceIndex = start, i = 0; needsRowProjection && sourceIndex < end; ++sourceIndex, ++i) {
                 const o = sourceIndex * META_U32_FIELDS;
                 // Fused columns already contain the final term fields. Only
@@ -2507,7 +2530,7 @@ null :
                     }
                 }
             }
-            if (needsRowProjection) {
+            if (needsRowProjection || fusedMedia !== null) {
                 rowDecodeMs += Math.max(0, Date.now() - tRowDecodeStart);
             }
             if (sequenceList instanceof Float64Array) {

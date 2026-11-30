@@ -91,7 +91,8 @@ export class Offscreen {
         this._termContentOptimizationControl = new TermContentOptimizationControl();
         /** @type {DictionaryWorkerClient} */
         this._dictionaryWorkerClient = new DictionaryWorkerClient(
-            '/js/background/offscreen-dictionary-worker.js',
+            // Persistence uses the SAH-pool VFS without SQLite's async OPFS proxy.
+            '/js/background/offscreen-dictionary-worker.js?opfs-disable',
             {
                 context: 'Offscreen dictionary worker',
                 onFatalError: (error) => { log.error(error); },
