@@ -4,8 +4,8 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "515c27a43eec5923f29f6b60fd9c76ad1f3e865dfbf47f00c2aa9b14722428e4",
-    "sourceFileCount": 14,
+    "sourceDigest": "d19a4e68fe8ea71cbfdeface9657a4833ecdd19a0b062db452708a3b9a6e7f8d",
+    "sourceFileCount": 15,
     "targets": [
         {
             "name": "term-content-canonical-scan-v1.wasm",
@@ -60,6 +60,24 @@
                 "-Wl,--strip-all"
             ],
             "sha256": "735403f370780d413e8197a83b162a03b299b9eec86882b80b49f8c698dfd58e"
+        },
+        {
+            "name": "term-lookup-compact-validator.wasm",
+            "sources": [
+                "ext/js/dictionary/wasm/term-lookup-compact-validator.c"
+            ],
+            "arguments": [
+                "--target=wasm32",
+                "-O3",
+                "-fno-builtin",
+                "-nostdlib",
+                "-Wl,--no-entry",
+                "-Wl,--export=validateCompactIndex",
+                "-Wl,--export=__heap_base",
+                "-Wl,--export-memory",
+                "-Wl,--strip-all"
+            ],
+            "sha256": "9484bf010f9a4c14e51da5caae6baea5beff5e3bd5b0e1671d10f581e44f6bbb"
         }
     ]
 }
