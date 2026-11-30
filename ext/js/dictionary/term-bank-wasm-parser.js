@@ -4157,6 +4157,47 @@ function tryProjectNativeGlossaryImagePath(row, source) {
  * @throws {Error} If the native string plan is incomplete.
  */
 export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false, projectImagePaths = false, prepareLookupRoute = false, preloadedSource = void 0, columnarMedia = false) {
+    // eslint-disable-next-line @stylistic/semi
+    return copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, null)
+}
+
+/* eslint-disable @stylistic/semi */
+/**
+ * The parser worker calls this synchronously with a fresh native result, before
+ * exposing the chunk. Whole native indexes already own exact v7 key columns;
+ * reuse those columns without changing the generic snapshot helper's contract.
+ * Segmented indexes keep their separate plans and the usual global-plan copy.
+ * @param {TermBankColumnChunk} chunk
+ * @param {boolean} shareContentBytes
+ * @param {boolean} projectImagePaths
+ * @param {boolean} prepareLookupRoute
+ * @param {PreloadedTermBankSource|undefined} preloadedSource
+ * @param {boolean} columnarMedia
+ * @returns {ProjectedTermBankColumnChunk}
+ */
+export function copyWasmBackedColumnChunkForWorker(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia) {
+    const indexes = chunk.preparedLookupIndexes
+    const prepared = indexes?.size === 1 ? indexes.get(`0:${chunk.rowCount}`) : void 0
+    const plan = chunk.termRecordPreinternedPlan
+    const ownedIndex = prepared?.preinternedPlan === plan && prepared.bytes.buffer instanceof ArrayBuffer && prepared.bytes.buffer !== plan.stringsBuffer.buffer ?
+        prepared.bytes :
+        null
+    return copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, ownedIndex)
+}
+/* eslint-enable @stylistic/semi */
+
+/**
+ * @param {TermBankColumnChunk} chunk
+ * @param {boolean} shareContentBytes
+ * @param {boolean} projectImagePaths
+ * @param {boolean} prepareLookupRoute
+ * @param {PreloadedTermBankSource|undefined} preloadedSource
+ * @param {boolean} columnarMedia
+ * @param {Uint8Array|null} ownedIndex
+ * @returns {ProjectedTermBankColumnChunk}
+ * @throws {Error} If the native string plan is incomplete.
+ */
+function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, ownedIndex) {
     const sourceContentMetaList = chunk.contentMetaList ?? new Uint32Array(0);
     const contentMetaList = new Uint32Array(sourceContentMetaList);
     let {contentBytesLength} = chunk;
@@ -4191,7 +4232,11 @@ export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false, proj
     if (!(stringOffsets instanceof Uint32Array)) {
         throw new Error('Term record string offsets are unavailable');
     }
-    const ownedStrings = new Uint8Array(plan.stringsBuffer);
+    /* eslint-disable @stylistic/semi */
+    // v7 has a 16-byte container header and a 32-byte base header. The key
+    // lengths follow its padded string arena, then compact expression IDs.
+    const ownedStrings = ownedIndex === null ? new Uint8Array(plan.stringsBuffer) : ownedIndex.subarray(48, 48 + plan.stringsBuffer.byteLength)
+    /* eslint-enable @stylistic/semi */
     /** @type {TermBankColumnChunk['mediaRows']} */
     const mediaRows = [];
     /** @type {number[]} */
@@ -4256,8 +4301,13 @@ export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false, proj
             paths: projectedPaths,
             diagnosticKeys: copyMediaDiagnosticKeys(diagnosticKeys, diagnosticByteLength),
         };
+    /* eslint-disable @stylistic/semi */
+    const ownedLengths = ownedIndex === null ?
+        new Uint16Array(plan.stringLengths) :
+        new Uint16Array(ownedIndex.buffer, ownedIndex.byteOffset + 48 + Math.ceil(plan.stringsBuffer.byteLength / 4) * 4, plan.stringLengths.length)
+    /* eslint-enable @stylistic/semi */
     const stablePlan = {
-        stringLengths: new Uint16Array(plan.stringLengths),
+        stringLengths: ownedLengths,
         stringOffsets: chunk.preparedLookupIndexes instanceof Map ?
             void 0 :
             new Uint32Array(stringOffsets),
@@ -4269,7 +4319,9 @@ export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false, proj
                     void 0
             ),
         stringsBuffer: ownedStrings,
-        expressionIndexes: new Uint32Array(plan.expressionIndexes),
+        expressionIndexes: ownedIndex === null ?
+            new Uint32Array(plan.expressionIndexes) :
+            new Uint16Array(ownedIndex.buffer, ownedLengths.byteOffset + ownedLengths.byteLength, chunk.rowCount),
         readingIndexes: new Uint32Array(plan.readingIndexes),
     };
     /** @type {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|undefined} */
