@@ -62,6 +62,7 @@ import {
     parseTermBankWithWasmColumnChunksParallelDeferred,
     parseTermBankWithWasmColumnChunksParallelLazy,
     prewarmParallelTermBankParser,
+    registerFinalParallelTermBankSourceRun,
     TermBankWasmResourceError,
 } from './term-bank-wasm-parser.js';
 import {hashPairToHex, hashTermEntryContentBytesPair} from './term-entry-content-hash.js';
@@ -178,9 +179,12 @@ const EMPTY_TERM_GLOSSARY = [];
  *   contentHash2List?: number[]|Uint32Array,
  *   contentBytesBuffer?: Uint8Array,
  *   contentBytesBaseOffset?: number,
+ *   contentRowStart?: number,
+ *   contentDedupPlan?: {sourceRowCount?: number}|null,
  *   contentMetaList?: Uint32Array,
  *   contentMetaByUniqueIndex?: boolean,
  *   releaseBorrowedContent?: () => void,
+ *   isCompleteCompressedSourceGroup?: boolean,
  *   contentDictNameList: ((string|null)[]|null),
  *   uniformContentDictName?: string|null,
  *   termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null,
@@ -1620,7 +1624,18 @@ export class DictionaryImporter {
             ) {
                 void prewarmParallelTermBankParser(this._termBankExperiments);
             }
-            await importSession.startBulkImport();
+            // Consider banked, media-free sources in the size range where
+            // the cross-group index has a measurable import cost. The database
+            // checks actual overlap before it changes the deduplication scope.
+            const sampleSparseTermContent =
+                compressedImportRunPlan !== null && version === 3 &&
+                enableTermEntryContentDedup && effectiveTermContentStorageMode === 'raw-bytes' &&
+                termContentStorageMode === 'raw-bytes' && !isStagedDictionaryUpdate &&
+                !useMediaPipeline && !hasArchiveImageMediaFiles &&
+                termMetaFiles.length === 0 && termFiles.length >= 40 && termFiles.length <= 80 &&
+                rawTermBankSourceBytes !== null &&
+                rawTermBankSourceBytes >= 128 * 1024 * 1024 && rawTermBankSourceBytes <= 192 * 1024 * 1024;
+            await importSession.startBulkImport(sampleSparseTermContent);
             if (compressedImportRunPlan !== null && !useMediaPipeline && tagFiles.length === 1) {
                 const tagBankMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (firstTagBank));
                 const uncompressedSize = tagBankMetadata.uncompressedSize;
@@ -2360,6 +2375,9 @@ export class DictionaryImporter {
                         if (!usedImportWideSourceRun) {
                             termBankSourcePipeline.prefetchNext(termFileIndex + sourceTermFileBatchCount);
                         }
+                        if (importRunPlan !== null) {
+                            registerFinalParallelTermBankSourceRun(importRunPlan, activeTermFiles, termFileIndex);
+                        }
                         await this._readTermBankFileFast(
                             sourceTermFileBatchCount > 1 ? /** @type {import('@zip.js/zip.js').Entry} */ (/** @type {unknown} */ (sourceTermFileForProcessing)) : termFileEntry,
                             version,
@@ -2486,6 +2504,7 @@ export class DictionaryImporter {
                             parserLookupIndexCompactMs: parserProfile.lookupIndexCompactMs ?? null,
                             parserLookupIndexEncodeMs: parserProfile.lookupIndexEncodeMs ?? null,
                             parserParallelWorkerCount: parserProfile.parallelWorkerCount ?? null,
+                            parserParallelRetiredWorkerCount: parserProfile.parallelRetiredWorkerCount ?? null,
                             parserParallelPipelineGroupsPerWorker: parserProfile.parallelPipelineGroupsPerWorker ?? null,
                             parserParallelGroupCount: parserProfile.parallelGroupCount ?? null,
                             parserParallelWorkerWallMs: parserProfile.parallelWorkerWallMs ?? null,
@@ -2877,6 +2896,7 @@ export class DictionaryImporter {
                 fastPathParserLookupIndexCompactMs: fastPathProfile?.lookupIndexCompactMs ?? null,
                 fastPathParserLookupIndexEncodeMs: fastPathProfile?.lookupIndexEncodeMs ?? null,
                 fastPathParserParallelWorkerCount: fastPathProfile?.parallelWorkerCount ?? null,
+                fastPathParserParallelRetiredWorkerCount: fastPathProfile?.parallelRetiredWorkerCount ?? null,
                 fastPathParserParallelPipelineGroupsPerWorker: fastPathProfile?.parallelPipelineGroupsPerWorker ?? null,
                 fastPathParserParallelGroupCount: fastPathProfile?.parallelGroupCount ?? null,
                 fastPathParserParallelWorkerWallMs: fastPathProfile?.parallelWorkerWallMs ?? null,
@@ -5264,6 +5284,11 @@ export class DictionaryImporter {
                             ...columnPayload,
                             dictionary: dictionaryTitle,
                             dictionaryTotalRows: chunkProgress.totalRows,
+                            isCompleteCompressedSourceGroup: (
+                                lazySourceBatch?.compressed === true &&
+                                requirementsForChunk === null && columnPayload.contentRowStart === 0 &&
+                                columnPayload.contentDedupPlan?.sourceRowCount === columnPayload.rowCount
+                            ),
                             contentDictNameList: null,
                             uniformContentDictName: RAW_TERM_CONTENT_TOKEN_DICT_NAME,
                         },

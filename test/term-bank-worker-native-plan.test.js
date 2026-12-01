@@ -16,11 +16,15 @@
  */
 /* eslint @stylistic/semi: ["error", "never"] */
 
-import {readFile} from 'node:fs/promises'
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
 import {createHash} from 'node:crypto'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {fileURLToPath, pathToFileURL} from 'node:url'
 import {Worker} from 'node:worker_threads'
 import {crc32, deflateRawSync} from 'node:zlib'
-import {beforeAll, describe, expect, test} from 'vitest'
+import {afterAll, beforeAll, describe, expect, test} from 'vitest'
+import {bundleTermBankParserWorker} from '../dev/bundle-term-bank-parser-worker.js'
 import {
     copyWasmBackedColumnChunk,
     parseTermBankWithWasmColumnChunks,
@@ -39,6 +43,8 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 /** @type {WebAssembly.Module} */
 let wasmModule
+let bundledWorkerDirectory = ''
+let bundledWorkerUrl = ''
 /** @type {ParserOptions} */
 const parserOptions = {
     singleChunk: true,
@@ -53,6 +59,15 @@ const parserOptions = {
 beforeAll(async () => {
     wasmModule = await WebAssembly.compile(await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url)))
     setTermBankWasmModule(wasmModule)
+    const bundle = await bundleTermBankParserWorker(fileURLToPath(new URL('../ext', import.meta.url)))
+    bundledWorkerDirectory = await mkdtemp(join(tmpdir(), 'manabitan-parser-worker-bundle-'))
+    const path = join(bundledWorkerDirectory, 'term-bank-wasm-parser-worker.mjs')
+    await writeFile(path, bundle)
+    bundledWorkerUrl = pathToFileURL(path).href
+})
+
+afterAll(async () => {
+    if (bundledWorkerDirectory !== '') { await rm(bundledWorkerDirectory, {recursive: true, force: true}) }
 })
 
 /**
@@ -106,10 +121,11 @@ function requestWorker(worker, request) {
 
 /**
  * @param {boolean} [disableSharedArrayBuffer=false]
+ * @param {boolean} [packaged=false]
  * @returns {Promise<Worker>}
  */
-async function createWorker(disableSharedArrayBuffer = false) {
-    const url = new URL('../ext/js/dictionary/term-bank-wasm-parser-worker.js', import.meta.url).href
+async function createWorker(disableSharedArrayBuffer = false, packaged = false) {
+    const url = packaged ? bundledWorkerUrl : new URL('../ext/js/dictionary/term-bank-wasm-parser-worker.js', import.meta.url).href
     const bridge = `import {parentPort} from 'node:worker_threads'
         if (${disableSharedArrayBuffer}) { Reflect.set(globalThis, 'SharedArrayBuffer', undefined) }
         let previousViews = []
@@ -237,7 +253,8 @@ function expectWholeOwnedPlan(chunk) {
     expect(plan.stringLengths.buffer).toBe(prepared.bytes.buffer)
     expect(plan.expressionIndexes).toBeInstanceOf(Uint16Array)
     expect(plan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
-    expect(plan.readingIndexes).toBeInstanceOf(Uint32Array)
+    expect(plan.readingIndexes).toBeInstanceOf(Uint16Array)
+    expect(plan.readingIndexes.byteLength).toBe(chunk.rowCount * 2)
     expect(plan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
     // Equal readings are represented by a sentinel only in the persisted index.
     const persistedReadings = new Uint16Array(
@@ -256,9 +273,12 @@ function expectWholeOwnedPlan(chunk) {
     return prepared.bytes
 }
 
-describe('worker-owned whole native lookup plans', () => {
+describe.each([
+    {name: 'source', packaged: false},
+    {name: 'packaged', packaged: true},
+])('worker-owned whole native lookup plans ($name)', ({packaged}) => {
     test.each([false, true])('shares owned columns and survives the next heap reset; private-only=%s', async (disableSharedArrayBuffer) => {
-        const worker = await createWorker(disableSharedArrayBuffer)
+        const worker = await createWorker(disableSharedArrayBuffer, packaged)
         try {
             const rows = makeRows(12)
             const first = await parseWorker(worker, rows)
@@ -287,7 +307,7 @@ describe('worker-owned whole native lookup plans', () => {
     })
 
     test('retains projected media and routing while borrowed content is released for another parse', async () => {
-        const worker = await createWorker()
+        const worker = await createWorker(false, packaged)
         try {
             const rows = makeRows(3)
             for (let i = 0; i < rows.length; ++i) {
@@ -331,6 +351,7 @@ describe('worker-owned whole native lookup plans', () => {
             }]])
             const copied = copyWasmBackedColumnChunk(chunk)
             expect(copied.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(copied.termRecordPreinternedPlan.readingIndexes).toBeInstanceOf(Uint32Array)
             expect(copied.termRecordPreinternedPlan.stringsBuffer.buffer).not.toBe(plan.stringsBuffer.buffer)
             expect(snapshotPlan(copied.termRecordPreinternedPlan)).toEqual(snapshot)
             plan.stringsBuffer.fill(0)
@@ -345,7 +366,7 @@ describe('worker-owned whole native lookup plans', () => {
     })
 
     test('preserves the copied global plan for a JS fallback and native segmented indexes', async () => {
-        const worker = await createWorker()
+        const worker = await createWorker(false, packaged)
         try {
             const wideRows = makeRows(6)
             wideRows[0][6] = 2147483648
@@ -353,6 +374,7 @@ describe('worker-owned whole native lookup plans', () => {
             expectRows(fallback.chunk, wideRows)
             expectPreparedParity(fallback.chunk)
             expect(fallback.chunk.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(fallback.chunk.termRecordPreinternedPlan.readingIndexes).toBeInstanceOf(Uint32Array)
             for (const prepared of fallback.chunk.preparedLookupIndexes?.values() ?? []) {
                 expect(prepared.bytes.buffer).not.toBe(fallback.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
             }
@@ -363,13 +385,59 @@ describe('worker-owned whole native lookup plans', () => {
             expectPreparedParity(segmented.chunk)
             expect(segmented.chunk.preparedLookupIndexes?.size).toBe(3)
             expect(segmented.chunk.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(segmented.chunk.termRecordPreinternedPlan.readingIndexes).toBeInstanceOf(Uint32Array)
             expect(segmented.transferObservation?.indexOccurrences).toEqual([1, 1, 1])
             for (const prepared of segmented.chunk.preparedLookupIndexes?.values() ?? []) {
                 expect(prepared.preinternedPlan).not.toBe(segmented.chunk.termRecordPreinternedPlan)
                 expect(prepared.bytes.buffer).not.toBe(segmented.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
                 expect(prepared.preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
                 expect(prepared.preinternedPlan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+                expect(prepared.preinternedPlan.readingIndexes).toBeInstanceOf(Uint16Array)
+                expect(prepared.preinternedPlan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
+                expect(prepared.preinternedPlan.readingIndexes.byteLength).toBe(prepared.preinternedPlan.expressionIndexes.length * 2)
             }
+        } finally { await worker.terminate() }
+    })
+
+    test('preserves initialization and parse errors and recovers for a valid request', async () => {
+        const worker = await createWorker(false, packaged)
+        try {
+            expect(await requestWorker(worker, {type: 'initialize', module: null})).toMatchObject({
+                type: 'initialization-error',
+                error: {name: 'TypeError', message: 'Term-bank parser worker module is invalid'},
+            })
+            for (const {request, message} of [
+                {request: {sourceBuffers: [null], version: 3}, message: 'Term-bank parser worker source buffers are invalid'},
+                {request: {sourceBuffers: [], version: 2}, message: 'Term-bank parser worker dictionary version is invalid'},
+                {request: {sourceBuffers: [new ArrayBuffer(0)], sourceMetadata: [], version: 3}, message: 'Term-bank parser worker compressed source metadata is invalid'},
+            ]) {
+                expect(await requestWorker(worker, {type: 'parse', id: 1, ...request})).toMatchObject({
+                    type: 'parse-error', id: 1, error: {name: 'TypeError', message},
+                })
+            }
+            const raw = encoder.encode(JSON.stringify(makeRows(3)))
+            const compressed = Uint8Array.from(deflateRawSync(raw))
+            expect(await requestWorker(worker, {
+                type: 'parse',
+                id: 2,
+                version: 3,
+                sourceBuffers: [compressed.buffer],
+                options: parserOptions,
+                sourceMetadata: [{
+                    compressionMethod: 8,
+                    compressedSize: compressed.length,
+                    uncompressedSize: raw.length,
+                    signature: (crc32(raw) ^ 1) >>> 0,
+                }],
+            })).toMatchObject({
+                type: 'parse-error',
+                id: 2,
+                error: {name: 'DictionarySourceIntegrityError', message: expect.stringContaining('ZIP CRC32')},
+            })
+            const rows = makeRows(3)
+            const result = await parseWorker(worker, rows)
+            expectRows(result.chunk, rows)
+            expectPreparedParity(result.chunk)
         } finally { await worker.terminate() }
     })
 })

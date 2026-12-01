@@ -167,3 +167,85 @@ describe('canonical content plans across generic scans', () => {
         expect(Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').get('10:20')?.map((/** @type {{offset: number}} */ meta) => meta.offset)).toEqual([110, 120]);
     });
 });
+
+describe('sparse term content groups', () => {
+    test('restores exact matches after the repeat budget is exhausted, including hash collisions', async () => {
+        const {database, chunk, plan} = createFixture();
+        chunk.isCompleteCompressedSourceGroup = true;
+        chunk.useResolvedContentReferences = true;
+        chunk.contentMetaList?.set([10, 20], 10);
+        const filter = new Uint32Array(1 << 17);
+        const sample = {
+            filter,
+            sampledGroups: 3,
+            sampledCandidates: 20000,
+            sampledHits: 0,
+            possibleRepeatBytes: 0,
+            groups: [],
+        };
+        Reflect.set(database, '_sparseTermContentSample', sample);
+        Reflect.set(database, '_bulkImportTransactionOpen', true);
+        Reflect.set(database, '_termRecordStore', {prepareArtifactChunkLookupIndexes: () => null});
+        Reflect.set(database, '_tryBeginPersistArtifactTermContent', () => null);
+        const appendRecords = vi.fn(async () => {});
+        Reflect.set(database, '_appendResolvedArtifactTermRecords', appendRecords);
+        /** @type {Map<number, Uint8Array>} */
+        const bytesByOffset = new Map();
+        Reflect.set(database, '_persistArtifactTermContent', vi.fn(
+            /** @type {DictionaryDatabase['_persistArtifactTermContent']} */ (async (_dictionary, _bytes, _names, _uniform, spans) => {
+                if (spans === null) { throw new Error('Expected canonical content spans'); }
+                const pendingOffsets = Float64Array.from(spans.offsets, (start, index) => {
+                    const offset = 100 + index * 10;
+                    bytesByOffset.set(offset, spans.buffer.slice(start, start + spans.lengths[index]));
+                    return offset;
+                });
+                return {
+                    pendingOffsets,
+                    pendingLengths: new Uint32Array(spans.lengths),
+                    pendingResolvedDictNames: 'raw-v6',
+                    blockProfile: null,
+                };
+            }),
+        ));
+        Reflect.set(database, '_readTermEntryContentBytesDetailed', async (/** @type {number} */ offset) => ({
+            status: 'ok',
+            bytes: bytesByOffset.get(offset),
+        }));
+        appendRecords.mockRejectedValueOnce(new Error('interrupted group'));
+        await expect(database.bulkAddArtifactTermsChunk(chunk)).rejects.toThrow('interrupted group');
+        expect(plan.resolvedFlags).toEqual(new Uint8Array(3));
+        expect(sample.groups).toHaveLength(0);
+        expect(Reflect.get(database, '_termEntryContentMetaHashPairCount')).toBe(0);
+
+        await database.bulkAddArtifactTermsChunk(chunk);
+        expect(plan.resolvedFlags).toEqual(Uint8Array.of(1, 1, 1));
+        expect(sample.groups).toHaveLength(1);
+        expect(Reflect.get(database, '_termEntryContentMetaHashPairCount')).toBe(0);
+
+        // Model a tail that has already spent the allowed repeat bytes. The
+        // next matching group must restore the prior offsets before it scans.
+        sample.possibleRepeatBytes = 6 * 1024 * 1024;
+        const tail = createFixture();
+        tail.chunk.isCompleteCompressedSourceGroup = true;
+        tail.chunk.useResolvedContentReferences = true;
+        tail.chunk.contentMetaList?.set([10, 20], 10);
+        await database.bulkAddArtifactTermsChunk(tail.chunk);
+        expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
+        expect(tail.plan.resolvedOffsets).toEqual(plan.resolvedOffsets);
+        expect(Reflect.get(database, '_persistArtifactTermContent')).toHaveBeenCalledTimes(2);
+        expect(Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').get('10:20')).toHaveLength(1);
+    });
+
+    test('only admits a sparse sample and drops it at the end of its import', () => {
+        const database = new DictionaryDatabase();
+        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0};
+        Reflect.set(database, '_sparseTermContentSample', sample);
+        Reflect.get(database, '_recordSparseTermContentSample').call(database, 0, 5000);
+        Reflect.get(database, '_recordSparseTermContentSample').call(database, 150, 4850);
+        Reflect.get(database, '_recordSparseTermContentSample').call(database, 150, 4850);
+        expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
+        Reflect.set(database, '_sparseTermContentSample', sample);
+        Reflect.get(database, '_endBulkImportLifecycle').call(database);
+        expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
+    });
+});
