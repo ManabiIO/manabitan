@@ -82,10 +82,12 @@ test('directory and ZIP targets contain the same selected files and bytes', asyn
     }
 });
 
-test('directory and ZIP builds replace a packaged worker without modifying source', async () => {
+test.each([
+    'js/dictionary/term-bank-wasm-parser-worker.js',
+    'js/dictionary/source-zip-media-preparation-worker.js',
+])('directory and ZIP builds replace %s without modifying source', async (member) => {
     const value = await fixture();
     await mkdir(value.builds);
-    const member = 'js/dictionary/term-bank-wasm-parser-worker.js';
     const workerSource = join(value.source, member);
     await mkdir(dirname(workerSource), {recursive: true});
     await writeFile(workerSource, 'original worker');
