@@ -522,6 +522,39 @@ function getSynchronousRecordFieldReferences(chunk, count) {
 /* eslint-enable @stylistic/semi */
 
 /**
+ * Reuses exact integer score lookups only outside the existing inline range.
+ * The caller proves that these scores come from private ordinary Int32 columns.
+ * New scores retain the caller's first-use insertion and overflow handling.
+ * @param {number} score
+ * @param {Map<number, number>} indexes
+ * @param {{values: Int32Array|null, keys: Uint16Array|null}} cache
+ * @returns {number}
+ */
+function findCachedOutlierScoreIndex(score, indexes, cache) {
+    let values = cache.values;
+    let keys = cache.keys;
+    if (values === null || keys === null) {
+        const initialIndex = indexes.get(score) ?? -1;
+        if (initialIndex < 0) { return initialIndex; }
+        values = cache.values = new Int32Array(256);
+        keys = cache.keys = new Uint16Array(256);
+        const initialSlot = Math.imul(score, 0x9e3779b1) >>> 24;
+        values[initialSlot] = score;
+        keys[initialSlot] = initialIndex + 1;
+        return initialIndex;
+    }
+    const slot = Math.imul(score, 0x9e3779b1) >>> 24;
+    const key = keys[slot];
+    if (key !== 0 && values[slot] === score) { return key - 1; }
+    const index = indexes.get(score) ?? -1;
+    if (index >= 0) {
+        values[slot] = score;
+        keys[slot] = index + 1;
+    }
+    return index;
+}
+
+/**
  * Preserve the complete private reference table and its existing row IDs.
  * Unused entries must be representable relative to this exact split's base;
  * otherwise the existing row columns remain the authoritative representation.
@@ -6620,6 +6653,9 @@ view.chunks :
         const inlineScoreIndexes = chunk.scoreList instanceof Int32Array && count >= COMPACT_SCORE_TABLE_MIN_ROWS ?
             new Uint16Array(COMPACT_SCORE_TABLE_RADIUS * 2) :
             null;
+        const canCacheOutlierScores = directReferences !== null && inlineScoreIndexes !== null;
+        /** @type {{values: Int32Array|null, keys: Uint16Array|null}|null} */
+        let outlierScoreCache = null;
         let compact = true;
         for (let i = 0; i < count; ++i) {
             /* eslint-disable-next-line @stylistic/semi */
@@ -6638,7 +6674,11 @@ view.chunks :
             const score = chunk.scoreList[i] ?? 0;
             const inlineScore = score + COMPACT_SCORE_TABLE_RADIUS;
             const useInlineScore = inlineScoreIndexes !== null && inlineScore >= 0 && inlineScore < inlineScoreIndexes.length;
-            let scoreIndex = useInlineScore ? inlineScoreIndexes[inlineScore] - 1 : (scoreIndexes.get(score) ?? -1);
+            let scoreIndex = useInlineScore ?
+                inlineScoreIndexes[inlineScore] - 1 :
+                (canCacheOutlierScores ?
+                    findCachedOutlierScoreIndex(score, scoreIndexes, outlierScoreCache ??= {values: null, keys: null}) :
+                    (scoreIndexes.get(score) ?? -1));
             if (scoreIndex < 0) {
                 scoreIndex = scores.length;
                 if (scoreIndex >= U16_NULL) {
