@@ -44,6 +44,7 @@ export const TERM_IMPORT_METRIC_KEYS = Object.freeze([
     'contentMetadataIndexPublishMs',
     'dedupPendingHitCount',
     'dedupPersistedHitCount',
+    'dedupPerGroupCount',
     'dedupUniqueCount',
     'dedupExactFallbackCount',
     'dedupRecentSourceHitCount',
