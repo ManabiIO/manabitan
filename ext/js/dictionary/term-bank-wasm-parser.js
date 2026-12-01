@@ -3437,6 +3437,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         sources,
         totalBytes,
         requestedGroupCount,
+        overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -4022,9 +4023,10 @@ export async function parseTermBankWithWasmColumnChunksOverlapped(contentBytes, 
  * @param {T[]} contentBytes
  * @param {number} totalBytes
  * @param {number} requestedGroupCount
+ * @param {boolean} [splitFirstGroup=false]
  * @returns {T[][]}
  */
-function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
+function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false) {
     const groupCount = Math.min(requestedGroupCount, contentBytes.length);
     const groups = [];
     let start = 0;
@@ -4046,6 +4048,13 @@ function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
         consumedBytes += bytes;
     }
     groups.push(contentBytes.slice(start));
+    // Start the ordered sink sooner without enlarging any later source group.
+    // Both halves retain the multi-bank fused parser path.
+    const firstGroup = groups[0];
+    if (splitFirstGroup && firstGroup.length >= 4) {
+        const midpoint = Math.floor(firstGroup.length / 2);
+        groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
     return groups;
 }
 

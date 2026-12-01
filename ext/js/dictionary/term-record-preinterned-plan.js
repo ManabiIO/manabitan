@@ -573,6 +573,19 @@ export function hasCompletePreparedTermRecordPreinternedPlan(plan, count, requir
     }
     const hasOffsets = stringOffsets instanceof Uint32Array;
     let expectedOffset = 0;
+    if (!hasOffsets) {
+        for (let i = 0; i < stringLengths.length; ++i) {
+            const length = stringLengths[i];
+            if (
+                (requireNonemptyStrings && length === 0) ||
+                expectedOffset > stringsBuffer.byteLength - length
+            ) {
+                return false;
+            }
+            expectedOffset += length;
+        }
+        return expectedOffset === stringsBuffer.byteLength;
+    }
     for (let i = 0; i < stringLengths.length; ++i) {
         const length = stringLengths[i];
         if (
