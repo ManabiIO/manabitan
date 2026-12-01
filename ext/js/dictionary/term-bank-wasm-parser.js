@@ -1497,7 +1497,7 @@ function createNativeTermStringPlanScratch(wasm, rowCapacity, stringsCapacity) {
  * @param {number} rowStart
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeTermStringPlanScratch>} scratch
- * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array})|null}
+ * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array})|null}
  * @throws {Error}
  */
 function buildNativeTermStringPlan(wasm, jsonPtr, metasPtr, rowStart, rowCount, scratch) {
@@ -1663,6 +1663,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     if (
         !(sequenceList instanceof Int32Array) ||
         !(plan.expressionIndexes instanceof Uint32Array) ||
+        !(plan.readingIndexes instanceof Uint32Array) ||
         plan.stringLengths.buffer !== memory ||
         plan.stringOffsets.buffer !== memory ||
         plan.stringHashes?.buffer !== memory ||
@@ -1749,6 +1750,7 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
     const compact = wasm.compact_term_lookup_keys;
     const memory = wasm.memory.buffer;
     if (!(sequences instanceof Int32Array) || !(plan.expressionIndexes instanceof Uint32Array) ||
+    !(plan.readingIndexes instanceof Uint32Array) ||
     typeof compact !== 'function' || plan.stringHashes?.buffer !== memory ||
     plan.stringsBuffer.buffer !== memory || plan.stringLengths.buffer !== memory ||
     plan.stringOffsets.buffer !== memory || plan.expressionIndexes.buffer !== memory ||
@@ -1807,8 +1809,9 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             stringsBuffer: bytes.subarray(48, 48 + length),
             expressionIndexes: new Uint16Array(bytes.buffer, stringLengths.byteOffset + stringLengths.byteLength, rows),
             // The persisted reading column uses a sentinel for equal readings;
-            // the plan still requires their actual interned string IDs.
-            readingIndexes: new Uint32Array(runPlan.readingIndexes)}
+            // the plan still requires their actual interned string IDs. The
+            // fresh compactor writes IDs below its uint16 key capacity.
+            readingIndexes: new Uint16Array(runPlan.readingIndexes)}
         indexes.set(`${start}:${rows}`, {bytes, preinternedPlan: ownedPlan})
         /* eslint-enable @stylistic/semi */
     }
@@ -3353,7 +3356,9 @@ class ParallelTermBankPipelineRun {
     }
 }
 
-const parallelTermBankParserPool = new ParallelTermBankParserPool();
+// Keep this constructor free of side effects so packaged parser workers can
+// discard the parent pool and its unused worker orchestration.
+const parallelTermBankParserPool = /* #__PURE__ */ new ParallelTermBankParserPool();
 
 /**
  * Starts parser workers while source ZIP entries are still being inflated.
@@ -3521,6 +3526,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         sources,
         totalBytes,
         requestedGroupCount,
+        overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -4107,9 +4113,10 @@ export async function parseTermBankWithWasmColumnChunksOverlapped(contentBytes, 
  * @param {T[]} contentBytes
  * @param {number} totalBytes
  * @param {number} requestedGroupCount
+ * @param {boolean} [splitFirstGroup=false]
  * @returns {T[][]}
  */
-function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
+function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false) {
     const groupCount = Math.min(requestedGroupCount, contentBytes.length);
     const groups = [];
     let start = 0;
@@ -4131,6 +4138,13 @@ function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
         consumedBytes += bytes;
     }
     groups.push(contentBytes.slice(start));
+    // Start the ordered sink sooner without enlarging any later source group.
+    // Both halves retain the multi-bank fused parser path.
+    const firstGroup = groups[0];
+    if (splitFirstGroup && firstGroup.length >= 4) {
+        const midpoint = Math.floor(firstGroup.length / 2);
+        groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
     return groups;
 }
 
@@ -4420,7 +4434,11 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
         expressionIndexes: ownedIndex === null ?
             new Uint32Array(plan.expressionIndexes) :
             new Uint16Array(ownedIndex.buffer, ownedLengths.byteOffset + ownedLengths.byteLength, chunk.rowCount),
-        readingIndexes: new Uint32Array(plan.readingIndexes),
+        // The fresh native producer writes actual IDs below its key count.
+        // The v7 index bounds that count; generic snapshots stay full-width.
+        readingIndexes: ownedIndex === null ?
+            new Uint32Array(plan.readingIndexes) :
+            new Uint16Array(plan.readingIndexes),
     };
     /** @type {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|undefined} */
     let preparedLookupIndexes;

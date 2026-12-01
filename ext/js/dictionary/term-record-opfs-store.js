@@ -2512,7 +2512,7 @@ export class TermRecordOpfsStore {
             stableStringLengths instanceof Uint16Array &&
             stableStringsBuffer instanceof Uint8Array &&
             (stableExpressionIndexes instanceof Uint16Array || stableExpressionIndexes instanceof Uint32Array) &&
-            stableReadingIndexes instanceof Uint32Array &&
+            (stableReadingIndexes instanceof Uint16Array || stableReadingIndexes instanceof Uint32Array) &&
             stableStringOffsets.length === stableStringLengths.length &&
             stableExpressionIndexes.length >= count &&
             stableReadingIndexes.length >= count
