@@ -19,6 +19,8 @@
 import {hashTermKeyBytes} from './term-key-hash.js';
 
 const DEFAULT_INITIAL_STRING_CAPACITY = 16384;
+/** @type {{get?: (this: Uint16Array) => string|undefined}|undefined} */
+const TYPED_ARRAY_TAG_DESCRIPTOR = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint16Array.prototype), Symbol.toStringTag);
 
 /**
  * Prepared plans may reuse owned compact expression IDs. Reading IDs always
@@ -32,6 +34,20 @@ const DEFAULT_INITIAL_STRING_CAPACITY = 16384;
  *   readingIndexes: Uint16Array|Uint32Array,
  * }} PreinternedTermRecordPlan
  */
+
+/**
+ * Preserve the existing Uint32 admission. The new compact reading alternative
+ * must have Uint16 storage, independently of its prototype or toStringTag.
+ * @param {unknown} value
+ * @returns {value is Uint16Array|Uint32Array}
+ */
+export function isTermRecordReadingIndexArray(value) {
+    return value instanceof Uint32Array || (
+        value instanceof Uint16Array &&
+        typeof TYPED_ARRAY_TAG_DESCRIPTOR?.get === 'function' &&
+        TYPED_ARRAY_TAG_DESCRIPTOR.get.call(value) === 'Uint16Array'
+    );
+}
 
 /**
  * @param {number} [initialStringCapacity]
@@ -231,7 +247,7 @@ export function getTermRecordPreinternedPlan(rows) {
 function validatePlanRowRange(plan, start, count) {
     if (
         !(plan.expressionIndexes instanceof Uint16Array || plan.expressionIndexes instanceof Uint32Array) ||
-        !(plan.readingIndexes instanceof Uint16Array || plan.readingIndexes instanceof Uint32Array) ||
+        !isTermRecordReadingIndexArray(plan.readingIndexes) ||
         !Number.isSafeInteger(start) || start < 0 ||
         !Number.isSafeInteger(count) || count < 0 ||
         start > plan.expressionIndexes.length - count ||
@@ -529,7 +545,7 @@ function hasTermRecordPreinternedPlanShape(plan, count) {
         stringLengths instanceof Uint16Array &&
         stringsBuffer instanceof Uint8Array &&
         (expressionIndexes instanceof Uint16Array || expressionIndexes instanceof Uint32Array) &&
-        (readingIndexes instanceof Uint16Array || readingIndexes instanceof Uint32Array) &&
+        isTermRecordReadingIndexArray(readingIndexes) &&
         expressionIndexes.length >= count && readingIndexes.length >= count &&
         (stringHashes === void 0 || (stringHashes instanceof Uint32Array && stringHashes.length === stringLengths.length)) &&
         (stringOffsets === void 0 || (stringOffsets instanceof Uint32Array && stringOffsets.length === stringLengths.length))
