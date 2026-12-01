@@ -266,3 +266,80 @@ describe.each([Uint32Array, Uint16Array])('compact expression plans with %s read
         expect(actual.contentOffsetBase).toBe(expected.contentOffsetBase)
     })
 })
+
+describe('authentic compact reading storage', () => {
+    test.each([1, 1.5, Number.NaN, 65536])('rejects Float64 reading %s behind a Uint16 prototype and tag', (value) => {
+        const plan = makePlan(Uint16Array)
+        const readings = Float64Array.of(value, 3, 4, 0)
+        Object.setPrototypeOf(readings, Uint16Array.prototype)
+        let tagReads = 0
+        Object.defineProperty(readings, Symbol.toStringTag, {
+            get() {
+                ++tagReads
+                return 'Uint16Array'
+            },
+        })
+        Reflect.set(plan, 'readingIndexes', readings)
+        expect(hasCompleteTermRecordPreinternedPlan(plan, 4)).toBe(false)
+        expect(hasCompletePreparedTermRecordPreinternedPlan(plan, 4)).toBe(false)
+        expect(() => sliceTermRecordPreinternedPlan(plan, 0, 4))
+            .toThrow('Invalid preinterned plan row range')
+        expect(() => selectTermRecordPreinternedPlan(plan, [0]))
+            .toThrow('Invalid preinterned plan row range')
+        const scratch = new Uint32Array(5)
+        expect(() => compactTermRecordPreinternedPlan(plan, 0, 4, scratch))
+            .toThrow('Invalid preinterned plan row range')
+        expect(scratch).toEqual(new Uint32Array(5))
+        expect(tagReads).toBe(0)
+    })
+
+    test.each([Uint16Array, Uint32Array])('does not read an ordinary toStringTag getter on genuine %s readings', (ReadingArray) => {
+        const plan = makePlan(ReadingArray)
+        let tagReads = 0
+        Object.defineProperty(plan.readingIndexes, Symbol.toStringTag, {
+            get() {
+                ++tagReads
+                throw new Error('Ordinary toStringTag getter must not run')
+            },
+        })
+        expect(hasCompleteTermRecordPreinternedPlan(plan, 4)).toBe(true)
+        expect(hasCompletePreparedTermRecordPreinternedPlan(plan, 4)).toBe(true)
+        expect([...selectTermRecordPreinternedPlan(plan, [0, 1])?.readingIndexes ?? []]).toEqual([1, 3])
+        const compacted = compactTermRecordPreinternedPlan(plan, 0, 4, new Uint32Array(5), equals)
+        expect([...compacted?.readingIndexes ?? []]).toEqual([1, 3, 4, 0])
+        expect(tagReads).toBe(0)
+    })
+
+    test.each([false, true])('keeps materialized byte fallback for forged compact readings, with tag getter: %s', async (ownTag) => {
+        const plan = makePlan(Uint16Array)
+        const readings = Float64Array.of(1.5, 3, 4, 0)
+        Object.setPrototypeOf(readings, Uint16Array.prototype)
+        let tagReads = 0
+        if (ownTag) {
+            Object.defineProperty(readings, Symbol.toStringTag, {
+                get() {
+                    ++tagReads
+                    return 'Uint16Array'
+                },
+            })
+        }
+        Reflect.set(plan, 'readingIndexes', readings)
+        const store = new TermRecordOpfsStore()
+        const encoder = new TextEncoder()
+        await store.appendBatchFromArtifactChunkResolvedContent({
+            dictionary: 'Forged compact reading fallback',
+            rowCount: 4,
+            expressionBytesList: ['a', 'c', 'e', 'a'].map((value) => encoder.encode(value)),
+            readingBytesList: ['b', 'd', 'e', 'a'].map((value) => encoder.encode(value)),
+            readingEqualsExpressionList: equals,
+            scoreList: new Int32Array([3, 4, 3, 0]),
+            sequenceList: sequences,
+            termRecordPreinternedPlan: plan,
+        }, [0, 16, 32, 0], [16, 16, 16, 16], 'raw')
+        const records = store.getByIds([1, 2, 3, 4])
+        expect([...records.values()].map((record) => [record.expression, record.reading]))
+            .toEqual([['a', 'b'], ['c', 'd'], ['e', 'e'], ['a', 'a']])
+        expect(store.findTermIds('Forged compact reading fallback', 'b', 'reading')).toEqual([1])
+        expect(tagReads).toBe(0)
+    })
+})
