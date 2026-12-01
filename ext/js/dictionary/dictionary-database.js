@@ -11636,14 +11636,16 @@ this._readTermContentSignature(
                 }
             }
             if (!groupLocalContentDedup) {
+                const hasGroupLocalJournal = (this._groupLocalContentDedupPolicy?.getDiagnostics().journalEntries ?? 0) > 0;
+                if (hasGroupLocalJournal && chunk.contentDedupPlan !== null && typeof chunk.contentDedupPlan === 'object') {
+                    // A dry local resolve may have cached false before this
+                    // journal became visible to global dedup. Invalidate before
+                    // a failing seed can be completed by a different owner.
+                    // An empty global policy leaves source-plan caching intact.
+                    chunk.contentDedupPlan.persistedLookupRequired = null;
+                }
                 if (this._fallbackGroupLocalContentDedup()) {
                     ++importMetrics.dedupGroupLocalFallbackCount;
-                }
-                if (this._groupLocalContentDedupPolicy !== null && chunk.contentDedupPlan !== null && typeof chunk.contentDedupPlan === 'object') {
-                    // Also recompute after resuming an interrupted seed. A dry
-                    // local resolve may have cached false before the journal
-                    // made earlier persisted entries visible to global dedup.
-                    chunk.contentDedupPlan.persistedLookupRequired = null;
                 }
                 dedup = await this._resolveArtifactTermContentDedup(chunk, true);
             }

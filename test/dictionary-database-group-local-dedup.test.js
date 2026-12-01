@@ -156,6 +156,32 @@ describe('bounded source-group content dedup', () => {
         });
     });
 
+    test.each([false, true])('preserves empty-store caching across split source chunks (resolved references=%s)', async (useResolvedContentReferences) => {
+        const {database, persist, run} = createDatabase();
+        const {chunk, plan} = createChunk();
+        const first = {
+            ...chunk, useResolvedContentReferences, rowCount: 2,
+            contentUniqueIndexList: chunk.contentUniqueIndexList.slice(0, 2),
+            contentMetaList: chunk.contentMetaList.slice(0, 8),
+        };
+        const second = {
+            ...chunk, useResolvedContentReferences, rowCount: 2, contentRowStart: 2,
+            contentUniqueIndexList: chunk.contentUniqueIndexList.slice(2),
+            contentMetaList: chunk.contentMetaList.slice(8),
+        };
+        const lookup = vi.spyOn(database, '_findTermEntryContentMetaHashPairIndex');
+        await run(first);
+        expect(plan.persistedLookupRequired).toBe(false);
+        expect(getPolicy(database).getDiagnostics()).toMatchObject({global: true, journalEntries: 0});
+        lookup.mockClear();
+        await run(second);
+        expect(plan.persistedLookupRequired).toBe(false);
+        expect(lookup).not.toHaveBeenCalled();
+        expect(persist).toHaveBeenCalledTimes(2);
+        expect(plan.resolvedFlags).toEqual(new Uint8Array([1, 1]));
+        expect(plan.resolvedOffsets).toEqual(new Float64Array([100, 200]));
+    });
+
     test('falls back before repeated groups exceed the raw-byte budget and reuses all earlier content', async () => {
         const {database, persist, append, run} = createDatabase();
         const first = createChunk();
@@ -228,19 +254,34 @@ describe('bounded source-group content dedup', () => {
         expect(Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').get('10:20')).toHaveLength(1);
     });
 
-    test('recomputes persisted lookup after an interrupted fallback seed is retried', async () => {
+    test.each([
+        {failedEntry: 0, anotherOwnerDrains: false},
+        {failedEntry: 1, anotherOwnerDrains: false},
+        {failedEntry: 0, anotherOwnerDrains: true},
+        {failedEntry: 1, anotherOwnerDrains: true},
+    ])('recomputes lookup after seed entry $failedEntry fails (another owner drains=$anotherOwnerDrains)', async ({failedEntry, anotherOwnerDrains}) => {
         const {database, persist, run} = createDatabase();
         const first = createChunk();
         const second = createChunk();
         await run(first.chunk);
         const original = Reflect.get(database, '_setTermEntryContentMetaByHashPair');
         const failure = new Error('Injected journal seed failure');
-        const set = vi.fn(/** @type {DictionaryDatabase['_setTermEntryContentMetaByHashPair']} */ ((...args) => original.apply(database, args)));
-        set.mockImplementationOnce(() => { throw failure; });
+        let entry = 0;
+        const set = vi.fn(/** @type {DictionaryDatabase['_setTermEntryContentMetaByHashPair']} */ ((...args) => {
+            if (entry++ === failedEntry) { throw failure; }
+            return original.apply(database, args);
+        }));
         Reflect.set(database, '_setTermEntryContentMetaByHashPair', set);
         await expect(run(second.chunk)).rejects.toBe(failure);
-        expect(second.plan.persistedLookupRequired).toBe(false);
-        expect(getPolicy(database).getDiagnostics().global).toBe(true);
+        expect(second.plan.persistedLookupRequired).toBeNull();
+        expect(getPolicy(database).getDiagnostics()).toMatchObject({global: true, journalEntries: 2});
+        if (anotherOwnerDrains) {
+            await Reflect.get(database, '_withGroupLocalContentDedupOwner').call(database, async () => {
+                Reflect.get(database, '_fallbackGroupLocalContentDedup').call(database);
+            });
+            expect(getPolicy(database).getDiagnostics().journalEntries).toBe(0);
+            expect(second.plan.persistedLookupRequired).toBeNull();
+        }
         await run(second.chunk);
         expect(persist).toHaveBeenCalledTimes(1);
         expect(second.plan.resolvedOffsets).toEqual(first.plan.resolvedOffsets);
