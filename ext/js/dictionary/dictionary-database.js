@@ -132,6 +132,7 @@ const TERM_CONTENT_META_SLOT_EMPTY = 0;
 const TERM_CONTENT_META_SLOT_PUBLISHED = 1;
 const TERM_CONTENT_META_SLOT_PENDING = 2;
 const TERM_CONTENT_META_PREALLOC_MAX_ENTRIES = 1024 * 1024;
+const TERM_CONTENT_META_INITIAL_TRIM_MIN_CAPACITY = 256 * 1024;
 const TERM_CONTENT_EXACT_DEDUP_BATCH_SIZE = 4096;
 const HIGH_MEMORY_TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const TERM_CONTENT_RECENT_SOURCE_CACHE_AVERAGE_SAMPLE_COUNT = 64;
@@ -10200,7 +10201,19 @@ db.selectObjects(`
         const oldSlotTable = this._termEntryContentMetaHashPairTable;
         if (!forceRehash && oldCapacity >= requiredCount && oldSlotTable.length === slotCapacity) { return; }
         let capacity = Math.max(16, oldCapacity);
-        while (capacity < requiredCount) { capacity *= 2; }
+        if (capacity < requiredCount) {
+            // A first large reservation already estimates the entire import.
+            // Keep at least three quarters of its power-of-two reserve, while
+            // avoiding unused dense columns when that still fits the estimate.
+            // Later growth returns to the ordinary power-of-two ladder; doubling
+            // a trimmed capacity could otherwise exceed the original allocation.
+            capacity = 16;
+            while (capacity < requiredCount) { capacity *= 2; }
+            if (
+                oldCapacity === 0 && capacity >= TERM_CONTENT_META_INITIAL_TRIM_MIN_CAPACITY &&
+                requiredCount <= capacity * 0.75
+            ) { capacity *= 0.75; }
+        }
         const arena = new TermContentMetadataArena(capacity, slotCapacity);
         /* eslint-disable @stylistic/semi */
         // The high-water mark includes empty IDs retained for reuse after
