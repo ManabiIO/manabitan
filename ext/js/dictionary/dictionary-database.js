@@ -11796,6 +11796,8 @@ this._readTermContentSignature(
             sample.sampledCandidates < 10000 || sample.sampledHits * 50 > sample.sampledCandidates
         )) {
             this._restoreSparseTermContentIndex();
+        } else if (sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS) {
+            this._termContentStore.setSparseImportFlushEnabled?.(true);
         }
     }
 
@@ -11807,6 +11809,7 @@ this._readTermContentSignature(
     _restoreSparseTermContentIndex() {
         const sample = this._sparseTermContentSample;
         if (sample === null) { return; }
+        this._termContentStore.setSparseImportFlushEnabled?.(false);
         this._sparseTermContentSample = null;
         const {groups, stockCapacityHint = 0} = sample;
         if (groups.length === 0 && stockCapacityHint === 0) { return; }
