@@ -45,6 +45,7 @@ import {
     decodeRawTermContentTokenHeader,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
     getRawTermContentBlockReferenceBytes,
+    createRawTermContentCompactBlockDictName,
     decodeRawTermContentSharedGlossaryHeader,
     encodeRawTermContentBinary,
     getRawTermContentGlossaryJsonBytes,
@@ -14808,6 +14809,7 @@ null :
             return rowsById;
         }
         const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
+        /** @type {Map<number, import('./term-record-opfs-store.js').TermRecord>} */
         let recordsById;
         if (view !== null) {
             recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
@@ -14817,8 +14819,14 @@ null :
             recordsById = this._termRecordStore.getByIds(uncachedIds);
         }
         this._assertTermLookupGeneration(generation);
+        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
+        const groupedForSchedule = view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
+            this._groupTermRecordEntriesByContentCacheKey(recordsById) :
+            null;
+        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
+        const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
         const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
-        if (typeof warmSlices === 'function') {
+        if (groupSchedule === null && typeof warmSlices === 'function') {
             try {
                 await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
                     this._termContentStore,
@@ -14830,7 +14838,8 @@ null :
             }
             this._assertTermLookupGeneration(generation);
         }
-        const entryGroups = this._groupTermRecordEntriesByContentCacheKey(recordsById);
+        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} */
+        const entryGroups = groupSchedule ?? groupedForSchedule ?? this._groupTermRecordEntriesByContentCacheKey(recordsById);
         const concurrency = Math.min(8, Math.max(1, entryGroups.length));
         let nextIndex = 0;
         let failed = false;
@@ -14881,6 +14890,45 @@ null :
         if (failed) { throw firstError; }
         this._assertTermLookupGeneration(generation);
         return rowsById;
+    }
+
+    /**
+     * Starts one ordinary hydration group per cold page in the first worker wave.
+     * Unsupported snapshots, mixed groups, or warm pages retain the stock path.
+     * @param {import('./term-record-opfs-store.js').ExactLookupView|null} view
+     * @param {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} groups
+     * @returns {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null}
+     */
+    _scheduleColdCompactReferenceGroups(view, groups) {
+        if (view === null || groups.length < 8 || groups.length > 32 || !view.isCurrent() ||
+        this._onlineContentSnapshots !== null || this._onlineContentPublicationRecoveryRequired ||
+        typeof this._termContentStore.getColdReferencePageKeys !== 'function') { return null; }
+        const offsets = [];
+        const eligibleContentDictName = createRawTermContentCompactBlockDictName('jmdict');
+        for (const group of groups) {
+            const record = group[0][1];
+            // The suffix identifies the persisted codec/layout, not the dictionary title.
+            if (group.some(([, item]) => item.dictionary !== view.dictionaryName) ||
+            record.entryContentDictName !== eligibleContentDictName ||
+            getRawTermContentBlockReferenceBytes(record.entryContentDictName) !== RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES ||
+            !Number.isSafeInteger(record.entryContentLength) || record.entryContentLength <= 0) { return null; }
+            offsets.push(record.entryContentOffset);
+        }
+        const pages = this._termContentStore.getColdReferencePageKeys(offsets, RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
+        if (pages === null || pages.length !== groups.length || pages.some((page) => !Number.isSafeInteger(page) || page < 0)) { return null; }
+        const seen = new Set();
+        const first = [];
+        const rest = [];
+        for (let i = 0; i < groups.length; ++i) {
+            const page = pages[i];
+            if (seen.has(page)) {
+                rest.push(groups[i]);
+            } else {
+                seen.add(page);
+                first.push(groups[i]);
+            }
+        }
+        return [...first, ...rest];
     }
 
     /**
