@@ -1146,7 +1146,7 @@ export class DictionaryDatabase {
         const db = this._requireDb();
         this._transitionBulkImportState(BULK_IMPORT_STATE_ACTIVE, BULK_IMPORT_STATE_FINALIZING);
         this._groupLocalContentDedupClosing = this._experimentalGroupLocalContentDedup ||
-            this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
+        this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
         return db;
     }
 
@@ -1161,7 +1161,7 @@ export class DictionaryDatabase {
         const expectedState = this._bulkImportState;
         this._transitionBulkImportState(expectedState, BULK_IMPORT_STATE_FINALIZING);
         this._groupLocalContentDedupClosing = this._experimentalGroupLocalContentDedup ||
-            this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
+        this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
         this._invalidateGenerationMediaReads();
     }
 
@@ -11419,7 +11419,10 @@ this._readTermContentSignature(
         const previous = this._groupLocalContentDedupTail;
         let resolveOwner;
         let rejectOwner;
-        const owner = new Promise((resolve, reject) => { resolveOwner = resolve; rejectOwner = reject; });
+        const owner = new Promise((resolve, reject) => {
+            resolveOwner = resolve;
+            rejectOwner = reject;
+        });
         this._groupLocalContentDedupTail = owner;
         void owner.catch(() => {});
         try {
@@ -11609,6 +11612,7 @@ this._readTermContentSignature(
                 (this._groupLocalContentDedupDictionary === null || this._groupLocalContentDedupDictionary === chunk.dictionary) &&
                 this._canUseGroupLocalContentDedup(chunk)
             );
+            /** @type {Awaited<ReturnType<DictionaryDatabase['_resolveArtifactTermContentDedup']>>} */
             let dedup;
             if (groupLocalContentDedup) {
                 if (policy === null) {
@@ -11618,8 +11622,12 @@ this._readTermContentSignature(
                 }
                 dedup = await this._resolveArtifactTermContentDedup(chunk, false, true);
                 const tGroupLocalPrepareStart = safePerformance.now();
-                const token = policy.prepare(chunk.contentMetaList, dedup.contentDedupPlan.uniqueRowIndexes,
-                    dedup.pendingContentSpans.lengths, chunk.contentMetaByUniqueIndex === true);
+                const token = policy.prepare(
+                    chunk.contentMetaList,
+                    dedup.contentDedupPlan.uniqueRowIndexes,
+                    dedup.pendingContentSpans.lengths,
+                    chunk.contentMetaByUniqueIndex === true,
+                );
                 importMetrics.dedupGroupLocalPrepareMs += safePerformance.now() - tGroupLocalPrepareStart;
                 if (token !== null) {
                     groupLocalReservation = {policy, token};
@@ -11929,8 +11937,12 @@ this._readTermContentSignature(
                 }
                 const tGroupLocalCommitStart = safePerformance.now();
                 const {rawBytes, possibleDuplicateBytes} = owner.getPreparedMetrics(token);
-                owner.commit(token, groupLocalPersistence.pendingOffsets, groupLocalPersistence.pendingLengths,
-                    groupLocalPersistence.pendingResolvedDictNames);
+                owner.commit(
+                    token,
+                    groupLocalPersistence.pendingOffsets,
+                    groupLocalPersistence.pendingLengths,
+                    groupLocalPersistence.pendingResolvedDictNames,
+                );
                 importMetrics.dedupGroupLocalCommitMs += safePerformance.now() - tGroupLocalCommitStart;
                 importMetrics.dedupGroupLocalRawBytes += rawBytes;
                 importMetrics.dedupGroupLocalPossibleDuplicateBytes += possibleDuplicateBytes;
