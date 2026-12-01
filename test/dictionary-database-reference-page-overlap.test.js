@@ -9,6 +9,7 @@
 
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
+import {createRawTermContentCompactBlockDictName} from '../ext/js/dictionary/raw-term-content.js';
 import {TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
 
 const pageBytes = 64 * 1024;
@@ -64,7 +65,7 @@ function createFetchHarness(records, {pageKeys = null, warm = vi.fn(async () => 
     return {database, store, view, warmSlices: warm, getColdReferencePageKeys};
 }
 
-describe('cold JMdict reference-page overlap', () => {
+describe('cold compact-reference page overlap', () => {
     test('schedules one existing group from each page first and preserves group contents', () => {
         const pages = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
         const records = createRecords(pages);
@@ -86,18 +87,22 @@ describe('cold JMdict reference-page overlap', () => {
         expect(result.slice(4)).toEqual([...groups.slice(1, 6), ...groups.slice(7, 10), ...groups.slice(11, 13), ...groups.slice(14)]);
     });
 
-    test('uses compact-reference layout identity, independent of its codec suffix', () => {
+    test('qualifies by the measured compact codec, independent of dictionary title', () => {
         const records = createRecords([0, 0, 1, 1, 2, 2, 3, 3]);
-        for (const record of records.values()) { record.entryContentDictName = 'raw-block-v2:another-preset'; }
+        for (const record of records.values()) { record.entryContentDictName = createRawTermContentCompactBlockDictName('jmdict'); }
         /** @type {PageKeys} */
         const pageKeys = (offsets) => offsets.map((offset) => Math.floor(offset / pageBytes));
         const {database, view} = createFetchHarness(records, {pageKeys});
+        view.dictionaryName = 'Jitendex';
+        for (const record of records.values()) { record.dictionary = 'Jitendex'; }
         const schedule = /** @type {(view: import('core').SafeAny, groups: import('core').SafeAny) => import('core').SafeAny} */ (
             Reflect.get(database, '_scheduleColdCompactReferenceGroups').bind(database)
         );
         const groups = /** @type {TermRecordGroups} */ ([...records].map((entry) => [entry]));
 
         expect(schedule(view, groups)).not.toBeNull();
+        for (const record of records.values()) { record.entryContentDictName = createRawTermContentCompactBlockDictName('another-preset'); }
+        expect(schedule(view, groups)).toBeNull();
         for (const record of records.values()) { record.entryContentDictName = 'raw-block-v1:jmdict'; }
         expect(schedule(view, groups)).toBeNull();
     });

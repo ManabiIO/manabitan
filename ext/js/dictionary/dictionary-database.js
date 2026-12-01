@@ -45,6 +45,7 @@ import {
     decodeRawTermContentTokenHeader,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
     getRawTermContentBlockReferenceBytes,
+    createRawTermContentCompactBlockDictName,
     decodeRawTermContentSharedGlossaryHeader,
     encodeRawTermContentBinary,
     getRawTermContentGlossaryJsonBytes,
@@ -14903,10 +14904,12 @@ null :
         this._onlineContentSnapshots !== null || this._onlineContentPublicationRecoveryRequired ||
         typeof this._termContentStore.getColdReferencePageKeys !== 'function') { return null; }
         const offsets = [];
+        const eligibleContentDictName = createRawTermContentCompactBlockDictName('jmdict');
         for (const group of groups) {
             const record = group[0][1];
             // The suffix identifies the persisted codec/layout, not the dictionary title.
             if (group.some(([, item]) => item.dictionary !== view.dictionaryName) ||
+            record.entryContentDictName !== eligibleContentDictName ||
             getRawTermContentBlockReferenceBytes(record.entryContentDictName) !== RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES ||
             !Number.isSafeInteger(record.entryContentLength) || record.entryContentLength <= 0) { return null; }
             offsets.push(record.entryContentOffset);
