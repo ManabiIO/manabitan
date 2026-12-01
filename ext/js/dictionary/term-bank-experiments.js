@@ -23,6 +23,7 @@
  * middle-CPU parser policy default on. Snapshot before asynchronous work and
  * copy effective values into each worker request.
  * Explicit false opts out for diagnostics; no toggle survives an import.
+ * Exact compact glossary lists also default on; false retains MBR6 content.
  * @param {import('dictionary-importer').ImportExperiments} [options]
  * @returns {Readonly<Required<import('dictionary-importer').ImportExperiments>>}
  */
@@ -42,6 +43,7 @@ export function snapshotTermBankExperiments(options = {}) {
         experimentalFusedSingleBank: options.experimentalFusedSingleBank === true,
         experimentalGlobalExactContentReuse: options.experimentalGlobalExactContentReuse === true,
         experimentalFastGlossaryNormalization: options.experimentalFastGlossaryNormalization === true,
+        experimentalCompactGlossaryLists: typeof options.experimentalCompactGlossaryLists === 'undefined' || options.experimentalCompactGlossaryLists === true,
     })
 }
 
@@ -56,5 +58,6 @@ export function getTermBankExperimentMask(options) {
     (options.experimentalNativeEscapedKeys === true ? 2 : 0) |
     (options.experimentalValidatedGlossaryReuse === true ? 4 : 0) |
     (options.experimentalGlobalExactContentReuse === true ? 8 : 0) |
-    (options.experimentalFastGlossaryNormalization === true ? 16 : 0)
+    (options.experimentalFastGlossaryNormalization === true ? 16 : 0) |
+    (options.experimentalCompactGlossaryLists === true ? 32 : 0)
 }

@@ -77,6 +77,8 @@ export type ImportExperiments = {
     experimentalFusedSingleBank?: boolean;
     experimentalGlobalExactContentReuse?: boolean;
     experimentalFastGlossaryNormalization?: boolean;
+    /** Default true: exact MBR7 glossary lists. Explicit false retains MBR6 for diagnostics. */
+    experimentalCompactGlossaryLists?: boolean;
 };
 
 export type ImportDetails = ImportExperiments & {

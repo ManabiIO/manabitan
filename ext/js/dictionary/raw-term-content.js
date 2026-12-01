@@ -24,6 +24,7 @@ const RAW_TERM_CONTENT_SHARED_GLOSSARY_HEADER_BYTES = 28;
 const RAW_TERM_CONTENT_BLOCK_REFERENCE_MAGIC = new Uint8Array([0x4d, 0x42, 0x52, 0x35]);
 const RAW_TERM_CONTENT_BLOCK_REFERENCE_MAGIC_U32 = 0x3552424d;
 const RAW_TERM_CONTENT_TOKEN_MAGIC = new Uint8Array([0x4d, 0x42, 0x52, 0x36]);
+const RAW_TERM_CONTENT_COMPACT_LIST_VERSION = 0x37;
 const RAW_TERM_CONTENT_TOKEN_HEADER_BYTES = 4;
 const U32_RANGE = 0x100000000;
 const JSON_TOKEN_INLINE_SCAN_MAX_BYTES = 64;
@@ -54,7 +55,24 @@ export function isRawTermContentTokenBinary(bytes) {
         bytes[0] === RAW_TERM_CONTENT_TOKEN_MAGIC[0] &&
         bytes[1] === RAW_TERM_CONTENT_TOKEN_MAGIC[1] &&
         bytes[2] === RAW_TERM_CONTENT_TOKEN_MAGIC[2] &&
-        bytes[3] === RAW_TERM_CONTENT_TOKEN_MAGIC[3]
+        (bytes[3] === RAW_TERM_CONTENT_TOKEN_MAGIC[3] || bytes[3] === RAW_TERM_CONTENT_COMPACT_LIST_VERSION)
+    );
+}
+
+/**
+ * Identifies a compact token payload within an already bounded content span.
+ * @param {Uint8Array} bytes
+ * @param {number} [offset]
+ * @param {number} [length]
+ * @returns {boolean}
+ */
+export function isRawTermContentCompactListBinary(bytes, offset = 0, length = bytes.byteLength - offset) {
+    return (
+        length >= RAW_TERM_CONTENT_TOKEN_HEADER_BYTES &&
+        bytes[offset + 3] === RAW_TERM_CONTENT_COMPACT_LIST_VERSION &&
+        bytes[offset] === RAW_TERM_CONTENT_TOKEN_MAGIC[0] &&
+        bytes[offset + 1] === RAW_TERM_CONTENT_TOKEN_MAGIC[1] &&
+        bytes[offset + 2] === RAW_TERM_CONTENT_TOKEN_MAGIC[2]
     );
 }
 
@@ -600,11 +618,40 @@ export function decodeRawTermContentTokenBinary(bytes, textDecoder) {
     if (header === null) {
         return null;
     }
-    const glossaryJson = decodeRawTermBytes(bytes.subarray(
-        header.glossaryJsonOffset,
-        header.glossaryJsonOffset + header.glossaryJsonLength,
-    ), textDecoder);
+    const glossaryJson = decodeRawTermContentTokenGlossaryJson(bytes, header.glossaryJsonOffset, header.glossaryJsonLength, textDecoder);
+    if (glossaryJson === null) { return null; }
     return {rules: header.rules, definitionTags: header.definitionTags, termTags: header.termTags, glossaryJson};
+}
+
+/**
+ * Reconstructs the exact JSON spelling of an encoded compact glossary list.
+ * The marker retains whether the source used one leaf object or an array.
+ * Original JSON string tokens retain their escaping and Unicode spelling.
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} length
+ * @param {TextDecoder} textDecoder
+ * @returns {string|null}
+ */
+export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, textDecoder) {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 4 || length <= 0 || offset > bytes.byteLength - length) { return null; }
+    const payload = decodeRawTermBytes(bytes.subarray(offset, offset + length), textDecoder);
+    if (bytes[3] !== RAW_TERM_CONTENT_COMPACT_LIST_VERSION) { return payload; }
+    const kind = payload[0];
+    if (kind !== 's' && kind !== 'm') { return null; }
+    const tokens = payload.substring(1).split('\0');
+    if (kind === 's' && tokens.length !== 1) { return null; }
+    for (const token of tokens) {
+        if (token.length < 2 || token.charCodeAt(0) !== 0x22 || token.charCodeAt(token.length - 1) !== 0x22) { return null; }
+        try {
+            if (typeof parseJson(token) !== 'string') { return null; }
+        } catch {
+            return null;
+        }
+    }
+    const leaves = tokens.map((token) => `{"content":${token},"tag":"li"}`).join(',');
+    const content = kind === 'm' ? `[${leaves}]` : leaves;
+    return `[{"content":{"content":${content},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]`;
 }
 
 /**

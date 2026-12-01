@@ -43,6 +43,7 @@ import {
 import {
     decodeRawTermContentHeader,
     decodeRawTermContentTokenHeader,
+    decodeRawTermContentTokenGlossaryJson,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
     getRawTermContentBlockReferenceBytes,
     decodeRawTermContentSharedGlossaryHeader,
@@ -52,6 +53,7 @@ import {
     isValidRawTermContentBinary,
     isRawTermContentSharedGlossaryBinary,
     isRawTermContentTokenBinary,
+    isRawTermContentCompactListBinary,
     isValidRawTermContentSharedGlossaryBinary,
     RAW_TERM_CONTENT_DICT_NAME,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
@@ -95,7 +97,8 @@ const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
 const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
 const ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION = 12;
 const REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION = 13;
-const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION;
+const COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION = 14;
+const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION;
 const DICTIONARY_PURGE_MARKER = 'manabitan-dictionary-purge-pending';
 const DICTIONARY_STORAGE_UPGRADE_REASON = 'Dictionary storage was upgraded. Download or import this dictionary again.';
 const TERM_ENTRY_CONTENT_CACHE_MAX_ENTRIES = 4096;
@@ -477,13 +480,14 @@ function parseContentHashHexPair(value) {
 /**
  * @param {Uint8Array[]} chunks
  * @param {number} targetBytes
- * @returns {{packedChunks: Uint8Array[], sourceChunkIndices: Uint32Array, sourceChunkLocalOffsets: Uint32Array}}
+ * @returns {{packedChunks: Uint8Array[], sourceChunkIndices: Uint32Array, sourceChunkLocalOffsets: Uint32Array, hasCompactGlossaryContent: boolean}}
  */
 function packContentChunksIntoSlabs(chunks, targetBytes) {
     /** @type {Uint8Array[]} */
     const packedChunks = [];
     const sourceChunkIndices = new Uint32Array(chunks.length);
     const sourceChunkLocalOffsets = new Uint32Array(chunks.length);
+    let hasCompactGlossaryContent = false;
     let startIndex = 0;
     while (startIndex < chunks.length) {
         let totalBytes = 0;
@@ -508,6 +512,7 @@ function packContentChunksIntoSlabs(chunks, targetBytes) {
         let offset = 0;
         for (let i = startIndex; i < endIndex; ++i) {
             const chunk = chunks[i];
+            hasCompactGlossaryContent ||= isRawTermContentCompactListBinary(chunk);
             sourceChunkIndices[i] = packedIndex;
             sourceChunkLocalOffsets[i] = offset;
             packed.set(chunk, offset);
@@ -516,7 +521,7 @@ function packContentChunksIntoSlabs(chunks, targetBytes) {
         packedChunks.push(packed);
         startIndex = endIndex;
     }
-    return {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets};
+    return {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets, hasCompactGlossaryContent};
 }
 
 
@@ -524,7 +529,7 @@ function packContentChunksIntoSlabs(chunks, targetBytes) {
  * @param {Uint8Array[]} chunks
  * @param {number} targetBytes
  * @param {number} fixedChunkBytes
- * @returns {{packedChunks: Uint8Array[], packedRowStarts: Uint32Array, packedRowCounts: Uint32Array}}
+ * @returns {{packedChunks: Uint8Array[], packedRowStarts: Uint32Array, packedRowCounts: Uint32Array, hasCompactGlossaryContent: boolean}}
  */
 function packFixedSizeContentChunksIntoSlabs(chunks, targetBytes, fixedChunkBytes) {
     /** @type {Uint8Array[]} */
@@ -534,18 +539,21 @@ function packFixedSizeContentChunksIntoSlabs(chunks, targetBytes, fixedChunkByte
             packedChunks,
             packedRowStarts: new Uint32Array(0),
             packedRowCounts: new Uint32Array(0),
+            hasCompactGlossaryContent: false,
         };
     }
     const rowsPerPackedChunk = Math.max(1, Math.floor(targetBytes / fixedChunkBytes));
     const packedChunkCount = Math.ceil(chunks.length / rowsPerPackedChunk);
     const packedRowStarts = new Uint32Array(packedChunkCount);
     const packedRowCounts = new Uint32Array(packedChunkCount);
+    let hasCompactGlossaryContent = false;
     for (let startIndex = 0, packedIndex = 0; startIndex < chunks.length; ++packedIndex) {
         const endIndex = Math.min(chunks.length, startIndex + rowsPerPackedChunk);
         const rowCount = endIndex - startIndex;
         const packed = new Uint8Array(rowCount * fixedChunkBytes);
         let offset = 0;
         for (let i = startIndex; i < endIndex; ++i) {
+            hasCompactGlossaryContent ||= isRawTermContentCompactListBinary(chunks[i]);
             packed.set(chunks[i], offset);
             offset += fixedChunkBytes;
         }
@@ -554,7 +562,7 @@ function packFixedSizeContentChunksIntoSlabs(chunks, targetBytes, fixedChunkByte
         packedRowCounts[packedIndex] = rowCount;
         startIndex = endIndex;
     }
-    return {packedChunks, packedRowStarts, packedRowCounts};
+    return {packedChunks, packedRowStarts, packedRowCounts, hasCompactGlossaryContent};
 }
 
 /** @typedef {{version: 1, legacy?: true, regions: import('./term-content-storage-snapshots.js').ContentRootRegion[]}} OnlineContentRootManifest */
@@ -746,6 +754,8 @@ export class DictionaryDatabase {
         this._onlineContentLayoutManifestCache = new Map();
         /** @type {'baseline'|'raw-bytes'} */
         this._termContentStorageMode = TERM_CONTENT_STORAGE_MODE_BASELINE;
+        /** @type {boolean} */
+        this._bulkImportHasCompactGlossaryContent = false;
         /** @type {Map<string, boolean>} */
         this._termExactPresenceCache = new Map();
         /** @type {number} */
@@ -884,6 +894,7 @@ export class DictionaryDatabase {
         /** @type {TermContentBlockStore} */
         this._termContentBlockStore = new TermContentBlockStore(this._termContentStore, {
             blockTargetBytes: TERM_CONTENT_BLOCK_TARGET_BYTES,
+            onCompactGlossaryContent: this._noteCompactGlossaryContent.bind(this),
         });
         this._termContentBlockStore.setOnlineFrameResolver(this._resolveOnlineContentFrame.bind(this));
         this._termContentBlockStore.setReadContextProvider(this._acquireTermContentReadContext.bind(this));
@@ -1117,6 +1128,7 @@ export class DictionaryDatabase {
         if (this._bulkImportState !== BULK_IMPORT_STATE_IDLE) {
             throw new Error('A dictionary bulk import is already active');
         }
+        this._bulkImportHasCompactGlossaryContent = false;
         this._transitionBulkImportState(BULK_IMPORT_STATE_IDLE, BULK_IMPORT_STATE_ACTIVE);
     }
 
@@ -1173,6 +1185,7 @@ export class DictionaryDatabase {
 
     /** Returns the lifecycle to idle after setup or finalization cleanup. */
     _endBulkImportLifecycle() {
+        this._bulkImportHasCompactGlossaryContent = false;
         this._generationMediaWrite = null;
         if (this._bulkImportState === BULK_IMPORT_STATE_IDLE) { return; }
         if (this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
@@ -1815,9 +1828,14 @@ export class DictionaryDatabase {
                             1,
                         );
                     }
-                    const requiredSchemaVersion = referenceTableFieldChunkCount > 0 ?
+                    const existingRequiredSchemaVersion = referenceTableFieldChunkCount > 0 ?
                         REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION :
                         (isGenerationMediaDescriptor(publication?.summary.generationMedia) ? PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION : 0);
+                    // Publish the reader floor with actual observed MBR7 content.
+                    // Optimization flags cannot admit a new persisted format.
+                    const requiredSchemaVersion = this._bulkImportHasCompactGlossaryContent ?
+                        COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION :
+                        existingRequiredSchemaVersion;
                     if (requiredSchemaVersion > 0) {
                         // Actual new-format bytes and the publication become durable
                         // together. Online and media imports must preserve this floor.
@@ -11018,6 +11036,7 @@ this._readTermContentSignature(
                     const row = /** @type {import('dictionary-database').DatabaseTermEntry} */ (items[i + j]);
                     const precomputedContentBytes = row.termEntryContentBytes instanceof Uint8Array ? row.termEntryContentBytes : this._getRawTermContentBytesIfAvailable(row);
                     if (precomputedContentBytes instanceof Uint8Array) {
+                        if (isRawTermContentCompactListBinary(precomputedContentBytes)) { this._noteCompactGlossaryContent(); }
                         contentChunks[j] = precomputedContentBytes;
                         continue;
                     }
@@ -11036,10 +11055,11 @@ this._readTermContentSignature(
                     );
                 }
                 if (this._termContentStorageMode === TERM_CONTENT_STORAGE_MODE_RAW_BYTES) {
-                    const {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets} = packContentChunksIntoSlabs(
+                    const {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets, hasCompactGlossaryContent} = packContentChunksIntoSlabs(
                         contentChunks,
                         this._rawTermContentPackTargetBytes,
                     );
+                    if (hasCompactGlossaryContent) { this._noteCompactGlossaryContent(); }
                     /** @type {number[]} */
                     const packedOffsets = new Array(packedChunks.length);
                     /** @type {number[]} */
@@ -11222,11 +11242,12 @@ this._readTermContentSignature(
                     }
                 }
                 if (useFixedSizePacking) {
-                    const {packedChunks, packedRowStarts, packedRowCounts} = packFixedSizeContentChunksIntoSlabs(
+                    const {packedChunks, packedRowStarts, packedRowCounts, hasCompactGlossaryContent} = packFixedSizeContentChunksIntoSlabs(
                         contentChunks,
                         this._rawTermContentPackTargetBytes,
                         firstContentLength,
                     );
+                    if (hasCompactGlossaryContent) { this._noteCompactGlossaryContent(); }
                     /** @type {number[]} */
                     const packedOffsets = new Array(packedChunks.length);
                     /** @type {number[]} */
@@ -11251,10 +11272,11 @@ this._readTermContentSignature(
                         }
                     }
                 } else {
-                    const {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets} = packContentChunksIntoSlabs(
+                    const {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets, hasCompactGlossaryContent} = packContentChunksIntoSlabs(
                         contentChunks,
                         this._rawTermContentPackTargetBytes,
                     );
+                    if (hasCompactGlossaryContent) { this._noteCompactGlossaryContent(); }
                     /** @type {number[]} */
                     const packedOffsets = new Array(packedChunks.length);
                     /** @type {number[]} */
@@ -11267,6 +11289,7 @@ this._readTermContentSignature(
                     }
                 }
             } else {
+                if (contentChunks.some((bytes) => isRawTermContentCompactListBinary(bytes))) { this._noteCompactGlossaryContent(); }
                 await this._termContentStore.appendBatchToArrays(contentChunks, contentOffsets, contentLengths);
             }
             if (typeof chunk.uniformContentDictName !== 'undefined') {
@@ -12642,6 +12665,12 @@ null :
         } finally {
             if (ownsBlockSession) { blockSession.close(); }
         }
+        // A cancelled import can finish block selection after a new session
+        // starts. Its fallback must not publish content or a format witness
+        // into the replacement session.
+        if (!ownsBlockSession && this._termContentBlockImportSession !== blockSession) {
+            throw new Error('Term content import session changed during persistence');
+        }
         if (blockStorage !== null) {
             return {
                 pendingOffsets: blockStorage.contentOffsets,
@@ -13717,6 +13746,19 @@ null :
             throw new Error(`Dictionary storage schema ${installedSchemaVersion} is newer than this build supports (${MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION}). Update Manabitan before opening these dictionaries.`);
         }
         return installedSchemaVersion;
+    }
+
+    /**
+     * Records an actual compact content payload while its write transaction owns
+     * publication. Bulk imports defer the floor until their final publication;
+     * ordinary local transactions raise it now and roll it back on failure.
+     */
+    _noteCompactGlossaryContent() {
+        if (this._bulkImportTransactionOpen) {
+            this._bulkImportHasCompactGlossaryContent = true;
+        } else {
+            this._raiseDictionaryStorageVersion(COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION);
+        }
     }
 
     /**
@@ -14882,7 +14924,10 @@ null :
                                     rawContentHeader.glossaryJsonOffset,
                                     rawContentHeader.glossaryJsonLength,
                                 );
-                                let glossaryJson = this._textDecoder.decode(rawGlossaryJsonBytes);
+                                let glossaryJson = isRawTermContentTokenBinary(contentBytes) ?
+                                    decodeRawTermContentTokenGlossaryJson(contentBytes, rawContentHeader.glossaryJsonOffset, rawContentHeader.glossaryJsonLength, this._textDecoder) :
+                                    this._textDecoder.decode(rawGlossaryJsonBytes);
+                                if (glossaryJson === null) { throw new Error('Invalid compact term glossary payload'); }
                                 glossary = parseJson(glossaryJson);
                                 if (!Array.isArray(glossary)) {
                                     throw new Error('Term glossary payload is not an array');
@@ -15625,6 +15670,7 @@ null :
                     this._rawTermContentPackTargetBytes,
                     firstContentLength,
                 );
+                if (packed.hasCompactGlossaryContent) { this._noteCompactGlossaryContent(); }
                 storedChunks = packed.packedChunks;
                 entryToStoredChunkIndexes = new Uint32Array(contentBytesList.length);
                 entryToStoredChunkOffsets = new Uint32Array(contentBytesList.length);
@@ -15639,6 +15685,7 @@ null :
                 }
             } else {
                 const packed = packContentChunksIntoSlabs(contentBytesList, this._rawTermContentPackTargetBytes);
+                if (packed.hasCompactGlossaryContent) { this._noteCompactGlossaryContent(); }
                 storedChunks = packed.packedChunks;
                 entryToStoredChunkIndexes = packed.sourceChunkIndices;
                 entryToStoredChunkOffsets = packed.sourceChunkLocalOffsets;
@@ -15671,6 +15718,7 @@ null :
         /** @type {string[]} */
         const contentDictNames = [];
         for (const contentBytes of contentBytesList) {
+            if (isRawTermContentCompactListBinary(contentBytes)) { this._noteCompactGlossaryContent(); }
             let storedBytes = contentBytes;
             let effectiveDictName = 'raw';
             if (contentBytes.byteLength >= this._termContentCompressionMinBytes) {

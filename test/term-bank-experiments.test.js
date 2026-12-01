@@ -41,6 +41,7 @@ const flagNames = /** @type {Array<keyof Experiments>} */ ([
     'experimentalFusedSingleBank',
     'experimentalGlobalExactContentReuse',
     'experimentalFastGlossaryNormalization',
+    'experimentalCompactGlossaryLists',
 ])
 /**
  * @param {number} mask
@@ -170,12 +171,15 @@ describe('term-bank experiment defaults', () => {
         const input = {experimentalTermBankSpans: true}
         const snap = snapshotTermBankExperiments(input)
         input.experimentalTermBankSpans = false
-        expect(snap).toEqual(flags(5))
+        expect(snap).toEqual(flags(69))
         expect(Object.isFrozen(snap)).toBe(true)
-        expect(snapshotTermBankExperiments()).toEqual(flags(4))
+        expect(snapshotTermBankExperiments()).toEqual(flags(68))
         expect(snapshotTermBankExperiments({experimentalValidatedGlossaryReuse: false}).experimentalValidatedGlossaryReuse).toBe(false)
         expect(getTermBankExperimentMask(flags(63))).toBe(31)
-        expect(snapshotTermBankExperiments(/** @type {Experiments} */ (/** @type {unknown} */ ({experimentalTermBankSpans: 'true'})))).toEqual(flags(4))
+        expect(getTermBankExperimentMask(flags(127))).toBe(63)
+        expect(snapshotTermBankExperiments().experimentalCompactGlossaryLists).toBe(true)
+        expect(getTermBankExperimentMask(snapshotTermBankExperiments())).toBe(36)
+        expect(snapshotTermBankExperiments(/** @type {Experiments} */ (/** @type {unknown} */ ({experimentalTermBankSpans: 'true'})))).toEqual(flags(68))
     })
 
     const glossary = [{type: 'structured-content', content: [{tag: 'span', content: '日本語'}, {tag: 'ruby', content: '読み'}]}]
@@ -217,7 +221,7 @@ describe('term-bank experiment defaults', () => {
         expect(candidate.profile.fusedParseAttempts).toBe(1)
         expect(candidate.profile.fusedSingleBankGroups).toBe(1)
         const again = await parse(sources)
-        expect(again.profile.experiments).toEqual(flags(4))
+        expect(again.profile.experiments).toEqual(flags(68))
         expect(again.profile.fusedParseAttempts).toBe(0)
         expect(again.rows).toEqual(baseline.rows)
     })
@@ -919,5 +923,19 @@ describe('compression experiment admission', () => {
             expect(snapshotTermBankExperiments(options)[name]).toBe(false)
         }
         expect(snapshotTermBankExperiments({[name]: true})[name]).toBe(true)
+    })
+})
+
+describe('compact glossary default admission', () => {
+    test('defaults on and accepts only literal booleans when supplied', () => {
+        expect(snapshotTermBankExperiments().experimentalCompactGlossaryLists).toBe(true)
+        expect(snapshotTermBankExperiments({experimentalCompactGlossaryLists: undefined}).experimentalCompactGlossaryLists).toBe(true)
+        expect(snapshotTermBankExperiments({experimentalCompactGlossaryLists: true}).experimentalCompactGlossaryLists).toBe(true)
+        for (const value of [false, 0, 1, null, 'true', 'false', {}]) {
+            const options = /** @type {Experiments} */ (/** @type {unknown} */ ({experimentalCompactGlossaryLists: value}))
+            const snapshot = snapshotTermBankExperiments(options)
+            expect(snapshot.experimentalCompactGlossaryLists).toBe(false)
+            expect(getTermBankExperimentMask(snapshot) & 32).toBe(0)
+        }
     })
 })

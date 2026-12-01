@@ -25,6 +25,7 @@ import {
     decodeRawTermContentBlockReference,
     decodeRawTermContentCompactBlockReference,
     getRawTermContentBlockCompressionDictName,
+    isRawTermContentCompactListBinary,
     RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX,
@@ -249,13 +250,15 @@ export class ByteBoundedLruCache {
 export class TermContentBlockStore {
     /**
      * @param {import('./term-content-opfs-store.js').TermContentOpfsStore} contentStore
-     * @param {{blockTargetBytes?: number, referencePackTargetBytes?: number, minInputBytes?: number, minSavingsRatio?: number, cacheMaxBytes?: number}} [options]
+     * @param {{blockTargetBytes?: number, referencePackTargetBytes?: number, minInputBytes?: number, minSavingsRatio?: number, cacheMaxBytes?: number, onCompactGlossaryContent?: () => void}} [options]
      */
     constructor(contentStore, options = {}) {
         /** @type {ReturnType<typeof snapshotTermBankExperiments>} */
         this._compressionExperiments = snapshotTermBankExperiments();
         /** @type {import('./term-content-opfs-store.js').TermContentOpfsStore} */
         this._contentStore = contentStore;
+        /** @type {(() => void)|null} */
+        this._onCompactGlossaryContent = options.onCompactGlossaryContent ?? null;
         /** @type {number} */
         this._blockTargetBytes = options.blockTargetBytes ?? DEFAULT_BLOCK_TARGET_BYTES;
         /** @type {number} */
@@ -1160,7 +1163,14 @@ await readContext.resolveFrame(identity) :
      */
     async tryAppend(contentBytesList, compressionDictName, force = false) {
         if (contentBytesList.length === 0) { return null; }
-        const sourceLengths = Uint32Array.from(contentBytesList, ({byteLength}) => byteLength);
+        let hasCompactGlossaryContent = false;
+        const sourceLengths = Uint32Array.from(contentBytesList, (bytes) => {
+            if (!hasCompactGlossaryContent && this._onCompactGlossaryContent !== null && isRawTermContentCompactListBinary(bytes)) {
+                hasCompactGlossaryContent = true;
+            }
+            return bytes.byteLength;
+        });
+        if (hasCompactGlossaryContent) { this._onCompactGlossaryContent?.(); }
         return await this._tryAppendPacked(
             () => packContentChunksIntoSlabs(contentBytesList, sourceLengths, this._blockTargetBytes),
             sourceLengths,
@@ -1181,7 +1191,7 @@ await readContext.resolveFrame(identity) :
      */
     async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
-        const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
+        const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths, this._onCompactGlossaryContent);
         if (uncompressedBytes === 0) { return null; }
         if (
             (compressionDictName === 'jmdict' || this._compressionExperiments.experimentalGenericSpanCompression === true) &&
@@ -1234,7 +1244,7 @@ await readContext.resolveFrame(identity) :
      */
     tryBeginAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
-        const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
+        const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths, this._onCompactGlossaryContent);
         if (
             uncompressedBytes === 0 ||
             compressionDictName !== 'jmdict' ||
@@ -1751,10 +1761,11 @@ function shouldSelectInitialSharedBlockStorage(
  * @param {Uint8Array} sourceBytes
  * @param {Uint32Array} sourceOffsets
  * @param {Uint32Array} sourceLengths
+ * @param {(() => void)|null} onCompactGlossaryContent
  * @returns {number} The total number of logical source bytes.
  * @throws {TypeError|RangeError} If the source span table is malformed.
  */
-function validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths) {
+function validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths, onCompactGlossaryContent) {
     if (!(sourceBytes instanceof Uint8Array)) {
         throw new TypeError('Term content source must be a Uint8Array');
     }
@@ -1766,14 +1777,19 @@ function validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths) {
         throw new TypeError('Term content span offsets and lengths must be equally sized Uint32Arrays');
     }
     let totalBytes = 0;
+    let hasCompactGlossaryContent = false;
     for (let i = 0; i < sourceOffsets.length; ++i) {
         const start = sourceOffsets[i];
         const length = sourceLengths[i];
         if (start > sourceBytes.byteLength || length > sourceBytes.byteLength - start) {
             throw new RangeError(`Term content span ${i} is out of bounds`);
         }
+        if (!hasCompactGlossaryContent && onCompactGlossaryContent !== null && isRawTermContentCompactListBinary(sourceBytes, start, length)) {
+            hasCompactGlossaryContent = true;
+        }
         totalBytes += length;
     }
+    if (hasCompactGlossaryContent) { onCompactGlossaryContent?.(); }
     return totalBytes;
 }
 
