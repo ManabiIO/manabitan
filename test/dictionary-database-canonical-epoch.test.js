@@ -295,7 +295,7 @@ describe('sparse term content groups', () => {
         Reflect.get(database, '_recordSparseTermContentSample').call(database, 50, 4950);
         expect(setThreshold).toHaveBeenLastCalledWith(true);
 
-        const unsupportedChunk = {};
+        const unsupportedChunk = createFixture().chunk;
         expect(Reflect.get(database, '_selectSparseTermContentGroup').call(database, unsupportedChunk)).toBe(false);
         expect(setThreshold).toHaveBeenLastCalledWith(false);
         expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();

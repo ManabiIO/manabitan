@@ -153,7 +153,7 @@ describe('TermContentOpfsStore', () => {
         expect(Reflect.get(store, '_flushThresholdBytes')).toBe(4 * 1024 * 1024);
         expect(Reflect.get(store, '_writeDrainMetrics').writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
         await store.endImportSession();
-        expect(Reflect.get(store, '_lastEndImportSessionMetrics').writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
+        expect(Reflect.get(store, '_lastEndImportSessionMetrics')?.writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
         expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
         store.setSparseImportFlushEnabled(true);
         expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
