@@ -178,9 +178,12 @@ const EMPTY_TERM_GLOSSARY = [];
  *   contentHash2List?: number[]|Uint32Array,
  *   contentBytesBuffer?: Uint8Array,
  *   contentBytesBaseOffset?: number,
+ *   contentRowStart?: number,
+ *   contentDedupPlan?: {sourceRowCount?: number}|null,
  *   contentMetaList?: Uint32Array,
  *   contentMetaByUniqueIndex?: boolean,
  *   releaseBorrowedContent?: () => void,
+ *   isCompleteCompressedSourceGroup?: boolean,
  *   contentDictNameList: ((string|null)[]|null),
  *   uniformContentDictName?: string|null,
  *   termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null,
@@ -1620,7 +1623,18 @@ export class DictionaryImporter {
             ) {
                 void prewarmParallelTermBankParser(this._termBankExperiments);
             }
-            await importSession.startBulkImport();
+            // Consider banked, media-free sources in the size range where
+            // the cross-group index has a measurable import cost. The database
+            // checks actual overlap before it changes the deduplication scope.
+            const sampleSparseTermContent =
+                compressedImportRunPlan !== null && version === 3 &&
+                enableTermEntryContentDedup && effectiveTermContentStorageMode === 'raw-bytes' &&
+                termContentStorageMode === 'raw-bytes' && !isStagedDictionaryUpdate &&
+                !useMediaPipeline && !hasArchiveImageMediaFiles &&
+                termMetaFiles.length === 0 && termFiles.length >= 40 && termFiles.length <= 80 &&
+                rawTermBankSourceBytes !== null &&
+                rawTermBankSourceBytes >= 128 * 1024 * 1024 && rawTermBankSourceBytes <= 192 * 1024 * 1024;
+            await importSession.startBulkImport(sampleSparseTermContent);
             if (compressedImportRunPlan !== null && !useMediaPipeline && tagFiles.length === 1) {
                 const tagBankMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (firstTagBank));
                 const uncompressedSize = tagBankMetadata.uncompressedSize;
@@ -5264,6 +5278,11 @@ export class DictionaryImporter {
                             ...columnPayload,
                             dictionary: dictionaryTitle,
                             dictionaryTotalRows: chunkProgress.totalRows,
+                            isCompleteCompressedSourceGroup: (
+                                lazySourceBatch?.compressed === true &&
+                                requirementsForChunk === null && columnPayload.contentRowStart === 0 &&
+                                columnPayload.contentDedupPlan?.sourceRowCount === columnPayload.rowCount
+                            ),
                             contentDictNameList: null,
                             uniformContentDictName: RAW_TERM_CONTENT_TOKEN_DICT_NAME,
                         },
