@@ -1902,7 +1902,7 @@ static inline int write_content_bytes(
     return 1;
 }
 
-/* Experimental MBR7 preserves every dynamic JSON string token and replaces
+/* Experimental MBR9 preserves every dynamic JSON string token and replaces
  * only an exactly recognized fixed scaffold. A failed probe restores the
  * cursor before ordinary MBR6 encoding; all source validation is unchanged. */
 static int write_compact_glossary_list(
@@ -2292,7 +2292,7 @@ static int encode_term_content_token_binary_row(
         row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u &&
         write_compact_glossary_list(src, row->glossary_start, row->glossary_length,
             out, out_capacity, cursor, compact_glossary_kind)) {
-        out[row_start + 3u] = '7';
+        out[row_start + 3u] = '9';
     } else if (row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u) {
         if (!write_content_bytes(
                 out,

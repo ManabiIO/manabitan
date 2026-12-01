@@ -144,15 +144,15 @@ function expectParity(actual, expected) {
 }
 
 describe('native compact glossary encoding', () => {
-    test('uses MBR7 by default and preserves a per-parse explicit MBR6 opt-out', async () => {
+    test('uses MBR9 by default and preserves a per-parse explicit MBR6 opt-out', async () => {
         const banks = [`[${row(glossary(['"default glossary"'], false))}]`, '[]']
         const baseline = await parse(banks, {experimentalCompactGlossaryLists: false})
         const candidate = await parse(banks, {})
         expect(baseline.rows[0].bytes[3]).toBe(0x36)
-        expect(candidate.rows[0].bytes[3]).toBe(0x37)
+        expect(candidate.rows[0].bytes[3]).toBe(0x39)
         expectParity(candidate.rows, baseline.rows)
         const afterOptOut = await parse(banks, {})
-        expect(afterOptOut.rows[0].bytes[3]).toBe(0x37)
+        expect(afterOptOut.rows[0].bytes[3]).toBe(0x39)
         expectParity(afterOptOut.rows, baseline.rows)
     })
 
@@ -167,7 +167,7 @@ describe('native compact glossary encoding', () => {
         expectParity(candidate.rows, baseline.rows)
         expect(candidate.profile.fusedParseAttempts).toBe(1)
         expect(candidate.profile.fusedParseFallbacks).toBe(0)
-        expect(candidate.rows.every(({bytes}) => bytes[3] === 0x37)).toBe(true)
+        expect(candidate.rows.every(({bytes}) => bytes[3] === 0x39)).toBe(true)
         expect(candidate.rows.some(({media}) => media.length > 0)).toBe(true)
         expect(candidate.rows[glossaries.length].bytes).toEqual(candidate.rows[glossaries.length + 1].bytes)
         expect(candidate.rows[glossaries.length].bytes).not.toEqual(candidate.rows[glossaries.length + 2].bytes)

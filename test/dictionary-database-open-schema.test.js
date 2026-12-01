@@ -24,7 +24,7 @@ afterEach(() => {
     for (const connection of connections.splice(0)) { connection.close(); }
 });
 
-test.each([15, -1])('startup refuses schema %s before old SQL or OPFS initialization', async (version) => {
+test.each([14, 15, 17, -1])('startup refuses schema %s before old SQL or OPFS initialization', async (version) => {
     const connection = new sqlite3.oo1.DB(':memory:');
     connections.push(connection);
     connection.exec(`PRAGMA user_version = ${version}`);
@@ -42,7 +42,7 @@ test.each([15, -1])('startup refuses schema %s before old SQL or OPFS initializa
     const recover = vi.spyOn(database, '_recoverInterruptedImportSession').mockResolvedValue();
     const resumePurge = vi.spyOn(database, '_resumePersistentDictionaryPurge').mockResolvedValue(false);
     vi.spyOn(database, '_restoreTermRecordDictionaryHealth').mockImplementation(() => {});
-    await expect(database._openConnection()).rejects.toThrow(/schema.*(?:newer|invalid)/iu);
+    await expect(database._openConnection()).rejects.toThrow(/schema.*(?:newer|invalid|experimental)/iu);
     expect(contentPrepare).not.toHaveBeenCalled();
     expect(recordPrepare).not.toHaveBeenCalled();
     expect(initialize).not.toHaveBeenCalled();
@@ -54,7 +54,7 @@ test.each([15, -1])('startup refuses schema %s before old SQL or OPFS initializa
     expect(connection.selectValues("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(['newer_storage']);
 });
 
-test.each([11, 12, 13, 14])('keeps ordinary dictionaries at schema 10 and accepts published reader floor %i', async (version) => {
+test.each([11, 12, 13, 16])('keeps ordinary dictionaries at schema 10 and accepts published reader floor %i', async (version) => {
     const connection = new sqlite3.oo1.DB(':memory:');
     connections.push(connection);
     connection.exec('PRAGMA user_version = 10');
@@ -80,7 +80,7 @@ test.each([11, 12, 13, 14])('keeps ordinary dictionaries at schema 10 and accept
 });
 
 
-test.each([[10, 1], [11, 1], [12, 0], [13, -1], [13, 0.5], [13, 2 ** 53], [14, -1], [14, 0.5], [14, 2 ** 53]])('rejects schema %s with incompatible root epoch %s before recovery', async (version, epoch) => {
+test.each([[10, 1], [11, 1], [12, 0], [13, -1], [13, 0.5], [13, 2 ** 53], [16, -1], [16, 0.5], [16, 2 ** 53]])('rejects schema %s with incompatible root epoch %s before recovery', async (version, epoch) => {
     const connection = new sqlite3.oo1.DB(':memory:');
     connections.push(connection);
     connection.exec(`PRAGMA user_version = ${version}`);
@@ -121,7 +121,7 @@ test('packed-media publication cannot lower a committed online-content format ga
 });
 
 
-test.each([[10, 0], [11, 0], [12, 1], [13, 0], [13, 2], [14, 0], [14, 2]])('supports floor %s and root epoch %s without changing SQLite', async (version, epoch) => {
+test.each([[10, 0], [11, 0], [12, 1], [13, 0], [13, 2], [16, 0], [16, 2]])('supports floor %s and root epoch %s without changing SQLite', async (version, epoch) => {
     const connection = new sqlite3.oo1.DB(':memory:');
     connections.push(connection);
     connection.exec('CREATE TABLE termContentStorageState(singleton INTEGER PRIMARY KEY, activeEpoch INTEGER, logicalHighWater INTEGER)');
@@ -134,7 +134,7 @@ test.each([[10, 0], [11, 0], [12, 1], [13, 0], [13, 2], [14, 0], [14, 2]])('supp
     expect(sqlite3.capi.sqlite3_js_db_export(connection)).toEqual(before);
 });
 
-test.each([13, 14])('online and packed-media promotions preserve a committed format%s floor', async (version) => {
+test.each([13, 16])('online and packed-media promotions preserve a committed format%s floor', async (version) => {
     const connection = new sqlite3.oo1.DB(':memory:');
     connections.push(connection);
     connection.exec('PRAGMA user_version = 11');

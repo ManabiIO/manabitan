@@ -33,7 +33,7 @@ async function resolveVoid() {}
  * @returns {Uint8Array}
  */
 function content(compact, text = 'gloss') {
-    return encoder.encode(compact ? 'MBR7""\0""\0""\0s' + JSON.stringify(text) : 'MBR6""\0""\0""\0[' + JSON.stringify(text) + ']');
+    return encoder.encode(compact ? 'MBR9""\0""\0""\0s' + JSON.stringify(text) : 'MBR6""\0""\0""\0[' + JSON.stringify(text) + ']');
 }
 
 /**
@@ -175,7 +175,7 @@ describe('compact content reader-floor admission', () => {
         database.setImportOptimizationFlags({experimentalCompactGlossaryLists: false});
         expect(connection.selectValue('PRAGMA user_version')).toBe(10);
         await expect(publish(database, owner)).resolves.toMatchObject({published: true});
-        expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+        expect(connection.selectValue('PRAGMA user_version')).toBe(16);
         expect(JSON.parse(String(connection.selectValue('SELECT summaryJson FROM dictionaries')))).toMatchObject({importSuccess: true, storageGenerationId: owner});
     });
 
@@ -280,7 +280,7 @@ describe('compact content bounds admission', () => {
         expect(connection.selectValue('PRAGMA user_version')).toBe(10);
     });
 
-    test.each([0, 1, 2, 3])('a %i-byte span cannot borrow the following MBR7 header bytes', async (length) => {
+    test.each([0, 1, 2, 3])('a %i-byte span cannot borrow the following MBR9 header bytes', async (length) => {
         const {database, connection} = createDatabase();
         const owner = await database.startBulkImport();
         const slab = new Uint8Array(12);
@@ -317,7 +317,7 @@ describe('compact admission participates in the actual local write transaction',
         const store = Reflect.get(database, '_termContentStore');
         vi.mocked(store.appendBatchToArrays).mockImplementationOnce(async () => {
             expect(getAutocommit(connection)).toBe(0);
-            expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+            expect(connection.selectValue('PRAGMA user_version')).toBe(16);
             throw new Error('Injected append failure');
         });
         await expect(database._bulkAddArtifactTermsChunkWithoutContentDedup(artifactChunk([compact, ordinary], 2))).rejects.toThrow('Injected append failure');
@@ -326,7 +326,7 @@ describe('compact admission participates in the actual local write transaction',
         await database._bulkAddArtifactTermsChunkWithoutContentDedup(artifactChunk([ordinary], 2));
         expect(connection.selectValue('PRAGMA user_version')).toBe(10);
         await database._bulkAddArtifactTermsChunkWithoutContentDedup(artifactChunk([compact], 2));
-        expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+        expect(connection.selectValue('PRAGMA user_version')).toBe(16);
     });
 
     test.each(storageModes)('ordinary row mode=%s rolls its floor back after an append failure', async (mode) => {
@@ -348,13 +348,13 @@ describe('compact admission participates in the actual local write transaction',
         const store = Reflect.get(database, '_termContentStore');
         vi.mocked(store.appendBatchToArrays).mockImplementationOnce(async () => {
             expect(getAutocommit(connection)).toBe(0);
-            expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+            expect(connection.selectValue('PRAGMA user_version')).toBe(16);
             throw new Error('Injected row append failure');
         });
         await expect(database._bulkAddTermsWithoutContentDedup([row], 0, 1)).rejects.toThrow('Injected row append failure');
         expect(connection.selectValue('PRAGMA user_version')).toBe(10);
         await database._bulkAddTermsWithoutContentDedup([row], 0, 1);
-        expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+        expect(connection.selectValue('PRAGMA user_version')).toBe(16);
     });
 
     test.each(storageModes)('deduplicated artifact mode=%s starts its transaction before fallback preparation', async (mode) => {
@@ -384,7 +384,7 @@ describe('compact admission participates in the actual local write transaction',
         const store = Reflect.get(database, '_termContentStore');
         vi.mocked(store.appendBatchToArrays).mockImplementationOnce(async () => {
             expect(getAutocommit(connection)).toBe(0);
-            expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+            expect(connection.selectValue('PRAGMA user_version')).toBe(16);
             throw new Error('Injected dedup append failure');
         });
         await expect(database._bulkAddArtifactTermsChunkWithContentDedup(chunk)).rejects.toThrow('Injected dedup append failure');

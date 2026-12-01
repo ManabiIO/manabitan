@@ -97,7 +97,7 @@ const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
 const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
 const ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION = 12;
 const REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION = 13;
-const COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION = 14;
+const COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION = 16;
 const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION;
 const DICTIONARY_PURGE_MARKER = 'manabitan-dictionary-purge-pending';
 const DICTIONARY_STORAGE_UPGRADE_REASON = 'Dictionary storage was upgraded. Download or import this dictionary again.';
@@ -1866,7 +1866,7 @@ export class DictionaryDatabase {
                     const existingRequiredSchemaVersion = referenceTableFieldChunkCount > 0 ?
                         REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION :
                         (isGenerationMediaDescriptor(publication?.summary.generationMedia) ? PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION : 0);
-                    // Publish the reader floor with actual observed MBR7 content.
+                    // Publish the reader floor with actual observed MBR9 content.
                     // Optimization flags cannot admit a new persisted format.
                     const requiredSchemaVersion = this._bulkImportHasCompactGlossaryContent ?
                         COMPACT_GLOSSARY_DICTIONARY_SCHEMA_VERSION :
@@ -13914,6 +13914,11 @@ null :
         const installedSchemaVersion = this._asNumber(this._requireDb().selectValue('PRAGMA user_version'), -1);
         if (!Number.isSafeInteger(installedSchemaVersion) || installedSchemaVersion < 0) {
             throw new Error('Dictionary storage schema version is invalid');
+        }
+        // Experimental readers used floors 14 and 15 for incompatible compact encodings.
+        // Refuse these databases before either SQL migrations or OPFS recovery can run.
+        if (installedSchemaVersion === 14 || installedSchemaVersion === 15) {
+            throw new Error(`Dictionary storage schema ${installedSchemaVersion} uses an experimental format. Open this profile with the build that imported it.`);
         }
         if (installedSchemaVersion > MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION) {
             reportDiagnostics('dictionary-schema-migration-skipped', {

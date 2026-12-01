@@ -15,7 +15,7 @@ const decoder = new TextDecoder();
  * @returns {Uint8Array}
  */
 function wire(payload, shared = false) {
-    const bytes = encoder.encode(`MBR7"rule"\0"definition"\0"term"\0${payload}`);
+    const bytes = encoder.encode(`MBR9"rule"\0"definition"\0"term"\0${payload}`);
     if (!shared) { return bytes; }
     const buffer = new WebAssembly.Memory({initial: 1, maximum: 1, shared: true}).buffer;
     const view = new Uint8Array(buffer, 17, bytes.byteLength);
@@ -84,11 +84,11 @@ describe('compact token glossary lists', () => {
         expect(decodeRawTermContentTokenBinary(bytes, decoder)?.glossaryJson).toBe(original);
     });
 
-    test('rejects unsupported token versions and malformed field framing', () => {
+    test.each([0x37, 0x38])('rejects prototype token version %i and malformed field framing', (version) => {
         const bytes = wire('s"meaning"');
-        bytes[3] = 0x38;
+        bytes[3] = version;
         expect(isRawTermContentTokenBinary(bytes)).toBe(false);
         expect(decodeRawTermContentTokenBinary(bytes, decoder)).toBeNull();
-        expect(decodeRawTermContentTokenBinary(encoder.encode('MBR7"rule"\0"definition"\0'), decoder)).toBeNull();
+        expect(decodeRawTermContentTokenBinary(encoder.encode('MBR9"rule"\0"definition"\0'), decoder)).toBeNull();
     });
 });

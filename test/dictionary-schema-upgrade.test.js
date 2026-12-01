@@ -244,19 +244,19 @@ test('startup pruning preserves migrated dictionary aliases, ordering, and profi
 
 test('accepts the compact-content reader floor without resetting dictionaries', async () => {
     const {database, connection, summary, contentReset, recordReset} = createDatabase();
-    connection.exec('PRAGMA user_version = 14');
+    connection.exec('PRAGMA user_version = 16');
     await database._runSchemaMigrations();
-    expect(connection.selectValue('PRAGMA user_version')).toBe(14);
+    expect(connection.selectValue('PRAGMA user_version')).toBe(16);
     expect(JSON.parse(String(connection.selectValue('SELECT summaryJson FROM dictionaries')))).toEqual(summary);
     expect(connection.selectValue('SELECT COUNT(*) FROM termEntryContent')).toBe(1);
     expect(contentReset).not.toHaveBeenCalled();
     expect(recordReset).not.toHaveBeenCalled();
 });
 
-test.each([15, -1])('refuses unsupported installed schema %s without resetting dictionaries', async (version) => {
+test.each([14, 15, 17, -1])('refuses unsupported installed schema %s without resetting dictionaries', async (version) => {
     const {database, connection, summary, contentReset, recordReset} = createDatabase();
     connection.exec(`PRAGMA user_version = ${version}`);
-    await expect(database._runSchemaMigrations()).rejects.toThrow(/schema.*(?:newer|invalid)/iu);
+    await expect(database._runSchemaMigrations()).rejects.toThrow(/schema.*(?:newer|invalid|experimental)/iu);
     expect(connection.selectValue('PRAGMA user_version')).toBe(version);
     expect(JSON.parse(String(connection.selectValue('SELECT summaryJson FROM dictionaries')))).toEqual(summary);
     expect(contentReset).not.toHaveBeenCalled();
