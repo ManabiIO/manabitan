@@ -1245,9 +1245,9 @@ export class DictionaryController {
     }
 
     /**
-     * @param {import('application').EventArgument<'databaseUpdated'>|undefined} [_details]
+     * @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate]
      */
-    async _onDatabaseUpdated(_details = void 0) {
+    async _onDatabaseUpdated(databaseUpdate) {
         /** @type {?import('core').TokenObject} */
         const token = {};
         this._databaseStateToken = token;
@@ -1255,7 +1255,7 @@ export class DictionaryController {
         try {
             let dictionaries;
             try {
-                dictionaries = await this._settingsController.getDictionaryInfo();
+                dictionaries = await this._settingsController.getDictionaryInfo(databaseUpdate);
             } catch (error) {
                 // Keep the last usable list until mutation publishes metadata.
                 if (isDictionaryImportBusyError(error)) { return; }

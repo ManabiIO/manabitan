@@ -87,6 +87,8 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {{type?: unknown, id?: unknown, rowCount?: unknown, resultSentEpochMs?: unknown, borrowsWorkerMemory?: unknown, ownsContentBytes?: unknown, chunk?: unknown, profile?: unknown, error?: unknown}} ParallelParserWorkerMessage */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {Uint8Array|CompressedTermBankSource} ParallelTermBankSourceValue */
+/** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
+/** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
 /** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
@@ -125,10 +127,52 @@ const glossaryJsonDecoder = new TextDecoder();
 /** @type {TextEncoder} */
 const textEncoder = new TextEncoder();
 
-/** @type {(TermBankExperimentProfile & {bufferSetupMs: number, allocationMs: number, nativeStringPlanAllocationMs?: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, rowDecodeMs: number, nativeStringPlanMs?: number, nativeStringPlanChunkCount?: number, nativeStringPlanFallbackChunkCount?: number, chunkDispatchMs: number, sourcePreparationMs?: number, sourceDeliveryMs?: number, sourceTransferredBytes?: number, sourceInflateMs?: number, sourceCrcMs?: number, sourceCrcScannedBytes?: number, sourceCrcReusedBytes?: number, sourceCrcReusedGlossaryCount?: number, sourceCompressedBytes?: number, sourceUncompressedBytes?: number, resultCopyMs?: number, resultDeliveryMs?: number, orderedSinkWaitMs?: number, borrowedContentResultCount?: number, nativeLookupScratchReusedBytes?: number, nativeLookupScratchReuseGroups?: number, nativeLookupScratchReuseMisses?: number, nativeSegmentedLookupSegments?: number, directLookupArenaSegments?: number, directLookupArenaCopiedBytesAvoided?: number, lookupCompactionSourceValidationPasses?: number, nativeSegmentedLookupFallbacks?: number, lookupIndexPrepareMs?: number, lookupIndexCompactMs?: number, lookupIndexEncodeMs?: number, rowCount: number, metaCapacity: number, metaAllocatedBytes: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, chunkCount: number, chunkSize: number, maxPendingChunks: number, minimalDecode: boolean, includeContentMetadata: boolean, copyContentBytes: boolean, reuseExpressionForReadingDecode: boolean, skipTagRuleDecode: boolean, lazyGlossaryDecode: boolean, mediaHintFastScan: boolean, parallelWorkerCount?: number, parallelPipelineGroupsPerWorker?: number, parallelGroupCount?: number, parallelWorkerWallMs?: number, parallelSourceReadWallMs?: number, parallelOwnedContentBytes?: number, parallelPeakQueuedOwnedContentBytes?: number})|null} */
+/** @type {(TermBankExperimentProfile & {bufferSetupMs: number, allocationMs: number, nativeStringPlanAllocationMs?: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, rowDecodeMs: number, nativeStringPlanMs?: number, nativeStringPlanChunkCount?: number, nativeStringPlanFallbackChunkCount?: number, chunkDispatchMs: number, sourcePreparationMs?: number, sourceDeliveryMs?: number, sourceTransferredBytes?: number, sourceInflateMs?: number, sourceCrcMs?: number, sourceCrcScannedBytes?: number, sourceCrcReusedBytes?: number, sourceCrcReusedGlossaryCount?: number, sourceCompressedBytes?: number, sourceUncompressedBytes?: number, resultCopyMs?: number, resultDeliveryMs?: number, orderedSinkWaitMs?: number, borrowedContentResultCount?: number, nativeLookupScratchReusedBytes?: number, nativeLookupScratchReuseGroups?: number, nativeLookupScratchReuseMisses?: number, nativeSegmentedLookupSegments?: number, directLookupArenaSegments?: number, directLookupArenaCopiedBytesAvoided?: number, lookupCompactionSourceValidationPasses?: number, nativeSegmentedLookupFallbacks?: number, lookupIndexPrepareMs?: number, lookupIndexCompactMs?: number, lookupIndexEncodeMs?: number, rowCount: number, metaCapacity: number, metaAllocatedBytes: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, chunkCount: number, chunkSize: number, maxPendingChunks: number, minimalDecode: boolean, includeContentMetadata: boolean, copyContentBytes: boolean, reuseExpressionForReadingDecode: boolean, skipTagRuleDecode: boolean, lazyGlossaryDecode: boolean, mediaHintFastScan: boolean, parallelWorkerCount?: number, parallelRetiredWorkerCount?: number, parallelPipelineGroupsPerWorker?: number, parallelGroupCount?: number, parallelWorkerWallMs?: number, parallelSourceReadWallMs?: number, parallelOwnedContentBytes?: number, parallelPeakQueuedOwnedContentBytes?: number})|null} */
 let lastTermBankWasmParseProfile = null;
 /** @type {string|null} */
 let lastParallelParserSkipReason = null;
+/** @type {WeakMap<ParallelTermBankSourceLoaders, {estimatedByteLengths: number[], loaders: ParallelTermBankSourceLoaders, sizes: number[]}>} */
+const finalParallelSourceRuns = new WeakMap();
+
+/**
+ * The importer alone knows whether a lazy plan exhausts its remaining source
+ * files. Bind that proof to the exact arrays used by one host-side parser call;
+ * ordinary parser options and worker messages cannot request retirement.
+ * @param {{files: object[], loaders: ParallelTermBankSourceLoaders, estimatedByteLengths: number[]}} plan
+ * @param {object[]} sourceFiles
+ * @param {number} startIndex
+ */
+export function registerFinalParallelTermBankSourceRun(plan, sourceFiles, startIndex) {
+    finalParallelSourceRuns.delete(plan.loaders);
+    if (
+        !Number.isSafeInteger(startIndex) || startIndex < 0 ||
+        plan.files.length === 0 || startIndex + plan.files.length !== sourceFiles.length ||
+        plan.loaders.length !== plan.files.length || plan.estimatedByteLengths.length !== plan.files.length ||
+        !plan.files.every((file, index) => file === sourceFiles[startIndex + index])
+    ) { return; }
+    finalParallelSourceRuns.set(plan.loaders, {
+        estimatedByteLengths: plan.estimatedByteLengths,
+        loaders: [...plan.loaders],
+        sizes: [...plan.estimatedByteLengths],
+    });
+}
+
+/**
+ * @param {ParallelTermBankSourceLoaders} loaders
+ * @param {number[]} estimatedByteLengths
+ * @returns {boolean}
+ */
+function consumeFinalParallelTermBankSourceRun(loaders, estimatedByteLengths) {
+    const proof = finalParallelSourceRuns.get(loaders);
+    finalParallelSourceRuns.delete(loaders);
+    return (
+        typeof proof !== 'undefined' &&
+        proof.estimatedByteLengths === estimatedByteLengths &&
+        proof.loaders.length === loaders.length && proof.sizes.length === estimatedByteLengths.length &&
+        proof.loaders.every((load, index) => load === loaders[index]) &&
+        proof.sizes.every((size, index) => size === estimatedByteLengths[index])
+    );
+}
 
 export class TermBankWasmResourceError extends Error {
     /** @param {string} message */
@@ -1453,7 +1497,7 @@ function createNativeTermStringPlanScratch(wasm, rowCapacity, stringsCapacity) {
  * @param {number} rowStart
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeTermStringPlanScratch>} scratch
- * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array})|null}
+ * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array})|null}
  * @throws {Error}
  */
 function buildNativeTermStringPlan(wasm, jsonPtr, metasPtr, rowStart, rowCount, scratch) {
@@ -1619,6 +1663,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     if (
         !(sequenceList instanceof Int32Array) ||
         !(plan.expressionIndexes instanceof Uint32Array) ||
+        !(plan.readingIndexes instanceof Uint32Array) ||
         plan.stringLengths.buffer !== memory ||
         plan.stringOffsets.buffer !== memory ||
         plan.stringHashes?.buffer !== memory ||
@@ -1705,6 +1750,7 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
     const compact = wasm.compact_term_lookup_keys;
     const memory = wasm.memory.buffer;
     if (!(sequences instanceof Int32Array) || !(plan.expressionIndexes instanceof Uint32Array) ||
+    !(plan.readingIndexes instanceof Uint32Array) ||
     typeof compact !== 'function' || plan.stringHashes?.buffer !== memory ||
     plan.stringsBuffer.buffer !== memory || plan.stringLengths.buffer !== memory ||
     plan.stringOffsets.buffer !== memory || plan.expressionIndexes.buffer !== memory ||
@@ -1763,8 +1809,9 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             stringsBuffer: bytes.subarray(48, 48 + length),
             expressionIndexes: new Uint16Array(bytes.buffer, stringLengths.byteOffset + stringLengths.byteLength, rows),
             // The persisted reading column uses a sentinel for equal readings;
-            // the plan still requires their actual interned string IDs.
-            readingIndexes: new Uint32Array(runPlan.readingIndexes)}
+            // the plan still requires their actual interned string IDs. The
+            // fresh compactor writes IDs below its uint16 key capacity.
+            readingIndexes: new Uint16Array(runPlan.readingIndexes)}
         indexes.set(`${start}:${rows}`, {bytes, preinternedPlan: ownedPlan})
         /* eslint-enable @stylistic/semi */
     }
@@ -2750,8 +2797,10 @@ class ParallelTermBankParserPool {
         this._workerCreationAbortController = null;
         /** @type {number} */
         this._workerCount = 0;
-        /** @type {{done: Promise<void>, resolveDone: (value: void|PromiseLike<void>) => void}|null} */
+        /** @type {{done: Promise<void>, resolveDone: (value: void|PromiseLike<void>) => void, retired: boolean}|null} */
         this._activeRun = null;
+        /** @type {Set<Worker>} */
+        this._retiredWorkers = new Set();
         /** @type {Promise<void>|null} */
         this._disposalPromise = null;
         /** @type {boolean} */
@@ -2765,6 +2814,9 @@ class ParallelTermBankParserPool {
      * @returns {Promise<boolean>}
      */
     async prewarm(options = {}) {
+        // A sink callback may await prewarm. Waiting for that same run to drain
+        // would deadlock after retirement invalidates its reusable worker set.
+        if (this._activeRun?.retired === true) { return false; }
         const disposalGeneration = this._disposalGeneration;
         const workerCount = getParallelTermBankParserWorkerCount(options);
         try {
@@ -2786,7 +2838,7 @@ class ParallelTermBankParserPool {
 
     /**
      * @param {number} workerCount
-     * @returns {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}|null}
+     * @returns {ParallelTermBankParserPoolLease|null}
      */
     acquireRun(workerCount) {
         if (this._activeRun !== null || this._disposalPromise !== null) { return null; }
@@ -2795,15 +2847,34 @@ class ParallelTermBankParserPool {
         const owner = {
             done: new Promise((resolve) => { resolveDone = resolve; }),
             resolveDone,
+            retired: false,
         };
         this._activeRun = owner;
         let released = false;
+        /** @type {Worker[]|null} */
+        let runWorkers = null;
         return {
             getWorkers: async () => {
-                if (released || this._activeRun !== owner) {
+                if (released || owner.retired || this._activeRun !== owner) {
                     throw new Error('Parallel term-bank parser run no longer owns the worker pool');
                 }
-                return await this._getWorkers(workerCount);
+                const result = await this._getWorkers(workerCount);
+                runWorkers = result.workers;
+                return result;
+            },
+            retire: (worker) => {
+                if (
+                    released || this._activeRun !== owner || runWorkers === null ||
+                    !runWorkers.includes(worker) || this._retiredWorkers.has(worker)
+                ) { return false; }
+                if (!owner.retired) {
+                    owner.retired = true;
+                    ++this._disposalGeneration;
+                }
+                this._disposalRequested = true;
+                worker.terminate();
+                this._retiredWorkers.add(worker);
+                return true;
             },
             release: async (keepWorkers) => {
                 if (released) { return; }
@@ -2888,16 +2959,20 @@ class ParallelTermBankParserPool {
         }
         const workersPromise = this._workersPromise;
         const abortController = this._workerCreationAbortController;
+        const retiredWorkers = this._retiredWorkers;
         this._workersPromise = null;
         this._workerCount = 0;
         this._workerCreationAbortController = null;
+        this._retiredWorkers = new Set();
         abortController?.abort();
         if (workersPromise === null) { return; }
 
         const disposalPromise = (async () => {
             try {
                 const {workers} = await workersPromise;
-                for (const worker of workers) { worker.terminate(); }
+                for (const worker of workers) {
+                    if (!retiredWorkers.has(worker)) { worker.terminate(); }
+                }
             } catch (_) {
                 // Worker creation terminates any workers it initialized before failing.
             }
@@ -2922,11 +2997,12 @@ class ParallelTermBankPipelineRun {
      * @param {(chunk: TermBankColumnChunk, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void} onChunk
      * @param {Record<string, unknown>} options
      * @param {() => boolean} shouldCancel
-     * @param {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}} poolLease
+     * @param {ParallelTermBankParserPoolLease} poolLease
      * @param {number} pipelineGroupsPerWorker
      * @param {boolean} overlapFirstCompressedGroup
+     * @param {boolean} retireWorkers
      */
-    constructor(sources, groups, totalBytes, version, onChunk, options, shouldCancel, poolLease, pipelineGroupsPerWorker, overlapFirstCompressedGroup) {
+    constructor(sources, groups, totalBytes, version, onChunk, options, shouldCancel, poolLease, pipelineGroupsPerWorker, overlapFirstCompressedGroup, retireWorkers) {
         /** @type {ParallelTermBankSource[]} */
         this._sources = sources;
         /** @type {ParallelTermBankSource[][]} */
@@ -2947,8 +3023,12 @@ class ParallelTermBankPipelineRun {
         };
         /** @type {() => boolean} */
         this._shouldCancel = shouldCancel;
-        /** @type {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}} */
+        /** @type {ParallelTermBankParserPoolLease} */
         this._poolLease = poolLease;
+        /** @type {boolean} */
+        this._retireWorkers = retireWorkers;
+        /** @type {number} */
+        this._retiredWorkerCount = 0;
         /** @type {boolean} */
         this._overlapFirstCompressedGroup = overlapFirstCompressedGroup;
         /** @type {number} */
@@ -3099,6 +3179,7 @@ class ParallelTermBankPipelineRun {
                     profiles.reduce((sum, profile) => sum + profile.chunkDispatchMs, 0),
                 ),
                 parallelWorkerCount: workers.length,
+                parallelRetiredWorkerCount: this._retiredWorkerCount,
                 parallelPipelineGroupsPerWorker: this._pipelineGroupsPerWorker,
                 parallelGroupCount: this._groups.length,
                 parallelWorkerWallMs: Math.max(0, workersFinishedAt - this._startedAt),
@@ -3192,6 +3273,12 @@ class ParallelTermBankPipelineRun {
                 this._resultSlots[groupIndex].resolve({...result, sourceBytes, ownedContentBytes, consume});
                 if (consumed !== null) { await consumed; }
             }
+            // This is the same lifetime boundary that permits a following job
+            // to reset the heap. A final import plan has no following source
+            // run, so release this worker without waiting for other sinks.
+            if (this._retireWorkers && !this._pipelineShouldCancel() && this._poolLease.retire(worker)) {
+                ++this._retiredWorkerCount;
+            }
         } catch (error) {
             this._fail(error);
         }
@@ -3269,7 +3356,9 @@ class ParallelTermBankPipelineRun {
     }
 }
 
-const parallelTermBankParserPool = new ParallelTermBankParserPool();
+// Keep this constructor free of side effects so packaged parser workers can
+// discard the parent pool and its unused worker orchestration.
+const parallelTermBankParserPool = /* #__PURE__ */ new ParallelTermBankParserPool();
 
 /**
  * Starts parser workers while source ZIP entries are still being inflated.
@@ -3343,6 +3432,7 @@ export async function parseTermBankWithWasmColumnChunksParallelDeferred(contentB
  * @returns {Promise<boolean>}
  */
 export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteLoaders, estimatedByteLengths, version, onChunk, options = {}, shouldCancel = () => false) {
+    const retireWorkers = consumeFinalParallelTermBankSourceRun(contentByteLoaders, estimatedByteLengths);
     if (contentByteLoaders.length !== estimatedByteLengths.length) {
         throw new Error('Lazy term-bank source metadata length mismatch');
     }
@@ -3352,7 +3442,7 @@ export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteL
         estimatedBytes: estimatedByteLengths[index],
         resolvedAt: 0,
     }));
-    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true);
+    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, false, retireWorkers);
 }
 
 /**
@@ -3368,6 +3458,7 @@ export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteL
  * @returns {Promise<boolean>}
  */
 export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(sourceLoaders, estimatedByteLengths, version, onChunk, options = {}, shouldCancel = () => false) {
+    const retireWorkers = consumeFinalParallelTermBankSourceRun(sourceLoaders, estimatedByteLengths);
     if (sourceLoaders.length !== estimatedByteLengths.length) {
         throw new Error('Compressed lazy term-bank source metadata length mismatch');
     }
@@ -3377,7 +3468,7 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
         estimatedBytes: estimatedByteLengths[index],
         resolvedAt: 0,
     }));
-    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, true);
+    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, true, retireWorkers);
 }
 
 /**
@@ -3388,9 +3479,10 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
  * @param {() => boolean} shouldCancel
  * @param {boolean} [lazy=false]
  * @param {boolean} [overlapFirstCompressedGroup=false]
+ * @param {boolean} [retireWorkers=false]
  * @returns {Promise<boolean>}
  */
-async function parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, lazy = false, overlapFirstCompressedGroup = false) {
+async function parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, lazy = false, overlapFirstCompressedGroup = false, retireWorkers = false) {
     lastParallelParserSkipReason = null;
     if (sources.length < 4) {
         lastParallelParserSkipReason = 'source-count';
@@ -3434,6 +3526,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         sources,
         totalBytes,
         requestedGroupCount,
+        overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -3459,6 +3552,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         poolLease,
         pipelineGroupsPerWorker,
         prefetchFirstCompressedGroup,
+        retireWorkers,
     );
     return await run.run();
 }
@@ -4019,9 +4113,10 @@ export async function parseTermBankWithWasmColumnChunksOverlapped(contentBytes, 
  * @param {T[]} contentBytes
  * @param {number} totalBytes
  * @param {number} requestedGroupCount
+ * @param {boolean} [splitFirstGroup=false]
  * @returns {T[][]}
  */
-function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
+function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false) {
     const groupCount = Math.min(requestedGroupCount, contentBytes.length);
     const groups = [];
     let start = 0;
@@ -4043,6 +4138,13 @@ function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
         consumedBytes += bytes;
     }
     groups.push(contentBytes.slice(start));
+    // Start the ordered sink sooner without enlarging any later source group.
+    // Both halves retain the multi-bank fused parser path.
+    const firstGroup = groups[0];
+    if (splitFirstGroup && firstGroup.length >= 4) {
+        const midpoint = Math.floor(firstGroup.length / 2);
+        groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
     return groups;
 }
 
@@ -4332,7 +4434,11 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
         expressionIndexes: ownedIndex === null ?
             new Uint32Array(plan.expressionIndexes) :
             new Uint16Array(ownedIndex.buffer, ownedLengths.byteOffset + ownedLengths.byteLength, chunk.rowCount),
-        readingIndexes: new Uint32Array(plan.readingIndexes),
+        // The fresh native producer writes actual IDs below its key count.
+        // The v7 index bounds that count; generic snapshots stay full-width.
+        readingIndexes: ownedIndex === null ?
+            new Uint32Array(plan.readingIndexes) :
+            new Uint16Array(plan.readingIndexes),
     };
     /** @type {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|undefined} */
     let preparedLookupIndexes;

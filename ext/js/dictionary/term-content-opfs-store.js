@@ -460,6 +460,8 @@ export class TermContentOpfsStore {
      */
     async prepare() {
         await this._runMutationExclusive(async () => {
+            this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
+            this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
             if (this._committedRoot !== null) { return; }
             await this._awaitQueuedWrites();
             await this._closeWritable();
@@ -761,6 +763,8 @@ export class TermContentOpfsStore {
      */
     async _abandonImportWritesForRollback() {
         this._importSessionActive = false;
+        this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
+        this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
         this._clearImportReadOverlay();
         this._pendingWriteBytes = 0;
         this._pendingWriteChunks = [];
@@ -803,56 +807,60 @@ export class TermContentOpfsStore {
      */
     async endImportSession() {
         await this._runMutationExclusive(async () => {
-            if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
-            if (!this._importSessionActive && this._writable === null) {
-                return;
-            }
-            const tStart = safePerformance.now();
-            this._importSessionActive = false;
-            const tFlushPendingWritesStart = safePerformance.now();
-            await this._flushPendingWrites();
-            const flushPendingWritesMs = safePerformance.now() - tFlushPendingWritesStart;
-            const tAwaitQueuedWritesStart = safePerformance.now();
-            await this._awaitQueuedWrites();
-            const awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
-            const tCloseWritableStart = safePerformance.now();
-            await this._closeWritable();
-            const closeWritableMs = safePerformance.now() - tCloseWritableStart;
-            /** @type {File|null} */
-            let persistedFile = null;
-            let persistedLengthAfterClose = -1;
-            const logicalLengthAfterClose = this._length;
-            if (this._fileHandle !== null) {
-                try {
-                    const file = await this._fileHandle.getFile();
-                    persistedLengthAfterClose = file.size;
-                    persistedFile = file;
-                } catch (_) {
-                    // The normal reader can retry opening the snapshot.
+            try {
+                if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
+                if (!this._importSessionActive && this._writable === null) {
+                    return;
                 }
-            }
-            this._lastEndImportSessionMetrics = {
-                flushPendingWritesMs,
-                awaitQueuedWritesMs,
-                closeWritableMs,
-                totalMs: safePerformance.now() - tStart,
-                persistedLengthAfterClose,
-                logicalLengthAfterClose,
-                ...this._writeDrainMetrics,
-            };
-            this._clearImportReadOverlay();
-            this._invalidateReadState();
-            // Reuse the finalized physical snapshot when the logical map is
-            // still exactly one legacy segment. Mutations invalidate it normally.
-            const segment = this._segmentStates.length === 1 ? this._segmentStates[0] : null;
-            if (
-                this._committedRoot === null && segment !== null && segment.fileHandle === this._fileHandle &&
-                typeof File !== 'undefined' && persistedFile instanceof File &&
-                segment.startOffset === this._logicalBase && segment.fileLength === persistedLengthAfterClose &&
-                segment.startOffset + persistedLengthAfterClose === logicalLengthAfterClose && persistedLengthAfterClose > 0
-            ) {
-                segment.readFile = persistedFile;
-                this._loadedForRead = true;
+                const tStart = safePerformance.now();
+                this._importSessionActive = false;
+                const tFlushPendingWritesStart = safePerformance.now();
+                await this._flushPendingWrites();
+                const flushPendingWritesMs = safePerformance.now() - tFlushPendingWritesStart;
+                const tAwaitQueuedWritesStart = safePerformance.now();
+                await this._awaitQueuedWrites();
+                const awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
+                const tCloseWritableStart = safePerformance.now();
+                await this._closeWritable();
+                const closeWritableMs = safePerformance.now() - tCloseWritableStart;
+                /** @type {File|null} */
+                let persistedFile = null;
+                let persistedLengthAfterClose = -1;
+                const logicalLengthAfterClose = this._length;
+                if (this._fileHandle !== null) {
+                    try {
+                        const file = await this._fileHandle.getFile();
+                        persistedLengthAfterClose = file.size;
+                        persistedFile = file;
+                    } catch (_) {
+                        // The normal reader can retry opening the snapshot.
+                    }
+                }
+                this._lastEndImportSessionMetrics = {
+                    flushPendingWritesMs,
+                    awaitQueuedWritesMs,
+                    closeWritableMs,
+                    totalMs: safePerformance.now() - tStart,
+                    persistedLengthAfterClose,
+                    logicalLengthAfterClose,
+                    ...this._writeDrainMetrics,
+                };
+                this._clearImportReadOverlay();
+                this._invalidateReadState();
+                // Reuse the finalized physical snapshot when the logical map is
+                // still exactly one legacy segment. Mutations invalidate it normally.
+                const segment = this._segmentStates.length === 1 ? this._segmentStates[0] : null;
+                if (
+                    this._committedRoot === null && segment !== null && segment.fileHandle === this._fileHandle &&
+                    typeof File !== 'undefined' && persistedFile instanceof File &&
+                    segment.startOffset === this._logicalBase && segment.fileLength === persistedLengthAfterClose &&
+                    segment.startOffset + persistedLengthAfterClose === logicalLengthAfterClose && persistedLengthAfterClose > 0
+                ) {
+                    segment.readFile = persistedFile;
+                    this._loadedForRead = true;
+                }
+            } finally {
+                this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
             }
         });
     }
@@ -919,6 +927,19 @@ export class TermContentOpfsStore {
             null;
         this._writeCoalesceMaxChunks = this._computeWriteCoalesceMaxChunks();
         this._writeDrainMetrics = this._createEmptyWriteDrainMetrics();
+    }
+
+    /**
+     * Sets an import-session-only flush threshold. The normal threshold is
+     * restored when the session ends and recalculated when the next begins.
+     * @param {boolean} value
+     */
+    setSparseImportFlushEnabled(value) {
+        if (!this._importSessionActive) { return; }
+        this._flushThresholdBytes = value === true ?
+            Math.min(this._computeWriteFlushThresholdBytes(), EAGER_IMPORT_WRITE_START_BYTES) :
+            this._computeWriteFlushThresholdBytes();
+        this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
     }
 
     /**

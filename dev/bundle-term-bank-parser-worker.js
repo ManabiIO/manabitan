@@ -22,6 +22,8 @@ import {build} from 'esbuild';
 
 export const TERM_BANK_PARSER_WORKER_FILE = 'js/dictionary/term-bank-wasm-parser-worker.js';
 
+export const SOURCE_ZIP_MEDIA_WORKER_FILE = 'js/dictionary/source-zip-media-preparation-worker.js';
+
 /**
  * Generates the packaged worker at its original URL. The unpacked source
  * target continues to load the same worker's source modules directly.
@@ -29,10 +31,29 @@ export const TERM_BANK_PARSER_WORKER_FILE = 'js/dictionary/term-bank-wasm-parser
  * @returns {Promise<Uint8Array>}
  */
 export async function bundleTermBankParserWorker(extensionDirectory) {
+    return await bundleWorker(extensionDirectory, TERM_BANK_PARSER_WORKER_FILE, '.term-bank-parser-worker.js');
+}
+
+/**
+ * Generates the packaged media preparation worker at its original URL.
+ * @param {string} extensionDirectory
+ * @returns {Promise<Uint8Array>}
+ */
+export async function bundleSourceZipMediaWorker(extensionDirectory) {
+    return await bundleWorker(extensionDirectory, SOURCE_ZIP_MEDIA_WORKER_FILE, '.source-zip-media-worker.js');
+}
+
+/**
+ * @param {string} extensionDirectory
+ * @param {string} entryPoint
+ * @param {string} outputName
+ * @returns {Promise<Uint8Array>}
+ */
+async function bundleWorker(extensionDirectory, entryPoint, outputName) {
     const result = await build({
         absWorkingDir: extensionDirectory,
-        entryPoints: [TERM_BANK_PARSER_WORKER_FILE],
-        outfile: join(extensionDirectory, '..', 'builds', '.term-bank-parser-worker.js'),
+        entryPoints: [entryPoint],
+        outfile: join(extensionDirectory, '..', 'builds', outputName),
         bundle: true,
         platform: 'browser',
         format: 'esm',

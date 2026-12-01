@@ -37,21 +37,21 @@ export class PopupFrequencyBlurController {
 
     /** */
     async prepare() {
-        this._settingsController.application.on('databaseUpdated', () => this._onDatabaseUpdated().catch((error) => { log.error(error); }));
+        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdated(details).catch((error) => { log.error(error); }));
         this._settingsController.on('optionsChanged', this._onOptionsChanged.bind(this));
 
         await this._onDatabaseUpdated();
     }
 
-    /** */
-    async _onDatabaseUpdated() {
+    /** @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate] */
+    async _onDatabaseUpdated(databaseUpdate) {
         /** @type {import('core').TokenObject} */
         const token = {};
         this._getDictionaryInfoToken = token;
         try {
             let dictionaries;
             try {
-                dictionaries = await this._settingsController.getDictionaryInfo();
+                dictionaries = await this._settingsController.getDictionaryInfo(databaseUpdate);
             } catch (error) {
                 // Mutation owns metadata until its databaseUpdated publication.
                 // Keep the last usable controls and wait for that event.

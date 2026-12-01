@@ -3984,7 +3984,7 @@ void 0,
         const directory = createFakeDirectoryHandle(files)
         const writer = new TermRecordOpfsStore()
         Reflect.set(writer, '_recordsDirectoryHandle', directory)
-        const chunk = {
+        const chunkData = {
             dictionary,
             dictionaryTotalRows: 1_000_000,
             rowCount: expressions.length,
@@ -3994,18 +3994,22 @@ void 0,
             scoreList: new Int32Array([1, 2, 3, 4]),
             sequenceList: new Int32Array(expressions.length).fill(-1),
             termRecordPreinternedPlan: plan,
-            resolvedContentReferences: {
-                uniqueIndexList: uniqueIndexes,
-                offsets: uniqueOffsets,
-                lengths: new Uint32Array(uniqueOffsets.length).fill(8),
-            },
         }
-        const prepared = writer.prepareArtifactChunkLookupIndexes(chunk)
+        const lengths = new Uint32Array(uniqueOffsets.length).fill(8)
+        const prepared = writer.prepareArtifactChunkLookupIndexes(chunkData)
         expect(prepared?.indexes.size).toBe(1)
+        assert(prepared)
+        const chunk = createArtifactTermRecordChunkWithResolvedContent(
+            chunkData,
+            uniqueIndexes,
+            uniqueOffsets,
+            lengths,
+            prepared.indexes,
+        )
         const encode = vi.spyOn(writer, '_encodeArtifactChunkRecords')
         await writer.beginImportSession()
         await writer.appendBatchFromArtifactChunkResolvedContent(
-            {...chunk, preparedLookupIndexes: prepared?.indexes},
+            chunk,
             new Float64Array(0),
             new Uint32Array(0),
             'raw-block-v2:jmdict',

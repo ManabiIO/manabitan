@@ -1399,7 +1399,9 @@ export class Translator {
      * @param {TranslatorTagAggregator} tagAggregator
      */
     async _addTermMeta(dictionaryEntries, enabledDictionaryMap, tagAggregator) {
-        const dictionaryFrequencyModeMap = await this._getDictionaryFrequencyModeMap();
+        if (dictionaryEntries.length === 0 || enabledDictionaryMap.size === 0) { return; }
+        /** @type {Map<string, (import('dictionary-importer').Summary['frequencyMode'])>|null} */
+        let dictionaryFrequencyModeMap = null;
 
         /** @type {Map<string, Map<string, {headwordIndex: number, pronunciations: import('dictionary').TermPronunciation[], frequencies: import('dictionary').TermFrequency[]}[]>>} */
         const headwordMap = new Map();
@@ -1439,6 +1441,7 @@ export class Translator {
                             const hasReading = (data !== null && typeof data === 'object' && typeof data.reading === 'string');
                             if (hasReading && data.reading !== reading) { continue; }
                             const frequency = hasReading ? data.frequency : /** @type {import('dictionary-data').GenericFrequencyData} */ (data);
+                            dictionaryFrequencyModeMap ??= this._dictionaryFrequencyModeMap ?? await this._getDictionaryFrequencyModeMap();
                             const frequencyMode = dictionaryFrequencyModeMap.get(dictionary);
                             for (const {frequencies, headwordIndex} of targets) {
                                 const {frequency: frequencyValue, displayValue, displayValueParsed} = this._getFrequencyInfo(frequency);
