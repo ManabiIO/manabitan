@@ -79,6 +79,7 @@ class TermContentReadError extends Error {
 const DEFAULT_BLOCK_TARGET_BYTES = 4 * 1024 * 1024;
 const DEFAULT_REFERENCE_PACK_TARGET_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MIN_INPUT_BYTES = 512 * 1024;
+const MIN_SMALL_BLOCK_PROBE_SOURCE_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_MIN_SAVINGS_RATIO = 0.1;
 const DEFAULT_CACHE_MAX_BYTES = 48 * 1024 * 1024;
 const RAW_CONTENT_SELECTORS = new Set(['raw', 'raw-v2', 'raw-v3', 'raw-v4', 'raw-v6']);
@@ -95,10 +96,13 @@ const TYPED_ARRAY_TAG_DESCRIPTOR = Object.getOwnPropertyDescriptor(Object.getPro
 export class TermContentBlockImportSession {
     /**
      * @param {TermContentBlockStore} store
+     * @param {boolean} [allowSmallInput]
      */
-    constructor(store) {
+    constructor(store, allowSmallInput = false) {
         /** @type {TermContentBlockStore} */
         this._store = store;
+        /** @type {Set<string>|null} */
+        this._smallInputProbeDictionaries = allowSmallInput ? new Set() : null;
         /** @type {Set<string>} */
         this._blockEnabledDictionaries = new Set();
         /** @type {boolean} */
@@ -113,10 +117,17 @@ export class TermContentBlockImportSession {
      */
     async append(dictionary, contentBytesList, compressionDictName) {
         if (this._closed) { throw new Error('Term content block import session is closed'); }
+        const probes = this._smallInputProbeDictionaries;
+        const allowSmallInput = (
+            probes !== null && !this._blockEnabledDictionaries.has(dictionary) &&
+            !probes.has(dictionary) && contentBytesList.some(({byteLength}) => byteLength > 0)
+        );
+        if (allowSmallInput) { probes.add(dictionary); }
         const result = await this._store.tryAppend(
             contentBytesList,
             compressionDictName,
             this._blockEnabledDictionaries.has(dictionary),
+            allowSmallInput,
         );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
@@ -134,12 +145,19 @@ export class TermContentBlockImportSession {
      */
     async appendSpans(dictionary, sourceBytes, sourceOffsets, sourceLengths, compressionDictName) {
         if (this._closed) { throw new Error('Term content block import session is closed'); }
+        const probes = this._smallInputProbeDictionaries;
+        const allowSmallInput = (
+            probes !== null && !this._blockEnabledDictionaries.has(dictionary) &&
+            !probes.has(dictionary) && sourceLengths.some((length) => length > 0)
+        );
+        if (allowSmallInput) { probes.add(dictionary); }
         const result = await this._store.tryAppendSpans(
             sourceBytes,
             sourceOffsets,
             sourceLengths,
             compressionDictName,
             this._blockEnabledDictionaries.has(dictionary),
+            allowSmallInput,
         );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
@@ -179,6 +197,7 @@ export class TermContentBlockImportSession {
     close() {
         this._closed = true;
         this._blockEnabledDictionaries.clear();
+        this._smallInputProbeDictionaries?.clear();
     }
 }
 
@@ -254,6 +273,8 @@ export class TermContentBlockStore {
     constructor(contentStore, options = {}) {
         /** @type {ReturnType<typeof snapshotTermBankExperiments>} */
         this._compressionExperiments = snapshotTermBankExperiments();
+        /** @type {boolean} */
+        this._allowSmallInitialImportBlocks = false;
         /** @type {import('./term-content-opfs-store.js').TermContentOpfsStore} */
         this._contentStore = contentStore;
         /** @type {number} */
@@ -284,7 +305,7 @@ export class TermContentBlockStore {
      * @returns {TermContentBlockImportSession}
      */
     beginImportSession() {
-        return new TermContentBlockImportSession(this);
+        return new TermContentBlockImportSession(this, this._allowSmallInitialImportBlocks);
     }
 
     /** */
@@ -296,10 +317,19 @@ export class TermContentBlockStore {
     }
 
     /**
-     * @param {import('dictionary-importer').ImportExperiments} [options]
+     * @param {import('dictionary-importer').ImportExperiments & {rawTermBankSourceBytes?: number}} [options]
      */
     setCompressionExperiments(options = {}) {
         this._compressionExperiments = snapshotTermBankExperiments(options);
+        const sourceBytes = options.rawTermBankSourceBytes;
+        // Large imports can deduplicate a full parser group below the usual
+        // probe threshold. One initial probe can avoid mixed codecs when later
+        // groups refer back to those first contents. Measured compression
+        // savings still decide whether block storage is selected.
+        this._allowSmallInitialImportBlocks = (
+            typeof sourceBytes === 'number' && Number.isSafeInteger(sourceBytes) &&
+            sourceBytes >= MIN_SMALL_BLOCK_PROBE_SOURCE_BYTES
+        );
     }
 
     /**
@@ -1156,9 +1186,10 @@ await readContext.resolveFrame(identity) :
      * @param {Uint8Array[]} contentBytesList
      * @param {string|null} compressionDictName
      * @param {boolean} force
+     * @param {boolean} [allowSmallInput]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async tryAppend(contentBytesList, compressionDictName, force = false) {
+    async tryAppend(contentBytesList, compressionDictName, force = false, allowSmallInput = false) {
         if (contentBytesList.length === 0) { return null; }
         const sourceLengths = Uint32Array.from(contentBytesList, ({byteLength}) => byteLength);
         return await this._tryAppendPacked(
@@ -1166,6 +1197,8 @@ await readContext.resolveFrame(identity) :
             sourceLengths,
             compressionDictName,
             force,
+            null,
+            allowSmallInput,
         );
     }
 
@@ -1177,9 +1210,10 @@ await readContext.resolveFrame(identity) :
      * @param {Uint32Array} sourceLengths
      * @param {string|null} compressionDictName
      * @param {boolean} force
+     * @param {boolean} [allowSmallInput]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false) {
+    async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, allowSmallInput = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         if (uncompressedBytes === 0) { return null; }
@@ -1196,6 +1230,7 @@ await readContext.resolveFrame(identity) :
                 force,
                 uncompressedBytes,
                 coalesceSpans,
+                allowSmallInput,
             );
         }
         return await this._tryAppendPacked(
@@ -1218,6 +1253,7 @@ await readContext.resolveFrame(identity) :
                     ),
                 };
             },
+            allowSmallInput,
         );
     }
 
@@ -1460,11 +1496,12 @@ await readContext.resolveFrame(identity) :
      * @param {boolean} force
      * @param {number} uncompressedBytes
      * @param {boolean} [coalesceSpans] Synchronous ordinary-view witness from the public entry point.
+     * @param {boolean} [allowSmallInput]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async _tryAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force, uncompressedBytes, coalesceSpans = false) {
+    async _tryAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force, uncompressedBytes, coalesceSpans = false, allowSmallInput = false) {
         const compressionExperiments = this._compressionExperiments;
-        if (!force && uncompressedBytes < this._minInputBytes) { return null; }
+        if (!force && !allowSmallInput && uncompressedBytes < this._minInputBytes) { return null; }
 
         let phaseStart = safePerformance.now();
         const packed = planContentSpansIntoSlabs(sourceLengths, this._blockTargetBytes, coalesceSpans ? sourceOffsets : null);
@@ -1496,6 +1533,8 @@ await readContext.resolveFrame(identity) :
                 sourceLengths,
                 compressionDictName,
                 force,
+                null,
+                allowSmallInput,
             );
         }
         const compressMs = Math.max(0, safePerformance.now() - phaseStart - envelopeMs);
@@ -1519,13 +1558,14 @@ await readContext.resolveFrame(identity) :
      * @param {string|null} compressionDictName
      * @param {boolean} force
      * @param {(() => {blockStartIndexes: Uint32Array, packedChunkLengths: Uint32Array, createBlock: (index: number) => Uint8Array})|null} [prepareBlocks]
+     * @param {boolean} [allowSmallInput]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async _tryAppendPacked(pack, sourceLengths, compressionDictName, force, prepareBlocks = null) {
+    async _tryAppendPacked(pack, sourceLengths, compressionDictName, force, prepareBlocks = null, allowSmallInput = false) {
         const compressionExperiments = this._compressionExperiments;
         let uncompressedBytes = 0;
         for (const length of sourceLengths) { uncompressedBytes += length; }
-        if (uncompressedBytes === 0 || (!force && uncompressedBytes < this._minInputBytes)) { return null; }
+        if (uncompressedBytes === 0 || (!force && !allowSmallInput && uncompressedBytes < this._minInputBytes)) { return null; }
 
         let phaseStart = safePerformance.now();
         let packed = prepareBlocks === null ? pack() : prepareBlocks();
