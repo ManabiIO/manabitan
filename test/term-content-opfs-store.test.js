@@ -145,6 +145,35 @@ describe('TermContentOpfsStore', () => {
         expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
     });
 
+    test('limits the flush threshold to an active sparse import and restores it at session end', async () => {
+        const store = new TermContentOpfsStore();
+        store.setImportStorageMode('raw-bytes');
+        Reflect.set(store, '_importSessionActive', true);
+        store.setSparseImportFlushEnabled(true);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(4 * 1024 * 1024);
+        expect(Reflect.get(store, '_writeDrainMetrics').writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
+        await store.endImportSession();
+        expect(Reflect.get(store, '_lastEndImportSessionMetrics')?.writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        store.setSparseImportFlushEnabled(true);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        await store.beginImportSession();
+        expect(Reflect.get(store, '_importSessionActive')).toBe(true);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        await store.endImportSession();
+    });
+
+    test('restores the stock threshold when abandoning an import for rollback', async () => {
+        const store = new TermContentOpfsStore();
+        store.setImportStorageMode('raw-bytes');
+        Reflect.set(store, '_importSessionActive', true);
+        store.setSparseImportFlushEnabled(true);
+        await store._abandonImportWritesForRollback();
+        expect(Reflect.get(store, '_importSessionActive')).toBe(false);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        expect(Reflect.get(store, '_writeDrainMetrics').writeFlushThresholdBytes).toBe(8 * 1024 * 1024);
+    });
+
     test('starts queued import writes before the sustained flush threshold', async () => {
         const store = new TermContentOpfsStore();
         Reflect.set(store, '_fileHandle', {});

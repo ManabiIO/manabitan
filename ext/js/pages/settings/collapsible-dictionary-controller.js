@@ -50,7 +50,7 @@ export class CollapsibleDictionaryController {
 
     /** */
     async prepare() {
-        this._settingsController.application.on('databaseUpdated', () => this._onDatabaseUpdated().catch((error) => { log.error(error); }));
+        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdated(details).catch((error) => { log.error(error); }));
         this._settingsController.on('optionsChanged', this._onOptionsChanged.bind(this));
         // Event payload is not the internal database refresh token.
         this._settingsController.on('dictionarySettingsReordered', () => this._onDictionarySettingsReordered().catch((error) => { log.error(error); }));
@@ -60,15 +60,15 @@ export class CollapsibleDictionaryController {
 
     // Private
 
-    /** */
-    async _onDatabaseUpdated() {
+    /** @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate] */
+    async _onDatabaseUpdated(databaseUpdate) {
         /** @type {import('core').TokenObject} */
         const token = {};
         this._getDictionaryInfoToken = token;
         try {
             let dictionaries;
             try {
-                dictionaries = await this._settingsController.getDictionaryInfo();
+                dictionaries = await this._settingsController.getDictionaryInfo(databaseUpdate);
             } catch (error) {
                 // Mutation owns metadata until its databaseUpdated publication.
                 // Keep the last usable controls and wait for that event.

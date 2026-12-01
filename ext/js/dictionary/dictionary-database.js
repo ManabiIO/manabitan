@@ -181,6 +181,7 @@ const IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS = Symbol('inFlightTermContentSourceW
  * @typedef {object} ArtifactTermContentChunk
  * @property {number} rowCount
  * @property {number} [contentRowStart]
+ * @property {boolean} [isCompleteCompressedSourceGroup]
  * @property {Uint8Array[]} contentBytesList
  * @property {Uint32Array|number[]} contentHash1List
  * @property {Uint32Array|number[]} contentHash2List
@@ -201,6 +202,20 @@ const IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS = Symbol('inFlightTermContentSourceW
 /**
  * @typedef {ArtifactTermContentChunk & Parameters<TermRecordOpfsStore['appendBatchFromArtifactChunkResolvedContent']>[0]} ArtifactTermRecordChunk
  */
+
+/**
+ * @typedef {{hash1s: number[]|Uint32Array, hash2s: number[]|Uint32Array, offsets: number[]|Float64Array,
+ * lengths: number[]|Uint32Array, codecs: string|string[]}} UnindexedTermContentGroup
+ */
+
+/**
+ * @typedef {{filter: Uint32Array, sampledGroups: number, sampledCandidates: number, sampledHits: number,
+ * possibleRepeatBytes: number, stockCapacityHint: number, groups: UnindexedTermContentGroup[]}} SparseTermContentSample
+ */
+
+const SPARSE_TERM_CONTENT_SAMPLE_GROUPS = 3;
+const SPARSE_TERM_CONTENT_FILTER_BITS = 1 << 22;
+const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
 
 /**
  * @typedef {object} PendingContentDescriptor
@@ -647,6 +662,8 @@ export class DictionaryDatabase {
         this._importJournal = new DictionaryImportJournal();
         /** @type {import('dictionary-import-journal').DictionaryImportJournalRecord|null} */
         this._bulkImportJournalRecord = null;
+        /** @type {SparseTermContentSample|null} */
+        this._sparseTermContentSample = null;
         /** @type {boolean} */
         this._importJournalRecoveryPending = false;
         /** @type {boolean} */
@@ -1186,6 +1203,7 @@ export class DictionaryDatabase {
     /** Returns the lifecycle to idle after setup or finalization cleanup. */
     _endBulkImportLifecycle() {
         this._bulkImportHasCompactGlossaryContent = false;
+        this._sparseTermContentSample = null;
         this._generationMediaWrite = null;
         if (this._bulkImportState === BULK_IMPORT_STATE_IDLE) { return; }
         if (this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
@@ -1513,9 +1531,10 @@ export class DictionaryDatabase {
     }
 
     /**
+     * @param {boolean} [sampleSparseTermContent]
      * @returns {Promise<string>} The identity of the import session acquired by this call.
      */
-    async startBulkImport() {
+    async startBulkImport(sampleSparseTermContent = false) {
         if (this._isOpening || this._closingPromise !== null || this._purgingPromise !== null) {
             throw new Error('Cannot start a dictionary bulk import while the database lifecycle is busy');
         }
@@ -1523,7 +1542,7 @@ export class DictionaryDatabase {
         // Reserve ownership before the first await so two import requests cannot
         // initialize overlapping journals and OPFS sessions.
         this._beginBulkImportLifecycle();
-        const setupPromise = this._startBulkImportSetup(db);
+        const setupPromise = this._startBulkImportSetup(db, sampleSparseTermContent);
         this._bulkImportSetupPromise = setupPromise;
         try {
             return await setupPromise;
@@ -1536,9 +1555,10 @@ export class DictionaryDatabase {
 
     /**
      * @param {import('@sqlite.org/sqlite-wasm').Database} db
+     * @param {boolean} sampleSparseTermContent
      * @returns {Promise<string>}
      */
-    async _startBulkImportSetup(db) {
+    async _startBulkImportSetup(db, sampleSparseTermContent) {
         try {
             if (this._importJournalRecoveryPending) {
                 await this._recoverInterruptedImportSession();
@@ -1572,6 +1592,21 @@ export class DictionaryDatabase {
                     createdAt: Date.now(),
                 };
                 await this._importJournal.write(this._bulkImportJournalRecord);
+                if (
+                    sampleSparseTermContent && contentCheckpoint.version !== 2 &&
+                    contentCheckpoint.segments.every(({fileLength}) => fileLength === 0) &&
+                    recordCheckpoint.shards.length === 0
+                ) {
+                    this._sparseTermContentSample = {
+                        filter: new Uint32Array(SPARSE_TERM_CONTENT_FILTER_BITS / 32),
+                        sampledGroups: 0,
+                        sampledCandidates: 0,
+                        sampledHits: 0,
+                        possibleRepeatBytes: 0,
+                        stockCapacityHint: 0,
+                        groups: [],
+                    };
+                }
                 termContentSessionStartAttempted = true;
                 await this._termContentStore.beginImportSession(contentCheckpoint);
                 termRecordSessionStartAttempted = true;
@@ -7870,6 +7905,7 @@ db.selectObjects(`
         }
 
         if (objectStoreName === 'terms') {
+            this._restoreSparseTermContentIndex();
             await this._bulkAddTerms(/** @type {import('dictionary-database').ObjectStoreData<'terms'>[]} */ (items), start, count);
             return;
         }
@@ -7913,7 +7949,7 @@ db.selectObjects(`
     }
 
     /**
-     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, sequenceList: (number|undefined)[]|Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List?: number[]|Uint32Array, contentHash2List?: number[]|Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentMetaList?: Uint32Array, contentMetaByUniqueIndex?: boolean, contentDictNameList: ((string|null)[]|null), termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null, uniformContentDictName?: string|null, dictionaryTotalRows?: number}} chunk
+     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, sequenceList: (number|undefined)[]|Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List?: number[]|Uint32Array, contentHash2List?: number[]|Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentMetaList?: Uint32Array, contentMetaByUniqueIndex?: boolean, contentDictNameList: ((string|null)[]|null), termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null, uniformContentDictName?: string|null, dictionaryTotalRows?: number, isCompleteCompressedSourceGroup?: boolean}} chunk
      * @returns {Promise<void>}
      */
     async bulkAddArtifactTermsChunk(chunk) {
@@ -7938,6 +7974,7 @@ db.selectObjects(`
                 await this._bulkAddArtifactTermsChunkWithContentDedup(chunk);
                 return;
             }
+            this._restoreSparseTermContentIndex();
             const rows = this._materializeArtifactChunkTermEntries(chunk);
             await this._bulkAddTerms(rows, 0, rows.length);
             return;
@@ -10352,10 +10389,18 @@ db.selectObjects(`
             return baseline;
         }
         const estimatedUniqueCount = Math.ceil(totalRows * uniqueCount / sourceRowCount);
-        return Math.max(
+        const fullCapacity = Math.max(
             baseline,
             Math.min(estimatedUniqueCount, totalRows, TERM_CONTENT_META_PREALLOC_MAX_ENTRIES),
         );
+        const sparseSample = this._sparseTermContentSample;
+        if (sparseSample !== null && sparseSample.sampledGroups === 0) {
+            // A sparse import indexes only its initial sample. Remember the
+            // ordinary capacity so any fallback can restore it in one step.
+            sparseSample.stockCapacityHint = fullCapacity;
+            return Math.max(baseline, Math.min(fullCapacity, pendingContentCount * (SPARSE_TERM_CONTENT_SAMPLE_GROUPS + 1)));
+        }
+        return fullCapacity;
     }
 
     /**
@@ -11393,18 +11438,21 @@ this._readTermContentSignature(
         ) {
             throw new Error('Artifact chunk content hash arrays are smaller than row count');
         }
+        const perGroupContentOnly = this._selectSparseTermContentGroup(chunk);
         const importMetrics = createTermImportMetrics();
         /** @type {{indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null} */
         let stagedContentMetadata = null;
         /** @type {{plan: ArtifactTermContentDedupPlan, start: number|null, indexes: number[]|Uint32Array, count: number, previousResolvedDictNames: string[]|null, previousResolvedUniformDictName: string|undefined}|null} */
         let dedupPlanRollbackState = null;
+        /** @type {UnindexedTermContentGroup|null} */
+        let unindexedGroup = null;
 
         if (useLocalTransaction) {
             await this._beginImmediateTransaction(this._requireDb());
         }
         try {
             const tContentAppendStart = safePerformance.now();
-            const dedup = await this._resolveArtifactTermContentDedup(chunk, true);
+            const dedup = await this._resolveArtifactTermContentDedup(chunk, !perGroupContentOnly, perGroupContentOnly);
             const {
                 contentOffsets,
                 contentLengths,
@@ -11493,7 +11541,7 @@ this._readTermContentSignature(
                     }
                 };
                 try {
-                    if (stagedContentMetadata === null) {
+                    if (!perGroupContentOnly && stagedContentMetadata === null) {
                         const tContentMetadataPrepareStart = safePerformance.now();
                         this._ensureTermEntryContentMetaHashPairCapacity(
                             this._getArtifactTermContentMetaCapacityHint(chunk, pendingContentCount),
@@ -11578,7 +11626,18 @@ this._readTermContentSignature(
                         importMetrics,
                         metadataValidated: persistenceResult[VALIDATED_TERM_CONTENT_METADATA] === true,
                         useResolvedContentReferences,
-                    });
+                    }, !perGroupContentOnly);
+                    if (perGroupContentOnly) {
+                        // These arrays are owned by the resolver and writer.
+                        // Do not retain a view of the parser's content slab.
+                        unindexedGroup = {
+                            hash1s: pendingContentHash1s,
+                            hash2s: pendingContentHash2s,
+                            offsets: pendingOffsets,
+                            lengths: pendingLengths,
+                            codecs: pendingResolvedDictNames,
+                        };
+                    }
                     const contentMetadataPublishMs = safePerformance.now() - tContentMetadataStart;
                     importMetrics.contentMetadataPublishMs += contentMetadataPublishMs;
                     importMetrics.contentMetadataMs += contentMetadataPublishMs;
@@ -11675,6 +11734,11 @@ this._readTermContentSignature(
             }
             stagedContentMetadata = null;
             dedupPlanRollbackState = null;
+            if (unindexedGroup !== null) {
+                this._sparseTermContentSample?.groups.push(unindexedGroup);
+                ++importMetrics.dedupPerGroupCount;
+            }
+            this._recordSparseTermContentSample(persistedHitCount, pendingContentCount);
             this._lastBulkAddTermsMetrics = importMetrics;
         } catch (e) {
             this._rollbackStagedArtifactTermContentMetadata(stagedContentMetadata);
@@ -11683,6 +11747,117 @@ this._readTermContentSignature(
                 try { this._requireDb().exec('ROLLBACK'); } catch (_) { /* NOP */ }
             }
             throw e;
+        }
+    }
+
+    /**
+     * Samples ordinary exact matches at the start of the import. For later
+     * groups, a Bloom filter charges all possible repeats (including hash
+     * collisions) against a raw-byte limit. It never decides glossary identity.
+     * @param {ArtifactTermRecordChunk} chunk
+     * @returns {boolean}
+     */
+    _selectSparseTermContentGroup(chunk) {
+        const sample = this._sparseTermContentSample;
+        if (sample === null) { return false; }
+        const meta = chunk.contentMetaList;
+        const uniqueRows = chunk.contentDedupPlan?.uniqueRowIndexes;
+        const perUnique = chunk.contentMetaByUniqueIndex === true;
+        if (
+            chunk.isCompleteCompressedSourceGroup !== true || chunk.useResolvedContentReferences !== true ||
+            chunk.uniformContentDictName !== RAW_TERM_CONTENT_TOKEN_DICT_NAME || chunk.contentDictNameList !== null ||
+            !(chunk.contentBytesBuffer instanceof Uint8Array) || !(chunk.contentUniqueIndexList instanceof Uint32Array) ||
+            !(meta instanceof Uint32Array) || !(uniqueRows instanceof Uint32Array) ||
+            meta.length !== (perUnique ? uniqueRows.length : chunk.rowCount) * 4
+        ) {
+            this._restoreSparseTermContentIndex();
+            return false;
+        }
+
+        const skipIndex = sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS;
+        const filter = sample.filter;
+        const mask = SPARSE_TERM_CONTENT_FILTER_BITS - 1;
+        let possibleRepeatBytes = sample.possibleRepeatBytes;
+        for (let i = 0; i < uniqueRows.length; ++i) {
+            const offset = (perUnique ? i : uniqueRows[i]) * 4;
+            const hash1 = meta[offset + 2];
+            const hash2 = meta[offset + 3];
+            const a = hash1 & mask;
+            const b = hash2 & mask;
+            const c = (Math.imul(hash1, 0x9e3779b1) ^ (hash2 >>> 10) ^ (hash2 << 22)) & mask;
+            const bitA = 1 << (a & 31);
+            const bitB = 1 << (b & 31);
+            const bitC = 1 << (c & 31);
+            if (skipIndex && (filter[a >>> 5] & bitA) && (filter[b >>> 5] & bitB) && (filter[c >>> 5] & bitC)) {
+                possibleRepeatBytes += meta[offset + 1];
+                if (possibleRepeatBytes > SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT) {
+                    this._restoreSparseTermContentIndex();
+                    return false;
+                }
+            }
+            filter[a >>> 5] |= bitA;
+            filter[b >>> 5] |= bitB;
+            filter[c >>> 5] |= bitC;
+        }
+        sample.possibleRepeatBytes = possibleRepeatBytes;
+        return skipIndex;
+    }
+
+    /**
+     * @param {number} hits
+     * @param {number} misses
+     * @returns {void}
+     */
+    _recordSparseTermContentSample(hits, misses) {
+        const sample = this._sparseTermContentSample;
+        if (sample === null || sample.sampledGroups >= SPARSE_TERM_CONTENT_SAMPLE_GROUPS) { return; }
+        if (sample.sampledGroups > 0) {
+            sample.sampledCandidates += hits + misses;
+            sample.sampledHits += hits;
+        }
+        if (++sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS && (
+            sample.sampledCandidates < 10000 || sample.sampledHits * 50 > sample.sampledCandidates
+        )) {
+            this._restoreSparseTermContentIndex();
+        } else if (sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS) {
+            this._termContentStore.setSparseImportFlushEnabled?.(true);
+        }
+    }
+
+    /**
+     * Restores stock exact matching if the archive changes shape or exceeds
+     * the repeat budget. All restored candidates still require a byte match.
+     * @returns {void}
+     */
+    _restoreSparseTermContentIndex() {
+        const sample = this._sparseTermContentSample;
+        if (sample === null) { return; }
+        this._termContentStore.setSparseImportFlushEnabled?.(false);
+        this._sparseTermContentSample = null;
+        const {groups, stockCapacityHint = 0} = sample;
+        if (groups.length === 0 && stockCapacityHint === 0) { return; }
+        this._ensureTermEntryContentMetaHashPairCapacity(Math.max(
+            stockCapacityHint,
+            this._termEntryContentMetaHashPairCount + groups.reduce((count, group) => count + group.offsets.length, 0),
+        ));
+        for (const {hash1s, hash2s, offsets, lengths, codecs} of groups) {
+            for (let i = 0; i < offsets.length; ++i) {
+                const hash1 = hash1s[i];
+                const hash2 = hash2s[i];
+                const dictName = typeof codecs === 'string' ? codecs : codecs[i];
+                const meta = {id: 0, offset: offsets[i], length: lengths[i], dictName};
+                if (this._findTermEntryContentMetaHashPairIndex(hash1, hash2) < 0) {
+                    this._setTermEntryContentMetaByHashPair(hash1, hash2, meta);
+                    continue;
+                }
+                const key = `${hash1}:${hash2}`;
+                let collisions = this._termEntryContentMetaCollisionsByHashPair.get(key);
+                if (typeof collisions === 'undefined') {
+                    collisions = [];
+                    this._termEntryContentMetaCollisionsByHashPair.set(key, collisions);
+                }
+                collisions.push(meta);
+            }
         }
     }
 
@@ -11717,9 +11892,10 @@ this._readTermContentSignature(
      * Resolves intra-chunk duplicates and content already persisted by earlier chunks.
      * @param {ArtifactTermContentChunk} chunk
      * @param {boolean} [reserveMetadata]
+     * @param {boolean} [perGroupContentOnly]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingContentDictNames: (string|null)[]|null, pendingRowToUniqueIndex: Int32Array|null, pendingContentCount: number, pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, uniformContentDictName: string|null, pendingHitCount: number, persistedHitCount: number, exactFallbackCount: number, recentSourceHitCount?: number, contentDedupPlan: ArtifactTermContentDedupPlan|null, pendingPlanUniqueIndexes: number[]|Uint32Array, pendingPlanUniqueStart: number|null, nativeScanMetrics?: Record<string, number>, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|undefined}>}
      */
-    async _resolveArtifactTermContentDedup(chunk, reserveMetadata = false) {
+    async _resolveArtifactTermContentDedup(chunk, reserveMetadata = false, perGroupContentOnly = false) {
         const count = chunk.rowCount;
         const contentBytesBuffer = chunk.contentBytesBuffer instanceof Uint8Array ? chunk.contentBytesBuffer : null;
         const contentMetaList = contentBytesBuffer !== null && chunk.contentMetaList instanceof Uint32Array ? chunk.contentMetaList : null;
@@ -11780,7 +11956,7 @@ null;
         const contentOffsets = new Float64Array(useResolvedContentReferences ? 0 : count);
         const contentLengths = new Uint32Array(useResolvedContentReferences ? 0 : count);
         let pendingPlanEpoch = 0;
-        let persistedLookupRequired = true;
+        let persistedLookupRequired = !perGroupContentOnly;
         if (contentDedupPlan !== null) {
             pendingPlanEpoch = contentDedupPlan.nextEpoch >>> 0;
             if (pendingPlanEpoch === 0) {
@@ -11791,7 +11967,7 @@ null;
             if (typeof contentDedupPlan.persistedLookupRequired !== 'boolean') {
                 contentDedupPlan.persistedLookupRequired = this._termEntryContentMetaHashPairCount > 0;
             }
-            persistedLookupRequired = contentDedupPlan.persistedLookupRequired;
+            persistedLookupRequired &&= contentDedupPlan.persistedLookupRequired;
         }
         /** @type {number[]} */
         const pendingPlanUniqueIndexes = [];
@@ -12926,10 +13102,11 @@ null :
     /**
      * Publishes persisted offsets to rows and to the in-memory dedup index.
      * @param {{count: number, contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingRowToUniqueIndex: Int32Array|null, pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingOffsets: number[]|Float64Array, pendingLengths: number[]|Uint32Array, pendingResolvedDictNames: string|string[], pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, contentDedupPlan?: ArtifactTermContentDedupPlan|null, contentUniqueIndexList?: Uint32Array, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null, importMetrics?: Record<string, number>, metadataValidated?: boolean, useResolvedContentReferences?: boolean}} state
+     * @param {boolean} [indexContent]
      * @returns {string|(string|null)[]}
      * @throws {Error} If dedup projections or persisted metadata are invalid.
      */
-    _publishArtifactTermContentMetadata(state) {
+    _publishArtifactTermContentMetadata(state, indexContent = true) {
         const {
             count,
             contentOffsets,
@@ -13007,6 +13184,7 @@ null :
         if (importMetrics !== null) {
             importMetrics.contentMetadataProjectionMs += safePerformance.now() - projectionStart;
         }
+        if (!indexContent) { return resolvedContentDictNames; }
         const indexPublishStart = importMetrics === null ? 0 : safePerformance.now();
         const uniformPendingDictName = Array.isArray(pendingResolvedDictNames) ? null : pendingResolvedDictNames;
         const uniformPendingDictNameId = uniformPendingDictName === null ?

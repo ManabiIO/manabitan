@@ -91,6 +91,8 @@ int32_t scan_canonical(uint32_t slot_index_mask) {
     const uint8_t *flags = U8(FLAGS);
     uint32_t *out = U32(OUT), *journal = U32(JOURNAL), *exact = U32(EXACT);
     const uint32_t n = c[14] - c[13], mask = c[1] - 1;
+    const uint32_t lookup_existing = c[19], reserve_metadata = c[20];
+    const uint32_t use_pair_table = lookup_existing || reserve_metadata;
     for (uint32_t i = c[15]; i < n; ++i) {
         const uint32_t unique = c[13] + i, global = rows[i];
         if (global < c[16] || (uint64_t)global - c[16] >= c[12]) { return -2; }
@@ -104,21 +106,25 @@ int32_t scan_canonical(uint32_t slot_index_mask) {
         const uint32_t *m = meta + row * 4;
         const uint64_t offset = (uint64_t)c[17] + m[0], end = offset + m[1];
         if (end > c[18] || offset > 0xffffffffu) { return -3; }
-        uint32_t hash = m[2] ^ (m[3] * 0x9e3779b1u);
-        hash ^= hash >> 16;
-        uint32_t slot = hash & mask, probes = 0, existing = 0xffffffffu, pair = 0;
-        while (slots[slot]) {
-            uint32_t index = (slots[slot] & slot_index_mask) - 1u;
-            if (index >= c[10] || ++probes >= c[1]) { return -4; }
-            if ((slots[slot] & tag_mask) == (hash & tag_mask) &&
-                hash1[index] == m[2] && hash2[index] == m[3]) {
-                pair = 1;
-                if (c[19] && state[index] == 1) {
-                    existing = index;
-                    break;
+        uint32_t hash = 0, slot = 0, existing = 0xffffffffu, pair = 0;
+        if (use_pair_table) {
+            hash = m[2] ^ (m[3] * 0x9e3779b1u);
+            hash ^= hash >> 16;
+            slot = hash & mask;
+            uint32_t probes = 0;
+            while (slots[slot]) {
+                uint32_t index = (slots[slot] & slot_index_mask) - 1u;
+                if (index >= c[10] || ++probes >= c[1]) { return -4; }
+                if ((slots[slot] & tag_mask) == (hash & tag_mask) &&
+                    hash1[index] == m[2] && hash2[index] == m[3]) {
+                    pair = 1;
+                    if (lookup_existing && state[index] == 1) {
+                        existing = index;
+                        break;
+                    }
                 }
+                slot = (slot + 1) & mask;
             }
-            slot = (slot + 1) & mask;
         }
         if (existing != 0xffffffffu) {
             uint32_t j = h[3];
@@ -130,7 +136,7 @@ int32_t scan_canonical(uint32_t slot_index_mask) {
             continue;
         }
         uint32_t staged = 0xffffffffu;
-        if (c[20] && !pair) {
+        if (reserve_metadata && !pair) {
             const uint32_t index = h[5];
             if (index >= c[10] || state[index] != 0 || m[1] == 0xffffffffu) { return -5; }
             uint32_t j = h[0];
