@@ -1453,7 +1453,7 @@ function createNativeTermStringPlanScratch(wasm, rowCapacity, stringsCapacity) {
  * @param {number} rowStart
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeTermStringPlanScratch>} scratch
- * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array})|null}
+ * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array})|null}
  * @throws {Error}
  */
 function buildNativeTermStringPlan(wasm, jsonPtr, metasPtr, rowStart, rowCount, scratch) {
@@ -1619,6 +1619,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     if (
         !(sequenceList instanceof Int32Array) ||
         !(plan.expressionIndexes instanceof Uint32Array) ||
+        !(plan.readingIndexes instanceof Uint32Array) ||
         plan.stringLengths.buffer !== memory ||
         plan.stringOffsets.buffer !== memory ||
         plan.stringHashes?.buffer !== memory ||
@@ -1705,6 +1706,7 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
     const compact = wasm.compact_term_lookup_keys;
     const memory = wasm.memory.buffer;
     if (!(sequences instanceof Int32Array) || !(plan.expressionIndexes instanceof Uint32Array) ||
+    !(plan.readingIndexes instanceof Uint32Array) ||
     typeof compact !== 'function' || plan.stringHashes?.buffer !== memory ||
     plan.stringsBuffer.buffer !== memory || plan.stringLengths.buffer !== memory ||
     plan.stringOffsets.buffer !== memory || plan.expressionIndexes.buffer !== memory ||
@@ -1763,8 +1765,9 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             stringsBuffer: bytes.subarray(48, 48 + length),
             expressionIndexes: new Uint16Array(bytes.buffer, stringLengths.byteOffset + stringLengths.byteLength, rows),
             // The persisted reading column uses a sentinel for equal readings;
-            // the plan still requires their actual interned string IDs.
-            readingIndexes: new Uint32Array(runPlan.readingIndexes)}
+            // the plan still requires their actual interned string IDs. The
+            // fresh compactor writes IDs below its uint16 key capacity.
+            readingIndexes: new Uint16Array(runPlan.readingIndexes)}
         indexes.set(`${start}:${rows}`, {bytes, preinternedPlan: ownedPlan})
         /* eslint-enable @stylistic/semi */
     }
@@ -4341,7 +4344,11 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
         expressionIndexes: ownedIndex === null ?
             new Uint32Array(plan.expressionIndexes) :
             new Uint16Array(ownedIndex.buffer, ownedLengths.byteOffset + ownedLengths.byteLength, chunk.rowCount),
-        readingIndexes: new Uint32Array(plan.readingIndexes),
+        // The fresh native producer writes actual IDs below its key count.
+        // The v7 index bounds that count; generic snapshots stay full-width.
+        readingIndexes: ownedIndex === null ?
+            new Uint32Array(plan.readingIndexes) :
+            new Uint16Array(plan.readingIndexes),
     };
     /** @type {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|undefined} */
     let preparedLookupIndexes;
