@@ -160,12 +160,17 @@ describe('bounded source-group content dedup', () => {
         const {database, persist, run} = createDatabase();
         const {chunk, plan} = createChunk();
         const first = {
-            ...chunk, useResolvedContentReferences, rowCount: 2,
+            ...chunk,
+            useResolvedContentReferences,
+            rowCount: 2,
             contentUniqueIndexList: chunk.contentUniqueIndexList.slice(0, 2),
             contentMetaList: chunk.contentMetaList.slice(0, 8),
         };
         const second = {
-            ...chunk, useResolvedContentReferences, rowCount: 2, contentRowStart: 2,
+            ...chunk,
+            useResolvedContentReferences,
+            rowCount: 2,
+            contentRowStart: 2,
             contentUniqueIndexList: chunk.contentUniqueIndexList.slice(2),
             contentMetaList: chunk.contentMetaList.slice(8),
         };
