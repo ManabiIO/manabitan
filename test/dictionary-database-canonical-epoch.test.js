@@ -185,6 +185,7 @@ describe('sparse term content groups', () => {
             groups: [],
         };
         Reflect.set(database, '_sparseTermContentSample', sample);
+        Reflect.set(database._termContentStore, '_importSessionActive', true);
         Reflect.set(database, '_bulkImportTransactionOpen', true);
         Reflect.set(database, '_termRecordStore', {prepareArtifactChunkLookupIndexes: () => null});
         Reflect.set(database, '_tryBeginPersistArtifactTermContent', () => null);
@@ -232,11 +233,16 @@ describe('sparse term content groups', () => {
         // Model a tail that has already spent the allowed repeat bytes. The
         // next matching group must restore the prior offsets before it scans.
         sample.possibleRepeatBytes = 6 * 1024 * 1024;
+        database._termContentStore.setSparseImportFlushEnabled(true);
+        const thresholdRestore = vi.spyOn(database._termContentStore, 'setSparseImportFlushEnabled');
+        const resolveDedup = vi.spyOn(database, '_resolveArtifactTermContentDedup');
         const tail = createFixture();
         tail.chunk.isCompleteCompressedSourceGroup = true;
         tail.chunk.useResolvedContentReferences = true;
         tail.chunk.contentMetaList?.set([10, 20], 10);
         await database.bulkAddArtifactTermsChunk(tail.chunk);
+        expect(thresholdRestore).toHaveBeenCalledWith(false);
+        expect(thresholdRestore.mock.invocationCallOrder[0]).toBeLessThan(resolveDedup.mock.invocationCallOrder[0]);
         expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
         expect(tail.plan.resolvedOffsets).toEqual(plan.resolvedOffsets);
         expect(Reflect.get(database, '_persistArtifactTermContent')).toHaveBeenCalledTimes(2);
@@ -274,5 +280,31 @@ describe('sparse term content groups', () => {
         Reflect.set(database, '_sparseTermContentSample', sample);
         Reflect.get(database, '_endBulkImportLifecycle').call(database);
         expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
+    });
+
+    test('enables the smaller flush threshold only after a sparse sample passes and restores it on fallback', () => {
+        const database = new DictionaryDatabase();
+        const setThreshold = vi.spyOn(database._termContentStore, 'setSparseImportFlushEnabled');
+        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0, groups: [], stockCapacityHint: 0};
+        Reflect.set(database, '_sparseTermContentSample', sample);
+
+        Reflect.get(database, '_recordSparseTermContentSample').call(database, 0, 5000);
+        expect(setThreshold).not.toHaveBeenCalled();
+        Reflect.get(database, '_recordSparseTermContentSample').call(database, 50, 4950);
+        expect(setThreshold).not.toHaveBeenCalled();
+        Reflect.get(database, '_recordSparseTermContentSample').call(database, 50, 4950);
+        expect(setThreshold).toHaveBeenLastCalledWith(true);
+
+        const unsupportedChunk = {};
+        expect(Reflect.get(database, '_selectSparseTermContentGroup').call(database, unsupportedChunk)).toBe(false);
+        expect(setThreshold).toHaveBeenLastCalledWith(false);
+        expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
+    });
+
+    test('does not enable sparse flush for an ordinary import session', () => {
+        const database = new DictionaryDatabase();
+        const setThreshold = vi.spyOn(database._termContentStore, 'setSparseImportFlushEnabled');
+        Reflect.get(database, '_endBulkImportLifecycle').call(database);
+        expect(setThreshold).not.toHaveBeenCalled();
     });
 });
