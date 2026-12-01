@@ -207,7 +207,7 @@ const IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS = Symbol('inFlightTermContentSourceW
 
 /**
  * @typedef {{filter: Uint32Array, sampledGroups: number, sampledCandidates: number, sampledHits: number,
- * possibleRepeatBytes: number, groups: UnindexedTermContentGroup[]}} SparseTermContentSample
+ * possibleRepeatBytes: number, stockCapacityHint: number, groups: UnindexedTermContentGroup[]}} SparseTermContentSample
  */
 
 const SPARSE_TERM_CONTENT_SAMPLE_GROUPS = 3;
@@ -1590,6 +1590,7 @@ export class DictionaryDatabase {
                         sampledCandidates: 0,
                         sampledHits: 0,
                         possibleRepeatBytes: 0,
+                        stockCapacityHint: 0,
                         groups: [],
                     };
                 }
@@ -10370,10 +10371,18 @@ db.selectObjects(`
             return baseline;
         }
         const estimatedUniqueCount = Math.ceil(totalRows * uniqueCount / sourceRowCount);
-        return Math.max(
+        const fullCapacity = Math.max(
             baseline,
             Math.min(estimatedUniqueCount, totalRows, TERM_CONTENT_META_PREALLOC_MAX_ENTRIES),
         );
+        const sparseSample = this._sparseTermContentSample;
+        if (sparseSample !== null && sparseSample.sampledGroups === 0) {
+            // A sparse import indexes only its initial sample. Remember the
+            // ordinary capacity so any fallback can restore it in one step.
+            sparseSample.stockCapacityHint = fullCapacity;
+            return Math.max(baseline, Math.min(fullCapacity, pendingContentCount * (SPARSE_TERM_CONTENT_SAMPLE_GROUPS + 1)));
+        }
+        return fullCapacity;
     }
 
     /**
@@ -11786,7 +11795,7 @@ this._readTermContentSignature(
         if (++sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS && (
             sample.sampledCandidates < 10000 || sample.sampledHits * 50 > sample.sampledCandidates
         )) {
-            this._sparseTermContentSample = null;
+            this._restoreSparseTermContentIndex();
         }
     }
 
@@ -11799,11 +11808,12 @@ this._readTermContentSignature(
         const sample = this._sparseTermContentSample;
         if (sample === null) { return; }
         this._sparseTermContentSample = null;
-        const {groups} = sample;
-        if (groups.length === 0) { return; }
-        this._ensureTermEntryContentMetaHashPairCapacity(
+        const {groups, stockCapacityHint = 0} = sample;
+        if (groups.length === 0 && stockCapacityHint === 0) { return; }
+        this._ensureTermEntryContentMetaHashPairCapacity(Math.max(
+            stockCapacityHint,
             this._termEntryContentMetaHashPairCount + groups.reduce((count, group) => count + group.offsets.length, 0),
-        );
+        ));
         for (const {hash1s, hash2s, offsets, lengths, codecs} of groups) {
             for (let i = 0; i < offsets.length; ++i) {
                 const hash1 = hash1s[i];

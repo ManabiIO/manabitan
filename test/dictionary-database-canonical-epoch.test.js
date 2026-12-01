@@ -181,6 +181,7 @@ describe('sparse term content groups', () => {
             sampledCandidates: 20000,
             sampledHits: 0,
             possibleRepeatBytes: 0,
+            stockCapacityHint: 4096,
             groups: [],
         };
         Reflect.set(database, '_sparseTermContentSample', sample);
@@ -191,6 +192,10 @@ describe('sparse term content groups', () => {
         Reflect.set(database, '_appendResolvedArtifactTermRecords', appendRecords);
         /** @type {Map<number, Uint8Array>} */
         const bytesByOffset = new Map();
+        bytesByOffset.set(55, Uint8Array.of(23));
+        database._setTermEntryContentMetaByHashPair(10, 20, {id: 0, offset: 55, length: 1, dictName: 'raw-v6'});
+        const initialCapacity = database._termEntryContentMetaStateTable.length;
+        expect(initialCapacity).toBeLessThan(sample.stockCapacityHint);
         Reflect.set(database, '_persistArtifactTermContent', vi.fn(
             /** @type {DictionaryDatabase['_persistArtifactTermContent']} */ (async (_dictionary, _bytes, _names, _uniform, spans) => {
                 if (spans === null) { throw new Error('Expected canonical content spans'); }
@@ -215,12 +220,14 @@ describe('sparse term content groups', () => {
         await expect(database.bulkAddArtifactTermsChunk(chunk)).rejects.toThrow('interrupted group');
         expect(plan.resolvedFlags).toEqual(new Uint8Array(3));
         expect(sample.groups).toHaveLength(0);
-        expect(Reflect.get(database, '_termEntryContentMetaHashPairCount')).toBe(0);
+        expect(Reflect.get(database, '_termEntryContentMetaHashPairCount')).toBe(1);
+        expect(database._termEntryContentMetaStateTable).toHaveLength(initialCapacity);
 
         await database.bulkAddArtifactTermsChunk(chunk);
         expect(plan.resolvedFlags).toEqual(Uint8Array.of(1, 1, 1));
         expect(sample.groups).toHaveLength(1);
-        expect(Reflect.get(database, '_termEntryContentMetaHashPairCount')).toBe(0);
+        expect(Reflect.get(database, '_termEntryContentMetaHashPairCount')).toBe(1);
+        expect(database._termEntryContentMetaStateTable).toHaveLength(initialCapacity);
 
         // Model a tail that has already spent the allowed repeat bytes. The
         // next matching group must restore the prior offsets before it scans.
@@ -233,12 +240,32 @@ describe('sparse term content groups', () => {
         expect(Reflect.get(database, '_sparseTermContentSample')).toBeNull();
         expect(tail.plan.resolvedOffsets).toEqual(plan.resolvedOffsets);
         expect(Reflect.get(database, '_persistArtifactTermContent')).toHaveBeenCalledTimes(2);
-        expect(Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').get('10:20')).toHaveLength(1);
+        expect(database._termEntryContentMetaStateTable.length).toBeGreaterThanOrEqual(sample.stockCapacityHint);
+        expect(database._getTermEntryContentMetaByHashPair(10, 20)?.offset).toBe(55);
+        expect(Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').get('10:20')).toHaveLength(2);
+    });
+
+    test('limits the initial sample capacity and restores the ordinary hint for a repeat-heavy source', () => {
+        const {database, chunk} = createFixture();
+        chunk.dictionaryTotalRows = 100000;
+        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0, groups: [], stockCapacityHint: 0};
+        const capacity = vi.spyOn(database, '_ensureTermEntryContentMetaHashPairCapacity').mockImplementation(() => {});
+        Reflect.set(database, '_sparseTermContentSample', sample);
+
+        expect(database._getArtifactTermContentMetaCapacityHint(chunk, 3)).toBe(12);
+        expect(sample.stockCapacityHint).toBe(75000);
+        database._recordSparseTermContentSample(0, 5000);
+        database._recordSparseTermContentSample(150, 4850);
+        database._recordSparseTermContentSample(150, 4850);
+
+        expect(capacity).toHaveBeenCalledWith(75000);
+        expect(database._sparseTermContentSample).toBeNull();
+        expect(database._getArtifactTermContentMetaCapacityHint(chunk, 3)).toBe(75000);
     });
 
     test('only admits a sparse sample and drops it at the end of its import', () => {
         const database = new DictionaryDatabase();
-        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0};
+        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0, groups: [], stockCapacityHint: 0};
         Reflect.set(database, '_sparseTermContentSample', sample);
         Reflect.get(database, '_recordSparseTermContentSample').call(database, 0, 5000);
         Reflect.get(database, '_recordSparseTermContentSample').call(database, 150, 4850);
