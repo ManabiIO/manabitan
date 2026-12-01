@@ -253,7 +253,8 @@ function expectWholeOwnedPlan(chunk) {
     expect(plan.stringLengths.buffer).toBe(prepared.bytes.buffer)
     expect(plan.expressionIndexes).toBeInstanceOf(Uint16Array)
     expect(plan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
-    expect(plan.readingIndexes).toBeInstanceOf(Uint32Array)
+    expect(plan.readingIndexes).toBeInstanceOf(Uint16Array)
+    expect(plan.readingIndexes.byteLength).toBe(chunk.rowCount * 2)
     expect(plan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
     // Equal readings are represented by a sentinel only in the persisted index.
     const persistedReadings = new Uint16Array(
@@ -350,6 +351,7 @@ describe.each([
             }]])
             const copied = copyWasmBackedColumnChunk(chunk)
             expect(copied.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(copied.termRecordPreinternedPlan.readingIndexes).toBeInstanceOf(Uint32Array)
             expect(copied.termRecordPreinternedPlan.stringsBuffer.buffer).not.toBe(plan.stringsBuffer.buffer)
             expect(snapshotPlan(copied.termRecordPreinternedPlan)).toEqual(snapshot)
             plan.stringsBuffer.fill(0)
@@ -372,6 +374,7 @@ describe.each([
             expectRows(fallback.chunk, wideRows)
             expectPreparedParity(fallback.chunk)
             expect(fallback.chunk.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(fallback.chunk.termRecordPreinternedPlan.readingIndexes).toBeInstanceOf(Uint32Array)
             for (const prepared of fallback.chunk.preparedLookupIndexes?.values() ?? []) {
                 expect(prepared.bytes.buffer).not.toBe(fallback.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
             }
@@ -382,12 +385,16 @@ describe.each([
             expectPreparedParity(segmented.chunk)
             expect(segmented.chunk.preparedLookupIndexes?.size).toBe(3)
             expect(segmented.chunk.termRecordPreinternedPlan.expressionIndexes).toBeInstanceOf(Uint32Array)
+            expect(segmented.chunk.termRecordPreinternedPlan.readingIndexes).toBeInstanceOf(Uint32Array)
             expect(segmented.transferObservation?.indexOccurrences).toEqual([1, 1, 1])
             for (const prepared of segmented.chunk.preparedLookupIndexes?.values() ?? []) {
                 expect(prepared.preinternedPlan).not.toBe(segmented.chunk.termRecordPreinternedPlan)
                 expect(prepared.bytes.buffer).not.toBe(segmented.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
                 expect(prepared.preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
                 expect(prepared.preinternedPlan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+                expect(prepared.preinternedPlan.readingIndexes).toBeInstanceOf(Uint16Array)
+                expect(prepared.preinternedPlan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
+                expect(prepared.preinternedPlan.readingIndexes.byteLength).toBe(prepared.preinternedPlan.expressionIndexes.length * 2)
             }
         } finally { await worker.terminate() }
     })

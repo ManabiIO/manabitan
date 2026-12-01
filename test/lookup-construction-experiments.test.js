@@ -87,10 +87,10 @@ function digestIndexes(indexes) {
             plan.stringOffsets ?? offsets,
             plan.stringHashes ?? hashes,
             plan.stringsBuffer,
-            // Owned compact expression columns have the same values as the
-            // uint32 source plan. Persisted bytes remain compared above.
+            // Owned compact ID columns have the same values as the uint32
+            // source plan. Persisted bytes remain compared above.
             Uint32Array.from(plan.expressionIndexes),
-            plan.readingIndexes]) {
+            Uint32Array.from(plan.readingIndexes)]) {
             hash.update(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
         }
     }
@@ -230,10 +230,9 @@ describe('lookup construction experiments', () => {
             expect(preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
             expect(preinternedPlan.expressionIndexes.buffer).toBe(bytes.buffer)
             expect(preinternedPlan.expressionIndexes.byteOffset).toBe(preinternedPlan.stringLengths.byteOffset + preinternedPlan.stringLengths.byteLength)
-            for (const view of [preinternedPlan.stringHashes,
-                preinternedPlan.readingIndexes]) {
-                expect(view).toBeInstanceOf(Uint32Array)
-            }
+            expect(preinternedPlan.stringHashes).toBeInstanceOf(Uint32Array)
+            expect(preinternedPlan.readingIndexes).toBeInstanceOf(Uint16Array)
+            expect(preinternedPlan.readingIndexes.byteLength).toBe(preinternedPlan.expressionIndexes.length * 2)
             for (const view of [bytes,
                 preinternedPlan.stringHashes,
                 preinternedPlan.readingIndexes]) {

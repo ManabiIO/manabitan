@@ -31,27 +31,33 @@ import {prepareTermLookupIndexesFromPreinternedPlan} from '../ext/js/dictionary/
 import {encodePersistedTermLookupIndexFromPreinternedPlan, parsePersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js'
 import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js'
 
-/** @returns {import('../ext/js/dictionary/term-record-preinterned-plan.js').PreinternedTermRecordPlan} */
-function makePlan() {
+/**
+ * @param {Uint16ArrayConstructor|Uint32ArrayConstructor} [ReadingArrayType]
+ * @returns {import('../ext/js/dictionary/term-record-preinterned-plan.js').PreinternedTermRecordPlan}
+ */
+function makePlan(ReadingArrayType = Uint32Array) {
     return {
         stringLengths: new Uint16Array([1, 1, 1, 1, 1]),
         stringsBuffer: new TextEncoder().encode('abcde'),
         expressionIndexes: new Uint16Array([0, 2, 4, 0]),
-        readingIndexes: new Uint32Array([1, 3, 4, 0]),
+        readingIndexes: new ReadingArrayType([1, 3, 4, 0]),
     }
 }
 
 const equals = new Uint8Array([0, 0, 1, 1])
 const sequences = new Int32Array([8, 9, -1, 8])
 
-describe('compact expression columns in prepared term plans', () => {
+describe.each([Uint32Array, Uint16Array])('compact expression plans with %s reading columns', (ReadingArrayType) => {
     test('preserves uint16 row views when slicing and values when selecting', () => {
-        const plan = makePlan()
+        const plan = makePlan(ReadingArrayType)
         expect(hasCompleteTermRecordPreinternedPlan(plan, 4)).toBe(true)
         expect(hasCompletePreparedTermRecordPreinternedPlan(plan, 4, true)).toBe(true)
         const sliced = sliceTermRecordPreinternedPlan(plan, 1, 2)
         expect(sliced?.expressionIndexes).toBeInstanceOf(Uint16Array)
         expect(sliced?.expressionIndexes.buffer).toBe(plan.expressionIndexes.buffer)
+        expect(sliced?.readingIndexes).toBeInstanceOf(ReadingArrayType)
+        expect(sliced?.readingIndexes.buffer).toBe(plan.readingIndexes.buffer)
+        expect([...sliced?.readingIndexes ?? []]).toEqual([3, 4])
         expect([...sliced?.expressionIndexes ?? []]).toEqual([2, 4])
         expect([...selectTermRecordPreinternedPlan(plan, [3, 1])?.expressionIndexes ?? []]).toEqual([0, 2])
         plan.expressionIndexes[1] = 1
@@ -60,8 +66,8 @@ describe('compact expression columns in prepared term plans', () => {
     })
 
     test('preserves complete lookup bytes and the distinct reading sentinel', () => {
-        const plan = makePlan()
-        const wide = {...plan, expressionIndexes: Uint32Array.from(plan.expressionIndexes)}
+        const plan = makePlan(ReadingArrayType)
+        const wide = {...plan, expressionIndexes: Uint32Array.from(plan.expressionIndexes), readingIndexes: Uint32Array.from(plan.readingIndexes)}
         const actual = encodePersistedTermLookupIndexFromPreinternedPlan(plan, equals, sequences, 4)
         expect(actual).toEqual(encodePersistedTermLookupIndexFromPreinternedPlan(wide, equals, sequences, 4))
         const index = parsePersistedTermLookupIndex(actual)
@@ -73,8 +79,8 @@ describe('compact expression columns in prepared term plans', () => {
     })
 
     test('keeps partial and consecutive compactions equivalent to uint32 inputs', () => {
-        const plan = makePlan()
-        const wide = {...plan, expressionIndexes: Uint32Array.from(plan.expressionIndexes)}
+        const plan = makePlan(ReadingArrayType)
+        const wide = {...plan, expressionIndexes: Uint32Array.from(plan.expressionIndexes), readingIndexes: Uint32Array.from(plan.readingIndexes)}
         expect(compactTermRecordPreinternedPlan(plan, 1, 3, new Uint32Array(5), equals))
             .toEqual(compactTermRecordPreinternedPlan(wide, 1, 3, new Uint32Array(5), equals))
         expect(compactTermRecordPreinternedPlanRuns(plan, 4, 2, new Uint32Array(5), equals))
@@ -82,7 +88,7 @@ describe('compact expression columns in prepared term plans', () => {
     })
 
     test('rejects a late invalid uint16 ID and resets scratch before recovery', () => {
-        const plan = makePlan()
+        const plan = makePlan(ReadingArrayType)
         const scratch = new Uint32Array(5)
         plan.expressionIndexes[3] = 0xffff
         expect(() => compactTermRecordPreinternedPlan(plan, 0, 4, scratch, equals))
@@ -117,7 +123,7 @@ describe('compact expression columns in prepared term plans', () => {
     })
 
     test('rejects overlapping scratch before writing shared compact expression bytes', () => {
-        const plan = makePlan()
+        const plan = makePlan(ReadingArrayType)
         const buffer = new ArrayBuffer(24)
         const expressions = new Uint16Array(buffer, 2, 4)
         expressions.set(plan.expressionIndexes)
@@ -129,7 +135,7 @@ describe('compact expression columns in prepared term plans', () => {
     })
 
     test('rejects detached compact columns and retains transferred values', () => {
-        const plan = makePlan()
+        const plan = makePlan(ReadingArrayType)
         const expressionBuffer = plan.expressionIndexes.buffer
         if (!(expressionBuffer instanceof ArrayBuffer)) { throw new Error('Expected an owned expression buffer') }
         const moved = structuredClone(plan, {transfer: [expressionBuffer]})
@@ -140,7 +146,7 @@ describe('compact expression columns in prepared term plans', () => {
     })
 
     test.each([Uint8Array, Int16Array, Float32Array])('does not admit other expression element types: %s', (ArrayType) => {
-        const plan = makePlan()
+        const plan = makePlan(ReadingArrayType)
         Reflect.set(plan, 'expressionIndexes', new ArrayType([0, 2, 4, 0]))
         expect(hasCompleteTermRecordPreinternedPlan(plan, 4)).toBe(false)
         expect(hasCompletePreparedTermRecordPreinternedPlan(plan, 4)).toBe(false)
@@ -160,7 +166,7 @@ describe('compact expression columns in prepared term plans', () => {
             readingEqualsExpressionList: equals,
             scoreList: new Int32Array([3, 4, 3, 0]),
             sequenceList: sequences,
-            termRecordPreinternedPlan: makePlan(),
+            termRecordPreinternedPlan: makePlan(ReadingArrayType),
         }, [0, 16, 32, 0], [16, 16, 16, 16], 'raw')
         const records = store.getByIds([1, 2, 3, 4])
         expect([...records.values()].map((record) => [record.expression, record.reading]))
@@ -170,9 +176,76 @@ describe('compact expression columns in prepared term plans', () => {
         expect(records.get(2)).toMatchObject({score: 4, sequence: 9, entryContentOffset: 16, entryContentLength: 16})
     })
 
+    test('rejects an invalid reading ID before writing and recovers with clean scratch', () => {
+        const plan = makePlan(ReadingArrayType)
+        const scratch = new Uint32Array(5)
+        plan.readingIndexes[1] = 0xffff
+        expect(() => compactTermRecordPreinternedPlan(plan, 0, 4, scratch, equals))
+            .toThrow('Preinterned string index out of bounds: 65535')
+        expect(scratch).toEqual(new Uint32Array(5))
+        expect(() => encodePersistedTermLookupIndexFromPreinternedPlan(plan, equals, sequences, 4))
+            .toThrow('Invalid preinterned term-record key reference')
+        plan.readingIndexes[1] = 3
+        expect(compactTermRecordPreinternedPlan(plan, 0, 4, scratch, equals)).not.toBeNull()
+    })
+
+    test('preserves reading IDs at the uint16 boundary during compaction', () => {
+        const plan = {
+            stringLengths: new Uint16Array(0xffff).fill(1),
+            stringsBuffer: new Uint8Array(0xffff).fill(65),
+            expressionIndexes: new Uint32Array([0]),
+            readingIndexes: new ReadingArrayType([0xfffe]),
+        }
+        const scratch = new Uint32Array(0xffff)
+        expect(compactTermRecordPreinternedPlan(plan, 0, 1, scratch)?.readingIndexes).toEqual(new Uint32Array([1]))
+        plan.readingIndexes[0] = 0xffff
+        expect(() => compactTermRecordPreinternedPlan(plan, 0, 1, scratch))
+            .toThrow('Preinterned string index out of bounds: 65535')
+        expect(scratch).toEqual(new Uint32Array(0xffff))
+        const widerKeyRange = {
+            ...plan,
+            stringLengths: new Uint16Array(0x10000).fill(1),
+            stringsBuffer: new Uint8Array(0x10000).fill(65),
+        }
+        expect(compactTermRecordPreinternedPlan(widerKeyRange, 0, 1, new Uint32Array(0x10000))?.readingIndexes)
+            .toEqual(new Uint32Array([1]))
+    })
+
+    test('rejects overlapping scratch before writing compact reading bytes', () => {
+        const plan = makePlan(ReadingArrayType)
+        const buffer = new ArrayBuffer(24)
+        const readings = new Uint16Array(buffer, 2, 4)
+        readings.set(plan.readingIndexes)
+        plan.readingIndexes = readings
+        const before = [...new Uint8Array(buffer)]
+        expect(() => getOwnedCompactionScratch(plan, new Uint32Array(buffer, 0, 5), equals))
+            .toThrow('Preinterned plan compaction scratch overlaps source storage')
+        expect([...new Uint8Array(buffer)]).toEqual(before)
+    })
+
+    test('rejects detached reading columns and retains their transferred actual IDs', () => {
+        const plan = makePlan(ReadingArrayType)
+        const readingBuffer = plan.readingIndexes.buffer
+        if (!(readingBuffer instanceof ArrayBuffer)) { throw new Error('Expected an owned reading buffer') }
+        const moved = structuredClone(plan, {transfer: [readingBuffer]})
+        expect(hasCompleteTermRecordPreinternedPlan(plan, 4)).toBe(false)
+        expect(hasCompletePreparedTermRecordPreinternedPlan(plan, 4)).toBe(false)
+        expect(hasCompletePreparedTermRecordPreinternedPlan(moved, 4)).toBe(true)
+        expect(moved.readingIndexes).toEqual(new ReadingArrayType([1, 3, 4, 0]))
+    })
+
+    test.each([Uint8Array, Int16Array, Float32Array])('does not admit other reading element types: %s', (ArrayType) => {
+        const plan = makePlan(ReadingArrayType)
+        Reflect.set(plan, 'readingIndexes', new ArrayType([1, 3, 4, 0]))
+        expect(hasCompleteTermRecordPreinternedPlan(plan, 4)).toBe(false)
+        expect(hasCompletePreparedTermRecordPreinternedPlan(plan, 4)).toBe(false)
+        expect(() => compactTermRecordPreinternedPlan(plan, 0, 4, new Uint32Array(5)))
+            .toThrow('Invalid preinterned plan row range')
+    })
+
     test('retains production record-field and lookup encoding for compact plans', async () => {
-        const plan = makePlan()
-        const wide = {...plan, expressionIndexes: Uint32Array.from(plan.expressionIndexes)}
+        const plan = makePlan(ReadingArrayType)
+        const wide = {...plan, expressionIndexes: Uint32Array.from(plan.expressionIndexes), readingIndexes: Uint32Array.from(plan.readingIndexes)}
         const store = new TermRecordOpfsStore()
         const chunk = {
             dictionary: 'Compact expressions',
