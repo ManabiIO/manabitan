@@ -343,7 +343,6 @@ function collideHashes(chunk) {
 }
 
 describe('bounded group-local import policy', () => {
-
     test.each([Number.NaN, Infinity, -Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid deferred-column byte budget %s', (limit) => {
         expect(() => new TermContentGroupLocalBudget(0, limit)).toThrow('deferred column byte budget');
     });

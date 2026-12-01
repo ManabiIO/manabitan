@@ -234,7 +234,9 @@ describe('bounded group-local admission with an active parser lease', () => {
         const {chunk, source, release, revoke} = await leasedNativeChunk(['first', 'second']);
         try {
             if (kind === 'view-alias') { chunk.contentBytesBuffer = source.subarray(0); }
-            if (kind === 'callback-alias') { chunk.releaseBorrowedContent = () => { release(); }; }
+            if (kind === 'callback-alias') {
+                chunk.releaseBorrowedContent = () => { release(); };
+            }
             if (kind === 'revoked') { revoke(); }
             expect(takeGroupLocalTermContent(chunk)).toBeNull();
             expect(chunk.contentDedupPlan?.resolutionDeferred).toBe(true);
@@ -258,7 +260,10 @@ describe('bounded group-local admission with an active parser lease', () => {
     test('rechecks the lease after a synchronous admission callback consumes it', async () => {
         const {chunk, source, release, revoke} = await leasedNativeChunk(['first']);
         try {
-            expect(takeGroupLocalTermContent(chunk, () => { release(); return true; })).toBeNull();
+            expect(takeGroupLocalTermContent(chunk, () => {
+                release();
+                return true;
+            })).toBeNull();
             expect(peekBorrowedTermContent(source, release)).toBe(false);
             expect(chunk.contentDedupPlan?.resolutionDeferred).toBe(true);
             expect(chunk.contentDedupPlan?.nextUnresolvedUniqueIndex).toBe(0);
@@ -387,7 +392,11 @@ describe('bounded group-local admission with an active parser lease', () => {
             expect(settled).toBe(false);
             expect(release).toHaveBeenCalledTimes(failure === 'content' ? 1 : 0);
             expect(budget.pages).toHaveLength(0);
-            if (failure === 'content') { record.resolve(); } else { content.resolve(); }
+            if (failure === 'content') {
+                record.resolve();
+            } else {
+                content.resolve();
+            }
             await checked;
             expect(release).toHaveBeenCalledOnce();
             expect(budget.pages).toHaveLength(0);
