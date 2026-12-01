@@ -236,9 +236,27 @@ describe('sparse term content groups', () => {
         expect(Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').get('10:20')).toHaveLength(1);
     });
 
+    test('limits the initial sample capacity and restores the ordinary hint for a repeat-heavy source', () => {
+        const {database, chunk} = createFixture();
+        chunk.dictionaryTotalRows = 100000;
+        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0, groups: [], stockCapacityHint: 0};
+        const capacity = vi.spyOn(database, '_ensureTermEntryContentMetaHashPairCapacity').mockImplementation(() => {});
+        Reflect.set(database, '_sparseTermContentSample', sample);
+
+        expect(database._getArtifactTermContentMetaCapacityHint(chunk, 3)).toBe(12);
+        expect(sample.stockCapacityHint).toBe(75000);
+        database._recordSparseTermContentSample(0, 5000);
+        database._recordSparseTermContentSample(150, 4850);
+        database._recordSparseTermContentSample(150, 4850);
+
+        expect(capacity).toHaveBeenCalledWith(75000);
+        expect(database._sparseTermContentSample).toBeNull();
+        expect(database._getArtifactTermContentMetaCapacityHint(chunk, 3)).toBe(75000);
+    });
+
     test('only admits a sparse sample and drops it at the end of its import', () => {
         const database = new DictionaryDatabase();
-        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0};
+        const sample = {sampledGroups: 0, sampledCandidates: 0, sampledHits: 0, groups: [], stockCapacityHint: 0};
         Reflect.set(database, '_sparseTermContentSample', sample);
         Reflect.get(database, '_recordSparseTermContentSample').call(database, 0, 5000);
         Reflect.get(database, '_recordSparseTermContentSample').call(database, 150, 4850);
