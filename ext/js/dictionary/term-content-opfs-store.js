@@ -1934,6 +1934,42 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Gets page identities for compact references without starting reads.
+     * @param {number[]} offsets
+     * @param {number} length
+     * @returns {number[]|null}
+     */
+    getColdReferencePageKeys(offsets, length) {
+        if (this._committedRoot !== null || this._importSessionActive || !this._loadedForRead ||
+        this._fileHandle === null || this._segmentStates.length !== 1 || this._importReadOverlayChunks.length > 0 ||
+        typeof File === 'undefined' ||
+        !Number.isSafeInteger(length) || length <= 0 || length > READ_PAGE_SIZE_BYTES) { return null; }
+        const [state] = this._segmentStates;
+        if (!(state.readFile instanceof File) || state.readFile.size !== state.fileLength) { return null; }
+        const endOffset = state.startOffset + state.fileLength;
+        if (!Number.isSafeInteger(endOffset) || endOffset < state.startOffset) { return null; }
+        const pages = [];
+        const seen = new Set();
+        for (const offset of offsets) {
+            const end = offset + length;
+            if (!Number.isSafeInteger(offset) || offset < state.startOffset || !Number.isSafeInteger(end) || end > endOffset) { return null; }
+            const first = Math.floor((offset - state.startOffset) / READ_PAGE_SIZE_BYTES);
+            const last = Math.floor((end - 1 - state.startOffset) / READ_PAGE_SIZE_BYTES);
+            if (first !== last) { return null; }
+            if (!seen.has(first)) {
+                const cacheKey = `${state.index}:${first}`;
+                if (this._readPageCache.has(cacheKey) || this._readPageOperations.get(cacheKey)?.generation === this._readStateGeneration) {
+                    return null;
+                }
+                seen.add(first);
+                if (seen.size > 4) { return null; }
+            }
+            pages.push(first);
+        }
+        return seen.size >= 2 ? pages : null;
+    }
+
+    /**
      * @param {Iterable<{offset: number, length: number}>} spans
      * @returns {Promise<void>}
      */
