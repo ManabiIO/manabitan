@@ -523,6 +523,33 @@ function getSynchronousRecordFieldReferences(chunk, count) {
 /* eslint-enable @stylistic/semi */
 
 /**
+ * Bounds a whole run using private reference columns. Requiring the first
+ * row to use the minimum keeps unused entries from changing the stored base.
+ * @param {ResolvedContentReferences} references
+ * @param {number} count
+ * @returns {number|null}
+ * @throws {RangeError} If a row points outside the private reference table.
+ */
+function getWholeReferenceOffsetBase({uniqueIndexList, offsets, lengths}, count) {
+    const base = offsets[uniqueIndexList[0]];
+    if (!Number.isSafeInteger(base) || base < 0) { return null; }
+    for (let i = 0; i < offsets.length; ++i) {
+        const offset = offsets[i];
+        if (
+            !Number.isSafeInteger(offset) || offset < base ||
+            offset - base > MAX_CONTENT_OFFSET_DELTA || lengths[i] === U32_NULL
+        ) { return null; }
+    }
+    for (let i = 0; i < count; ++i) {
+        const index = uniqueIndexList[i];
+        if (index >= offsets.length) {
+            throw new RangeError(`Invalid resolved term content reference index: ${index}`);
+        }
+    }
+    return base;
+}
+
+/**
  * Preserve the complete private reference table and its existing row IDs.
  * Unused entries must be representable relative to this exact split's base;
  * otherwise the existing row columns remain the authoritative representation.
@@ -2764,7 +2791,14 @@ export class TermRecordOpfsStore {
             const tValidationStart = safePerformance.now();
             const useFixedContentSpan = hasFixedContentSpan(chunk, count);
             const references = useFixedContentSpan ? null : getSynchronousResolvedContentReferences(chunk, count);
-            let runEnd = runStart;
+            // Only scan the full private reference table when it has at most four unique entries per five input rows.
+            const wholeReferenceBase = (
+                runStart === 0 && hasWholeChunkPreparedIndex && !this._experimentalReferenceTableFields && references !== null &&
+                references.offsets.length * 5 <= count * 4
+            ) ?
+                getWholeReferenceOffsetBase(references, count) :
+                null;
+            let runEnd = wholeReferenceBase === null ? runStart : count;
             const runLimitEnd = Math.min(count, runStart + runRowLimit);
             let minContentOffset = Number.POSITIVE_INFINITY;
             let maxContentOffset = Number.NEGATIVE_INFINITY;
@@ -2805,7 +2839,7 @@ export class TermRecordOpfsStore {
                     }
                 }
             }
-            const runContentOffsetBase = minContentOffset === Number.POSITIVE_INFINITY ? 0 : minContentOffset;
+            const runContentOffsetBase = wholeReferenceBase ?? (minContentOffset === Number.POSITIVE_INFINITY ? 0 : minContentOffset);
             const runValidationMs = safePerformance.now() - tValidationStart;
             const runCount = runEnd - runStart;
             const isWholeChunk = runStart === 0 && runEnd === count;
@@ -6588,6 +6622,7 @@ view.chunks :
      * @param {number[]|Uint32Array} contentLengths
      * @param {number} contentOffsetBase
      * @returns {Uint8Array}
+     * @throws {RangeError} If a row points outside the private reference table.
      */
     _encodeArtifactRecordFields(chunk, contentOffsets, contentLengths, contentOffsetBase) {
         const count = chunk.rowCount;
