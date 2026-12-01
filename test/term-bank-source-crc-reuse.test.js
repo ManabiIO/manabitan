@@ -49,19 +49,20 @@ function sourcesFor(values = banks) {
 }
 
 /**
- * @param {import('../ext/js/dictionary/term-bank-wasm-parser.js').PreloadedTermBankSource} preloadedSource
+ * @param {import('../ext/js/dictionary/term-bank-wasm-parser.js').PreloadedTermBankSource|Uint8Array[]} source
  * @param {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankColumnParserOptions} [overrides]
  * @returns {Promise<{digest: string, rows: number, firstContentBytes: string[], firstContentHashes: number[][], profile: ReturnType<typeof consumeLastTermBankWasmParseProfile>}>}
  */
-async function parse(preloadedSource, overrides = {}) {
+async function parse(source, overrides = {}) {
+    const preloadedSource = Array.isArray(source) ? void 0 : source
     const hash = createHash('sha256')
     let count = 0
     /** @type {string[]} */
     const firstContentBytes = []
     /** @type {number[][]} */
     const firstContentHashes = []
-    await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
-        if (preloadedSource.crcSignaturesPtr) { expect(preloadedSource.crcVerified).toBe(true) }
+    await parseTermBankWithWasmColumnChunks(Array.isArray(source) ? source : new Uint8Array(0), 3, (chunk) => {
+        if (preloadedSource?.crcSignaturesPtr) { expect(preloadedSource.crcVerified).toBe(true) }
         count += chunk.rowCount
         const plan = chunk.termRecordPreinternedPlan
         for (const value of [
@@ -93,6 +94,88 @@ async function parse(preloadedSource, overrides = {}) {
     }, 2048, {...options, ...overrides, preloadedSource})
     return {digest: hash.digest('hex'), rows: count, firstContentBytes, firstContentHashes, profile: consumeLastTermBankWasmParseProfile()}
 }
+
+/**
+ * Overwrite the actual retired allocation, including its descriptors, before
+ * parsing. The real native allocator and inflater remain in use throughout.
+ * @param {import('../ext/js/dictionary/term-bank-wasm-parser.js').CompressedTermBankSource[]} sources
+ * @param {boolean} [reuseCrc=false]
+ * @returns {Promise<import('../ext/js/dictionary/term-bank-wasm-parser.js').PreloadedTermBankSource>}
+ */
+async function overwriteRetiredInflationScratch(sources, reuseCrc = false) {
+    const {wasm} = await inflateCompressedTermBankSourcesWasm(sourcesFor([encoder.encode('[]')]), options)
+    const original = wasm.inflate_and_join_term_banks
+    let scratchStart = 0
+    let scratchEnd = 0
+    const inflate = vi.spyOn(wasm, 'inflate_and_join_term_banks').mockImplementation((...args) => {
+        scratchStart = args[0]
+        const result = original(...args)
+        scratchEnd = wasm.wasm_alloc(0)
+        return result
+    })
+    let preloaded
+    try {
+        preloaded = await inflateCompressedTermBankSourcesWasm(sources, options, reuseCrc)
+    } finally {
+        inflate.mockRestore()
+    }
+    expect(scratchStart).toBeGreaterThan(preloaded.jsonPtr)
+    expect(scratchEnd).toBeGreaterThan(scratchStart)
+    const retainedBytes = scratchStart - preloaded.jsonPtr
+    const livePrefix = new Uint8Array(wasm.memory.buffer, preloaded.jsonPtr, retainedBytes)
+    const expected = createHash('sha256').update(livePrefix).digest('hex')
+    expect(wasm.wasm_alloc(scratchEnd - scratchStart)).toBe(scratchStart)
+    wasm.memory.grow(1)
+    new Uint8Array(wasm.memory.buffer, scratchStart, scratchEnd - scratchStart).fill(0xa5)
+    const retained = new Uint8Array(wasm.memory.buffer, preloaded.jsonPtr, retainedBytes)
+    expect(createHash('sha256').update(retained).digest('hex')).toBe(expected)
+    return preloaded
+}
+
+describe('retired compressed source scratch', () => {
+    test.each([1, 2, 3])('preserves every column after overwriting scratch for %i banks', async (count) => {
+        const texts = [
+            ' \n[["one","わん","tag","",-7,["a\\u65e5"],5,""]]\t',
+            '[ ]\r\n',
+            '\t[["two","","","v1",3,[{"type":"text","text":"second"}],9,"common"]] ',
+        ].slice(0, count)
+        const values = texts.map((text) => encoder.encode(text))
+        const sources = sourcesFor(values)
+        if (count > 1) { sources[1] = {...sources[1], bytes: values[1], compressedSize: values[1].length, compressionMethod: 0} }
+        const expected = await parse(values)
+        const preloaded = await overwriteRetiredInflationScratch(sources)
+        const actual = await parse(preloaded)
+        expect(actual.rows).toBe(expected.rows)
+        expect(actual.digest).toBe(expected.digest)
+        expect(preloaded.bankSpanCount).toBe(count > 1 ? count : 0)
+    })
+
+    test('keeps empty single-bank output valid after its scratch is reused', async () => {
+        const preloaded = await overwriteRetiredInflationScratch(sourcesFor([encoder.encode(' \n[ ]\t')]))
+        expect((await parse(preloaded)).rows).toBe(0)
+    })
+
+    test('preserves admitted deferred CRC metadata across tail overwrite and growth', async () => {
+        const expected = await parse(banks)
+        const preloaded = await overwriteRetiredInflationScratch(sourcesFor(), true)
+        expect(preloaded.crcSignaturesPtr).toBeGreaterThan(0)
+        expect(preloaded.crcStatsPtr).toBeGreaterThan(0)
+        const actual = await parse(preloaded)
+        expect(actual.digest).toBe(expected.digest)
+        expect(preloaded.crcVerified).toBe(true)
+        expect((preloaded.crcScannedBytes ?? 0) + (preloaded.crcReusedBytes ?? 0)).toBe(preloaded.uncompressedBytes)
+    })
+
+    test('still rejects a deferred CRC error before dispatch after scratch reuse', async () => {
+        const sources = sourcesFor()
+        sources[0].signature = (sources[0].signature ^ 1) >>> 0
+        const preloaded = await overwriteRetiredInflationScratch(sources, true)
+        expect(preloaded.crcSignaturesPtr).toBeGreaterThan(0)
+        const sink = vi.fn()
+        await expect(parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, sink, 2048, {...options, preloadedSource: preloaded})).rejects.toBeInstanceOf(DictionarySourceIntegrityError)
+        expect(sink).not.toHaveBeenCalled()
+    })
+})
 
 describe('raw glossary witness source CRC verification', () => {
     test('matches ordinary CRC and every result byte across whitespace, empty banks, and cross-bank witnesses', async () => {

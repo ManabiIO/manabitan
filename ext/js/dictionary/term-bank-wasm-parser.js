@@ -268,11 +268,10 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
     compressedBytes <= Math.floor(uncompressedBytes / CRC_REUSE_MIN_COMPRESSION_RATIO) &&
     typeof wasm.verify_term_bank_source_crcs === 'function';
     wasm.wasm_reset_heap();
-    const inputPtr = allocateWasmBuffer(wasm, compressedBytes, 'compressed term-bank input');
-    const inputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank offset');
-    const compressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank length');
-    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'uncompressed term-bank length');
-    const compressionMethodsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'term-bank compression method');
+    // Decoded banks and deferred CRC metadata outlive inflation. Keep them in
+    // a prefix so later parser allocations can reuse the compressed scratch.
+    const outputCapacity = uncompressedBytes + 2;
+    const outputPtr = allocateWasmBuffer(wasm, outputCapacity, 'inflated term-bank output');
     const signaturesPtr = allocateWasmBuffer(wasm, sources.length * 4, 'term-bank CRC');
     const crcStatsPtr = deferCrc ? allocateWasmBuffer(wasm, 12, 'source CRC stats') : 0;
     // Multiple source banks are independent JSON documents. Keep their bounds
@@ -281,8 +280,11 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
     const bankSpansPtr = preserveBankBoundaries ?
         allocateWasmBuffer(wasm, sources.length * 8, 'term-bank spans') :
 0;
-    const outputCapacity = uncompressedBytes + 2;
-    const outputPtr = allocateWasmBuffer(wasm, outputCapacity, 'inflated term-bank output');
+    const inputPtr = allocateWasmBuffer(wasm, compressedBytes, 'compressed term-bank input');
+    const inputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank offset');
+    const compressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank length');
+    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'uncompressed term-bank length');
+    const compressionMethodsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'term-bank compression method');
     const heap = new Uint8Array(wasm.memory.buffer);
     const inputOffsets = new Uint32Array(wasm.memory.buffer, inputOffsetsPtr, sources.length);
     const compressedLengths = new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, sources.length);
@@ -351,6 +353,13 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
     }
     if (jsonLength < 2 || jsonLength > outputCapacity) {
         throw new Error('Compressed term-bank source returned an invalid JSON length');
+    }
+    // Inflation and its failure-order retry are finished. The bump allocator
+    // does not clear reserved bytes; retain the exact live prefix synchronously
+    // and let parsing overwrite only the now-unused input and descriptors.
+    wasm.wasm_reset_heap();
+    if (wasm.wasm_alloc(inputPtr - outputPtr) !== outputPtr) {
+        throw new Error('Inflated term-bank source reservation moved unexpectedly');
     }
     return {
         wasm,
@@ -1403,7 +1412,8 @@ void 0,
  * @throws {Error}
  */
 function allocateWasmBuffer(wasm, size, label) {
-    const pointer = wasm.wasm_alloc(Math.max(1, size));
+    // WebAssembly exposes wasm32 addresses as signed i32 results.
+    const pointer = wasm.wasm_alloc(Math.max(1, size)) >>> 0;
     if (pointer === 0) {
         throw new TermBankWasmResourceError(`Failed to allocate wasm ${label} buffer`);
     }
@@ -3424,6 +3434,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         sources,
         totalBytes,
         requestedGroupCount,
+        overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -4009,9 +4020,10 @@ export async function parseTermBankWithWasmColumnChunksOverlapped(contentBytes, 
  * @param {T[]} contentBytes
  * @param {number} totalBytes
  * @param {number} requestedGroupCount
+ * @param {boolean} [splitFirstGroup=false]
  * @returns {T[][]}
  */
-function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
+function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false) {
     const groupCount = Math.min(requestedGroupCount, contentBytes.length);
     const groups = [];
     let start = 0;
@@ -4033,6 +4045,13 @@ function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
         consumedBytes += bytes;
     }
     groups.push(contentBytes.slice(start));
+    // Start the ordered sink sooner without enlarging any later source group.
+    // Both halves retain the multi-bank fused parser path.
+    const firstGroup = groups[0];
+    if (splitFirstGroup && firstGroup.length >= 4) {
+        const midpoint = Math.floor(firstGroup.length / 2);
+        groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
     return groups;
 }
 

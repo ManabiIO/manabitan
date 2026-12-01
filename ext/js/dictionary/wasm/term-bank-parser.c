@@ -127,12 +127,16 @@ static uint32_t crc32_bytes_braided(const uint8_t* data, uint32_t length) {
     const uint32_t step = CRC32_BRAIDS * 8u;
     if (crc32_braid_initialized == 0u) {
         for (uint32_t i = 0u; i < 8u; ++i) {
-            for (uint32_t j = 0u; j < 256u; ++j) {
-                uint32_t crc = crc32_table[i][j];
+            // CRC advancement is linear over XOR. Advance the single-bit
+            // inputs, then combine them to fill the same 256-entry table.
+            for (uint32_t bit = 1u; bit < 256u; bit <<= 1u) {
+                uint32_t crc = crc32_table[i][bit];
                 for (uint32_t k = 8u; k < step; ++k) {
                     crc = (crc >> 8u) ^ crc32_table[0][crc & 0xffu];
                 }
-                crc32_braid_table[i][j] = crc;
+                for (uint32_t low = 0u; low < bit; ++low) {
+                    crc32_braid_table[i][bit + low] = crc ^ crc32_braid_table[i][low];
+                }
             }
         }
         crc32_braid_initialized = 1u;
