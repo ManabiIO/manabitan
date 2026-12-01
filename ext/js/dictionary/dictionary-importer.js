@@ -62,6 +62,7 @@ import {
     parseTermBankWithWasmColumnChunksParallelDeferred,
     parseTermBankWithWasmColumnChunksParallelLazy,
     prewarmParallelTermBankParser,
+    registerFinalParallelTermBankSourceRun,
     TermBankWasmResourceError,
 } from './term-bank-wasm-parser.js';
 import {hashPairToHex, hashTermEntryContentBytesPair} from './term-entry-content-hash.js';
@@ -2374,6 +2375,9 @@ export class DictionaryImporter {
                         if (!usedImportWideSourceRun) {
                             termBankSourcePipeline.prefetchNext(termFileIndex + sourceTermFileBatchCount);
                         }
+                        if (importRunPlan !== null) {
+                            registerFinalParallelTermBankSourceRun(importRunPlan, activeTermFiles, termFileIndex);
+                        }
                         await this._readTermBankFileFast(
                             sourceTermFileBatchCount > 1 ? /** @type {import('@zip.js/zip.js').Entry} */ (/** @type {unknown} */ (sourceTermFileForProcessing)) : termFileEntry,
                             version,
@@ -2500,6 +2504,7 @@ export class DictionaryImporter {
                             parserLookupIndexCompactMs: parserProfile.lookupIndexCompactMs ?? null,
                             parserLookupIndexEncodeMs: parserProfile.lookupIndexEncodeMs ?? null,
                             parserParallelWorkerCount: parserProfile.parallelWorkerCount ?? null,
+                            parserParallelRetiredWorkerCount: parserProfile.parallelRetiredWorkerCount ?? null,
                             parserParallelPipelineGroupsPerWorker: parserProfile.parallelPipelineGroupsPerWorker ?? null,
                             parserParallelGroupCount: parserProfile.parallelGroupCount ?? null,
                             parserParallelWorkerWallMs: parserProfile.parallelWorkerWallMs ?? null,
@@ -2891,6 +2896,7 @@ export class DictionaryImporter {
                 fastPathParserLookupIndexCompactMs: fastPathProfile?.lookupIndexCompactMs ?? null,
                 fastPathParserLookupIndexEncodeMs: fastPathProfile?.lookupIndexEncodeMs ?? null,
                 fastPathParserParallelWorkerCount: fastPathProfile?.parallelWorkerCount ?? null,
+                fastPathParserParallelRetiredWorkerCount: fastPathProfile?.parallelRetiredWorkerCount ?? null,
                 fastPathParserParallelPipelineGroupsPerWorker: fastPathProfile?.parallelPipelineGroupsPerWorker ?? null,
                 fastPathParserParallelGroupCount: fastPathProfile?.parallelGroupCount ?? null,
                 fastPathParserParallelWorkerWallMs: fastPathProfile?.parallelWorkerWallMs ?? null,
