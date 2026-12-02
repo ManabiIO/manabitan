@@ -972,6 +972,54 @@ static inline uint32_t compact_table_cell_fields_end(const uint8_t* src, uint32_
     return pos + 2u;
 }
 
+/* A nested metadata object with one plain content label can be validated
+ * without pushing a parent frame. Escape-bearing or non-label values use the
+ * normal scanner. Leave possible "img" and "image" markers to that scanner. */
+static inline uint32_t compact_data_content_field_end(const uint8_t* src, uint32_t len, uint32_t start) {
+    static const char prefix[] = "\"data\": {\"content\": \"";
+    uint32_t pos = start;
+    if (!consume_glossary_literal(src, len, &pos, prefix, sizeof(prefix) - 1u) ||
+        pos >= len || src[pos] < 'a' || src[pos] > 'z' || src[pos] == 'i') { return 0u; }
+    const uint32_t remaining = len - pos;
+    const uint32_t limit = pos + (remaining < 33u ? remaining : 33u);
+    while (pos < limit) {
+        const uint8_t c = src[pos];
+        if (c == '"' && len - pos >= 3u && src[pos + 1u] == '}' && src[pos + 2u] == ',') {
+            return pos + 3u;
+        }
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-') { return 0u; }
+        ++pos;
+    }
+    return 0u;
+}
+
+/* Validate a ruby spelling and its reading as two ordinary JSON strings.
+ * Consume only these two fields; the parent still validates its delimiter
+ * and any following fields. Both strings retain the usual media hints. */
+static inline uint32_t spaced_ruby_fields_end(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* media_hint
+) {
+    static const char prefix[] = "\"ruby\", \"content\": [";
+    static const char reading_prefix[] = ", {\"tag\": \"rt\", \"content\": ";
+    uint32_t spelling = start;
+    if (!consume_glossary_literal(src, len, &spelling, prefix, sizeof(prefix) - 1u)) { return 0u; }
+
+    uint32_t spelling_end;
+    const uint32_t spelling_limit = len - spelling > 96u ? spelling + 96u : len;
+    if (!parse_string_span(src, spelling_limit, spelling, &spelling_end)) { return 0u; }
+    uint32_t reading = spelling_end;
+    if (!consume_glossary_literal(src, len, &reading, reading_prefix, sizeof(reading_prefix) - 1u)) { return 0u; }
+    uint32_t reading_end;
+    const uint32_t reading_limit = len - reading > 96u ? reading + 96u : len;
+    if (!parse_string_span(src, reading_limit, reading, &reading_end) ||
+        len - reading_end < 2u || src[reading_end] != '}' || src[reading_end + 1u] != ']') { return 0u; }
+    if (media_hint != 0 && *media_hint == 0u &&
+        (is_media_marker_at(src, spelling_end, spelling) || is_media_marker_at(src, reading_end, reading))) {
+        *media_hint = 1u;
+    }
+    return reading_end + 2u;
+}
+
 static int parse_composite_span_impl(
     const uint8_t* src,
     uint32_t len,
@@ -1031,6 +1079,15 @@ static int parse_composite_span_impl(
                         continue;
                     }
                 }
+                if (first == 'd' && object_key && s_end - i == 6u && depth > 2u && depth < MAX_JSON_NESTING) {
+                    const uint32_t data_end = compact_data_content_field_end(src, len, i);
+                    if (data_end != 0u) {
+                        if (normalization_hint != 0) { *normalization_hint = 1u; }
+                        state = OBJECT_KEY;
+                        i = advance_glossary_delimiter(src, len, data_end - 1u, normalization_hint);
+                        continue;
+                    }
+                }
                 if ((first == 'i' || first == '\\') && media_hint != 0 && *media_hint == 0u &&
                     is_media_marker_at(src, s_end, i)) {
                     *media_hint = 1u;
@@ -1040,6 +1097,15 @@ static int parse_composite_span_impl(
                 if (common_key_kind == COMMON_STRUCTURED_KEY_TAG) {
                     const uint32_t tag_end = common_structured_tag_end(src, len, s_end);
                     if (tag_end != 0u) {
+                        if (depth > 2u && depth <= MAX_JSON_NESTING - 2u && tag_end >= 7u && src[tag_end - 3u] == 'y') {
+                            const uint32_t end = spaced_ruby_fields_end(src, len, tag_end - 7u, media_hint);
+                            if (end != 0u) {
+                                if (normalization_hint != 0) { *normalization_hint = 1u; }
+                                state = OBJECT_AFTER_VALUE;
+                                i = end;
+                                continue;
+                            }
+                        }
                         if (normalization_hint != 0 && src[s_end + 1u] == ' ') { *normalization_hint = 1u; }
                         if (validate_top_level_objects && depth == 2u) { glossary_key = 0u; }
                         state = OBJECT_KEY;

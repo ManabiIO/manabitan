@@ -3086,6 +3086,54 @@ describe('term-bank WASM parser', () => {
         await expect(parseRows([makeRowAtNestedDepth(252)], {validateGlossaryTypes: true})).rejects.toThrow(/term-bank parser failed/);
     });
 
+    maybeTest('preserves nested data and ruby fields, image hints, and following keys', /** @returns {Promise<void>} */ async () => {
+        const cases = [
+            {node: '{"data": {"content": "sense-group"}, "tag": "span", "content": "語"}', media: false},
+            {node: '{"tag": "span", "data": {"content": "sense-group"}}', media: false},
+            {node: '{"data": {"content": "sense-group"}, "data": {"content": "second"}}', media: false},
+            {node: '{"data": {"content": "\\u0069mg"}, "tag": "span"}', media: true},
+            {node: '{"data": {"content": "' + 'a'.repeat(32) + '"}, "tag": "span"}', media: false},
+            {node: '{"data": {"content": "' + 'a'.repeat(33) + '"}, "tag": "span"}', media: false},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}]}', media: false},
+            {node: '{"tag": "ruby", "content": ["img", {"tag": "rt", "content": "ご"}]}', media: true},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "\\u0069mage"}]}', media: true},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}], "tag": "span", "content": "last"}', media: false},
+            {node: '{"tag": "ruby", "content": ["' + 'a'.repeat(94) + '", {"tag": "rt", "content": "x"}]}', media: false},
+            {node: '{"tag": "ruby", "content": ["' + 'a'.repeat(95) + '", {"tag": "rt", "content": "x"}]}', media: false},
+        ];
+        for (const {node, media} of cases) {
+            const glossary = '[{"type":"structured-content","content":[' + node + ']}]';
+            const [row] = await parseRowsJson('[["term","","","",0,' + glossary + ',1,""]]', true);
+            expect(JSON.parse(getContentString(row)).glossary).toEqual(JSON.parse(glossary));
+            expect(row.glossaryMayContainMedia).toBe(media);
+        }
+    });
+
+    maybeTest('validates delimiters and nesting around nested data and ruby fields', /** @returns {Promise<void>} */ async () => {
+        /**
+         * @param {string} node
+         * @returns {string}
+         */
+        const bank = (node) => '[["term","","","",0,[{"type":"structured-content","content":[' + node + ']}],1,""]]';
+        for (const node of [
+            '{"data": {"content": "sense-group"},}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}],}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"},]}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "\\u00zz"}]}',
+        ]) {
+            await expect(parseRowsJson(bank(node), true)).rejects.toThrow(/term-bank parser failed/);
+        }
+        for (const {node, depth} of [
+            {node: '{"data": {"content": "sense-group"}, "tag": "span"}', depth: 251},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}]}', depth: 250},
+        ]) {
+            const atLimit = '['.repeat(depth) + node + ']'.repeat(depth);
+            expect(await parseRowsJson(bank(atLimit), true)).toHaveLength(1);
+            await expect(parseRowsJson(bank('[' + atLimit + ']'), true)).rejects.toThrow(/term-bank parser failed/);
+        }
+    });
+
+
     maybeTest('reports exact image media markers without matching ordinary words', async () => {
         const rows = await parseRows([
             ['image-row', 'image-row', '', '', 0, [{type: 'image', path: 'image-row.png'}], 1, ''],
