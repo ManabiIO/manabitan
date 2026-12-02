@@ -22,7 +22,9 @@ import {
     inflateCompressedTermBankSourcesWasm,
     initializeTermBankWasmParser,
     parseTermBankWithWasmColumnChunks,
+    estimateDenseFormBankRows,
     setTermBankWasmModule,
+    TermBankWasmResourceError,
 } from './term-bank-wasm-parser.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
@@ -31,6 +33,7 @@ import {shouldBorrowProjectedTermContent, shouldOwnTermContentBytes} from './ter
 
 /** @typedef {import('./term-bank-wasm-parser.js').TermBankColumnParserOptions} ParserOptions */
 /** @typedef {{compressionMethod: unknown, compressedSize: unknown, uncompressedSize: unknown, signature: unknown, filename?: unknown}} CompressedSourceMetadata */
+/** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {{type: 'initialize', module: unknown}} InitializeRequest */
 /** @typedef {{type: 'parse', id: unknown, sourceBuffers: unknown, sourceMetadata?: unknown, sourceSentEpochMs?: unknown, version: unknown, chunkSize?: unknown, options?: unknown}} ParseRequest */
 
@@ -92,21 +95,35 @@ async function parse(data) {
         if (data.version !== 1 && data.version !== 3) {
             throw new TypeError('Term-bank parser worker dictionary version is invalid');
         }
+        const version = data.version;
         const chunkSize = typeof data.chunkSize === 'number' && Number.isFinite(data.chunkSize) ? data.chunkSize : void 0;
         const rawOptions = data.options;
         const options = /** @type {ParserOptions} */ (
             typeof rawOptions === 'object' && rawOptions !== null ? rawOptions : {}
         );
         const experiments = snapshotTermBankExperiments(options);
+        const allowDenseFusedRetry = (
+            version === 3 &&
+            experiments.experimentalSkipFusedParse !== true &&
+            options.computeContentHashes !== false &&
+            options.emitTokenBinaryContent === true &&
+            options.emitContentSlab === true
+        );
         const sourceBytes = sourceBuffers.map((buffer) => new Uint8Array(buffer));
+        sourceBuffers.length = 0;
+        data.sourceBuffers = [];
         /** @type {Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>|undefined} */
         let preloadedSource;
+        /** @type {CompressedTermBankSource[]|undefined} */
+        let compressedSources;
+        let denseFormMetaCapacity = 0;
+        let compressedRetryInputBytes = 0;
         if (typeof data.sourceMetadata !== 'undefined') {
             if (!Array.isArray(data.sourceMetadata) || data.sourceMetadata.length !== sourceBytes.length) {
                 throw new TypeError('Term-bank parser worker compressed source metadata is invalid');
             }
             const sourceMetadata = /** @type {CompressedSourceMetadata[]} */ (data.sourceMetadata);
-            preloadedSource = await inflateCompressedTermBankSourcesWasm(sourceBytes.map((bytes, index) => {
+            compressedSources = sourceBytes.map((bytes, index) => {
                 const metadata = sourceMetadata[index];
                 return {
                     bytes,
@@ -116,7 +133,22 @@ async function parse(data) {
                     signature: /** @type {number} */ (metadata.signature),
                     filename: typeof metadata.filename === 'string' ? metadata.filename : void 0,
                 };
-            }), experiments, data.version === 3 && options.validateGlossaryTypes === true);
+            });
+            preloadedSource = await inflateCompressedTermBankSourcesWasm(
+                compressedSources,
+                experiments,
+                version === 3 && options.validateGlossaryTypes === true,
+            );
+            denseFormMetaCapacity = allowDenseFusedRetry ? estimateDenseFormBankRows(preloadedSource) : 0;
+            if (denseFormMetaCapacity > 0) {
+                preloadedSource.denseFormMetaCapacity = denseFormMetaCapacity;
+                compressedRetryInputBytes = compressedSources.reduce((total, source) => total + source.bytes.byteLength, 0);
+            } else {
+                compressedSources = void 0;
+            }
+            // The preloaded WASM source owns the inflated bytes. Drop the ZIP
+            // input views unless this shape can use the stock retry below.
+            sourceBytes.length = 0;
         }
         /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */
         let resultChunk = null;
@@ -124,9 +156,13 @@ async function parse(data) {
         let resultCopyMs = 0;
         let borrowsWorkerMemory = false;
         let ownsContentBytes = false;
-        await parseTermBankWithWasmColumnChunks(
-            typeof preloadedSource === 'undefined' ? sourceBytes : new Uint8Array(0),
-            data.version,
+        /**
+         * @param {Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>|undefined} source
+         * @returns {Promise<void>}
+         */
+        const parseSource = async (source) => await parseTermBankWithWasmColumnChunks(
+            typeof source === 'undefined' ? sourceBytes : new Uint8Array(0),
+            /** @type {1|3} */ (version),
             (chunk) => {
                 if (resultChunk !== null) {
                     throw new Error('Parallel term-bank parser emitted multiple chunks');
@@ -160,7 +196,7 @@ async function parse(data) {
                 const shareContentBytes = options.ownContentBytes !== true || borrowProjectedContent
                 /* eslint-enable @stylistic/semi */
                 // eslint-disable-next-line @stylistic/semi
-                resultChunk = copyWasmBackedColumnChunkForWorker(chunk, shareContentBytes, options.projectImagePaths === true, options.prepareLookupRoute === true, preloadedSource, true)
+                resultChunk = copyWasmBackedColumnChunkForWorker(chunk, shareContentBytes, options.projectImagePaths === true, options.prepareLookupRoute === true, source, true)
                 if (
                     ownCacheableContent && resultChunk.contentBytesBuffer instanceof Uint8Array &&
                     resultChunk.contentBytesBuffer.buffer === chunk.contentBytesBuffer?.buffer
@@ -181,8 +217,32 @@ async function parse(data) {
                 resultCopyMs = Math.max(0, safePerformance.now() - tResultCopyStart);
             },
             chunkSize,
-            {...options, ...experiments, maxPendingChunks: 1, singleChunk: true, compactContentMetadata: true, preloadedSource},
+            {...options, ...experiments, maxPendingChunks: 1, singleChunk: true, compactContentMetadata: true, preloadedSource: source},
         );
+        try {
+            await parseSource(preloadedSource);
+        } catch (error) {
+            if (
+                !(error instanceof TermBankWasmResourceError) ||
+                (preloadedSource?.denseFormMetaCapacity ?? 0) <= 0 || typeof compressedSources === 'undefined'
+            ) { throw error; }
+            // Re-inflate from the original compressed buffers before retrying.
+            // This resets speculative WASM allocations while preserving source
+            // CRC, JSON and bank-boundary validation order.
+            preloadedSource = await inflateCompressedTermBankSourcesWasm(
+                compressedSources,
+                experiments,
+                version === 3 && options.validateGlossaryTypes === true,
+            );
+            const staleChunk = /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */ (resultChunk);
+            if (staleChunk !== null) { staleChunk.releaseBorrowedContent?.(); }
+            resultChunk = null;
+            resultRowCount = 0;
+            resultCopyMs = 0;
+            borrowsWorkerMemory = false;
+            ownsContentBytes = false;
+            await parseSource(preloadedSource);
+        }
         const profile = consumeLastTermBankWasmParseProfile();
         // A validated empty group emits no storage chunk. Keep that distinct
         // from a missing result for a nonempty group; parsing and CRC checks
@@ -195,6 +255,8 @@ async function parse(data) {
             profile.resultCopyMs = resultCopyMs;
             profile.sourceDeliveryMs = sourceDeliveryMs ?? 0;
             profile.borrowedContentResultCount = borrowsWorkerMemory ? 1 : 0;
+            profile.maxDenseFormMetaCapacity = denseFormMetaCapacity;
+            profile.maxCompressedRetryInputBytes = compressedRetryInputBytes;
             if (typeof preloadedSource !== 'undefined') {
                 Object.assign(profile, {
                     sourceInflateMs: preloadedSource.inflateMs,

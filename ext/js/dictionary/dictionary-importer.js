@@ -2886,6 +2886,8 @@ export class DictionaryImporter {
                 fastPathParserSourceCrcReusedGlossaryCount: fastPathProfile?.sourceCrcReusedGlossaryCount ?? null,
                 fastPathParserSourceCompressedBytes: fastPathProfile?.sourceCompressedBytes ?? null,
                 fastPathParserSourceUncompressedBytes: fastPathProfile?.sourceUncompressedBytes ?? null,
+                fastPathParserMaxDenseFormMetaCapacity: fastPathProfile?.maxDenseFormMetaCapacity ?? 0,
+                fastPathParserMaxCompressedRetryInputBytes: fastPathProfile?.maxCompressedRetryInputBytes ?? 0,
                 fastPathParserResultCopyMs: fastPathProfile?.resultCopyMs ?? null,
                 fastPathParserCompactContentMetadataGroups: fastPathProfile?.compactContentMetadataGroups ?? 0,
                 fastPathParserCompactContentMetadataBytesAvoided: fastPathProfile?.compactContentMetadataBytesAvoided ?? 0,
