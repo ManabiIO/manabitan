@@ -477,8 +477,9 @@ describe('span boundaries and validated glossary witnesses', () => {
 
     test('rejects malformed input immediately after an interleaved glossary witness', async () => {
         const glossary = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(12)}]}]
-        const malformed = `[${JSON.stringify(row('first', glossary))},${JSON.stringify(row('written-form', ['separator']))},["last","","noun","",2,${JSON.stringify(glossary)}x,7,"common"]]`
-        await expect(parse([malformed], flags(4), true)).rejects.toThrow()
+        const malformed = `[ ["last","","noun","",2,${JSON.stringify(glossary)}x,7,"common"] ]`
+        const sources = [JSON.stringify([row('first', glossary), row('written-form', ['separator'])]), malformed]
+        await expect(parse(sources, flags(4), true)).rejects.toThrow()
     })
 
     test('bounds interleaved glossary reuse by source lengths and rejects a changed definition', async () => {
