@@ -470,48 +470,56 @@ describe('span boundaries and validated glossary witnesses', () => {
         const baseline = await parse(sources, {experimentalValidatedGlossaryReuse: false}, true)
         const candidate = await parse(sources, flags(4), true)
         expect(candidate.rows).toEqual(baseline.rows)
-        expect(candidate.profile.validatedGlossaryReuseCount).toBeGreaterThan(baseline.profile.validatedGlossaryReuseCount)
+        expect(candidate.profile.validatedGlossaryReuseCount ?? 0).toBeGreaterThan(baseline.profile.validatedGlossaryReuseCount ?? 0)
         expect(candidate.profile.fusedParseAttempts).toBeGreaterThan(0)
         expect(candidate.profile.fusedParseFallbacks).toBe(0)
     })
 
     test('rejects malformed input immediately after an interleaved glossary witness', async () => {
         const glossary = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(12)}]}]
-        const sources = [
-            JSON.stringify([row('first', glossary), row('written-form', ['separator'])]),
-            JSON.stringify([row('last', glossary)]),
-            '[ ["malformed", "", "", "", 0, {"bad":}, 9, ""] ]',
-        ]
-        await expect(parse(sources, flags(4), true)).rejects.toThrow()
+        const malformed = `[${JSON.stringify(row('first', glossary))},${JSON.stringify(row('written-form', ['separator']))},["last","","noun","",2,${JSON.stringify(glossary)}x,7,"common"]]`
+        await expect(parse([malformed], flags(4), true)).rejects.toThrow()
     })
 
     test('bounds interleaved glossary reuse by source lengths and rejects a changed definition', async () => {
         const small = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(12)}]}]
         const changed = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(11) + 'different'}]}]
-        const makeSources = (glossary, separator) => [JSON.stringify([row('first', glossary), row('separator', separator), row('last', glossary)])]
+        /**
+         * @param {unknown} glossary
+         * @param {unknown} separator
+         * @returns {string[]}
+         */
+        const makeSources = (glossary, separator) => [JSON.stringify([row('first', glossary), row('separator', separator)]), JSON.stringify([row('last', glossary)])]
+        const changedSources = makeSources(small, ['short'])
+        changedSources[1] = changedSources[1].replace(JSON.stringify(small), JSON.stringify(changed))
         for (const sources of [
             makeSources(small, ['x'.repeat(600)]),
             makeSources([{type: 'structured-content', content: [{tag: 'span', content: 'oversized '.repeat(500)}]}], ['short']),
-            makeSources(small, ['short']).map((source) => source.replace(JSON.stringify(small), JSON.stringify(changed))),
+            changedSources,
         ]) {
             const baseline = await parse(sources, {experimentalValidatedGlossaryReuse: false}, true)
             const candidate = await parse(sources, flags(4), true)
             expect(candidate.rows).toEqual(baseline.rows)
             expect(candidate.profile.validatedGlossaryReuseCount).toBe(baseline.profile.validatedGlossaryReuseCount)
+            expect(candidate.profile.fusedParseAttempts).toBeGreaterThan(0)
             expect(candidate.profile.fusedParseFallbacks).toBe(0)
         }
     })
 
-    test('keeps media and text glossary shapes outside interleaved reuse', async () => {
+    test('preserves media and text glossary outputs when interleaved reuse applies', async () => {
         for (const glossary of [
             [{type: 'image', path: `interleaved-${'x'.repeat(128)}.webp`}],
             [{type: 'text', text: `spoken ${'x'.repeat(128)}`}],
         ]) {
-            const sources = [JSON.stringify([row('first', glossary), row('written-form', ['separator']), row('last', glossary)])]
+            const sources = [
+                JSON.stringify([row('first', glossary), row('written-form', ['separator'])]),
+                JSON.stringify([row('last', glossary)]),
+            ]
             const baseline = await parse(sources, {experimentalValidatedGlossaryReuse: false}, true)
             const candidate = await parse(sources, flags(4), true)
             expect(candidate.rows).toEqual(baseline.rows)
-            expect(candidate.profile.validatedGlossaryReuseCount).toBe(baseline.profile.validatedGlossaryReuseCount)
+            expect(candidate.profile.validatedGlossaryReuseCount ?? 0).toBeGreaterThan(baseline.profile.validatedGlossaryReuseCount ?? 0)
+            expect(candidate.profile.fusedParseAttempts).toBeGreaterThan(0)
             expect(candidate.profile.fusedParseFallbacks).toBe(0)
         }
     })
