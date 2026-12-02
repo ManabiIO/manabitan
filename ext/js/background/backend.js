@@ -244,6 +244,10 @@ export class Backend {
         this._searchPopupTabCreatePromise = null;
         /** @type {?Promise<void>} */
         this._dictionaryRefreshPromise = null;
+        /** @type {number} */
+        this._dictionaryRefreshActiveCount = 0;
+        /** @type {number} */
+        this._dictionaryMaintenanceRevision = 0;
         /** @type {?Promise<void>} */
         this._dictionaryLookupWarmPromise = null;
         /** @type {?string} */
@@ -323,6 +327,7 @@ export class Backend {
             ['getZoom',                      this._onApiGetZoom.bind(this)],
             ['getDefaultAnkiFieldTemplates', this._onApiGetDefaultAnkiFieldTemplates.bind(this)],
             ['getDictionaryInfo',            this._onApiGetDictionaryInfo.bind(this)],
+            ['getDictionaryMaintenanceStatus', this._onApiGetDictionaryMaintenanceStatus.bind(this)],
             ['deleteDictionaryByTitle',      this._onApiDeleteDictionaryByTitle.bind(this)],
             ['replaceDictionaryTitle',       this._onApiReplaceDictionaryTitle.bind(this)],
             ['getDictionaryCounts',          this._onApiGetDictionaryCounts.bind(this)],
@@ -1287,7 +1292,7 @@ export class Backend {
 
     /** @type {import('extension').ChromeRuntimeOnMessageCallback<import('api').ApiMessageAny>} */
     _onMessageWrapper(message, sender, sendResponse) {
-        if (this._isPrepared) {
+        if (this._isPrepared || message?.action === 'getDictionaryMaintenanceStatus') {
             return this._onMessage(message, sender, sendResponse);
         }
 
@@ -2053,6 +2058,59 @@ export class Backend {
         }
     }
 
+    /** @type {import('api').ApiHandler<'getDictionaryMaintenanceStatus'>} */
+    async _onApiGetDictionaryMaintenanceStatus({dictionaryTitle, expectedGenerationId}, sender) {
+        if (sender.id !== chrome.runtime.id || sender.url?.split(/[?#]/, 1)[0] !== chrome.runtime.getURL('settings.html')) {
+            throw new Error('Dictionary maintenance status is available only from extension settings');
+        }
+        if (typeof dictionaryTitle !== 'string' || dictionaryTitle.length === 0 ||
+        (typeof expectedGenerationId !== 'undefined' && (typeof expectedGenerationId !== 'string' || expectedGenerationId.length === 0))) {
+            throw new TypeError('Invalid dictionary maintenance status target');
+        }
+
+        const maintenanceRevision = this._dictionaryMaintenanceRevision;
+        const optimizationRevision = this._termContentOptimizationRevision;
+        const backendPendingBefore = this._hasPendingDictionaryMaintenance();
+        /** @type {import('offscreen').ApiReturn<'getDictionaryMaintenanceStatusOffscreen'>} */
+        let status = {dictionaryTitle, generationId: null, strategyVersion: null, phase: null, indexReady: false, workerPending: true, lookupWarmError: null};
+        const runtime = this._offscreen ?? this._localDictionaryRuntime;
+        if (runtime !== null && this._termContentOptimizationReady) {
+            /** @type {import('offscreen').ApiMessage<'getDictionaryMaintenanceStatusOffscreen'>} */
+            const message = {
+                action: 'getDictionaryMaintenanceStatusOffscreen',
+                params: {dictionaryTitle, expectedGenerationId, optimizationSessionId: this._termContentOptimizationSessionId, optimizationRevision},
+            };
+            try {
+                const messageRuntime = /** @type {{sendMessagePromise: (message: import('offscreen').ApiMessage<'getDictionaryMaintenanceStatusOffscreen'>) => Promise<import('offscreen').ApiReturn<'getDictionaryMaintenanceStatusOffscreen'>>}} */ (/** @type {unknown} */ (runtime));
+                const observed = /** @type {unknown} */ (await messageRuntime.sendMessagePromise(message));
+                if (typeof observed === 'object' && observed !== null && 'dictionaryTitle' in observed && observed.dictionaryTitle === dictionaryTitle) {
+                    status = /** @type {import('offscreen').ApiReturn<'getDictionaryMaintenanceStatusOffscreen'>} */ (observed);
+                }
+            } catch (_) {
+                // Foreground activity owns runtime recovery. An unavailable runtime
+                // supplies no evidence that the requested dictionary has settled.
+            }
+        }
+        const backendPendingAfter = this._hasPendingDictionaryMaintenance();
+        const backendPending = backendPendingBefore || backendPendingAfter ||
+        maintenanceRevision !== this._dictionaryMaintenanceRevision || optimizationRevision !== this._termContentOptimizationRevision;
+        return {...status, backendPending};
+    }
+
+    /** @returns {boolean} */
+    _hasPendingDictionaryMaintenance() {
+        return !this._isPrepared || !this._termContentOptimizationReady ||
+        this._dictionaryImportModeActive || this._setDictionaryImportModePromise !== null ||
+        this._termContentOptimizationHolds.size > 0 ||
+        this._dictionaryDatabasePreparePromise !== null || this._dictionaryMutationPromise !== null ||
+        this._dictionaryRefreshActiveCount > 0 || this._dictionaryRefreshPromise !== null || this._dictionaryRefreshQueued ||
+        this._dictionaryRefreshRetryTimer !== null || this._deferredDictionaryRefreshDuringImport ||
+        this._pendingDatabaseUpdatedNotifications.length > 0 ||
+        this._dictionaryCacheInvalidationGeneration > this._dictionaryCacheInvalidationCompletedGeneration ||
+        this._dictionaryLookupWarmPromise !== null || this._dictionaryLookupWarmQueuedReason !== null ||
+        this._dictionaryLookupWarmDelayTimer !== null;
+    }
+
     /** @type {import('api').ApiHandler<'deleteDictionaryByTitle'>} */
     async _onApiDeleteDictionaryByTitle({dictionaryTitle}) {
         await this._runDictionaryMutation(async () => {
@@ -2357,6 +2415,7 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
      * @returns {Promise<void>}
      */
     async _runDictionaryMutation(task) {
+        this._dictionaryMaintenanceRevision = (this._dictionaryMaintenanceRevision ?? 0) + 1;
         const previousPromise = this._dictionaryMutationPromise;
         // Publish the tail before caller code can synchronously re-enter this queue.
         const mutationPromise = Promise.resolve().then(async () => {
@@ -5067,6 +5126,20 @@ null;
      * @param {{reuseActiveImportConnection?: boolean}} [options]
      */
     async _refreshDictionaryDatabaseAfterUpdate({reuseActiveImportConnection = false} = {}) {
+        this._dictionaryMaintenanceRevision = (this._dictionaryMaintenanceRevision ?? 0) + 1;
+        this._dictionaryRefreshActiveCount = (this._dictionaryRefreshActiveCount ?? 0) + 1;
+        try {
+            await this._runDictionaryDatabaseRefresh(reuseActiveImportConnection);
+        } finally {
+            --this._dictionaryRefreshActiveCount;
+        }
+    }
+
+    /**
+     * @param {boolean} reuseActiveImportConnection
+     * @returns {Promise<void>}
+     */
+    async _runDictionaryDatabaseRefresh(reuseActiveImportConnection) {
         if (this._dictionaryImportModeActive) {
             this._deferredDictionaryRefreshDuringImport = true;
             return;
@@ -5371,6 +5444,7 @@ null;
         let startedAt = null;
         /** @type {string[]} */
         let warmedDictionaryTitles = [];
+        this._dictionaryMaintenanceRevision = (this._dictionaryMaintenanceRevision ?? 0) + 1;
         const warmPromise = (async () => {
             if (delayMs > 0) {
                 /** @type {Promise<void>} */

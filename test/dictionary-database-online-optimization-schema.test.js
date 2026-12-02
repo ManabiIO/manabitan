@@ -273,6 +273,87 @@ async function createLayoutDatabase(highWater) {
     return {database, connection};
 }
 
+test('maintenance status belongs to the committed generation and stays passive', async () => {
+    const {database, connection} = await createLayoutDatabase(4);
+    const dictionaryTitle = 'Renamed dictionary';
+    const generationId = 'current-generation';
+    const storageName = 'current-physical-owner';
+    const strategyVersion = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
+    const unavailable = {dictionaryTitle, generationId: null, strategyVersion, phase: null, indexReady: false};
+    const current = {...unavailable, generationId};
+    expect(database.getDictionaryMaintenanceStatus(dictionaryTitle)).toEqual(unavailable);
+
+    const summary = {title: dictionaryTitle, importSuccess: true, storageGenerationId: generationId, termRecordStorageName: storageName};
+    connection.exec({
+        sql: 'INSERT INTO dictionaries(title, version, summaryJson) VALUES (?, 1, ?)',
+        bind: [dictionaryTitle, JSON.stringify(summary)],
+    });
+    database._refreshTermRecordStorageNameMappings();
+    connection.exec({
+        sql: `INSERT INTO termContentOptimizationJobs
+            (jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, cursorJson, checkpointJson, updatedAt)
+            VALUES ('older-strategy', ?, ?, 'fastcover-f18-level3-16k-w64k-v2', 'completed', 'null', '{}', 0),
+                   ('older-generation', ?, 'old-generation', ?, 'completed', 'null', '{}', 0)`,
+        bind: [dictionaryTitle, generationId, dictionaryTitle, strategyVersion],
+    });
+    expect(database.getDictionaryMaintenanceStatus(dictionaryTitle)).toEqual(current);
+
+    connection.exec({
+        sql: `INSERT INTO termContentOptimizationJobs
+            (jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, cursorJson, checkpointJson, updatedAt)
+            VALUES ('current-job', 'Original dictionary', ?, ?, 'reclaim', 'null', 'unused checkpoint', 0)`,
+        bind: [generationId, strategyVersion],
+    });
+    const readStatus = () => database.getDictionaryMaintenanceStatus(dictionaryTitle);
+    expect(readStatus()).toEqual({...current, phase: 'reclaim'});
+
+    const store = database._termRecordStore;
+    const prepareIndex = vi.spyOn(store, 'ensureDictionariesLoaded');
+    const getShards = vi.spyOn(store, '_getDictionaryShardStates');
+    Reflect.set(store, '_recordsDirectoryHandle', {});
+    store._persistentIndexLoadedDictionaryNames.add(dictionaryTitle);
+    store._persistentRecordChunksByDictionary.set(dictionaryTitle, []);
+    expect(readStatus().indexReady).toBe(false);
+    store._persistentIndexLoadedDictionaryNames.add(storageName);
+    store._persistentRecordChunksByDictionary.set(storageName, []);
+    expect(readStatus().indexReady).toBe(true);
+
+    store._pendingDictionaryDeletionNames.add(storageName);
+    expect(readStatus().indexReady).toBe(false);
+    store._pendingDictionaryDeletionNames.delete(storageName);
+    store._persistentIndexLoadPromiseByDictionary.set(storageName, Promise.resolve(true));
+    expect(readStatus().indexReady).toBe(false);
+    store._persistentIndexLoadPromiseByDictionary.delete(storageName);
+    store._persistentIndexRepairPromiseByDictionary.set(storageName, Promise.resolve(true));
+    expect(readStatus().indexReady).toBe(false);
+    store._persistentIndexRepairPromiseByDictionary.delete(storageName);
+    store._persistentIndexFailureByDictionary.set(storageName, {kind: 'transient', message: 'Unavailable'});
+    expect(readStatus().indexReady).toBe(false);
+    store._persistentIndexFailureByDictionary.delete(storageName);
+    store._setDictionaryHealth(storageName, 'repairPending');
+    expect(readStatus().indexReady).toBe(false);
+    store._setDictionaryHealth(storageName, 'available');
+
+    connection.exec(`UPDATE termContentOptimizationJobs SET phase = 'no-gain' WHERE jobId = 'current-job';
+        INSERT INTO termContentOptimizationCheckpoints (jobId, sequence, kind, byteOffset, byteLength, metadataJson)
+        VALUES ('current-job', 1, 'retired-file', 0, 0, '{}');`);
+    expect(readStatus()).toEqual({...current, indexReady: true});
+    connection.exec('DELETE FROM termContentOptimizationCheckpoints');
+    expect(readStatus()).toEqual({...current, phase: 'no-gain', indexReady: true});
+
+    connection.exec('BEGIN IMMEDIATE');
+    try {
+        expect(readStatus()).toEqual(unavailable);
+    } finally { connection.exec('ROLLBACK'); }
+    connection.exec({
+        sql: 'UPDATE dictionaries SET summaryJson = ? WHERE title = ?',
+        bind: [JSON.stringify({...summary, importSuccess: false}), dictionaryTitle],
+    });
+    expect(readStatus()).toEqual(unavailable);
+    expect(prepareIndex).not.toHaveBeenCalled();
+    expect(getShards).not.toHaveBeenCalled();
+});
+
 /**
  * @param {{database: DictionaryDatabase, connection: import('@sqlite.org/sqlite-wasm').Database}} fixture
  * @param {Array<import('../ext/js/dictionary/term-content-layout.js').Manifest>} manifests

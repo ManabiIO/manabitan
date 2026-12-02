@@ -45,6 +45,17 @@ import type {
     ApiParamsAny as BaseApiParamsAny,
 } from './api-map';
 
+export type DictionaryMaintenanceStatus = {
+    dictionaryTitle: string;
+    generationId: string | null;
+    strategyVersion: string | null;
+    phase: import('../../ext/js/dictionary/term-content-optimization-controller.js').OptimizationPhase | null;
+    indexReady: boolean;
+    backendPending: boolean;
+    workerPending: boolean;
+    lookupWarmError: string | null;
+};
+
 export type FindTermsDetails = {
     matchType?: Translation.FindTermsMatchType;
     deinflect?: boolean;
@@ -344,6 +355,13 @@ type ApiSurface = {
             dictionaryTitle: string;
         };
         return: DictionaryDatabase.DictionaryTermProbe | null;
+    };
+    getDictionaryMaintenanceStatus: {
+        params: {
+            dictionaryTitle: string;
+            expectedGenerationId?: string;
+        };
+        return: DictionaryMaintenanceStatus;
     };
     verifyDictionaryVisibility: {
         params: {
