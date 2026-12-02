@@ -3588,11 +3588,13 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         workerCount * pipelineGroupsPerWorker;
     // Smaller plain groups let the ordered sink start sooner on a two-CPU
     // device and reduce queued owned content without another parser heap.
-    const useSmallerPlainGroups = lazy && overlapFirstCompressedGroup &&
+    const useSmallerPlainGroups = (
+        lazy && overlapFirstCompressedGroup &&
         options.mediaHintFastScan !== true && workerCount === 2 &&
         typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2 &&
         totalBytes >= 2 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES &&
-        sources.length >= TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT;
+        sources.length >= TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT
+    );
     const groups = partitionSourceBanks(
         sources,
         totalBytes,
