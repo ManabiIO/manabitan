@@ -1132,8 +1132,8 @@ class DenseIdRecordStore {
 /** @typedef {Pick<PersistentRecordChunk, 'firstId'|'count'>} PersistentRecordRange */
 /** @typedef {PersistentRecordRange & {start: number, end: number, header: Uint8Array}} ExactLookupChunkRange */
 /** @typedef {ExactLookupChunkRange & {bytes: Uint8Array|null}} ExactLookupCachedChunk */
-/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[]}} ExactLookupShardSelection */
-/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array})[]}} ExactLookupShardRoute */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardSelection */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array})[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardRoute */
 /** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, cachedBytes: number, chunkCount: number, published: boolean}} ExactLookupRoute */
 /** @typedef {{dictionaryName: string, chunks: PersistentRecordChunk[], terms: Set<string>, isCurrent: () => boolean}} ExactLookupView */
 
@@ -4743,17 +4743,22 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
             for (const state of states) {
                 rangedReader?.close();
                 rangedReader = null;
-                let indexFileHandle;
-                try {
-                    indexFileHandle = await directory.getFileHandle(
-                        `${state.fileName}${LOOKUP_INDEX_FILE_SUFFIX}`,
-                        {create: false},
-                    );
-                } catch (error) {
-                    if (isStorageEntryNotFoundError(error)) {
-                        throw new PersistentLookupIndexError('missing', `Lookup index is missing for ${state.fileName}`, error);
+                const selectedShard = selection?.get(state);
+                // Retain a finalized file handle with the in-memory import route.
+                // Both snapshots and all generation and integrity checks still run.
+                let indexFileHandle = selectedShard?.indexFileHandle ?? null;
+                if (indexFileHandle === null) {
+                    try {
+                        indexFileHandle = await directory.getFileHandle(
+                            `${state.fileName}${LOOKUP_INDEX_FILE_SUFFIX}`,
+                            {create: false},
+                        );
+                    } catch (error) {
+                        if (isStorageEntryNotFoundError(error)) {
+                            throw new PersistentLookupIndexError('missing', `Lookup index is missing for ${state.fileName}`, error);
+                        }
+                        throw error;
                     }
-                    throw error;
                 }
                 let recordFile;
                 let indexFile;
@@ -4775,7 +4780,6 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                 if (recordFile.size < (BINARY_HEADER_PREFIX_BYTES + 2) || indexFile.size < LOOKUP_INDEX_FILE_HEADER_BYTES) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index is truncated for ${state.fileName}`);
                 }
-                const selectedShard = selection?.get(state);
                 if (selection !== null && (
                     typeof selectedShard === 'undefined' || selectedShard.end !== indexFile.size
                 )) {
@@ -5138,7 +5142,7 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                 if (selectedBytes > MAX_EXACT_LOOKUP_SELECTED_BYTES) { return null; }
                 chunks.push({firstId, count, start, end, header, bytes: chunk.bytes});
             }
-            selection.set(state, {end: shard.end, generationId: shard.generationId, recordCount: shard.recordCount, chunkCount: shard.chunks.length, chunks});
+            selection.set(state, {end: shard.end, generationId: shard.generationId, recordCount: shard.recordCount, chunkCount: shard.chunks.length, chunks, indexFileHandle: shard.indexFileHandle});
         }
         // Dense queries benefit from the full reader's coalesced I/O and leave
         // a complete lookup cache for subsequent requests.
@@ -6968,7 +6972,7 @@ view.chunks :
         /* eslint-enable @stylistic/semi */
         let shard = route.shards.get(state);
         if (typeof shard === 'undefined') {
-            shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: []};
+            shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: [], indexFileHandle: null};
             route.shards.set(state, shard);
         }
         const start = shard.end;
@@ -7146,6 +7150,7 @@ view.chunks :
                 state.lookupIndexWritable = null;
             }
         }
+        const finalizedHandle = state.lookupIndexFileHandle;
         state.lookupIndexFileHandle = null;
         if (operationError !== null && closeError !== null) {
             throw new AggregateError(
@@ -7155,6 +7160,8 @@ view.chunks :
         }
         if (operationError !== null) { throw operationError; }
         if (closeError !== null) { throw closeError; }
+        const routeShard = this._exactLookupRoute?.shards.get(state);
+        if (writable !== null && typeof routeShard !== 'undefined') { routeShard.indexFileHandle = finalizedHandle; }
         state.pendingLookupIndexChunks = [];
         state.pendingLookupIndexBytes = 0;
         state.pendingLookupIndexRecordCount = 0;
