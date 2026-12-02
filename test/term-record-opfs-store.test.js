@@ -6552,15 +6552,15 @@ describe('TermRecordOpfsStore preserves length-delimited Unicode fields', () => 
 
 describe('TermRecordOpfsStore query-scoped exact reads', () => {
     /**
-     * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null}} [options]
+     * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null, beforeClose?: (name: string) => void, onGetFile?: (name: string) => void, finish?: boolean}} [options]
      * @returns {Promise<{dictionaryName: string, store: TermRecordOpfsStore, files: Map<string, Uint8Array>}>}
      */
-    async function importFixture({fileFactory = () => null} = {}) {
+    async function importFixture({fileFactory = () => null, beforeClose = () => {}, onGetFile = () => {}, finish = true} = {}) {
         const dictionaryName = 'Scoped';
         /** @type {Map<string, Uint8Array>} */
         const files = new Map();
         const store = new TermRecordOpfsStore();
-        store._recordsDirectoryHandle = createFakeDirectoryHandle(files, {fileFactory});
+        store._recordsDirectoryHandle = createFakeDirectoryHandle(files, {fileFactory, beforeClose, onGetFile});
         store.setRawTermBankSourceBytes(128 * 1024 * 1024);
         await store.beginImportSession();
         for (const [i, expression, reading] of /** @type {const} */ ([[0, '猫', 'ねこ'], [1, '犬', 'いぬ']])) {
@@ -6577,7 +6577,7 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
                 sequence: i,
             }]);
         }
-        await store.endImportSession();
+        if (finish) { await store.endImportSession(); }
         return {dictionaryName, store, files};
     }
 
@@ -6616,6 +6616,78 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
             readRange.mock.calls.filter(([file, start]) => file.name.endsWith('.mbti') && start >= 40).length,
             0,
         );
+    });
+
+    test('reuses the finalized sidecar handle while validating fresh snapshots', async () => {
+        const snapshots = new Map();
+        const {store, dictionaryName, files} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+            onGetFile: (name) => snapshots.set(name, (snapshots.get(name) ?? 0) + 1),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        const indexName = [...files.keys()].find((name) => name.endsWith('.mbti'));
+        const recordName = [...files.keys()].find((name) => name.endsWith('.mbtr'));
+        assert.ok(indexName);
+        assert.ok(recordName);
+        snapshots.clear();
+        const directory = store._recordsDirectoryHandle;
+        assert.ok(directory);
+        const originalGetFileHandle = directory.getFileHandle.bind(directory);
+        let indexDirectoryOpens = 0;
+        directory.getFileHandle = async (name, options) => {
+            if (name.endsWith('.mbti')) { ++indexDirectoryOpens; }
+            return await originalGetFileHandle(name, options);
+        };
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+        assert.ok(view);
+        assert.equal(indexDirectoryOpens, 0);
+        assert.equal(snapshots.get(indexName), 1);
+        assert.equal(snapshots.get(recordName), 1);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
+    });
+
+    test('rejects a same-path recreated sidecar generation and recovers through the full reader', async () => {
+        const {store, dictionaryName, files} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        const indexName = [...files.keys()].find((name) => name.endsWith('.mbti'));
+        const recordName = [...files.keys()].find((name) => name.endsWith('.mbtr'));
+        assert.ok(indexName);
+        assert.ok(recordName);
+        const indexBytes = files.get(indexName);
+        const recordBytes = files.get(recordName);
+        assert.ok(indexBytes);
+        assert.ok(recordBytes);
+        const replacementGeneration = new Uint8Array(16).fill(0x5a);
+        const replacementIndex = new Uint8Array(indexBytes);
+        const replacementRecord = new Uint8Array(recordBytes);
+        replacementIndex.set(replacementGeneration, 24);
+        replacementRecord.set(replacementGeneration, 8);
+        files.delete(indexName);
+        files.delete(recordName);
+        files.set(indexName, replacementIndex);
+        files.set(recordName, replacementRecord);
+
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+        assert.equal(store.getExactLookupRouteOwner(), null);
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(store.findTermIds(dictionaryName, '猫', 'expression'), [1]);
+    });
+
+    test('does not retain or publish the sidecar handle when its writable close fails', async () => {
+        const {store, dictionaryName} = await importFixture({
+            finish: false,
+            beforeClose: (name) => {
+                if (name.endsWith('.mbti')) { throw new Error('Injected lookup-index close failure'); }
+            },
+        });
+        await assert.rejects(store.endImportSession(), /Injected lookup-index close failure/);
+        assert.equal(store.getExactLookupRouteOwner(), null);
+        const route = store._exactLookupRoute;
+        if (route !== null) {
+            for (const shard of route.shards.values()) { assert.equal(shard.indexFileHandle, null); }
+        }
     });
 
     test('falls back to ranged reads when routed chunk bodies are not retained', async () => {
