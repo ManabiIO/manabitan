@@ -67,8 +67,8 @@ export function createCompactIndexValidator(instance) {
 }
 
 /**
- * All views come from the compact layout parser. Use one synchronous copy of
- * its checksummed payload and give the validator offsets into that copy.
+ * All views come from the compact layout parser. Copy the row keys and derived
+ * tables into WASM and give the validator offsets into that copy.
  * @param {Uint8Array} bytes
  * @param {PersistedTermLookupIndex} index
  * @param {WebAssembly.Memory} memory
@@ -95,19 +95,24 @@ function validateCompact(bytes, index, memory, requestStart, validateCompactInde
         sequenceRowKeys,
     } = index;
     const rowCount = expressionKeys.length;
-    const scratchStart = payloadStart + bytes.byteLength;
+    // An odd key count puts expressionKeys halfway through a four-byte word.
+    // Keep the following int32 sequence keys aligned in WASM.
+    const relativeStart = expressionKeys.byteOffset - bytes.byteOffset;
+    const copyStart = relativeStart - (relativeStart % 4);
+    const columns = bytes.subarray(copyStart);
+    const scratchStart = payloadStart + columns.byteLength;
     const required = scratchStart + keyNext.length + sequenceKeys.length + rowCount;
     const missing = required - memory.buffer.byteLength;
     if (missing > 0) {
         memory.grow(Math.ceil(missing / 65536));
     }
 
-    new Uint8Array(memory.buffer, payloadStart, bytes.byteLength).set(bytes);
+    new Uint8Array(memory.buffer, payloadStart, columns.byteLength).set(columns);
     /**
      * @param {ArrayBufferView} view
      * @returns {number}
      */
-    const offset = (view) => payloadStart + view.byteOffset - bytes.byteOffset;
+    const offset = (view) => payloadStart + view.byteOffset - columns.byteOffset;
     // This layout matches CompactIndex in the bundled validator. Indices are
     // uint16; compact sequence values are nonnegative int32.
     new Uint32Array(memory.buffer, requestStart, REQUEST_WORD_COUNT).set([

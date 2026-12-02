@@ -77,3 +77,25 @@ test('rejects incomplete and cyclic derived data with the ordinary parser errors
     expect(validate(cyclic, cyclicView)).toBe(false);
     expect(() => parseChecksummedPersistedTermLookupIndex(cyclic, validate)).toThrow('Invalid persisted sequence lookup hash chain');
 });
+
+test('validates compact columns without growing WASM memory for long key text', async () => {
+    const {instance: freshInstance} = await WebAssembly.instantiate(await readFile(validatorAsset));
+    const validateIndex = createCompactIndexValidator(freshInstance);
+    const {memory} = freshInstance.exports;
+    if (validateIndex === null || !(memory instanceof WebAssembly.Memory)) { throw new Error('Missing compact validator'); }
+    const initialBytes = memory.buffer.byteLength;
+    const rows = [1, 2, 3].map((sequence) => ({
+        expressionBytes: new Uint8Array(60000).fill(sequence),
+        readingBytes: null,
+        sequence,
+    }));
+    const encoded = encodePersistedTermLookupIndex(rows);
+    const payload = new Uint8Array(encoded.byteLength + 4).subarray(4);
+    payload.set(encoded);
+    const index = parseChecksummedPersistedTermLookupIndex(payload);
+    expect(payload.byteLength).toBeGreaterThan(initialBytes);
+    expect((index.expressionKeys.byteOffset - payload.byteOffset) % 4).toBe(2);
+    expect(validateIndex(payload, index)).toBe(true);
+    expect(memory.buffer.byteLength).toBe(initialBytes);
+    expect(findSequenceRows(index, 3)).toEqual([2]);
+});
