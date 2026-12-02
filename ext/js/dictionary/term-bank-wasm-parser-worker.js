@@ -22,8 +22,8 @@ import {
     inflateCompressedTermBankSourcesWasm,
     initializeTermBankWasmParser,
     parseTermBankWithWasmColumnChunks,
+    runTermBankParseWithResourceRetry,
     setTermBankWasmModule,
-    TermBankWasmResourceError,
 } from './term-bank-wasm-parser.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
@@ -126,7 +126,7 @@ async function parse(data) {
                 experiments,
                 data.version === 3 && options.validateGlossaryTypes === true,
             );
-            preloadedSource.allowDenseFusedMetaCapacity = true;
+            preloadedSource.denseFormMetaCapacity = 0;
         }
         /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */
         let resultChunk = null;
@@ -197,33 +197,31 @@ async function parse(data) {
             chunkSize,
             {...options, ...experiments, maxPendingChunks: 1, singleChunk: true, compactContentMetadata: true, preloadedSource: source},
         );
-        try {
-            await parseSource(preloadedSource);
-        } catch (error) {
-            if (
-                !(error instanceof TermBankWasmResourceError) ||
-                typeof preloadedSource?.denseFormMetaCapacity !== 'number' || preloadedSource.denseFormMetaCapacity <= 0 ||
-                preloadedSource?.forceDefaultFusedMetaCapacity === true || typeof compressedSources === 'undefined'
-            ) { throw error; }
-            // Re-inflate from the original compressed buffers before retrying.
-            // This resets speculative WASM allocations while preserving source
-            // CRC, JSON and bank-boundary validation order.
-            preloadedSource = await inflateCompressedTermBankSourcesWasm(
-                compressedSources,
-                experiments,
-                data.version === 3 && options.validateGlossaryTypes === true,
-            );
-            preloadedSource.allowDenseFusedMetaCapacity = true;
-            preloadedSource.forceDefaultFusedMetaCapacity = true;
-            const staleChunk = /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */ (resultChunk);
-            if (staleChunk !== null) { staleChunk.releaseBorrowedContent?.(); }
-            resultChunk = null;
-            resultRowCount = 0;
-            resultCopyMs = 0;
-            borrowsWorkerMemory = false;
-            ownsContentBytes = false;
-            await parseSource(preloadedSource);
-        }
+        await runTermBankParseWithResourceRetry(
+            () => parseSource(preloadedSource),
+            async () => {
+                // Re-inflate from the original compressed buffers before retrying.
+                // This resets speculative WASM allocations while preserving source
+                // CRC, JSON and bank-boundary validation order.
+                if (typeof compressedSources === 'undefined') {
+                    throw new Error('Compressed source buffers are unavailable for the fused parser retry');
+                }
+                preloadedSource = await inflateCompressedTermBankSourcesWasm(
+                    compressedSources,
+                    experiments,
+                    data.version === 3 && options.validateGlossaryTypes === true,
+                );
+                const staleChunk = /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */ (resultChunk);
+                if (staleChunk !== null) { staleChunk.releaseBorrowedContent?.(); }
+                resultChunk = null;
+                resultRowCount = 0;
+                resultCopyMs = 0;
+                borrowsWorkerMemory = false;
+                ownsContentBytes = false;
+                return await parseSource(preloadedSource);
+            },
+            () => (preloadedSource?.denseFormMetaCapacity ?? 0) > 0 && typeof compressedSources !== 'undefined',
+        );
         const profile = consumeLastTermBankWasmParseProfile();
         // A validated empty group emits no storage chunk. Keep that distinct
         // from a missing result for a nonempty group; parsing and CRC checks

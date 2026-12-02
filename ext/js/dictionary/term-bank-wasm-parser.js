@@ -89,7 +89,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Uint8Array|CompressedTermBankSource} ParallelTermBankSourceValue */
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
-/** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, allowDenseFusedMetaCapacity?: boolean, denseFormMetaCapacity?: number, forceDefaultFusedMetaCapacity?: boolean, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
+/** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
 /** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
@@ -180,6 +180,24 @@ export class TermBankWasmResourceError extends Error {
         super(message);
         /** @override */
         this.name = 'TermBankWasmResourceError';
+    }
+}
+
+/**
+ * Runs the stock retry only for an explicitly eligible fused parser resource
+ * failure. Integrity errors and WebAssembly traps remain on their original path.
+ * @template T
+ * @param {() => Promise<T>} attempt
+ * @param {() => Promise<T>} retry
+ * @param {(error: TermBankWasmResourceError) => boolean} canRetry
+ * @returns {Promise<T>}
+ */
+export async function runTermBankParseWithResourceRetry(attempt, retry, canRetry) {
+    try {
+        return await attempt();
+    } catch (error) {
+        if (!(error instanceof TermBankWasmResourceError) || !canRetry(error)) { throw error; }
+        return await retry();
     }
 }
 
@@ -859,8 +877,7 @@ function estimateDenseFormBankRows(source, defaultCapacity) {
     const bankSpanCount = source?.bankSpanCount ?? 0;
     const bankSpansPtr = source?.bankSpansPtr ?? 0;
     if (
-        source === null || source.allowDenseFusedMetaCapacity !== true ||
-        source.forceDefaultFusedMetaCapacity === true || bankSpansPtr === 0 ||
+        source === null || typeof source.denseFormMetaCapacity === 'undefined' || bankSpansPtr === 0 ||
         bankSpanCount < 2 || bankSpanCount > 4
     ) { return 0; }
     const {wasm, jsonPtr, jsonLength} = source;
@@ -873,6 +890,8 @@ function estimateDenseFormBankRows(source, defaultCapacity) {
         if (length < 3 * windowSize || length > 4 * 1024 * 1024 || length > jsonLength - offset) { return 0; }
         const bytes = new Uint8Array(wasm.memory.buffer, jsonPtr + offset, length);
         let formPrefix = false;
+        // Keep the probe bounded: the compact form score/glossary prefix must
+        // appear near the start of each bank before any wider sampling.
         for (let n = 0; n <= 123; ++n) {
             if (bytes[n] === U8_COMMA && bytes[n + 1] === 0x30 && bytes[n + 2] === U8_COMMA &&
             bytes[n + 3] === U8_ARRAY_OPEN && bytes[n + 4] === U8_ARRAY_OPEN) {
@@ -885,6 +904,8 @@ function estimateDenseFormBankRows(source, defaultCapacity) {
         for (const begin of [0, Math.floor((length - windowSize) / 2), length - windowSize]) {
             const window = bytes.subarray(begin, begin + windowSize);
             let count = 0;
+            // The empty final term field and row separator are a cheap density
+            // signal; the native parser still validates every row.
             for (let j = window.indexOf(U8_ARRAY_CLOSE, 3); j >= 3 && j + 3 < window.length;
                 j = window.indexOf(U8_ARRAY_CLOSE, j + 1)) {
                 if (window[j - 3] === U8_COMMA && window[j - 2] === U8_QUOTE && window[j - 1] === U8_QUOTE &&
@@ -1084,7 +1105,7 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
     if (useFusedParse) {
         tStart = Date.now();
         const denseFormRows = estimateDenseFormBankRows(preloadedSource, initialMetaCapacity);
-        if (preloadedSource?.allowDenseFusedMetaCapacity === true) {
+        if (typeof preloadedSource?.denseFormMetaCapacity !== 'undefined') {
             preloadedSource.denseFormMetaCapacity = denseFormRows;
         }
         const fusedMetaCapacity = denseFormRows || estimateFusedTermBankMetaCapacity(preloadedSource, initialMetaCapacity);
