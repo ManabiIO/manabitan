@@ -7836,8 +7836,10 @@ view.chunks :
         }
         if (state.writable === null) {
             state.writable = await state.fileHandle.createWritable({keepExistingData: true});
-            const seekOffset = state.fileLength - state.pendingWriteBytes;
-            await state.writable.seek(Math.max(0, seekOffset));
+            const seekOffset = Math.max(0, state.fileLength - state.pendingWriteBytes);
+            if (seekOffset !== 0) {
+                await state.writable.seek(seekOffset);
+            }
         }
         const writeStartOffset = state.fileLength - state.pendingWriteBytes;
         const chunks = this._coalescePendingChunks(state.pendingWriteChunks);

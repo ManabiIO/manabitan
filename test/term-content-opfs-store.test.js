@@ -139,6 +139,35 @@ afterEach(() => {
 });
 
 describe('TermContentOpfsStore', () => {
+    test.each([
+        {fileLength: 0, expectedSeekOffsets: []},
+        {fileLength: 4, expectedSeekOffsets: [4]},
+    ])('skips only a zero seek when beginning a content import ($fileLength bytes)', async ({fileLength, expectedSeekOffsets}) => {
+        const seek = vi.fn(async () => {});
+        const writable = {seek, abort: vi.fn(async () => {}), close: vi.fn(async () => {})};
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({
+            createWritable: vi.fn(async () => writable),
+        }));
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', fileLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength,
+            startOffset: 0,
+            readFile: null,
+        }]);
+
+        await store.beginImportSession();
+
+        expect(seek.mock.calls.map(([position]) => position)).toEqual(expectedSeekOffsets);
+        await store._abandonImportWritesForRollback();
+        expect(writable.abort).toHaveBeenCalledOnce();
+    });
+
     test('uses the lower raw-content flush threshold selected by source-import profiling', () => {
         const store = new TermContentOpfsStore();
         store.setImportStorageMode('raw-bytes');

@@ -52,7 +52,7 @@ function asFileHandle(handle) {
 
 /**
  * @param {Map<string, Uint8Array>} fileBytesByName
- * @param {{removeEntryFailures?: Map<string, number>, truncateFailures?: Map<string, number>, getFileFailures?: Map<string, number>, beforeWrite?: (name: string, value: FileSystemWriteChunkType) => Promise<void>|void, beforeClose?: (name: string) => Promise<void>|void, onGetFile?: (name: string) => void, onAbort?: () => Promise<void>|void, fileFactory?: ((name: string, bytes: Uint8Array) => File|null), syncAccessHandleFactory?: (name: string) => import('../ext/js/dictionary/term-record-import-index-writer.js').SyncAccessHandle|Promise<import('../ext/js/dictionary/term-record-import-index-writer.js').SyncAccessHandle>}} [options]
+ * @param {{removeEntryFailures?: Map<string, number>, truncateFailures?: Map<string, number>, getFileFailures?: Map<string, number>, beforeWrite?: (name: string, value: FileSystemWriteChunkType) => Promise<void>|void, beforeClose?: (name: string) => Promise<void>|void, onGetFile?: (name: string) => void, onSeek?: (name: string, position: number) => void, onAbort?: () => Promise<void>|void, fileFactory?: ((name: string, bytes: Uint8Array) => File|null), syncAccessHandleFactory?: (name: string) => import('../ext/js/dictionary/term-record-import-index-writer.js').SyncAccessHandle|Promise<import('../ext/js/dictionary/term-record-import-index-writer.js').SyncAccessHandle>}} [options]
  * @returns {FileSystemDirectoryHandle}
  */
 function createFakeDirectoryHandle(
@@ -64,6 +64,7 @@ function createFakeDirectoryHandle(
         beforeWrite = () => {},
         beforeClose = () => {},
         onGetFile = () => {},
+        onSeek = () => {},
         onAbort = () => {},
         fileFactory = () => null,
         syncAccessHandleFactory,
@@ -113,6 +114,7 @@ function createFakeDirectoryHandle(
                 let cursor = nextBytes.byteLength;
                 return {
                     async seek(/** @type {number} */ position) {
+                        onSeek(name, position);
                         cursor = Math.max(0, position);
                     },
                     async truncate(/** @type {number} */ length) {
@@ -178,6 +180,29 @@ function createFakeDirectoryHandle(
 }
 
 describe('TermRecordOpfsStore', () => {
+    test.each([
+        {initialBytes: new Uint8Array(), fileLength: 0, expectedSeekOffsets: []},
+        {initialBytes: new Uint8Array([10, 20, 30, 40]), fileLength: 4, expectedSeekOffsets: [2]},
+    ])('skips only a zero seek when opening a fresh shard writer ($fileLength bytes)', async ({initialBytes, fileLength, expectedSeekOffsets}) => {
+        const fileName = 'test-term-record-zero-seek.bin';
+        const fileBytesByName = new Map([[fileName, initialBytes]]);
+        const onSeek = vi.fn();
+        const directory = createFakeDirectoryHandle(fileBytesByName, {onSeek});
+        const fileHandle = await directory.getFileHandle(fileName, {create: true});
+        const store = new TermRecordOpfsStore();
+        const state = store._createShardState(fileName, fileHandle, fileLength, 'raw');
+        state.pendingWriteBytes = 2;
+        state.pendingWriteChunks = [new Uint8Array([80, 90])];
+
+        await store._flushPendingWritesForShard(state);
+        await store._closeShardWritable(state);
+
+        expect(onSeek.mock.calls.map(([, position]) => position)).toEqual(expectedSeekOffsets);
+        expect(fileBytesByName.get(fileName)).toStrictEqual(
+            fileLength === 0 ? new Uint8Array([80, 90]) : new Uint8Array([10, 20, 80, 90]),
+        );
+    });
+
     test('does not publish available-to-available health changes during append', async () => {
         const store = new TermRecordOpfsStore();
         const healthChanges = vi.fn();

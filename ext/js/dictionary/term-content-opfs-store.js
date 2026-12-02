@@ -556,7 +556,10 @@ export class TermContentOpfsStore {
             }
             try {
                 this._writable = await this._fileHandle.createWritable({keepExistingData: true});
-                await this._writable.seek(this._getActiveSegmentState()?.fileLength ?? 0);
+                const seekOffset = this._getActiveSegmentState()?.fileLength ?? 0;
+                if (seekOffset !== 0) {
+                    await this._writable.seek(seekOffset);
+                }
             } catch (error) {
                 this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
                 throw this._queuedWriteError;
