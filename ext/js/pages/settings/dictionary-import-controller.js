@@ -2250,8 +2250,17 @@ export class DictionaryImportController {
 
             for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = false; }
 
-            const optionsFull = await this._settingsController.getOptionsFull();
+            const [wildcardSetting] = await this._settingsController.getGlobalSettings([
+                {path: 'global.database.prefixWildcardsSupported'},
+            ]);
             assertCurrentRun();
+            if (typeof wildcardSetting?.error !== 'undefined') {
+                throw ExtensionError.deserialize(wildcardSetting.error);
+            }
+            const prefixWildcardsSupported = wildcardSetting?.result;
+            if (typeof prefixWildcardsSupported !== 'boolean') {
+                throw new Error('Dictionary prefix wildcard setting is unavailable');
+            }
             const {
                 skipImageMetadata,
                 skipMediaImport,
@@ -2268,7 +2277,7 @@ export class DictionaryImportController {
                 termBankExperiments,
             } = this._getImportPerformanceFlags();
             const importDetails = {
-                prefixWildcardsSupported: optionsFull.global.database.prefixWildcardsSupported,
+                prefixWildcardsSupported,
                 yomitanVersion: chrome.runtime.getManifest().version,
                 skipImageMetadata,
                 skipMediaImport,

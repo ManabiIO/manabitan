@@ -37,7 +37,7 @@ function setup() {
     vi.stubGlobal('chrome', {runtime: {getManifest: () => ({version: '1.0.0'})}});
     const controller = /** @type {DictionaryImportController} */ (Object.create(DictionaryImportController.prototype));
     const mode = vi.fn().mockResolvedValue(void 0);
-    const options = vi.fn().mockResolvedValue({global: {database: {prefixWildcardsSupported: true}}});
+    const getSettings = vi.fn().mockResolvedValue([{result: true}]);
     const importZip = vi.fn().mockResolvedValue({errors: [], importedTitle: 'Test'});
     const showErrors = vi.fn();
     const changed = vi.fn();
@@ -46,7 +46,7 @@ function setup() {
     Reflect.set(controller, '_activeImportRunGeneration', 0);
     Reflect.set(controller, '_activeMdx', null);
     Reflect.set(controller, '_statusFooter', null);
-    Reflect.set(controller, '_settingsController', {application: {api: {setDictionaryImportMode: mode}}, getOptionsFull: options});
+    Reflect.set(controller, '_settingsController', {application: {api: {setDictionaryImportMode: mode}}, getGlobalSettings: getSettings});
     Reflect.set(controller, '_preventPageExit', vi.fn(() => ({end: vi.fn()})));
     Reflect.set(controller, '_getUseImportSession', vi.fn(() => false));
     Reflect.set(controller, '_getImportPerformanceFlags', vi.fn(() => ({})));
@@ -58,7 +58,7 @@ function setup() {
     Reflect.set(controller, '_setRecommendedError', vi.fn());
     Reflect.set(controller, '_errorToString', vi.fn(() => 'injected timeout'));
     Reflect.set(controller, '_updateRecommendedImportDebugState', vi.fn());
-    return {controller, mode, options, importZip, showErrors, changed, completion};
+    return {controller, mode, getSettings, importZip, showErrors, changed, completion};
 }
 
 /**
@@ -79,17 +79,17 @@ async function *files(count = 1) {
     }
 }
 
-test.each(['mode', 'options', 'source'])('recovered imports do not dispatch work after a delayed %s completes', async (phase) => {
-    const {controller, mode, options, importZip, completion} = setup();
+test.each(['mode', 'settings', 'source'])('recovered imports do not dispatch work after a delayed %s completes', async (phase) => {
+    const {controller, mode, getSettings, importZip, completion} = setup();
     const entered = barrier();
     const resume = barrier();
     let sources = files();
-    if (phase === 'mode' || phase === 'options') {
-        const operation = phase === 'mode' ? mode : options;
+    if (phase === 'mode' || phase === 'settings') {
+        const operation = phase === 'mode' ? mode : getSettings;
         operation.mockImplementationOnce(async () => {
             entered.resolve();
             await resume.promise;
-            return {global: {database: {prefixWildcardsSupported: true}}};
+            return phase === 'mode' ? undefined : [{result: true}];
         });
     } else {
         sources = (async function *delayedSource() {
@@ -106,6 +106,36 @@ test.each(['mode', 'options', 'source'])('recovered imports do not dispatch work
     await pending;
     expect(importZip).not.toHaveBeenCalled();
     expect(completion).toHaveBeenCalledWith(expect.objectContaining({importRunCurrent: false}));
+});
+
+test.each([true, false])('reads only the global prefix-wildcard setting and forwards %s', async (prefixWildcardsSupported) => {
+    const {controller, getSettings, importZip} = setup();
+    getSettings.mockResolvedValue([{result: prefixWildcardsSupported}]);
+
+    await controller._importDictionaries(files(), null, null, new ImportProgressTracker([{label: 'Import'}], 1));
+
+    expect(getSettings).toHaveBeenCalledExactlyOnceWith([
+        {path: 'global.database.prefixWildcardsSupported'},
+    ]);
+    expect(importZip.mock.calls[0][2]).toMatchObject({prefixWildcardsSupported});
+});
+
+test.each([
+    {name: 'reported target error', result: [{error: {name: 'Error', message: 'Invalid path'}}]},
+    {name: 'empty target response', result: []},
+    {name: 'missing target value', result: [{result: undefined}]},
+    {name: 'non-boolean target value', result: [{result: 'true'}]},
+])('does not import when the global prefix-wildcard setting is unavailable ($name)', async ({result: settingsResult}) => {
+    const {controller, getSettings, importZip, showErrors} = setup();
+    getSettings.mockResolvedValue(settingsResult);
+
+    await controller._importDictionaries(files(), null, null, new ImportProgressTracker([{label: 'Import'}], 1));
+
+    expect(getSettings).toHaveBeenCalledExactlyOnceWith([
+        {path: 'global.database.prefixWildcardsSupported'},
+    ]);
+    expect(importZip).not.toHaveBeenCalled();
+    expect(showErrors).toHaveBeenCalledWith(expect.arrayContaining([expect.any(Error)]));
 });
 
 test('recovered imports do not start a later file when an older worker request settles', async () => {
