@@ -3001,6 +3001,91 @@ describe('term-bank WASM parser', () => {
         expect(escapedImageRow.glossaryMayContainMedia).toBe(true);
     });
 
+    maybeTest('preserves strict compact table-cell glossary shapes and near misses', async () => {
+        /**
+         * @param {string} textAlign
+         * @param {string} tag
+         * @param {unknown} content
+         * @returns {Array<unknown>}
+         */
+        const makeCellGlossary = (textAlign, tag, content) => [{
+            type: 'structured-content',
+            content: [{
+                tag: 'table',
+                content: [{
+                    tag: 'tr',
+                    content: [{style: {textAlign}, tag, content}],
+                }],
+            }],
+        }];
+        const leftCell = makeCellGlossary('left', 'td', [{tag: 'div', content: ['literal "quote" and あ']}]);
+        const centerHeader = makeCellGlossary('center', 'th', ['header']);
+        const rows = await parseRows([
+            ['left-cell', 'left-cell', '', '', 0, leftCell, 1, ''],
+            ['center-header', 'center-header', '', '', 0, centerHeader, 2, ''],
+        ], {validateGlossaryTypes: true});
+
+        expect(rows).toHaveLength(2);
+        expect(JSON.parse(getContentString(rows[0])).glossary).toEqual(leftCell);
+        expect(JSON.parse(getContentString(rows[1])).glossary).toEqual(centerHeader);
+        expect(rows.every((row) => row.glossaryMayContainMedia === false)).toBe(true);
+
+        const nearMisses = await parseRows([
+            ['right-alignment', 'right-alignment', '', '', 0, makeCellGlossary('right', 'td', ['near miss']), 3, ''],
+            ['other-tag', 'other-tag', '', '', 0, makeCellGlossary('left', 'span', ['near miss']), 4, ''],
+        ], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(nearMisses[0])).glossary).toEqual(makeCellGlossary('right', 'td', ['near miss']));
+        expect(JSON.parse(getContentString(nearMisses[1])).glossary).toEqual(makeCellGlossary('left', 'span', ['near miss']));
+
+        const whitespace = String.raw`[["space","space","","",0,[{"type":"structured-content","content":[{"style": {"textAlign":"left"},"tag":"td","content":["whitespace"]}]}],5,""]]`;
+        const [whitespaceRow] = await parseRowsJson(whitespace, true);
+        expect(JSON.parse(getContentString(whitespaceRow)).glossary[0].content[0].style.textAlign).toBe('left');
+
+        const duplicateTag = String.raw`[["duplicate-tag","duplicate-tag","","",0,[{"type":"structured-content","content":[{"style":{"textAlign":"left"},"tag":"td","content":["first"],"tag":"span"}]}],6,""]]`;
+        const [duplicateTagRow] = await parseRowsJson(duplicateTag, true);
+        expect(JSON.parse(getContentString(duplicateTagRow)).glossary[0].content[0].tag).toBe('span');
+
+        const duplicateType = String.raw`[["duplicate-type","duplicate-type","","",0,[{"type":"structured-content","content":[{"style":{"textAlign":"left"},"tag":"td","content":["text"]}],"type":"structured-content"}],7,""]]`;
+        const [duplicateTypeRow] = await parseRowsJson(duplicateType, true);
+        expect(JSON.parse(getContentString(duplicateTypeRow)).glossary[0].type).toBe('structured-content');
+
+        const mediaAfterCell = [{
+            type: 'structured-content',
+            content: [
+                {style: {textAlign: 'left'}, tag: 'td', content: ['before image']},
+                {tag: 'img', path: 'img/table-cell.png'},
+            ],
+        }];
+        const [mediaRow] = await parseRows([
+            ['media-after-cell', 'media-after-cell', '', '', 0, mediaAfterCell, 8, ''],
+        ], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(mediaRow)).glossary).toEqual(mediaAfterCell);
+        expect(mediaRow.glossaryMayContainMedia).toBe(true);
+
+        const malformedAfterCell = String.raw`[["malformed","malformed","","",0,[{"type":"structured-content","content":[{"style":{"textAlign":"left"},"tag":"td","content":["text"],}]}],9,""]]`;
+        await expect(parseRowsJson(malformedAfterCell, true)).rejects.toThrow(/term-bank parser failed/);
+    });
+
+    maybeTest('respects maximum nesting around compact table-cell recognition', async () => {
+        /**
+         * @param {number} depth
+         * @returns {unknown[]}
+         */
+        const makeRowAtNestedDepth = (depth) => {
+            /** @type {unknown} */
+            let cell = {style: {textAlign: 'left'}, tag: 'td', content: 'nested'};
+            for (let i = 0; i < depth; ++i) { cell = [cell]; }
+            return ['nested-cell', 'nested-cell', '', '', 0, [{
+                type: 'structured-content',
+                content: [cell],
+            }], 1, ''];
+        };
+
+        const [atLimit] = await parseRows([makeRowAtNestedDepth(251)], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(atLimit)).glossary[0].type).toBe('structured-content');
+        await expect(parseRows([makeRowAtNestedDepth(252)], {validateGlossaryTypes: true})).rejects.toThrow(/term-bank parser failed/);
+    });
+
     maybeTest('reports exact image media markers without matching ordinary words', async () => {
         const rows = await parseRows([
             ['image-row', 'image-row', '', '', 0, [{type: 'image', path: 'image-row.png'}], 1, ''],
