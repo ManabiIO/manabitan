@@ -3086,8 +3086,12 @@ describe('term-bank WASM parser', () => {
         await expect(parseRows([makeRowAtNestedDepth(252)], {validateGlossaryTypes: true})).rejects.toThrow(/term-bank parser failed/);
     });
 
-    maybeTest('preserves nested data and ruby fields, image hints, and following keys', /** @returns {Promise<void>} */ async () => {
+    maybeTest('preserves structured string, data and ruby fields, image hints and following keys', /** @returns {Promise<void>} */ async () => {
         const cases = [
+            {node: '{"content": "left"},{"content": "right"}', media: false},
+            {node: '{"content": "\\u0069mg", "content": "next"}', media: true},
+            {node: '{"content": {"content": "child"},"tag":"span"}', media: false},
+            {node: '{"content":"unchanged","tag":"span"}', media: false},
             {node: '{"data": {"content": "sense-group"}, "tag": "span", "content": "語"}', media: false},
             {node: '{"tag": "span", "data": {"content": "sense-group"}}', media: false},
             {node: '{"data": {"content": "sense-group"}, "data": {"content": "second"}}', media: false},
@@ -3109,13 +3113,17 @@ describe('term-bank WASM parser', () => {
         }
     });
 
-    maybeTest('validates delimiters and nesting around nested data and ruby fields', /** @returns {Promise<void>} */ async () => {
+    maybeTest('validates delimiters and nesting around structured string, data and ruby fields', /** @returns {Promise<void>} */ async () => {
         /**
          * @param {string} node
          * @returns {string}
          */
         const bank = (node) => '[["term","","","",0,[{"type":"structured-content","content":[' + node + ']}],1,""]]';
         for (const node of [
+            '{"content": "bad\\u00xy"}',
+            '{"content": "a",}',
+            '{"content": "a"} ,',
+            '{"content": "a"} {"content": "b"}',
             '{"data": {"content": "sense-group"},}',
             '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}],}',
             '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"},]}',
@@ -3124,6 +3132,7 @@ describe('term-bank WASM parser', () => {
             await expect(parseRowsJson(bank(node), true)).rejects.toThrow(/term-bank parser failed/);
         }
         for (const {node, depth} of [
+            {node: '{"content": "leaf"}', depth: 252},
             {node: '{"data": {"content": "sense-group"}, "tag": "span"}', depth: 251},
             {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}]}', depth: 250},
         ]) {

@@ -3683,6 +3683,7 @@ export class DictionaryImporter {
                         /** @type {import('@zip.js/zip.js').Entry[]} */ (files),
                         controller.signal,
                         () => !this._ignoreCancellation && this._isCancelled(),
+                        'cached-media',
                     );
                     if (rawBatch !== null && rawBatch.sources.length === files.length) {
                         this._throwIfCancelled();

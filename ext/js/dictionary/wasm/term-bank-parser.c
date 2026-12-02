@@ -1138,9 +1138,30 @@ static int parse_composite_span_impl(
                 if (s_end < len && src[s_end] == ':') {
                     state = OBJECT_VALUE;
                     i = advance_glossary_delimiter(src, len, s_end, normalization_hint);
-                    // A literal content key and its colon already establish
-                    // the parent state. Enter an adjacent child here without
-                    // dispatching its opener through the general token loop.
+                    // Spaced structured content often ends a nested object with a string.
+                    // The delimiter helper consumed the space and recorded its normalization hint.
+                    if (i > s_end + 1u && common_key_kind == COMMON_STRUCTURED_KEY_CONTENT &&
+                        depth > 2u && i < len && src[i] == '"') {
+                        uint32_t value_end;
+                        if (!parse_string_span(src, len, i, &value_end)) { return 0; }
+                        const uint8_t first = src[i + 1u];
+                        if ((first == 'i' || first == '\\') && media_hint != 0 && *media_hint == 0u &&
+                            is_media_marker_at(src, value_end, i)) {
+                            *media_hint = 1u;
+                        }
+                        state = OBJECT_AFTER_VALUE;
+                        i = value_end;
+                        if (i < len && src[i] == '}') {
+                            --depth;
+                            state = parents[depth - 1u];
+                            ++i;
+                        }
+                        if (i < len && src[i] == ',') {
+                            state = state == OBJECT_AFTER_VALUE ? OBJECT_KEY : ARRAY_VALUE;
+                            i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                        }
+                        continue;
+                    }
                     if (common_key_kind == COMMON_STRUCTURED_KEY_CONTENT &&
                         i < len && (src[i] == '[' || src[i] == '{')) {
                         if (depth >= MAX_JSON_NESTING) { return 0; }

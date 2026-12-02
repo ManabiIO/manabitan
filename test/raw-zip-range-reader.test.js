@@ -547,6 +547,26 @@ describe('bounded large ZIP entry reads', () => {
     })
     /* eslint-enable @stylistic/semi */
 
+    test('borrows cached Blob bytes only for the synchronous media inflater', async () => {
+        const {header, payload, file} = entry(8);
+        const archive = new Blob([header, payload]);
+        const reader = new RawZipPayloadReader(archive);
+        const first = await reader.readBatch([file], signal(), () => false, 'cached-media');
+        expect(first?.sources[0].bytes).toEqual(payload);
+        expect(first?.sources[0].bytes.buffer.byteLength).toBe(payload.byteLength);
+
+        const borrowed = await reader.readBatch([file], signal(), () => false, 'cached-media');
+        expect(borrowed?.sources[0].bytes).toEqual(payload);
+        expect(borrowed?.sources[0].bytes.buffer.byteLength).toBe(archive.size);
+        const owned = await reader.readBatch([file], signal());
+        expect(owned?.sources[0].bytes.buffer.byteLength).toBe(payload.byteLength);
+
+        const mutable = await archive.arrayBuffer();
+        const fromMutable = await new RawZipPayloadReader(mutable).readBatch([file], signal(), () => false, 'cached-media');
+        new Uint8Array(mutable).fill(0);
+        expect(fromMutable?.sources[0].bytes).toEqual(payload);
+    });
+
     test('borrows payload subviews only from bounded large-Blob ranges', async () => {
         const first = entry(8, 4);
         const second = entry(0, 2);
