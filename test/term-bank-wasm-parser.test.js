@@ -126,9 +126,10 @@ async function parseRows(rows, options = {}) {
 
 /**
  * @param {string} json
+ * @param {boolean} [validateGlossaryTypes]
  * @returns {Promise<ParsedRow[]>}
  */
-async function parseRowsJson(json) {
+async function parseRowsJson(json, validateGlossaryTypes = false) {
     /** @type {ParsedRow[]} */
     const parsedRows = [];
     await parseTermBankWithWasmChunks(
@@ -136,7 +137,7 @@ async function parseRowsJson(json) {
         3,
         (chunk) => { parsedRows.push(...chunk); },
         2,
-        {copyContentBytes: true, mediaHintFastScan: true},
+        {copyContentBytes: true, mediaHintFastScan: true, validateGlossaryTypes},
     );
     return parsedRows;
 }
@@ -2885,6 +2886,119 @@ describe('term-bank WASM parser', () => {
         expect(content).toContain('"type":"structured-content"');
         expect(content).toContain('"structured definition"');
         expect(content).not.toBe('{"rules":"","definitionTags":"","termTags":"","glossary":["structured definition"]}');
+    });
+
+    maybeTest('preserves the first compact glossary list and later structured siblings', async () => {
+        const structuredGlossary = [{
+            type: 'structured-content',
+            content: [
+                {
+                    content: [
+                        {content: 'plain glossary', tag: 'li'},
+                        {content: 'escaped "quote" and あ', tag: 'li'},
+                    ],
+                    data: {content: 'glossary'},
+                    lang: 'en',
+                    style: {listStyleType: 'circle'},
+                    tag: 'ul',
+                },
+                {content: 'later sibling', tag: 'span'},
+            ],
+        }];
+        const [row] = await parseRows([
+            ['structured', 'structured', '', '', 0, structuredGlossary, 1, ''],
+        ], {validateGlossaryTypes: true});
+
+        expect(JSON.parse(getContentString(row)).glossary).toEqual(structuredGlossary);
+        expect(row.glossaryMayContainMedia).toBe(false);
+    });
+
+    maybeTest('resumes generic validation after a long compact-list prefix with a changed late style', async () => {
+        const glossary = [{
+            type: 'structured-content',
+            content: [
+                {
+                    content: Array.from({length: 1024}, (_, index) => ({content: `near miss ${index}`, tag: 'li'})),
+                    data: {content: 'glossary'},
+                    lang: 'en',
+                    style: {listStyleType: 'disc'},
+                    tag: 'ul',
+                },
+                {content: 'later sibling', tag: 'span'},
+            ],
+        }];
+        const [row] = await parseRows([
+            ['late-style', 'late-style', '', '', 0, glossary, 1, ''],
+        ], {validateGlossaryTypes: true});
+
+        expect(JSON.parse(getContentString(row)).glossary).toEqual(glossary);
+        expect(row.glossaryMayContainMedia).toBe(false);
+    });
+
+    maybeTest('keeps media markers and whitespace on the general structured-content path', async () => {
+        const mediaGlossary = [{
+            type: 'structured-content',
+            content: [{
+                content: [{content: 'image', tag: 'li'}],
+                data: {content: 'glossary'},
+                lang: 'en',
+                style: {listStyleType: 'circle'},
+                tag: 'ul',
+            }],
+        }];
+        const mediaRow = (await parseRows([
+            ['media', 'media', '', '', 0, mediaGlossary, 1, ''],
+        ], {validateGlossaryTypes: true}))[0];
+        expect(mediaRow.glossaryMayContainMedia).toBe(true);
+
+        const spaced = '[ ["space","space","","",0,[{"type":"structured-content","content":[ {"content":[{"content":"plain","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":"sibling","tag":"span"}]}],1,""] ]';
+        const [spacedRow] = await parseRowsJson(spaced, true);
+        expect(JSON.parse(getContentString(spacedRow)).glossary).toEqual([{
+            type: 'structured-content',
+            content: [
+                {
+                    content: [{content: 'plain', tag: 'li'}],
+                    data: {content: 'glossary'},
+                    lang: 'en',
+                    style: {listStyleType: 'circle'},
+                    tag: 'ul',
+                },
+                {content: 'sibling', tag: 'span'},
+            ],
+        }]);
+
+        const changedStyle = [{
+            type: 'structured-content',
+            content: [{
+                content: [{content: 'changed style', tag: 'li'}],
+                data: {content: 'glossary'},
+                lang: 'en',
+                style: {listStyleType: 'disc'},
+                tag: 'ul',
+            }],
+        }];
+        const [changedStyleRow] = await parseRows([
+            ['changed-style', 'changed-style', '', '', 0, changedStyle, 1, ''],
+        ], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(changedStyleRow)).glossary).toEqual(changedStyle);
+    });
+
+    maybeTest('rejects malformed compact-list leaves and later siblings before dispatching a chunk', async () => {
+        const malformed = '[ ["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf" "tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":"sibling","tag":"span"}]}],1,""] ]';
+        await expect(parseRowsJson(malformed, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const malformedSibling = '[ ["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":"sibling" "tag":"span"}]}],1,""] ]';
+        await expect(parseRowsJson(malformedSibling, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const invalidLaterType = String.raw`[["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}],"type":"text"}],1,""]]`;
+        await expect(parseRowsJson(invalidLaterType, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const invalidLaterContent = String.raw`[["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}],"content":null}],1,""]]`;
+        await expect(parseRowsJson(invalidLaterContent, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const escapedImageMarker = String.raw`[["image","image","","",0,[{"type":"structured-content","content":[{"content":[{"content":"\u0069mage","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}]}],1,""]]`;
+        const [escapedImageRow] = await parseRowsJson(escapedImageMarker, true);
+        expect(escapedImageRow.glossaryMayContainMedia).toBe(true);
     });
 
     maybeTest('reports exact image media markers without matching ordinary words', async () => {
