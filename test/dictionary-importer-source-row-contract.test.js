@@ -150,6 +150,33 @@ describe('source ZIP term-row contract', () => {
     }
 });
 
+test.each([
+    {bankCount: 4, skipImageMetadata: true, shouldPrewarm: true},
+    {bankCount: 4, skipImageMetadata: false, shouldPrewarm: false},
+    {bankCount: 3, skipImageMetadata: true, shouldPrewarm: false},
+])('media source startup with $bankCount banks and skipImageMetadata=$skipImageMetadata', async ({bankCount, skipImageMetadata, shouldPrewarm}) => {
+    const banks = Array.from({length: bankCount}, (_, i) => [[`term${i}`, '', '', '', 0, ['meaning'], i + 1, '']]);
+    const db = database();
+    const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+    const prewarm = vi.spyOn(parser, 'prewarmParallelTermBankParser').mockResolvedValue(false);
+    try {
+        const result = await importer.importDictionary(
+            /** @type {DictionaryDatabase} */ (/** @type {unknown} */ (db)),
+            new Blob([await archive(3, banks, true)]),
+            /** @type {import('dictionary-importer').ImportDetails} */ ({skipImageMetadata, zipUseWebWorkers: false}),
+        );
+        expect(result.errors).toEqual([]);
+        expect(result.result?.counts?.terms.total).toBe(bankCount);
+        expect(prewarm).toHaveBeenCalledTimes(shouldPrewarm ? 1 : 0);
+        if (shouldPrewarm) {
+            expect(prewarm.mock.invocationCallOrder[0]).toBeLessThan(db.startBulkImport.mock.invocationCallOrder[0]);
+        }
+        expect(await readGlossaries(db)).toEqual(banks.map(() => ['meaning']));
+    } finally {
+        prewarm.mockRestore();
+    }
+});
+
 for (const mode of ['rows', 'fused', 'fallback']) {
     test.each(malformedRows)(`strict native ${mode} rejects $name before dispatch`, async ({row}) => {
         const source = new TextEncoder().encode(JSON.stringify([row]));

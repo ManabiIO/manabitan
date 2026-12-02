@@ -3720,7 +3720,7 @@ function getParallelSourcePipelineGroupsPerWorker(options) {
  * @param {number} totalBytes
  * @returns {boolean}
  */
-function canUseParallelParserForSourceSize(totalBytes) {
+export function canUseParallelParserForSourceSize(totalBytes) {
     if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > MAX_WASM32_BUFFER_BYTES) {
         return false;
     }

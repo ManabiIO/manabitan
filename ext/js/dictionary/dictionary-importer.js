@@ -61,6 +61,7 @@ import {
     parseTermBankWithWasmColumnChunksParallelCompressedLazy,
     parseTermBankWithWasmColumnChunksParallelDeferred,
     parseTermBankWithWasmColumnChunksParallelLazy,
+    canUseParallelParserForSourceSize,
     prewarmParallelTermBankParser,
     registerFinalParallelTermBankSourceRun,
     TermBankWasmResourceError,
@@ -1617,7 +1618,12 @@ export class DictionaryImporter {
                 !this._disableTermBankWasmFastPath &&
                 !useTermArtifactFiles &&
                 !usePackedTermArtifact &&
-                !useMediaPipeline &&
+                (!useMediaPipeline || (
+                    compressedImportRunPlan !== null && rawTermBankSourceBytes !== null &&
+                    compressedImportRunPlan.files.length === activeTermFiles.length &&
+                    canUseParallelParserForSourceSize(rawTermBankSourceBytes) &&
+                    this._skipImageMetadata && this._wasmPassThroughTermContent && this._usePrecomputedContentForMediaRows
+                )) &&
                 enableTermEntryContentDedup &&
                 effectiveTermContentStorageMode === 'raw-bytes' &&
                 activeTermFiles.length >= 4
