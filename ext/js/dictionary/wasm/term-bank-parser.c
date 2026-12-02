@@ -948,6 +948,30 @@ static CompactReferenceResult parse_compact_glossary_reference_sibling(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, uint32_t* media_hint
 );
 
+static inline int consume_glossary_literal(
+    const uint8_t* src, uint32_t len, uint32_t* pos, const char* literal, uint32_t size
+);
+
+/* Two compact table-cell fields contain only fixed JSON punctuation, keys and
+ * values. Leave the following delimiter to the ordinary object state so extra
+ * fields, duplicate keys and malformed suffixes keep normal behavior. */
+static inline uint32_t compact_table_cell_fields_end(const uint8_t* src, uint32_t len, uint32_t start) {
+    static const char prefix[] = "\"style\":{\"textAlign\":\"";
+    static const char left[] = "left";
+    static const char center[] = "center";
+    static const char tag[] = "\"},\"tag\":\"t";
+    uint32_t pos = start;
+    if (!consume_glossary_literal(src, len, &pos, prefix, sizeof(prefix) - 1u) || pos >= len) { return 0u; }
+    if (src[pos] == 'l') {
+        if (!consume_glossary_literal(src, len, &pos, left, sizeof(left) - 1u)) { return 0u; }
+    } else if (!consume_glossary_literal(src, len, &pos, center, sizeof(center) - 1u)) {
+        return 0u;
+    }
+    if (!consume_glossary_literal(src, len, &pos, tag, sizeof(tag) - 1u) ||
+        len - pos < 2u || (src[pos] != 'd' && src[pos] != 'h') || src[pos + 1u] != '"') { return 0u; }
+    return pos + 2u;
+}
+
 static int parse_composite_span_impl(
     const uint8_t* src,
     uint32_t len,
@@ -999,6 +1023,14 @@ static int parse_composite_span_impl(
                 if (!parse_string_span(src, len, i, &s_end)) { return 0; }
                 // A validated token can match these markers only with a literal or escaped i.
                 const uint8_t first = src[i + 1u];
+                if (first == 's' && object_key && s_end - i == 7u && depth > 2u && depth < MAX_JSON_NESTING) {
+                    const uint32_t cell_end = compact_table_cell_fields_end(src, len, i);
+                    if (cell_end != 0u) {
+                        state = OBJECT_AFTER_VALUE;
+                        i = cell_end;
+                        continue;
+                    }
+                }
                 if ((first == 'i' || first == '\\') && media_hint != 0 && *media_hint == 0u &&
                     is_media_marker_at(src, s_end, i)) {
                     *media_hint = 1u;
