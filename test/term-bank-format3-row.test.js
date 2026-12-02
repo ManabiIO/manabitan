@@ -162,6 +162,10 @@ describe.each([false, true])('strict format-3 row grammar, columns=%s', (columns
     })
 
     test('preserves reference sibling labels and resumes each JSON state safely', async () => {
+        /**
+         * @param {unknown} label
+         * @returns {Array<object>}
+         */
         const glossary = (label) => [{
             type: 'structured-content',
             content: [
@@ -183,7 +187,7 @@ describe.each([false, true])('strict format-3 row grammar, columns=%s', (columns
         const strictImage = await parse(escapedImage, true, columns)
         const genericImage = await parse(escapedImage, false, columns)
         expect(strictImage.rows).toStrictEqual(genericImage.rows)
-        if (!columns) { expect(strictImage.rows[0].media).toBe(true) }
+        if (!columns) { expect(strictImage.rows[0]).toMatchObject({media: true}) }
 
         const malformed = JSON.stringify([['語', 'ご', null, '', 0, glossary('voir: '), null, '']]).replace('"tag":"span"', '"tag"]:"span"')
         await expect(parse(malformed, true, columns)).rejects.toThrow()
