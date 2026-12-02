@@ -143,7 +143,9 @@ describe('TermContentOpfsStore', () => {
         {fileLength: 0, expectedSeekOffsets: []},
         {fileLength: 4, expectedSeekOffsets: [4]},
     ])('skips only a zero seek when beginning a content import ($fileLength bytes)', async ({fileLength, expectedSeekOffsets}) => {
-        const seek = vi.fn(async () => {});
+        const seek = /** @type {import('vitest').Mock<(position: number) => Promise<void>>} */ (
+            vi.fn(async (/** @type {number} */ _position) => {})
+        );
         const writable = {seek, abort: vi.fn(async () => {}), close: vi.fn(async () => {})};
         const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({
             createWritable: vi.fn(async () => writable),
