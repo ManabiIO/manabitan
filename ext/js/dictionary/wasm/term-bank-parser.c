@@ -32,6 +32,8 @@
 #define VALIDATED_GLOSSARY_REUSE_PROBE_BUDGET 4u
 #define VALIDATED_GLOSSARY_REUSE_ADMISSION_MATCHES 4u
 #define VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES 512u
+#define INTERLEAVED_GLOSSARY_MAX_PREVIOUS_BYTES 4096u
+#define INTERLEAVED_GLOSSARY_MAX_SEPARATOR_BYTES 512u
 /* Key lengths use every uint16 value; the null sentinel applies to IDs only. */
 #define MAX_INTERNED_KEY_BYTES 0xffffu
 #ifndef RECENT_CONTENT_DEDUP_WINDOW
@@ -3571,6 +3573,16 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         if (validated_glossary_reuse_enabled && row_count > 0u) {
             if (glossary_reuse_probe_budget > 0u) {
                 glossary_lookback = RECENT_CONTENT_DEDUP_WINDOW;
+            } else if (row_count >= 2u &&
+                       rows[row_count - 2u].glossary_length >= 96u &&
+                       rows[row_count - 2u].glossary_length <= INTERLEAVED_GLOSSARY_MAX_PREVIOUS_BYTES &&
+                       rows[row_count - 1u].glossary_length >= 2u &&
+                       rows[row_count - 1u].glossary_length < INTERLEAVED_GLOSSARY_MAX_SEPARATOR_BYTES &&
+                       src[rows[row_count - 2u].glossary_start + 1u] == '{' &&
+                       src[rows[row_count - 1u].glossary_start + 1u] == '"') {
+                // A short written-form list can separate duplicate structured definitions.
+                // Compare both previous glossaries in original order using full bytes.
+                glossary_lookback = 2u;
             } else if (rows[row_count - 1u].glossary_length >= VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES) {
                 // Adjacent spelling variants can have different tags yet
                 // reuse the same long glossary and its validation result.

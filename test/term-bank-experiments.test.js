@@ -458,6 +458,64 @@ describe('span boundaries and validated glossary witnesses', () => {
         expect(result.profile.validatedGlossaryReuseCount).toBeGreaterThan(0)
     })
 
+    test('reuses a bounded structured glossary across a written-form separator with exact equality', async () => {
+        const glossary = [{type: 'structured-content', content: [{tag: 'ul', content: {tag: 'li', content: 'definition '.repeat(12)}}]}]
+        const first = row('interleaved-first', glossary)
+        const separator = row('written-form', ['written form'])
+        const last = row('interleaved-last', glossary)
+        last[2] = 'other-definition-tag'
+        last[3] = 'v5'
+        last[7] = 'other-term-tag'
+        const sources = [JSON.stringify([first, separator]), JSON.stringify([last])]
+        const baseline = await parse(sources, {experimentalValidatedGlossaryReuse: false}, true)
+        const candidate = await parse(sources, flags(4), true)
+        expect(candidate.rows).toEqual(baseline.rows)
+        expect(candidate.profile.validatedGlossaryReuseCount).toBeGreaterThan(baseline.profile.validatedGlossaryReuseCount)
+        expect(candidate.profile.fusedParseAttempts).toBeGreaterThan(0)
+        expect(candidate.profile.fusedParseFallbacks).toBe(0)
+    })
+
+    test('rejects malformed input immediately after an interleaved glossary witness', async () => {
+        const glossary = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(12)}]}]
+        const sources = [
+            JSON.stringify([row('first', glossary), row('written-form', ['separator'])]),
+            JSON.stringify([row('last', glossary)]),
+            '[ ["malformed", "", "", "", 0, {"bad":}, 9, ""] ]',
+        ]
+        await expect(parse(sources, flags(4), true)).rejects.toThrow()
+    })
+
+    test('bounds interleaved glossary reuse by source lengths and rejects a changed definition', async () => {
+        const small = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(12)}]}]
+        const changed = [{type: 'structured-content', content: [{tag: 'span', content: 'definition '.repeat(11) + 'different'}]}]
+        const makeSources = (glossary, separator) => [JSON.stringify([row('first', glossary), row('separator', separator), row('last', glossary)])]
+        for (const sources of [
+            makeSources(small, ['x'.repeat(600)]),
+            makeSources([{type: 'structured-content', content: [{tag: 'span', content: 'oversized '.repeat(500)}]}], ['short']),
+            makeSources(small, ['short']).map((source) => source.replace(JSON.stringify(small), JSON.stringify(changed))),
+        ]) {
+            const baseline = await parse(sources, {experimentalValidatedGlossaryReuse: false}, true)
+            const candidate = await parse(sources, flags(4), true)
+            expect(candidate.rows).toEqual(baseline.rows)
+            expect(candidate.profile.validatedGlossaryReuseCount).toBe(baseline.profile.validatedGlossaryReuseCount)
+            expect(candidate.profile.fusedParseFallbacks).toBe(0)
+        }
+    })
+
+    test('keeps media and text glossary shapes outside interleaved reuse', async () => {
+        for (const glossary of [
+            [{type: 'image', path: `interleaved-${'x'.repeat(128)}.webp`}],
+            [{type: 'text', text: `spoken ${'x'.repeat(128)}`}],
+        ]) {
+            const sources = [JSON.stringify([row('first', glossary), row('written-form', ['separator']), row('last', glossary)])]
+            const baseline = await parse(sources, {experimentalValidatedGlossaryReuse: false}, true)
+            const candidate = await parse(sources, flags(4), true)
+            expect(candidate.rows).toEqual(baseline.rows)
+            expect(candidate.profile.validatedGlossaryReuseCount).toBe(baseline.profile.validatedGlossaryReuseCount)
+            expect(candidate.profile.fusedParseFallbacks).toBe(0)
+        }
+    })
+
     test('bounds failed probes and admits again after a later dense duplicate run', async () => {
         /**
          * @param {string} prefix
