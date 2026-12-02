@@ -1520,9 +1520,10 @@ export class DictionaryDatabase {
 
     /**
      * @param {boolean} [sampleSparseTermContent]
+     * @param {{primaryKey: number, title: string}|null} [firstWriterPlaceholder]
      * @returns {Promise<string>} The identity of the import session acquired by this call.
      */
-    async startBulkImport(sampleSparseTermContent = false) {
+    async startBulkImport(sampleSparseTermContent = false, firstWriterPlaceholder = null) {
         if (this._isOpening || this._closingPromise !== null || this._purgingPromise !== null) {
             throw new Error('Cannot start a dictionary bulk import while the database lifecycle is busy');
         }
@@ -1530,7 +1531,7 @@ export class DictionaryDatabase {
         // Reserve ownership before the first await so two import requests cannot
         // initialize overlapping journals and OPFS sessions.
         this._beginBulkImportLifecycle();
-        const setupPromise = this._startBulkImportSetup(db, sampleSparseTermContent);
+        const setupPromise = this._startBulkImportSetup(db, sampleSparseTermContent, firstWriterPlaceholder);
         this._bulkImportSetupPromise = setupPromise;
         try {
             return await setupPromise;
@@ -1544,9 +1545,10 @@ export class DictionaryDatabase {
     /**
      * @param {import('@sqlite.org/sqlite-wasm').Database} db
      * @param {boolean} sampleSparseTermContent
+     * @param {{primaryKey: number, title: string}|null} firstWriterPlaceholder
      * @returns {Promise<string>}
      */
-    async _startBulkImportSetup(db, sampleSparseTermContent) {
+    async _startBulkImportSetup(db, sampleSparseTermContent, firstWriterPlaceholder = null) {
         try {
             if (this._importJournalRecoveryPending) {
                 await this._recoverInterruptedImportSession();
@@ -1571,6 +1573,47 @@ export class DictionaryDatabase {
                     // next import after its sibling fails early.
                     await Promise.allSettled(checkpointReads);
                     throw error;
+                }
+                // Experimental first-import writer. Reserve the exclusive zero-length
+                // handle before creating a rollback target. A stale physical size
+                // must never create a journal that would truncate another owner.
+                if (
+                    contentCheckpoint.version !== 2 &&
+                    recordCheckpoint.shards.length === 0 &&
+                    this._onlineContentSnapshots === null &&
+                    !this._onlineContentPublicationRecoveryRequired &&
+                    this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1 &&
+                    (firstWriterPlaceholder === null || (
+                        Number.isSafeInteger(firstWriterPlaceholder.primaryKey) && firstWriterPlaceholder.primaryKey > 0 &&
+                        typeof firstWriterPlaceholder.title === 'string' && firstWriterPlaceholder.title.length > 0
+                    )) &&
+                    db.selectValue(`SELECT 1
+                        FROM termContentStorageState AS s
+                        JOIN termContentStorageRoots AS r ON r.rootId = s.activeRootId
+                        WHERE s.singleton = 1 AND s.activeRootId = 'legacy-root-v0'
+                            AND s.activeEpoch = 0 AND s.logicalHighWater = 0
+                            AND r.state = 'active' AND r.epoch = 0 AND r.logicalHighWater = 0
+                            AND (
+                                ($placeholderId IS NULL AND NOT EXISTS (SELECT 1 FROM dictionaries)) OR
+                                ($placeholderId IS NOT NULL AND EXISTS (
+                                    SELECT 1 FROM dictionaries AS pending
+                                    WHERE pending.id = $placeholderId AND pending.title = $placeholderTitle COLLATE BINARY
+                                        AND CASE WHEN json_valid(pending.summaryJson) THEN
+                                            json_type(pending.summaryJson, '$.importSuccess') = 'false'
+                                            AND json_type(pending.summaryJson, '$.storageGenerationId') IS NULL
+                                            AND json_type(pending.summaryJson, '$.transientUpdateStage') IS NULL
+                                            AND json_type(pending.summaryJson, '$.updateSessionToken') IS NULL
+                                            ELSE 0 END
+                                ) AND NOT EXISTS (SELECT 1 FROM dictionaries WHERE id <> $placeholderId))
+                            )
+                            AND NOT EXISTS (SELECT 1 FROM termEntryContent)
+                            AND NOT EXISTS (SELECT 1 FROM sharedGlossaryArtifacts)
+                            AND NOT EXISTS (SELECT 1 FROM media)`, {
+                        $placeholderId: firstWriterPlaceholder?.primaryKey ?? null,
+                        $placeholderTitle: firstWriterPlaceholder?.title ?? null,
+                    }) === 1
+                ) {
+                    termContentSessionStartAttempted = await this._termContentStore.reserveFirstLegacySyncWriter(contentCheckpoint);
                 }
                 this._bulkImportJournalRecord = {
                     version: 1,

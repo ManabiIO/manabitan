@@ -136,7 +136,10 @@ export class DictionaryImportSession {
         // Publish the shared promise before invoking callbacks that can reenter.
         this._startPromise = Promise.resolve().then(async () => {
             try {
-                this._bulkImportSessionId = await this._dictionaryDatabase.startBulkImport(sampleSparseTermContent);
+                this._bulkImportSessionId = await this._dictionaryDatabase.startBulkImport(sampleSparseTermContent, {
+                    primaryKey: this._dictionarySummaryPrimaryKey,
+                    title: this._dictionaryTitle,
+                });
                 this._bulkState = 'active';
             } catch (error) {
                 this._bulkState = 'failed';

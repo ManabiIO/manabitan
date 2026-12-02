@@ -79,10 +79,10 @@ function createNativeReadableFile(bytes, beforeArrayBuffer = async () => {}) {
 
 /**
  * @param {Map<string, Uint8Array>} fileBytesByName
- * @param {{removeEntryFailures?: Map<string, number>}} [options]
+ * @param {{removeEntryFailures?: Map<string, number>, acquireSyncHandle?: (name: string) => FileSystemSyncAccessHandle, onWritableOpen?: (name: string) => void}} [options]
  * @returns {MutableDirectory}
  */
-function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map()} = {}) {
+function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map(), acquireSyncHandle, onWritableOpen} = {}) {
     const getFileHandle = async (
         /** @type {string} */ name,
         /** @type {{create?: boolean}} */ options = {},
@@ -103,7 +103,9 @@ function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map(
                 const bytes = fileBytesByName.get(name) ?? new Uint8Array();
                 return createReadableFile(bytes);
             },
+            ...(acquireSyncHandle ? {async createSyncAccessHandle() { return acquireSyncHandle(name); }} : {}),
             async createWritable() {
+                onWritableOpen?.(name);
                 let nextBytes = new Uint8Array(fileBytesByName.get(name) ?? new Uint8Array());
                 return {
                     async truncate(/** @type {number} */ length) {
@@ -134,11 +136,148 @@ function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map(
     }));
 }
 
+/**
+ * @param {{extentMismatch?: boolean, closeError?: Error, writeError?: Error, acquisitionError?: Error}} [options]
+ * @returns {Promise<{store: TermContentOpfsStore, checkpoint: import('dictionary-import-journal').TermContentCheckpoint, native: FileSystemSyncAccessHandle, events: string[], offsets: number[], readBytes: () => Uint8Array, files: Map<string, Uint8Array>, fileName: string}>}
+ */
+async function createFirstSyncContentFixture(options = {}) {
+    const fileName = 'manabitan-term-content.bin';
+    const files = new Map([[fileName, new Uint8Array()]]);
+    /** @type {string[]} */
+    const events = [];
+    /** @type {number[]} */
+    const offsets = [];
+    const readBytes = () => files.get(fileName) ?? new Uint8Array();
+    let locked = false;
+    const native = /** @type {FileSystemSyncAccessHandle} */ (/** @type {unknown} */ ({
+        getSize() {
+            const size = readBytes().byteLength;
+            return options.extentMismatch && size > 0 ? size + 1 : size;
+        },
+        write(/** @type {Uint8Array} */ bytes, /** @type {{at: number}} */ {at}) {
+            if (!locked) { throw new Error('Expected native lock'); }
+            if (options.writeError && at !== 0) { throw options.writeError; }
+            offsets.push(at);
+            const length = Math.min(bytes.byteLength, 2);
+            const prior = readBytes();
+            const next = new Uint8Array(Math.max(prior.byteLength, at + length));
+            next.set(prior);
+            next.set(bytes.subarray(0, length), at);
+            files.set(fileName, next);
+            return length;
+        },
+        truncate: vi.fn(() => { throw new Error('Native rollback must not truncate'); }),
+        flush: vi.fn(() => { events.push('flush'); }),
+        close: vi.fn(() => {
+            events.push('close');
+            if (options.closeError) { throw options.closeError; }
+            locked = false;
+        }),
+    }));
+    const root = createMutableDirectory(files, {
+        acquireSyncHandle: () => {
+            if (options.acquisitionError) { throw options.acquisitionError; }
+            if (locked) { throw new Error('Native handle already acquired'); }
+            locked = true;
+            events.push('acquire');
+            return native;
+        },
+        onWritableOpen: () => {
+            if (locked) { throw new Error('Cannot restore through an uncertain native lock'); }
+            events.push('stream-open');
+        },
+    });
+    vi.stubGlobal('navigator', {storage: {getDirectory: vi.fn(async () => root)}});
+    const store = new TermContentOpfsStore();
+    await store.prepare();
+    const checkpoint = await store.createImportCheckpoint();
+    return {store, checkpoint, native, events, offsets, readBytes, files, fileName};
+}
+
 afterEach(() => {
     vi.unstubAllGlobals();
 });
 
 describe('TermContentOpfsStore', () => {
+    test('reserves without writing, appends short native writes at the writer cursor and reopens exact bytes', async () => {
+        const {store, checkpoint, native, events, offsets, readBytes} = await createFirstSyncContentFixture();
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        expect(events).toEqual(['acquire']);
+        expect(readBytes()).toStrictEqual(new Uint8Array());
+        store.setQueueImportWritesEnabled(false);
+        await store.beginImportSession(checkpoint);
+        const first = await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        const second = await store.appendBatch([Uint8Array.of(4, 5, 6, 7)]);
+        expect(first).toEqual([{offset: 0, length: 3}]);
+        expect(second).toEqual([{offset: 3, length: 4}]);
+        await store.endImportSession();
+        expect(offsets).toEqual([0, 2, 3, 5]);
+        expect(events).toEqual(['acquire', 'flush', 'close']);
+        expect(native.truncate).not.toHaveBeenCalled();
+
+        const reopened = new TermContentOpfsStore();
+        await reopened.prepare();
+        expect(await reopened.readSlice(0, 7)).toStrictEqual(Uint8Array.of(1, 2, 3, 4, 5, 6, 7));
+    });
+
+    test('rejects extent drift before flush and only restores after definite close', async () => {
+        const {store, checkpoint, native, events, readBytes} = await createFirstSyncContentFixture({extentMismatch: true});
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        await store.beginImportSession(checkpoint);
+        await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        await expect(store.endImportSession()).rejects.toThrow(/did not persist the expected extent/);
+        expect(events).toEqual(['acquire', 'close']);
+        expect(readBytes()).toStrictEqual(Uint8Array.of(1, 2, 3));
+        await store.rollbackImportSession(checkpoint);
+        expect(events).toEqual(['acquire', 'close', 'stream-open']);
+        expect(readBytes()).toStrictEqual(new Uint8Array());
+        expect(native.truncate).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        {name: 'confirmed close', closeError: undefined, restores: true},
+        {name: 'uncertain close', closeError: new Error('Uncertain native close'), restores: false},
+    ])('handles a queued native write failure with $name', async ({closeError, restores}) => {
+        const writeError = new DOMException('Native write quota exhausted', 'QuotaExceededError');
+        const {store, checkpoint, events, readBytes} = await createFirstSyncContentFixture({writeError, closeError});
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        store.setQueueImportWritesEnabled(true);
+        await store.beginImportSession(checkpoint);
+        await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        await store.queuePendingImportWrites();
+        await expect(store.endImportSession()).rejects.toBe(writeError);
+        const rollback = store.rollbackImportSession(checkpoint);
+        if (restores) {
+            await rollback;
+            expect(events).toEqual(['acquire', 'close', 'stream-open']);
+            expect(readBytes()).toStrictEqual(new Uint8Array());
+        } else {
+            const failure = await rollback.catch((error) => error);
+            expect(failure).toBeInstanceOf(AggregateError);
+            expect(failure.errors).toEqual([writeError, closeError]);
+            await expect(store.rollbackImportSession(checkpoint)).rejects.toBe(closeError);
+            expect(events).toEqual(['acquire', 'close']);
+            expect(readBytes()).toStrictEqual(Uint8Array.of(1, 2));
+        }
+    });
+
+    test('retains unknown contents when an empty checkpoint no longer matches the locked file', async () => {
+        const {store, checkpoint, files, fileName, native, events, readBytes} = await createFirstSyncContentFixture();
+        files.set(fileName, Uint8Array.of(42));
+        await expect(store.reserveFirstLegacySyncWriter(checkpoint)).rejects.toThrow(/is not empty under the lock/);
+        expect(events).toEqual(['acquire', 'close']);
+        expect(native.truncate).not.toHaveBeenCalled();
+        expect(readBytes()).toStrictEqual(Uint8Array.of(42));
+    });
+
+    test.each(['NoModificationAllowedError', 'InvalidStateError'])('does not open a stream after %s', async (name) => {
+        const acquisitionError = new DOMException('Native acquisition failed', name);
+        const {store, checkpoint, events, readBytes} = await createFirstSyncContentFixture({acquisitionError});
+        await expect(store.reserveFirstLegacySyncWriter(checkpoint)).rejects.toBe(acquisitionError);
+        expect(events).toEqual([]);
+        expect(readBytes()).toStrictEqual(new Uint8Array());
+    });
+
     test.each([
         {fileLength: 0, expectedSeekOffsets: []},
         {fileLength: 4, expectedSeekOffsets: [4]},
