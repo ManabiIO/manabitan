@@ -406,3 +406,32 @@ test('concurrent dictionary refreshes cannot remove the next installed entry usi
     expect(modifyGlobalSettings).toHaveBeenCalledOnce();
     expect(options.profiles[0].options.dictionaries).toEqual([{name: 'JMdict', alias: 'Mine', enabled: true}]);
 });
+
+test('options changes update dictionary warnings without a second preview refresh', async () => {
+    const options = {dictionaries: [{name: 'JMdict', enabled: true}]};
+    const warning = {hidden: false};
+    const count = {textContent: ''};
+    const trigger = vi.fn();
+    const controller = Object.assign(Object.create(DictionaryController.prototype), {
+        _settingsController: {
+            getOptionsContext: () => ({index: 0, profileId: 'profile-a'}),
+            getOptions: () => Promise.resolve(options),
+            trigger,
+        },
+        _dictionaries: [{title: 'JMdict'}],
+        _dictionaryEntries: [],
+        _noDictionariesEnabledWarnings: [warning],
+        _dictionaryEnabledCountNode: count,
+        _allCheckbox: {checked: false},
+        _refreshEntriesAfterOptionsChanged: vi.fn(),
+    });
+
+    controller._onOptionsChanged({options});
+    expect(warning.hidden).toBe(true);
+    expect(count.textContent).toBe('1');
+    expect(trigger).not.toHaveBeenCalled();
+
+    await controller.updateDictionariesEnabled();
+    expect(trigger).toHaveBeenCalledOnce();
+    expect(trigger).toHaveBeenCalledWith('dictionaryEnabled', {});
+});

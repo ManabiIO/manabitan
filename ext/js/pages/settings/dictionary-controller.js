@@ -1213,7 +1213,8 @@ export class DictionaryController {
      * @param {import('settings-controller').EventArgument<'optionsChanged'>} details
      */
     _onOptionsChanged({options}) {
-        this._updateDictionariesEnabledWarnings(options);
+        // The preview listens to optionsChanged directly.
+        this._updateDictionariesEnabledWarnings(options, false);
         if (this._dictionaries !== null) {
             void this._refreshEntriesAfterOptionsChanged();
         }
@@ -1387,8 +1388,9 @@ export class DictionaryController {
 
     /**
      * @param {import('settings').ProfileOptions} options
+     * @param {boolean} [notifyPreview]
      */
-    _updateDictionariesEnabledWarnings(options) {
+    _updateDictionariesEnabledWarnings(options, notifyPreview = true) {
         const {dictionaries} = options;
         let enabledDictionaryCountValid = 0;
         let enabledDictionaryCount = 0;
@@ -1410,7 +1412,7 @@ export class DictionaryController {
         }
 
         const hasEnabledDictionary = (enabledDictionaryCountValid > 0);
-        if (hasEnabledDictionary) {
+        if (hasEnabledDictionary && notifyPreview) {
             this._settingsController.trigger('dictionaryEnabled', {});
         }
         for (const node of /** @type {NodeListOf<HTMLElement>} */ (this._noDictionariesEnabledWarnings)) {
