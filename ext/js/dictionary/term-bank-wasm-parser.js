@@ -127,7 +127,7 @@ const glossaryJsonDecoder = new TextDecoder();
 /** @type {TextEncoder} */
 const textEncoder = new TextEncoder();
 
-/** @type {(TermBankExperimentProfile & {bufferSetupMs: number, allocationMs: number, nativeStringPlanAllocationMs?: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, rowDecodeMs: number, nativeStringPlanMs?: number, nativeStringPlanChunkCount?: number, nativeStringPlanFallbackChunkCount?: number, chunkDispatchMs: number, sourcePreparationMs?: number, sourceDeliveryMs?: number, sourceTransferredBytes?: number, sourceInflateMs?: number, sourceCrcMs?: number, sourceCrcScannedBytes?: number, sourceCrcReusedBytes?: number, sourceCrcReusedGlossaryCount?: number, sourceCompressedBytes?: number, sourceUncompressedBytes?: number, resultCopyMs?: number, resultDeliveryMs?: number, orderedSinkWaitMs?: number, borrowedContentResultCount?: number, nativeLookupScratchReusedBytes?: number, nativeLookupScratchReuseGroups?: number, nativeLookupScratchReuseMisses?: number, nativeSegmentedLookupSegments?: number, directLookupArenaSegments?: number, directLookupArenaCopiedBytesAvoided?: number, lookupCompactionSourceValidationPasses?: number, nativeSegmentedLookupFallbacks?: number, lookupIndexPrepareMs?: number, lookupIndexCompactMs?: number, lookupIndexEncodeMs?: number, rowCount: number, metaCapacity: number, metaAllocatedBytes: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, chunkCount: number, chunkSize: number, maxPendingChunks: number, minimalDecode: boolean, includeContentMetadata: boolean, copyContentBytes: boolean, reuseExpressionForReadingDecode: boolean, skipTagRuleDecode: boolean, lazyGlossaryDecode: boolean, mediaHintFastScan: boolean, parallelWorkerCount?: number, parallelRetiredWorkerCount?: number, parallelPipelineGroupsPerWorker?: number, parallelGroupCount?: number, parallelWorkerWallMs?: number, parallelSourceReadWallMs?: number, parallelOwnedContentBytes?: number, parallelPeakQueuedOwnedContentBytes?: number})|null} */
+/** @type {(TermBankExperimentProfile & {bufferSetupMs: number, allocationMs: number, nativeStringPlanAllocationMs?: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, rowDecodeMs: number, nativeStringPlanMs?: number, nativeStringPlanChunkCount?: number, nativeStringPlanFallbackChunkCount?: number, chunkDispatchMs: number, sourcePreparationMs?: number, sourceDeliveryMs?: number, sourceTransferredBytes?: number, sourceInflateMs?: number, sourceCrcMs?: number, sourceCrcScannedBytes?: number, sourceCrcReusedBytes?: number, sourceCrcReusedGlossaryCount?: number, sourceCompressedBytes?: number, sourceUncompressedBytes?: number, maxDenseFormMetaCapacity?: number, maxCompressedRetryInputBytes?: number, resultCopyMs?: number, resultDeliveryMs?: number, orderedSinkWaitMs?: number, borrowedContentResultCount?: number, nativeLookupScratchReusedBytes?: number, nativeLookupScratchReuseGroups?: number, nativeLookupScratchReuseMisses?: number, nativeSegmentedLookupSegments?: number, directLookupArenaSegments?: number, directLookupArenaCopiedBytesAvoided?: number, lookupCompactionSourceValidationPasses?: number, nativeSegmentedLookupFallbacks?: number, lookupIndexPrepareMs?: number, lookupIndexCompactMs?: number, lookupIndexEncodeMs?: number, rowCount: number, metaCapacity: number, metaAllocatedBytes: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, chunkCount: number, chunkSize: number, maxPendingChunks: number, minimalDecode: boolean, includeContentMetadata: boolean, copyContentBytes: boolean, reuseExpressionForReadingDecode: boolean, skipTagRuleDecode: boolean, lazyGlossaryDecode: boolean, mediaHintFastScan: boolean, parallelWorkerCount?: number, parallelRetiredWorkerCount?: number, parallelPipelineGroupsPerWorker?: number, parallelGroupCount?: number, parallelWorkerWallMs?: number, parallelSourceReadWallMs?: number, parallelOwnedContentBytes?: number, parallelPeakQueuedOwnedContentBytes?: number})|null} */
 let lastTermBankWasmParseProfile = null;
 /** @type {string|null} */
 let lastParallelParserSkipReason = null;
@@ -180,24 +180,6 @@ export class TermBankWasmResourceError extends Error {
         super(message);
         /** @override */
         this.name = 'TermBankWasmResourceError';
-    }
-}
-
-/**
- * Runs the stock retry only for an explicitly eligible fused parser resource
- * failure. Integrity errors and WebAssembly traps remain on their original path.
- * @template T
- * @param {() => Promise<T>} attempt
- * @param {() => Promise<T>} retry
- * @param {(error: TermBankWasmResourceError) => boolean} canRetry
- * @returns {Promise<T>}
- */
-export async function runTermBankParseWithResourceRetry(attempt, retry, canRetry) {
-    try {
-        return await attempt();
-    } catch (error) {
-        if (!(error instanceof TermBankWasmResourceError) || !canRetry(error)) { throw error; }
-        return await retry();
     }
 }
 
@@ -870,14 +852,17 @@ function tokenBytesEqual(source, startA, lengthA, startB, lengthB) {
  * glossaries. Samples affect allocation only. The native parser still validates
  * every row and a missed estimate still takes its normal fallback.
  * @param {PreloadedTermBankSource|null} source
- * @param {number} defaultCapacity
+ * @param {number} [defaultCapacity]
  * @returns {number} Zero when the group keeps its ordinary allocation policy.
  */
-function estimateDenseFormBankRows(source, defaultCapacity) {
+export function estimateDenseFormBankRows(source, defaultCapacity = Math.min(
+    MAX_META_ROW_CAPACITY,
+    Math.max(8192, (source?.sourceCount ?? 1) * INITIAL_META_ROWS_PER_SOURCE),
+)) {
     const bankSpanCount = source?.bankSpanCount ?? 0;
     const bankSpansPtr = source?.bankSpansPtr ?? 0;
     if (
-        source === null || typeof source.denseFormMetaCapacity === 'undefined' || bankSpansPtr === 0 ||
+        source === null || bankSpansPtr === 0 ||
         bankSpanCount < 2 || bankSpanCount > 4
     ) { return 0; }
     const {wasm, jsonPtr, jsonLength} = source;
@@ -1104,10 +1089,9 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
     );
     if (useFusedParse) {
         tStart = Date.now();
-        const denseFormRows = estimateDenseFormBankRows(preloadedSource, initialMetaCapacity);
-        if (typeof preloadedSource?.denseFormMetaCapacity !== 'undefined') {
-            preloadedSource.denseFormMetaCapacity = denseFormRows;
-        }
+        const denseFormRows = typeof preloadedSource?.denseFormMetaCapacity !== 'undefined' ?
+            preloadedSource.denseFormMetaCapacity :
+            0;
         const fusedMetaCapacity = denseFormRows || estimateFusedTermBankMetaCapacity(preloadedSource, initialMetaCapacity);
         const outPtr = wasm.wasm_alloc(fusedMetaCapacity * META_U32_FIELDS * 4);
         const contentMetaPtr = wasm.wasm_alloc(fusedMetaCapacity * CONTENT_META_U32_FIELDS * 4);
@@ -4616,6 +4600,8 @@ function aggregateSequentialParseProfiles(profiles, rowCount, chunkDispatchMs) {
         sourceCrcReusedGlossaryCount: sum('sourceCrcReusedGlossaryCount'),
         sourceCompressedBytes: sum('sourceCompressedBytes'),
         sourceUncompressedBytes: sum('sourceUncompressedBytes'),
+        maxDenseFormMetaCapacity: Math.max(0, ...profiles.map((profile) => profile.maxDenseFormMetaCapacity ?? 0)),
+        maxCompressedRetryInputBytes: Math.max(0, ...profiles.map((profile) => profile.maxCompressedRetryInputBytes ?? 0)),
         resultCopyMs: sum('resultCopyMs'),
         resultDeliveryMs: sum('resultDeliveryMs'),
         orderedSinkWaitMs: sum('orderedSinkWaitMs'),

@@ -44,7 +44,6 @@ import {
     parseTermBankWithWasmColumnChunksParallelDeferred,
     parseTermBankWithWasmColumnChunksParallelLazy,
     prewarmParallelTermBankParser,
-    runTermBankParseWithResourceRetry,
     TermBankWasmResourceError,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-loader.js';
@@ -241,50 +240,6 @@ afterAll(() => {
 });
 
 describe('term-bank WASM parser', () => {
-    test('retries eligible typed resource failures once and preserves other failures', async () => {
-        for (const message of [
-            'Failed to allocate fused term-bank parser buffers',
-            'Failed to allocate fused term-content buffer',
-            'Failed to grow fused term-content buffer',
-        ]) {
-            let attempts = 0;
-            let retries = 0;
-            const result = await runTermBankParseWithResourceRetry(
-                async () => {
-                    ++attempts;
-                    throw new TermBankWasmResourceError(message);
-                },
-                async () => {
-                    ++retries;
-                    return 'stock parse';
-                },
-                () => true,
-            );
-            expect(result).toBe('stock parse');
-            expect(attempts).toBe(1);
-            expect(retries).toBe(1);
-        }
-
-        const integrityError = new DictionarySourceIntegrityError('ZIP CRC32 mismatch');
-        const trap = new WebAssembly.RuntimeError('native parser trap');
-        for (const error of [integrityError, trap, new TermBankWasmResourceError('stock source capacity exhausted')]) {
-            const retry = vi.fn(async () => 'should not run');
-            await expect(runTermBankParseWithResourceRetry(
-                async () => { throw error; },
-                retry,
-                () => error instanceof TermBankWasmResourceError && error.message !== 'stock source capacity exhausted',
-            )).rejects.toBe(error);
-            expect(retry).not.toHaveBeenCalled();
-        }
-
-        const fallbackError = new TermBankWasmResourceError('stock fallback allocation failed');
-        await expect(runTermBankParseWithResourceRetry(
-            async () => { throw new TermBankWasmResourceError('speculative allocation failed'); },
-            async () => { throw fallbackError; },
-            () => true,
-        )).rejects.toBe(fallbackError);
-    });
-
     maybeTest('preserves canonical source rows across duplicate distributions and chunk boundaries', async () => {
         for (const uniqueCount of [1, 7, 101]) {
             const rows = Array.from({length: 101}, (_, i) => [
