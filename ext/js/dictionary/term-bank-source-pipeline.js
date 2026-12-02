@@ -181,18 +181,23 @@ export class RawZipPayloadReader {
     /**
      * Reads nearby ZIP entries through a bounded number of coalesced archive
      * ranges. Returned byte arrays own their storage unless the media pack
-     * explicitly requests borrowed views into a bounded large-Blob range.
+     * requests views into a bounded large-Blob range or its existing small-Blob snapshot.
      * @param {TermBankSourceFile[]} files
      * @param {AbortSignal} [signal]
      * @param {() => boolean} [isCancelled]
-     * @param {boolean} [borrowPayloadViews]
+     * @param {boolean|'cached-media'} [borrowPayloadViews]
      * @returns {Promise<{sources: Array<{file: TermBankSourceFile, bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string, archiveOffset: number}>, rangeReadCount: number, rangeReadBytes: number}|null>}
      */
     async readBatch(files, signal = new AbortController().signal, isCancelled = () => false, borrowPayloadViews = false) {
         if (!Array.isArray(files) || files.length === 0) { return {sources: [], rangeReadCount: 0, rangeReadBytes: 0}; }
         if (files.length > RAW_ZIP_BATCH_MAX_FILES) { return null; }
         const archiveSize = this._archiveContent instanceof Blob ? this._archiveContent.size : this._archiveContent.byteLength;
-        if (borrowPayloadViews && (!(this._archiveContent instanceof Blob) || archiveSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES)) { return null; }
+        const borrowRange = borrowPayloadViews === true;
+        if (borrowRange && (!(this._archiveContent instanceof Blob) || archiveSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES)) { return null; }
+        // The inflater copies these views into its own arena before decoding. Only
+        // borrow an existing immutable-file snapshot, never a caller-owned buffer.
+        const borrowCachedMedia = borrowPayloadViews === 'cached-media' &&
+        this._archiveContent instanceof Blob && this.supportsCachedBatchReads();
         // Snapshot directly into the eventual result objects. Keep local-header
         // positions and filename views in bounded side columns so retries never
         // reread mutable file metadata or retain a second record per payload.
@@ -251,7 +256,7 @@ export class RawZipPayloadReader {
             let endIndex = startIndex;
             let rangeEnd = firstOffset;
             let minimumRangeEnd = firstOffset
-            let contiguousMedia = borrowPayloadViews
+            let contiguousMedia = borrowRange
             while (endIndex < entries.length) {
                 const index = order[endIndex]
                 const entry = entries[index]
@@ -273,7 +278,7 @@ export class RawZipPayloadReader {
                     return null;
                 }
                 rangeEnd = Math.max(rangeEnd, entryUpperEnd);
-                if (borrowPayloadViews) {
+                if (borrowRange) {
                     if (endIndex > startIndex && offset !== minimumRangeEnd) { contiguousMedia = false }
                     minimumRangeEnd = Math.max(minimumRangeEnd, offset + Math.min(archiveSize - offset, entryUpperLength - 0xffff))
                 }
@@ -321,7 +326,7 @@ export class RawZipPayloadReader {
                     const payloadEnd = dataOffset + entry.compressedSize
                     const absoluteDataOffset = offset + ZIP_LOCAL_FILE_HEADER_LENGTH + filenameLength + extraFieldLength
                     if (
-                        !Number.isSafeInteger(payloadEnd) || payloadEnd > rangeLength || (!borrowPayloadViews && payloadEnd > bytes.byteLength) ||
+                        !Number.isSafeInteger(payloadEnd) || payloadEnd > rangeLength || (!borrowRange && payloadEnd > bytes.byteLength) ||
                         !Number.isSafeInteger(absoluteDataOffset) || absoluteDataOffset > archiveSize ||
                         entry.compressedSize > archiveSize - absoluteDataOffset
                     ) {
@@ -337,7 +342,7 @@ export class RawZipPayloadReader {
                         break
                     }
                     entry.archiveOffset = absoluteDataOffset
-                    entry.bytes = borrowPayloadViews ? bytes.subarray(dataOffset, payloadEnd) : Uint8Array.from(bytes.subarray(dataOffset, payloadEnd))
+                    entry.bytes = borrowRange || borrowCachedMedia ? bytes.subarray(dataOffset, payloadEnd) : Uint8Array.from(bytes.subarray(dataOffset, payloadEnd))
                     result.push(entry)
                 }
                 if (!retry) { break }
