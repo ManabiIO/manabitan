@@ -978,6 +978,42 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         checks.push(`${shape} pre-mutation fallback or no-reservation native initialization`);
     }
 
+    // The native scanner reads signature words only when it reserves new
+    // metadata. Keep shape validation in both modes, but avoid copying the
+    // unused signature column for lookup-only scans.
+    for (const reserveMetadata of [false, true]) {
+        const a = fixture(10),
+            b = fixture(10);
+        a.plan.uniqueSignatures.set(Array.from({length: 30}, (_, i) => i + 101));
+        b.plan.uniqueSignatures.set(Array.from({length: 30}, (_, i) => i + 101));
+        let copiedSignatures = null;
+        const controller = useProductionScanner(b.db, wasm, {
+            beforeNative({a: arena}) {
+                copiedSignatures = [...new Uint32Array(arena.memory.buffer, layout.SIGS, 30)];
+            },
+        });
+        const ar = await a.db._resolveArtifactTermContentDedup(a.chunk, reserveMetadata),
+            br = await b.db._resolveArtifactTermContentDedup(b.chunk, reserveMetadata);
+        same(a, b, ar, br);
+        assert.deepEqual(copiedSignatures, reserveMetadata ? Array.from({length: 30}, (_, i) => i + 101) : new Array(30).fill(0));
+        assert.equal(controller.stats.copiedInputBytes, 10 * 20 + 10 * (reserveMetadata ? 16 : 4) + 10);
+        assert.equal(controller.stats.calls, 1);
+        collect(controller);
+        controller.restore();
+        checks.push(`signature copy is ${reserveMetadata ? 'retained for reservation' : 'omitted without reservation'}`);
+    }
+    {
+        const f = fixture(10),
+            controller = useProductionScanner(f.db, wasm);
+        f.plan.uniqueSignatures = new Uint32Array(29);
+        const result = await f.db._resolveArtifactTermContentDedup(f.chunk, false);
+        assert.ok(result);
+        assert.equal(controller.stats.calls, 0);
+        assert.equal(controller.stats.fallbackEligibility, 1);
+        collect(controller);
+        checks.push('short signatures still reject native scan without reservation');
+    }
+
     // Failed exact rows append after their wave, before direct misses in the next
     // segment. This also proves pendingBase refresh and typed failed-exact indexing.
     for (const leadingMiss of [false, true]) {
@@ -1061,7 +1097,7 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
     }
     assert.ok(layout.usedBytes <= layout.PREFIX);
     assert.equal(layout.usedBytes, 8263840);
-    assert.equal(checks.length, 63);
+    assert.equal(checks.length, 66);
 });
 
 test('production typed pending IDs: storage and record failure, old-entry preservation, free-ID retry (4 controls)', async () => {

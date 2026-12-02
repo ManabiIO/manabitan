@@ -276,8 +276,10 @@ export class NativeCanonicalScanner {
                     new Uint32Array(buffer, IDENT, count).set(uniqueIndexList.subarray(0, count));
                     new Uint32Array(buffer, ROWS, n).set(uniqueRowIndexes.subarray(first, last));
                 }
-                new Uint32Array(buffer, SIGS, n * 3).set(uniqueSignatures.subarray(first * 3, last * 3));
-                stats.copiedInputBytes += inputRowCount * 20 + n * 16;
+                if (reserveMetadata) {
+                    new Uint32Array(buffer, SIGS, n * 3).set(uniqueSignatures.subarray(first * 3, last * 3));
+                }
+                stats.copiedInputBytes += inputRowCount * 20 + n * (reserveMetadata ? 16 : 4);
                 inputArena = a;
             }
             new Uint8Array(buffer, FLAGS + cursor, n - cursor).set(plan.resolvedFlags.subarray(first + cursor, last));
