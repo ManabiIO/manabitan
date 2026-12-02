@@ -921,6 +921,17 @@ static inline uint32_t common_structured_tag_end(const uint8_t* src, uint32_t le
     }
 }
 
+typedef enum CompactGlossaryUlResult {
+    COMPACT_GLOSSARY_UL_NO_MATCH,
+    COMPACT_GLOSSARY_UL_COMPLETE_OBJECT,
+    COMPACT_GLOSSARY_UL_CONTENT_PREFIX,
+} CompactGlossaryUlResult;
+
+static CompactGlossaryUlResult parse_compact_glossary_ul(
+    const uint8_t* src, uint32_t len, uint32_t start,
+    uint32_t* out_next, int media_hints
+);
+
 static int parse_composite_span_impl(
     const uint8_t* src,
     uint32_t len,
@@ -1019,6 +1030,8 @@ static int parse_composite_span_impl(
                     if (common_key_kind == COMMON_STRUCTURED_KEY_CONTENT &&
                         i < len && (src[i] == '[' || src[i] == '{')) {
                         if (depth >= MAX_JSON_NESTING) { return 0; }
+                        const int first_compact_glossary_ul = validate_top_level_objects &&
+                            depth == 2u && src[i] == '[';
                         if (validate_top_level_objects && depth == 2u) {
                             glossary_valid_fields |= GLOSSARY_CONTENT_FIELD;
                         }
@@ -1026,6 +1039,23 @@ static int parse_composite_span_impl(
                         ++depth;
                         state = src[i] == '[' ? ARRAY_FIRST : OBJECT_FIRST;
                         ++i;
+                        if (first_compact_glossary_ul) {
+                            uint32_t compact_next = 0u;
+                            const CompactGlossaryUlResult compact_result = parse_compact_glossary_ul(
+                                src, len, i, &compact_next, media_hint != 0
+                            );
+                            if (compact_result == COMPACT_GLOSSARY_UL_COMPLETE_OBJECT) {
+                                i = compact_next;
+                                state = ARRAY_AFTER_VALUE;
+                            } else if (compact_result == COMPACT_GLOSSARY_UL_CONTENT_PREFIX) {
+                                /* The leaf list is validated; continue the ordinary object parser at its suffix. */
+                                if (depth >= MAX_JSON_NESTING) { return 0; }
+                                parents[depth - 1u] = ARRAY_AFTER_VALUE;
+                                ++depth;
+                                state = OBJECT_AFTER_VALUE;
+                                i = compact_next;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1504,33 +1534,53 @@ static inline int consume_glossary_literal(
 static int parse_compact_glossary_list(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, int media_hints
 ) {
-    static const char opening[] = "[{\"content\":{\"content\":";
+    static const char opening[] = "[{\"content\":";
+    static const char closing[] = ",\"type\":\"structured-content\"}]";
+    uint32_t pos = start;
+    if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) { return 0; }
+    if (parse_compact_glossary_ul(src, len, pos, &pos, media_hints) != COMPACT_GLOSSARY_UL_COMPLETE_OBJECT) { return 0; }
+    if (!consume_glossary_literal(src, len, &pos, closing, sizeof(closing) - 1u)) { return 0; }
+    *out_end = pos;
+    return 1;
+}
+
+/* Recognize the existing exact plain-text circle-list ul shape independently
+ * so it can be consumed as the first child of a structured glossary array. */
+static CompactGlossaryUlResult parse_compact_glossary_ul(
+    const uint8_t* src, uint32_t len, uint32_t start,
+    uint32_t* out_next, int media_hints
+) {
+    static const char opening[] = "{\"content\":";
     static const char leaf_open[] = "{\"content\":";
     static const char leaf_close[] = ",\"tag\":\"li\"}";
     static const char closing[] =
         ",\"data\":{\"content\":\"glossary\"},\"lang\":\"en\",\"style\":{\"listStyleType\":\"circle\"},"
-        "\"tag\":\"ul\"},\"type\":\"structured-content\"}]";
+        "\"tag\":\"ul\"}";
     uint32_t pos = start;
-    if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) { return 0; }
+    if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
     const int multiple = pos < len && src[pos] == '[';
     if (multiple) { ++pos; }
     for (;;) {
-        if (!consume_glossary_literal(src, len, &pos, leaf_open, sizeof(leaf_open) - 1u)) { return 0; }
+        if (!consume_glossary_literal(src, len, &pos, leaf_open, sizeof(leaf_open) - 1u)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
         const uint32_t text = pos;
-        if (!parse_string_span(src, len, text, &pos)) { return 0; }
-        // The general scan treats a literal or escaped media name as a hint
-        // even when it appears as leaf text. Let it classify those rare rows.
-        if (media_hints && is_media_marker_at(src, pos, text)) { return 0; }
-        if (!consume_glossary_literal(src, len, &pos, leaf_close, sizeof(leaf_close) - 1u)) { return 0; }
+        if (!parse_string_span(src, len, text, &pos)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
+        // Defer image-marker leaves to the general scanner so it preserves the
+        // same media hint used by the existing full-glossary fast path.
+        if (media_hints && is_media_marker_at(src, pos, text)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
+        if (!consume_glossary_literal(src, len, &pos, leaf_close, sizeof(leaf_close) - 1u)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
         if (!multiple) { break; }
-        if (pos >= len) { return 0; }
+        if (pos >= len) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
         const uint8_t delimiter = src[pos++];
         if (delimiter == ']') { break; }
-        if (delimiter != ',') { return 0; }
+        if (delimiter != ',') { return COMPACT_GLOSSARY_UL_NO_MATCH; }
     }
-    if (!consume_glossary_literal(src, len, &pos, closing, sizeof(closing) - 1u)) { return 0; }
-    *out_end = pos;
-    return 1;
+    const uint32_t content_end = pos;
+    if (!consume_glossary_literal(src, len, &pos, closing, sizeof(closing) - 1u)) {
+        *out_next = content_end;
+        return COMPACT_GLOSSARY_UL_CONTENT_PREFIX;
+    }
+    *out_next = pos;
+    return COMPACT_GLOSSARY_UL_COMPLETE_OBJECT;
 }
 
 /* Strict source validation has exactly eight fields with known token types.
