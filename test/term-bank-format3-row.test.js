@@ -160,4 +160,32 @@ describe.each([false, true])('strict format-3 row grammar, columns=%s', (columns
     ])('rejects malformed field boundaries %s', async (row) => {
         await expect(parse(`[${row}]`, true, columns)).rejects.toThrow()
     })
+
+    test('preserves reference sibling labels and resumes each JSON state safely', async () => {
+        const glossary = (label) => [{
+            type: 'structured-content',
+            content: [
+                {content: {content: 'meaning', tag: 'li'}, data: {content: 'glossary'}, lang: 'en', style: {listStyleType: 'circle'}, tag: 'ul'},
+                {content: {content: [label, {content: '日本語', href: '?query=日本語', lang: 'ja', tag: 'a'}, {content: ' Japanese', data: {content: 'refGlosses'}, style: {fontSize: '65%', verticalAlign: 'middle'}, tag: 'span'}], tag: 'li'}, data: {content: 'references'}, lang: 'en', style: {listStyleType: "'➡️ '"}, tag: 'ul'},
+            ],
+        }]
+        const labels = ['see: ', 'voir: ', 'img', [], 17]
+        for (const label of labels) {
+            const row = ['語', 'ご', null, '', 0, glossary(label), null, '']
+            const source = JSON.stringify([row])
+            const strict = await parse(source, true, columns)
+            const generic = await parse(source, false, columns)
+            expect(strict.rows).toStrictEqual(generic.rows)
+            expect(strict.rows).toHaveLength(1)
+        }
+
+        const escapedImage = JSON.stringify([['語', 'ご', null, '', 0, glossary('img'), null, '']]).replace('"img"', '"\\u0069mg"')
+        const strictImage = await parse(escapedImage, true, columns)
+        const genericImage = await parse(escapedImage, false, columns)
+        expect(strictImage.rows).toStrictEqual(genericImage.rows)
+        if (!columns) { expect(strictImage.rows[0].media).toBe(true) }
+
+        const malformed = JSON.stringify([['語', 'ご', null, '', 0, glossary('voir: '), null, '']]).replace('"tag":"span"', '"tag"]:"span"')
+        await expect(parse(malformed, true, columns)).rejects.toThrow()
+    })
 })

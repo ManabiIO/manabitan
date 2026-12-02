@@ -932,6 +932,20 @@ static CompactGlossaryUlResult parse_compact_glossary_ul(
     uint32_t* out_next, int media_hints
 );
 
+typedef enum {
+    COMPACT_REFERENCE_MISS,
+    COMPACT_REFERENCE_COMPLETE,
+    COMPACT_REFERENCE_FIRST_LABEL,
+    COMPACT_REFERENCE_AFTER_LABEL,
+    COMPACT_REFERENCE_VALUE,
+    COMPACT_REFERENCE_AFTER_VALUE,
+    COMPACT_REFERENCE_INVALID
+} CompactReferenceResult;
+
+static CompactReferenceResult parse_compact_glossary_reference_sibling(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, uint32_t* media_hint
+);
+
 static int parse_composite_span_impl(
     const uint8_t* src,
     uint32_t len,
@@ -1046,7 +1060,29 @@ static int parse_composite_span_impl(
                             );
                             if (compact_result == COMPACT_GLOSSARY_UL_COMPLETE_OBJECT) {
                                 i = compact_next;
+                                // Both complete children return to this content array at the same depth.
                                 state = ARRAY_AFTER_VALUE;
+                                if (i < len && src[i] == ',' && depth + 4u <= MAX_JSON_NESTING) {
+                                    // The link and gloss objects occupy the same depth and have
+                                    // the same parent states. Continue at the last proven field.
+                                    const CompactReferenceResult reference = parse_compact_glossary_reference_sibling(
+                                        src, len, i, &i, media_hint
+                                    );
+                                    if (reference == COMPACT_REFERENCE_INVALID) { return 0; }
+                                    if (reference != COMPACT_REFERENCE_MISS && reference != COMPACT_REFERENCE_COMPLETE) {
+                                        parents[depth - 1u] = ARRAY_AFTER_VALUE;   // top-level content array
+                                        parents[depth] = OBJECT_AFTER_VALUE;       // reference ul
+                                        parents[depth + 1u] = OBJECT_AFTER_VALUE;  // list item
+                                        depth += 3u;
+                                        if (reference == COMPACT_REFERENCE_FIRST_LABEL || reference == COMPACT_REFERENCE_AFTER_LABEL) {
+                                            state = reference == COMPACT_REFERENCE_FIRST_LABEL ? ARRAY_FIRST : ARRAY_AFTER_VALUE;
+                                        } else {
+                                            parents[depth - 1u] = ARRAY_AFTER_VALUE;  // list item's content array
+                                            ++depth;
+                                            state = reference == COMPACT_REFERENCE_VALUE ? OBJECT_VALUE : OBJECT_AFTER_VALUE;
+                                        }
+                                    }
+                                }
                             } else if (compact_result == COMPACT_GLOSSARY_UL_CONTENT_PREFIX) {
                                 /* The leaf list is validated; continue the ordinary object parser at its suffix. */
                                 if (depth >= MAX_JSON_NESTING) { return 0; }
@@ -1581,6 +1617,51 @@ static CompactGlossaryUlResult parse_compact_glossary_ul(
     }
     *out_next = pos;
     return COMPACT_GLOSSARY_UL_COMPLETE_OBJECT;
+}
+
+/* Once the exact opening has established the containing object, consume
+ * each string once. On a different field or value the general parser resumes
+ * at the last validated boundary, including when a string is unusually long. */
+static CompactReferenceResult parse_compact_glossary_reference_sibling(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, uint32_t* media_hint
+) {
+    static const char opening[] = ",{\"content\":{\"content\":[";
+    static const char link[] = ",{\"content\":";
+    static const char href[] = ",\"href\":";
+    static const char gloss[] = ",\"lang\":\"ja\",\"tag\":\"a\"},{\"content\":";
+    static const char closing[] =
+        ",\"data\":{\"content\":\"refGlosses\"},\"style\":{\"fontSize\":\"65%\",\"verticalAlign\":\"middle\"},"
+        "\"tag\":\"span\"}],\"tag\":\"li\"},\"data\":{\"content\":\"references\"},\"lang\":\"en\","
+        "\"style\":{\"listStyleType\":\"'➡️ '\"},\"tag\":\"ul\"}";
+    uint32_t pos = start;
+    if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) {
+        return COMPACT_REFERENCE_MISS;
+    }
+    static const struct { const char* bytes; uint32_t length; } after_string[] = {
+        {link, sizeof(link) - 1u},
+        {href, sizeof(href) - 1u},
+        {gloss, sizeof(gloss) - 1u},
+        {closing, sizeof(closing) - 1u},
+    };
+    for (uint32_t field = 0u; field < 4u; ++field) {
+        if (pos >= len || src[pos] != '"') {
+            *out_end = pos;
+            return field == 0u ? COMPACT_REFERENCE_FIRST_LABEL : COMPACT_REFERENCE_VALUE;
+        }
+        const uint32_t token = pos;
+        if (!parse_string_span(src, len, token, &pos)) { return COMPACT_REFERENCE_INVALID; }
+        const uint8_t first = src[token + 1u];
+        if (media_hint != 0 && *media_hint == 0u && (first == 'i' || first == '\\') &&
+            is_media_marker_at(src, pos, token)) {
+            *media_hint = 1u;
+        }
+        if (!consume_glossary_literal(src, len, &pos, after_string[field].bytes, after_string[field].length)) {
+            *out_end = pos;
+            return field == 0u ? COMPACT_REFERENCE_AFTER_LABEL : COMPACT_REFERENCE_AFTER_VALUE;
+        }
+    }
+    *out_end = pos;
+    return COMPACT_REFERENCE_COMPLETE;
 }
 
 /* Strict source validation has exactly eight fields with known token types.
