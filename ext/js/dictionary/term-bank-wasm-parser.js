@@ -62,6 +62,7 @@ const PLAIN_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 4;
 const MEDIA_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 3;
 // The cursor is qualified for long queues. Shorter queues keep their existing policy.
 const MIN_WINDOWS_FOR_INCREMENTAL_SOURCE_ACTIVATION = 4;
+const TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT = 12;
 const LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES = 24 * 1024 * 1024;
 const PARALLEL_WORKER_READY_TIMEOUT_MS = 60_000;
 const PARALLEL_WORKER_PARSE_TIMEOUT_MS = 300_000;
@@ -3585,10 +3586,19 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
             Math.ceil(totalBytes / LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES),
         ) :
         workerCount * pipelineGroupsPerWorker;
+    // Smaller plain groups let the ordered sink start sooner on a two-CPU
+    // device and reduce queued owned content without another parser heap.
+    const useSmallerPlainGroups = (
+        lazy && overlapFirstCompressedGroup &&
+        options.mediaHintFastScan !== true && workerCount === 2 &&
+        typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2 &&
+        totalBytes >= 2 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES &&
+        sources.length >= TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT
+    );
     const groups = partitionSourceBanks(
         sources,
         totalBytes,
-        requestedGroupCount,
+        useSmallerPlainGroups ? Math.max(requestedGroupCount, TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT) : requestedGroupCount,
         overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {

@@ -4261,6 +4261,66 @@ fallback ? i + 0.5 : i,
         expect(formattedChunk.contentMetaList[3]).toBe(formattedChunk.contentMetaList[7]);
         expect(formattedChunk.contentMetaList[1]).toBe(formattedChunk.contentMetaList[5]);
     });
+
+    maybeTest('preserves MBR6 header bytes across fast rows, fallbacks, and content growth', async () => {
+        const longText = 'x'.repeat(4096);
+        const source = textEncoder.encode(JSON.stringify([
+            ['quoted-empty', '', 'n', '', 0, ['meaning'], 1, ''],
+            ['escaped-tag', '', 'ta"g', '', 0, ['escaped'], 2, ''],
+            ['null-definition-tags', '', null, 'n', 0, ['null fallback'], 3, ''],
+            ['normalized-text', '', 'n', '', 0, ['same', {type: 'text', text: 'wrapped'}], 4, ''],
+            ['large', '', 'n', '', 0, [longText], 5, ''],
+        ]));
+        /**
+         * @param {number} initialContentBytesPerRow
+         * @returns {Promise<{contents: Uint8Array[], offsets: number[], profile: ReturnType<typeof consumeLastTermBankWasmParseProfile>}>}
+         */
+        async function parse(initialContentBytesPerRow) {
+            /** @type {Uint8Array[]} */
+            const contents = [];
+            /** @type {number[]} */
+            const offsets = [];
+            await parseTermBankWithWasmColumnChunks(
+                source,
+                3,
+                (chunk) => {
+                    if (
+                        typeof chunk.contentBytesBaseOffset !== 'number' ||
+                        !(chunk.contentMetaList instanceof Uint32Array) ||
+                        !(chunk.contentBytesBuffer instanceof Uint8Array)
+                    ) { throw new Error('Expected token-binary content metadata'); }
+                    for (let index = 0; index < chunk.rowCount; ++index) {
+                        const metaOffset = index * 4;
+                        const start = chunk.contentBytesBaseOffset + chunk.contentMetaList[metaOffset];
+                        const length = chunk.contentMetaList[metaOffset + 1];
+                        offsets.push(chunk.contentMetaList[metaOffset]);
+                        contents.push(Uint8Array.from(chunk.contentBytesBuffer.subarray(start, start + length)));
+                    }
+                },
+                8,
+                {emitContentSlab: true, emitTokenBinaryContent: true, initialContentBytesPerRow},
+            );
+            return {contents, offsets, profile: consumeLastTermBankWasmParseProfile()};
+        }
+
+        const ample = await parse(512);
+        const limited = await parse(16);
+        expect(ample.contents).toHaveLength(5);
+        expect(limited.contents).toEqual(ample.contents);
+        expect(limited.offsets).toEqual(ample.offsets);
+        const decoded = ample.contents.map((bytes) => decodeRawTermContentTokenBinary(bytes, textDecoder));
+        expect(decoded).toEqual([
+            {rules: '', definitionTags: 'n', termTags: '', glossaryJson: '["meaning"]'},
+            {rules: '', definitionTags: 'ta"g', termTags: '', glossaryJson: '["escaped"]'},
+            {rules: 'n', definitionTags: '', termTags: '', glossaryJson: '["null fallback"]'},
+            {rules: '', definitionTags: 'n', termTags: '', glossaryJson: '["same","wrapped"]'},
+            {rules: '', definitionTags: 'n', termTags: '', glossaryJson: `[${JSON.stringify(longText)}]`},
+        ]);
+        expect(ample.profile?.encodedContentBytes).toBeGreaterThan(0);
+        expect(limited.profile?.encodedContentBytes).toBe(ample.profile?.encodedContentBytes);
+        expect(limited.profile?.contentCapacity).toBeGreaterThan(5 * 16);
+        expect(limited.profile?.contentCapacity).toBeGreaterThanOrEqual(limited.profile?.encodedContentBytes ?? Infinity);
+    });
 });
 
 
