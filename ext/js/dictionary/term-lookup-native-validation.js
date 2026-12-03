@@ -15,28 +15,65 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {createTermKeyHashState, finishTermKeyHashState, hashTermKeyBytes} from './term-key-hash.js';
+
 const MAX_COMPACT_INDEX_BYTES = 8 * 1024 * 1024;
 const REQUEST_WORD_COUNT = 22;
 
 /** @typedef {import('./term-lookup-index.js').PersistedTermLookupIndex} PersistedTermLookupIndex */
 /** @typedef {(bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean} ValidateCompactIndex */
 
-/** @type {Promise<ValidateCompactIndex|null>|null} */
+/** @typedef {{validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number}} NativeLookupChecks */
+
+/** @type {Promise<NativeLookupChecks|null>|null} */
 let validatorPromise = null;
 
 /**
  * Starts only for a nonempty exact lookup selection, while the store opens
  * the index and record snapshots. The regular validator owns all fallbacks.
- * @returns {Promise<ValidateCompactIndex|null>}
+ * @returns {Promise<NativeLookupChecks|null>}
  */
-export function loadCompactIndexValidator() {
+export function loadNativeLookupChecks() {
     validatorPromise ??= (async () => {
         const response = await fetch(new URL('../../lib/term-lookup-compact-validator.wasm', import.meta.url));
         if (!response.ok) { return null; }
         const {instance} = await WebAssembly.instantiate(await response.arrayBuffer());
-        return createCompactIndexValidator(instance);
+        const validate = createCompactIndexValidator(instance);
+        return validate === null ? null : {validate, checksum: createIndexChecksum(instance)};
     })().catch(() => null);
     return validatorPromise;
+}
+
+/**
+ * Hash large selected-index sections in the validator's already allocated heap.
+ * Both operations are synchronous and keep no borrowed views between calls.
+ * @param {WebAssembly.Instance} instance
+ * @returns {(bytes: Uint8Array) => number}
+ */
+export function createIndexChecksum(instance) {
+    const {memory, __heap_base: heapBase, updateTermKeyHashStripes} = instance.exports;
+    if (!(memory instanceof WebAssembly.Memory) || !(heapBase instanceof WebAssembly.Global) ||
+    typeof heapBase.value !== 'number' || typeof updateTermKeyHashStripes !== 'function') { return hashTermKeyBytes; }
+
+    const lanesStart = Math.ceil(heapBase.value / 16) * 16;
+    const dataStart = lanesStart + 16;
+    return (bytes) => {
+        const capacity = Math.min(256 * 1024, Math.floor((memory.buffer.byteLength - dataStart) / 16) * 16);
+        if (bytes.byteLength < 16 * 1024 || capacity < 4096) { return hashTermKeyBytes(bytes); }
+        const state = createTermKeyHashState();
+        const lanes = new Uint32Array(memory.buffer, lanesStart, 4);
+        const scratch = new Uint8Array(memory.buffer, dataStart, capacity);
+        lanes.set(state.lanes);
+        const end = bytes.length - bytes.length % 16;
+        for (let offset = 0; offset < end; offset += capacity) {
+            const part = bytes.subarray(offset, Math.min(end, offset + capacity));
+            scratch.set(part);
+            updateTermKeyHashStripes(lanesStart, dataStart, part.length / 16);
+        }
+        state.lanes = [...lanes];
+        state.tail = [...bytes.subarray(end)];
+        return finishTermKeyHashState(state, bytes.length);
+    };
 }
 
 /**

@@ -488,11 +488,16 @@ describe('production import index worker', () => {
     });
 
     test.each([
-        {sourceBytes: 1024 ** 3 - 1, queuedBytes: 2 * 1024 ** 2, remote: false},
-        {sourceBytes: 1024 ** 3, queuedBytes: 2 * 1024 ** 2 - 1, remote: false},
-        {sourceBytes: 1024 ** 3, queuedBytes: 2 * 1024 ** 2, remote: true},
-        {sourceBytes: 1024 ** 3 + 1, queuedBytes: 2 * 1024 ** 2, remote: true},
-    ])('requires both source and queued-byte thresholds: $sourceBytes / $queuedBytes', async ({sourceBytes, queuedBytes, remote}) => {
+        {cores: 8, sourceBytes: 1024 ** 3 - 1, queuedBytes: 2 * 1024 ** 2, remote: false},
+        {cores: 8, sourceBytes: 1024 ** 3, queuedBytes: 2 * 1024 ** 2 - 1, remote: false},
+        {cores: 8, sourceBytes: 1024 ** 3, queuedBytes: 2 * 1024 ** 2, remote: true},
+        {cores: 8, sourceBytes: 1024 ** 3 + 1, queuedBytes: 2 * 1024 ** 2, remote: true},
+        {cores: 2, sourceBytes: 512 * 1024 ** 2 - 1, queuedBytes: 2 * 1024 ** 2, remote: false},
+        {cores: 2, sourceBytes: 512 * 1024 ** 2, queuedBytes: 2 * 1024 ** 2 - 1, remote: false},
+        {cores: 2, sourceBytes: 512 * 1024 ** 2, queuedBytes: 2 * 1024 ** 2, remote: true},
+        {cores: 1, sourceBytes: 512 * 1024 ** 2, queuedBytes: 2 * 1024 ** 2, remote: false},
+    ])('requires both source and queued-byte thresholds: $sourceBytes / $queuedBytes', async ({cores, sourceBytes, queuedBytes, remote}) => {
+        vi.stubGlobal('navigator', {hardwareConcurrency: cores});
         vi.stubGlobal('Worker', NodeWorker);
         const file = fixture();
         const local = localFallback(file);

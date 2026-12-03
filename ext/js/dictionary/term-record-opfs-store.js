@@ -112,6 +112,7 @@ const COMPACT_SCORE_TABLE_MIN_ROWS = 64;
 const LOOKUP_INDEX_FLUSH_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES = 2 * 1024 * 1024;
 const MIN_INDEX_WORKER_SOURCE_BYTES = 1024 * 1024 * 1024;
+const TWO_CORE_INDEX_WORKER_SOURCE_BYTES = 512 * 1024 * 1024;
 const MAX_COMPACT_LOOKUP_INDEX_ROWS = MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS;
 const PERSISTED_ONLY_IMPORT_ROW_THRESHOLD = 250000;
 const STORAGE_READ_RETRY_COUNT = 2;
@@ -4731,10 +4732,11 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
      */
     async _readPersistentDictionaryIndex(directory, dictionaryName, states, isCurrent, selection = null) {
         const nativeValidator = selection !== null && [...selection.values()].some(({chunks}) => chunks.length > 0) ?
-            import('./term-lookup-native-validation.js').then(({loadCompactIndexValidator}) => loadCompactIndexValidator()).catch(() => null) :
+            import('./term-lookup-native-validation.js').then(({loadNativeLookupChecks}) => loadNativeLookupChecks()).catch(() => null) :
             null;
         /** @type {import('./term-lookup-native-validation.js').ValidateCompactIndex|null|undefined} */
         let validateCompact = nativeValidator === null ? null : void 0;
+        let checksum = hashLookupIndexBytes;
         /** @type {PersistentRecordChunk[]} */
         const recordChunks = [];
         /** @type {Awaited<ReturnType<TermRecordOpfsStore['_openRangedLookupIndexReader']>>} */
@@ -4998,17 +5000,23 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     } catch (error) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index framing is invalid for ${state.fileName}`, error);
                     }
+                    if (typeof validateCompact === 'undefined') {
+                        const checks = await nativeValidator;
+                        if (!isCurrent()) { return null; }
+                        validateCompact = checks?.validate ?? null;
+                        checksum = checks?.checksum ?? hashLookupIndexBytes;
+                    }
                     if (
                         sections.base.byteLength !== baseLength ||
-                        hashLookupIndexBytes(sections.base) !== baseHash
+                        checksum(sections.base) !== baseHash
                     ) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index authoritative base checksum failed for ${state.fileName}`);
                     }
-                    if (hashLookupIndexBytes(sections.derived) !== derivedHash) {
+                    if (checksum(sections.derived) !== derivedHash) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index derived checksum failed for ${state.fileName}`);
                     }
                     const recordFields = chunkBody.subarray(payloadLength);
-                    if (hashLookupIndexBytes(recordFields) !== recordFieldsHash) {
+                    if (checksum(recordFields) !== recordFieldsHash) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index record fields checksum failed for ${state.fileName}`);
                     }
                     let compactRecordFields;
@@ -5024,10 +5032,6 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     }
                     let lookupIndex;
                     try {
-                        if (typeof validateCompact === 'undefined') {
-                            validateCompact = await nativeValidator;
-                            if (!isCurrent()) { return null; }
-                        }
                         lookupIndex = parseChecksummedPersistedTermLookupIndex(payload, validateCompact);
                     } catch (error) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index payload is invalid for ${state.fileName}`, error);
@@ -6984,7 +6988,7 @@ view.chunks :
             return;
         }
         /* eslint-disable @stylistic/semi */
-        const workerMayOwnChunk = (this._rawTermBankSourceBytes ?? 0) >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null
+        const workerMayOwnChunk = this._hasSourceForIndexWorker() || this._importIndexWorkerPromise !== null
         const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ?
             (workerMayOwnChunk ? new Uint8Array(chunk) : chunk) :
             null
@@ -7265,6 +7269,14 @@ view.chunks :
         }
     }
 
+    /** @returns {boolean} */
+    _hasSourceForIndexWorker() {
+        const bytes = this._rawTermBankSourceBytes ?? 0;
+        if (bytes >= MIN_INDEX_WORKER_SOURCE_BYTES) { return true; }
+        const cores = globalThis.navigator?.hardwareConcurrency;
+        return cores === 2 && bytes >= TWO_CORE_INDEX_WORKER_SOURCE_BYTES;
+    }
+
     /**
      * Creates and initializes a fresh lookup-index writer by truncating it to zero bytes.
      * The synchronous opener owns its access-handle truncation; the fallback is truncated here.
@@ -7280,8 +7292,7 @@ view.chunks :
             // sidecars first written at finalization still use the local path
             // unless a worker already belongs to this eligible session.
             if (
-                this._rawTermBankSourceBytes !== null &&
-                this._rawTermBankSourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES &&
+                this._hasSourceForIndexWorker() &&
                 (this._importIndexWorkerPromise !== null || state.lookupIndexQueuedBytes >= EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES)
             ) {
                 this._importIndexWorkerPromise ??= createImportIndexWorkerClient();
