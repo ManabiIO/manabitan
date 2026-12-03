@@ -14,7 +14,9 @@ from pathlib import Path
 import shutil
 import statistics
 import subprocess
+import tempfile
 import time
+import zipfile
 
 from chromium_memory import run_with_sampling
 from overlay_helpers import memory_overlay, route_receipt, schedule
@@ -27,6 +29,27 @@ study = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(study)
 study.PROTOCOL_PATH = HERE / "protocol.json"
 command, save, digest = study.command, study.write_json, study.sha256
+
+
+def normalize_release_zip(package):
+    """Canonicalize container metadata while preserving every packaged member byte."""
+    package = Path(package)
+    fd, temporary_name = tempfile.mkstemp(prefix="canonical-package-", suffix=".zip", dir=package.parent)
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        with zipfile.ZipFile(package, "r") as source, zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as target:
+            target.comment = source.comment
+            for original in sorted(source.infolist(), key=lambda entry: entry.filename):
+                normalized = zipfile.ZipInfo(original.filename, date_time=(1980, 1, 1, 0, 0, 0))
+                normalized.compress_type = zipfile.ZIP_DEFLATED
+                normalized.create_system = original.create_system
+                normalized.external_attr = original.external_attr
+                normalized.internal_attr = original.internal_attr
+                normalized.comment = original.comment
+                target.writestr(normalized, source.read(original.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        os.replace(temporary, package)
+    return package
 
 
 def main():
@@ -81,6 +104,14 @@ def main():
     arms, receipts, members = {}, {}, {}
     for arm, commit in [("A", config["base"]), ("B", candidate["commit"])]:
         location, receipt, hashes = study.prepare_arm("memory-" + arm, commit, output, cache)
+        package = location / "builds/manabitan-chrome.zip"
+        original_package_sha = receipt["packageSha256"]
+        normalize_release_zip(package)
+        receipt["unmodifiedPackageSha256"] = original_package_sha
+        receipt["packageSha256"] = digest(package)
+        receipt["packageNormalization"] = "sorted members; fixed 1980-01-01 timestamp; DEFLATE level 9; member bytes unchanged"
+        save(output / f"package-memory-{arm}-receipt.json", receipt)
+        shutil.copyfile(package, output / f"package-memory-{arm}.zip")
         arms[arm], receipts[arm], members[arm] = location, receipt, hashes
         harness_path = location / "test/chromium/extension-two-dictionary-import.e2e.js"
         if digest(harness_path) != plan["originalHarnessSha256"]:

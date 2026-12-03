@@ -1,16 +1,18 @@
 """Coverage and clock witnesses for the separate import-only memory observer."""
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import time
+import zipfile
 import unittest
 
 from chromium_memory import summarize_import_window
 from audit_memory import audit_cell
-from run_memory import memory_overlay, schedule
+from run_memory import memory_overlay, normalize_release_zip, schedule
 from overlay_helpers import route_receipt
 
 
@@ -39,6 +41,19 @@ class ImportWindowWitness(unittest.TestCase):
         self.assertEqual(''.join(x['arm'] for x in schedule(2)), 'BAABBA')
         for rep in (1, 2):
             self.assertEqual([x['pair'] for x in schedule(rep)], [1, 1, 2, 2, 3, 3])
+
+    def test_zip_normalization_makes_equal_members_byte_identical(self):
+        with tempfile.TemporaryDirectory(prefix="memory-zip-normalization-") as directory:
+            root = Path(directory)
+            for index, timestamp in enumerate(((2026, 12, 1, 1, 2, 4), (2026, 12, 2, 3, 4, 6))):
+                path = root / f"package-{index}.zip"
+                with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    entry = zipfile.ZipInfo("member.js", date_time=timestamp)
+                    entry.external_attr = 0o100644 << 16
+                    archive.writestr(entry, b"same package bytes")
+                normalize_release_zip(path)
+            self.assertEqual(hashlib.sha256((root / "package-0.zip").read_bytes()).hexdigest(),
+                             hashlib.sha256((root / "package-1.zip").read_bytes()).hexdigest())
 
     def test_route_receipt_requires_and_extracts_effective_importer_metrics(self):
         metrics = {"dedupGroupLocalChunkCount": 22, "dedupGroupLocalUniqueCount": 363277,
