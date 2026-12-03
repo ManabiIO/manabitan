@@ -112,7 +112,6 @@ const COMPACT_SCORE_TABLE_MIN_ROWS = 64;
 const LOOKUP_INDEX_FLUSH_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES = 2 * 1024 * 1024;
 const MIN_INDEX_WORKER_SOURCE_BYTES = 1024 * 1024 * 1024;
-const TWO_CORE_INDEX_WORKER_SOURCE_BYTES = 512 * 1024 * 1024;
 const MAX_COMPACT_LOOKUP_INDEX_ROWS = MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS;
 const PERSISTED_ONLY_IMPORT_ROW_THRESHOLD = 250000;
 const STORAGE_READ_RETRY_COUNT = 2;
@@ -6988,7 +6987,7 @@ view.chunks :
             return;
         }
         /* eslint-disable @stylistic/semi */
-        const workerMayOwnChunk = this._hasSourceForIndexWorker() || this._importIndexWorkerPromise !== null
+        const workerMayOwnChunk = (this._rawTermBankSourceBytes ?? 0) >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null
         const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ?
             (workerMayOwnChunk ? new Uint8Array(chunk) : chunk) :
             null
@@ -7269,14 +7268,6 @@ view.chunks :
         }
     }
 
-    /** @returns {boolean} */
-    _hasSourceForIndexWorker() {
-        const bytes = this._rawTermBankSourceBytes ?? 0;
-        if (bytes >= MIN_INDEX_WORKER_SOURCE_BYTES) { return true; }
-        const cores = globalThis.navigator?.hardwareConcurrency;
-        return cores === 2 && bytes >= TWO_CORE_INDEX_WORKER_SOURCE_BYTES;
-    }
-
     /**
      * Creates and initializes a fresh lookup-index writer by truncating it to zero bytes.
      * The synchronous opener owns its access-handle truncation; the fallback is truncated here.
@@ -7292,7 +7283,8 @@ view.chunks :
             // sidecars first written at finalization still use the local path
             // unless a worker already belongs to this eligible session.
             if (
-                this._hasSourceForIndexWorker() &&
+                this._rawTermBankSourceBytes !== null &&
+                this._rawTermBankSourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES &&
                 (this._importIndexWorkerPromise !== null || state.lookupIndexQueuedBytes >= EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES)
             ) {
                 this._importIndexWorkerPromise ??= createImportIndexWorkerClient();
