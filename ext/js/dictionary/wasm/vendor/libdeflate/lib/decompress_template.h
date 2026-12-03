@@ -595,11 +595,15 @@ have_decode_tables:
 		if (offset >= 16) {
 			do {
 				__builtin_memcpy(dst, src, 16);
-				dst += 16;
-				src += 16;
+				__builtin_memcpy(dst + 16, src + 16, 16);
+				dst += 32;
+				src += 32;
+				if (dst >= out_next)
+					break;
 				__builtin_memcpy(dst, src, 16);
-				dst += 16;
-				src += 16;
+				__builtin_memcpy(dst + 16, src + 16, 16);
+				dst += 32;
+				src += 32;
 			} while (dst < out_next);
 		} else
 #endif
