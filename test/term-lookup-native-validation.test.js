@@ -43,6 +43,37 @@ function encodeIndex(sequence = 54) {
     ]);
 }
 
+test('validates zero-reading posting tables and checks their complete offsets and row keys', () => {
+    const rows = [
+        {expressionBytes: encoder.encode('日本語'), readingBytes: null, sequence: 54},
+        {expressionBytes: encoder.encode('日本語'), readingBytes: null, sequence: 55},
+        {expressionBytes: encoder.encode('日本'), readingBytes: null, sequence: null},
+        {expressionBytes: encoder.encode('語彙'), readingBytes: null, sequence: 71},
+        {expressionBytes: encoder.encode('語'), readingBytes: null, sequence: 72},
+        {expressionBytes: encoder.encode('日本語'), readingBytes: null, sequence: null},
+        {expressionBytes: encoder.encode('語彙'), readingBytes: null, sequence: 71},
+    ];
+    const payload = encodePersistedTermLookupIndex(rows);
+    const reference = parseChecksummedPersistedTermLookupIndex(payload);
+    expect(reference.readingPostingRows).toHaveLength(0);
+    expect([...reference.readingPostingOffsets].every((value) => value === 0)).toBe(true);
+    expect([...reference.readingKeys].every((value) => value === 0xffff)).toBe(true);
+    expect(validate(payload, reference)).toBe(true);
+
+    const parsed = parseChecksummedPersistedTermLookupIndex(payload, validate);
+    expect(findExactRows(parsed, encoder.encode('日本語'), 'expression')).toEqual([0, 1, 5]);
+    expect(findExactRows(parsed, encoder.encode('にほんご'), 'reading')).toEqual([]);
+    expect(findSequenceRows(parsed, 71)).toEqual(findSequenceRows(reference, 71));
+
+    reference.readingKeys[6] = 0;
+    expect(validate(payload, reference)).toBe(false);
+    reference.readingKeys[6] = 0xffff;
+    expect(validate(payload, reference)).toBe(true);
+
+    reference.readingPostingOffsets[reference.readingPostingOffsets.length - 1] = 1;
+    expect(validate(payload, reference)).toBe(false);
+});
+
 test('validates compact postings in a payload view with a nonzero byte offset', () => {
     const encoded = encodeIndex();
     const prefixed = new Uint8Array(encoded.byteLength + 4);
