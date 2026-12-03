@@ -93,6 +93,14 @@ export class SyncImportIndexWriter {
         this._pendingYield = null;
     }
 
+    /**
+     * Current cursor. Await the queued operation before inspecting its completed position.
+     * @returns {number}
+     */
+    get position() {
+        return this._position;
+    }
+
     /** @param {number} offset */
     async seek(offset) {
         this._validatePosition(offset);

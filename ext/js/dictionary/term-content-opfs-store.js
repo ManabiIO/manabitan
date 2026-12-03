@@ -17,6 +17,7 @@
 
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
+import {SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {toError} from '../core/to-error.js';
 import {createDictionaryImportSessionId} from './dictionary-import-journal.js';
 
@@ -81,12 +82,16 @@ export class TermContentIntegrityError extends Error {
     }
 }
 
+/** @typedef {{access: FileSystemSyncAccessHandle, writer: SyncImportIndexWriter|null, fileHandle: FileSystemFileHandle, active: boolean, released: boolean, releaseError: Error|null}} FirstLegacySyncWriter */
+
 export class TermContentOpfsStore {
     constructor() {
         /** @type {FileSystemFileHandle|null} */
         this._fileHandle = null;
         /** @type {FileSystemWritableFileStream|null} */
         this._writable = null;
+        /** @type {FirstLegacySyncWriter|null} */
+        this._firstLegacySyncWriter = null;
         /** @type {Array<{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}>} */
         this._segmentStates = [];
         /** @type {Uint8Array[]} */
@@ -495,6 +500,140 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Reserve without writing. The database must have proved a truly empty
+     * legacy generation and will durably write its journal before activation.
+     * @param {import('dictionary-import-journal').TermContentCheckpoint} checkpoint
+     * @returns {Promise<boolean>}
+     */
+    async reserveFirstLegacySyncWriter(checkpoint) {
+        return await this._runMutationExclusive(async () => {
+            const state = this._getActiveSegmentState();
+            if (
+                checkpoint.version === 2 || checkpoint.segments.length !== 1 ||
+                checkpoint.segments[0].fileName !== FILE_NAME || checkpoint.segments[0].fileLength !== 0 ||
+                this._committedRoot !== null || this._logicalBase !== 0 || this._length !== 0 ||
+                this._segmentStates.length !== 1 || state === null || state.index !== 0 ||
+                state.fileName !== FILE_NAME || state.startOffset !== 0 || state.fileLength !== 0 ||
+                this._writable !== null || this._firstLegacySyncWriter !== null || this._importSessionActive ||
+                typeof state.fileHandle.createSyncAccessHandle !== 'function'
+            ) { return false; }
+
+            // Do the ordinary pre-import snapshot setup before holding the
+            // exclusive handle. The read path closes any active writer.
+            if (!this._loadedForRead) { await this._ensureLoadedForRead(); }
+            if (state !== this._getActiveSegmentState() || state.fileLength !== 0 || this._length !== 0) {
+                throw new Error('Fresh term-content segment changed during admission');
+            }
+
+            let access;
+            try { access = await state.fileHandle.createSyncAccessHandle(); } catch (error) {
+                if (error instanceof Error && error.name === 'NotSupportedError') { return false; }
+                throw error;
+            }
+            /** @type {FirstLegacySyncWriter} */
+            const reservation = {
+                access,
+                writer: null,
+                fileHandle: state.fileHandle,
+                active: false,
+                released: false,
+                releaseError: null,
+            };
+            this._firstLegacySyncWriter = reservation;
+            try {
+                if (access.getSize() !== 0) { throw new Error('Fresh term-content segment is not empty under the lock'); }
+                /** @type {SyncImportIndexWriter} */
+                const writer = new SyncImportIndexWriter({
+                    write: (bytes, options) => access.write(bytes, options),
+                    truncate: () => { throw new Error('First content sync writer may not truncate'); },
+                    flush: () => {
+                        if (access.getSize() !== writer.position) {
+                            throw new Error('First content sync writer did not persist the expected extent');
+                        }
+                        access.flush();
+                    },
+                    close: () => this._releaseFirstLegacySyncHandle(reservation),
+                });
+                reservation.writer = writer;
+            } catch (error) {
+                try {
+                    await this._finishFirstLegacySyncWriter(true);
+                } catch (releaseError) {
+                    throw new AggregateError([error, releaseError], 'Could not safely abandon first content sync writer reservation');
+                }
+                throw error;
+            }
+            return true;
+        });
+    }
+
+    /**
+     * @param {FirstLegacySyncWriter} reservation
+     * @throws {Error} If closing the reserved synchronous access handle fails.
+     */
+    _releaseFirstLegacySyncHandle(reservation) {
+        if (reservation.releaseError !== null) { throw reservation.releaseError; }
+        try {
+            reservation.access.close();
+            reservation.released = true;
+        } catch (error) {
+            reservation.releaseError = error instanceof Error ? error : new Error(String(error));
+            throw reservation.releaseError;
+        }
+    }
+
+    /**
+     * @param {boolean} abort
+     */
+    async _finishFirstLegacySyncWriter(abort) {
+        const reservation = this._firstLegacySyncWriter;
+        if (reservation === null) { return; }
+        if (reservation.releaseError !== null) { throw reservation.releaseError; }
+        try {
+            if (reservation.writer === null) {
+                this._releaseFirstLegacySyncHandle(reservation);
+            } else if (abort) {
+                await reservation.writer.abort();
+            } else {
+                await reservation.writer.close();
+            }
+        } catch (error) {
+            // The writer also reports the original write failure after a
+            // successful release. Rollback may restore the owned zero target.
+            if (!abort || !reservation.released) { throw error; }
+        } finally {
+            if (reservation.released) { this._firstLegacySyncWriter = null; }
+        }
+    }
+
+    /**
+     * @param {Uint8Array[]} chunks
+     * @param {number} size
+     * @returns {Promise<boolean>}
+     */
+    async _tryWriteFirstLegacySyncChunks(chunks, size) {
+        const reservation = this._firstLegacySyncWriter;
+        if (reservation === null) { return false; }
+        const segment = this._getActiveSegmentState();
+        const writer = reservation.writer;
+        if (!reservation.active || writer === null || segment === null ||
+        segment.fileHandle !== reservation.fileHandle || segment.fileLength !== writer.position) {
+            throw new Error('First content sync writer lost its append position');
+        }
+        if (size > MAX_FILE_SEGMENT_BYTES - segment.fileLength) {
+            await this._closeWritable();
+            return false;
+        }
+        await writer.writeChunks(chunks);
+        if (this._firstLegacySyncWriter !== reservation || this._getActiveSegmentState() !== segment ||
+        writer.position !== segment.fileLength + size) {
+            throw new Error('First content sync writer did not append the expected span');
+        }
+        this._advancePersistedContent(segment, size);
+        return true;
+    }
+
+    /**
      * @param {import('dictionary-import-journal').TermContentCheckpoint} [checkpoint]
      * @returns {Promise<void>}
      */
@@ -555,6 +694,15 @@ export class TermContentOpfsStore {
                 return;
             }
             try {
+                if (this._firstLegacySyncWriter !== null) {
+                    const reservation = this._firstLegacySyncWriter;
+                    if (reservation.writer === null || reservation.fileHandle !== this._fileHandle ||
+                    !this._loadedForRead || this._length !== 0) {
+                        throw new Error('First content sync writer reservation changed before import activation');
+                    }
+                    reservation.active = true;
+                    return;
+                }
                 this._writable = await this._fileHandle.createWritable({keepExistingData: true});
                 const seekOffset = this._getActiveSegmentState()?.fileLength ?? 0;
                 if (seekOffset !== 0) {
@@ -703,7 +851,9 @@ export class TermContentOpfsStore {
                 await rollback();
             } catch (error) {
                 // Failed restoration cannot reopen admission over unverified bytes.
-                this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
+                const rollbackError = error instanceof Error ? error : new Error(String(error));
+                this._queuedWriteError ??= rollbackError;
+                if (this._firstLegacySyncWriter?.releaseError) { throw rollbackError; }
                 throw this._queuedWriteError;
             }
         });
@@ -783,6 +933,9 @@ export class TermContentOpfsStore {
                 });
             }
         }
+        // A direct handle must be released before rollback attempts any
+        // physical restore. An uncertain close deliberately retains the journal.
+        await this._finishFirstLegacySyncWriter(true);
         this._queuedWritePromise = null;
         this._queuedWriteError = null;
         this._inFlightWriteBytes = 0;
@@ -812,7 +965,7 @@ export class TermContentOpfsStore {
         await this._runMutationExclusive(async () => {
             try {
                 if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
-                if (!this._importSessionActive && this._writable === null) {
+                if (!this._importSessionActive && this._writable === null && this._firstLegacySyncWriter === null) {
                     return;
                 }
                 const tStart = safePerformance.now();
@@ -1649,7 +1802,9 @@ export class TermContentOpfsStore {
             this._writeDrainMetrics.mergedWriteBytes += groupBytes;
             // Blob construction lets the browser assemble the write payload
             // without allocating and filling another large JavaScript buffer.
-            await this._writeDataToActiveSegments(new Blob(group));
+            if (this._firstLegacySyncWriter === null || !await this._tryWriteFirstLegacySyncChunks(group, groupBytes)) {
+                await this._writeDataToActiveSegments(new Blob(group));
+            }
             group = [];
             groupBytes = 0;
         };
@@ -1668,10 +1823,16 @@ export class TermContentOpfsStore {
         await flushGroup();
     }
 
-    /**
-     * @returns {Promise<void>}
-     */
+    /** @returns {Promise<void>} */
     async _closeWritable() {
+        if (this._firstLegacySyncWriter !== null) {
+            try {
+                await this._finishFirstLegacySyncWriter(false);
+            } catch (error) {
+                this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
+                throw this._queuedWriteError;
+            }
+        }
         if (this._writable === null) {
             return;
         }
@@ -2829,6 +2990,15 @@ export class TermContentOpfsStore {
      */
     async _writeDataToActiveSegmentsInternal(data, recordMetrics) {
         const size = data instanceof Blob ? data.size : data.byteLength;
+        if (this._firstLegacySyncWriter !== null && size > 0) {
+            if (data instanceof Blob) {
+                // Prefetched Blob writes keep their stock streaming behavior.
+                // Do not materialize the Blob or reacquire a direct handle.
+                await this._closeWritable();
+            } else if (await this._tryWriteFirstLegacySyncChunks([data], size)) {
+                return;
+            }
+        }
         let blobOffset = 0;
         while (blobOffset < size) {
             const activeSegment = this._getActiveSegmentState();
@@ -2878,17 +3048,21 @@ export class TermContentOpfsStore {
             }
             const currentActiveSegment = this._getActiveSegmentState();
             if (currentActiveSegment !== null) {
-                currentActiveSegment.fileLength += chunkSize;
-                // The append cursor adds persisted and still-in-flight bytes.
-                // Once a queued write advances the persisted length, subtract
-                // exactly that progress before another append can observe it.
-                // Keeping the entire drain batch counted until completion would
-                // double-count completed groups and publish offsets past EOF.
-                this._inFlightWriteBytes = Math.max(0, this._inFlightWriteBytes - chunkSize);
-                this._length = Math.max(this._length, currentActiveSegment.startOffset + currentActiveSegment.fileLength);
+                this._advancePersistedContent(currentActiveSegment, chunkSize);
             }
             blobOffset += chunkSize;
         }
+    }
+
+    /**
+     * @param {NonNullable<ReturnType<TermContentOpfsStore['_getActiveSegmentState']>>} segment
+     * @param {number} length
+     */
+    _advancePersistedContent(segment, length) {
+        segment.fileLength += length;
+        // Move bytes from the pending cursor to the persisted cursor together.
+        this._inFlightWriteBytes = Math.max(0, this._inFlightWriteBytes - length);
+        this._length = Math.max(this._length, segment.startOffset + segment.fileLength);
     }
 
     /**
