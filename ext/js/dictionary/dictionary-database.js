@@ -37,6 +37,7 @@ import {
     compressTermContentZstd,
     initializeTermContentZstd,
     logTermContentZstdError,
+    prewarmTermContentCompression,
     registerTermContentZstdDictionary,
     resolveTermContentZstdDictName,
 } from './zstd-term-content.js';
@@ -973,7 +974,9 @@ export class DictionaryDatabase {
             this._isOpening = true;
             try {
                 await this._openConnection();
-                await initializeTermContentZstd();
+                // Opening the connection restores the committed dictionary mappings.
+                // Keep the eager first import while allowing populated profiles to open for reads.
+                await initializeTermContentZstd(void 0, {prewarmWorkers: this._termRecordStorageNameByDictionary.size === 0});
                 this._termContentZstdInitialized = true;
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();
@@ -1532,6 +1535,7 @@ export class DictionaryDatabase {
         // Reserve ownership before the first await so two import requests cannot
         // initialize overlapping journals and OPFS sessions.
         this._beginBulkImportLifecycle();
+        prewarmTermContentCompression();
         const setupPromise = this._startBulkImportSetup(db, sampleSparseTermContent, firstWriterPlaceholder);
         this._bulkImportSetupPromise = setupPromise;
         try {
