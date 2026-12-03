@@ -2451,40 +2451,90 @@ static int encode_term_content_token_binary_row(
     static const uint8_t MAGIC[] = "MBR6";
     static const uint8_t EMPTY_QUOTED[] = "\"\"";
     const uint32_t row_start = *cursor;
-    if (!write_content_bytes(out, out_capacity, cursor, MAGIC, sizeof(MAGIC) - 1u)) { return 0; }
-
-    const uint32_t field_starts[3] = {
-        row->rules_start,
-        row->definition_tags_start,
-        row->term_tags_start,
-    };
-    const uint32_t field_lengths[3] = {
-        row->rules_length,
-        row->definition_tags_length,
-        row->term_tags_length,
-    };
-    for (uint32_t i = 0u; i < 3u; ++i) {
-        const uint32_t field_length = field_lengths[i];
-        if (field_length > 0u && !is_null_token(src, field_starts[i], field_length)) {
-            if (!write_content_bytes(out, out_capacity, cursor, src + field_starts[i], field_length)) { return 0; }
-        } else {
-            if (!write_content_bytes(out, out_capacity, cursor, EMPTY_QUOTED, sizeof(EMPTY_QUOTED) - 1u)) { return 0; }
+    int wrote_fixed_fields = 0;
+    /* The ordinary row already owns exact token spans. Reserve the entire row
+     * before writing its fixed outer fields and the two unchanged source spans. */
+    if (
+        row->rules_length == 2u && row->term_tags_length == 2u &&
+        row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u &&
+        row->definition_tags_length > 0u &&
+        !is_null_token(src, row->definition_tags_start, row->definition_tags_length)
+    ) {
+        uint16_t rules_token;
+        uint16_t term_tags_token;
+        __builtin_memcpy(&rules_token, src + row->rules_start, sizeof(rules_token));
+        __builtin_memcpy(&term_tags_token, src + row->term_tags_start, sizeof(term_tags_token));
+        if (rules_token == 0x2222u && term_tags_token == 0x2222u) {
+            static const uint8_t PREFIX[] = "MBR6\"\"\0";
+            static const uint8_t SUFFIX[] = "\0\"\"\0";
+            const uint32_t fixed_length = sizeof(PREFIX) + sizeof(SUFFIX) - 2u;
+            const uint32_t definition_length = row->definition_tags_length;
+            const uint32_t glossary_length = row->glossary_length;
+            if (row_start > out_capacity) { return 0; }
+            const uint32_t available = out_capacity - row_start;
+            if (
+                available < fixed_length || definition_length > available - fixed_length ||
+                glossary_length > available - fixed_length - definition_length
+            ) { return 0; }
+            uint8_t* const dst = out + row_start;
+            __builtin_memcpy(dst, PREFIX, sizeof(PREFIX) - 1u);
+            __builtin_memcpy(dst + sizeof(PREFIX) - 1u, src + row->definition_tags_start, definition_length);
+            __builtin_memcpy(dst + sizeof(PREFIX) - 1u + definition_length, SUFFIX, sizeof(SUFFIX) - 1u);
+            __builtin_memcpy(dst + fixed_length + definition_length, src + row->glossary_start, glossary_length);
+            *cursor = row_start + fixed_length + definition_length + glossary_length;
+            wrote_fixed_fields = 1;
         }
-        if (!write_content_byte(out, out_capacity, cursor, 0u)) { return 0; }
     }
 
-    if (row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u) {
-        if (!write_content_bytes(
-                out,
-                out_capacity,
-                cursor,
-                src + row->glossary_start,
-                row->glossary_length
-            )) { return 0; }
-    } else if (row->glossary_length > 0u) {
-        int normalized = 0;
-        if ((experiment_mask & EXPERIMENT_FAST_GLOSSARY_NORMALIZATION) != 0u) {
-            normalized = write_fast_top_level_glossary(
+    if (!wrote_fixed_fields) {
+        if (!write_content_bytes(out, out_capacity, cursor, MAGIC, sizeof(MAGIC) - 1u)) { return 0; }
+
+        const uint32_t field_starts[3] = {
+            row->rules_start,
+            row->definition_tags_start,
+            row->term_tags_start,
+        };
+        const uint32_t field_lengths[3] = {
+            row->rules_length,
+            row->definition_tags_length,
+            row->term_tags_length,
+        };
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const uint32_t field_length = field_lengths[i];
+            if (field_length > 0u && !is_null_token(src, field_starts[i], field_length)) {
+                if (!write_content_bytes(out, out_capacity, cursor, src + field_starts[i], field_length)) { return 0; }
+            } else {
+                if (!write_content_bytes(out, out_capacity, cursor, EMPTY_QUOTED, sizeof(EMPTY_QUOTED) - 1u)) { return 0; }
+            }
+            if (!write_content_byte(out, out_capacity, cursor, 0u)) { return 0; }
+        }
+
+        if (row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u) {
+            if (!write_content_bytes(
+                    out,
+                    out_capacity,
+                    cursor,
+                    src + row->glossary_start,
+                    row->glossary_length
+                )) { return 0; }
+        } else if (row->glossary_length > 0u) {
+            int normalized = 0;
+            if ((experiment_mask & EXPERIMENT_FAST_GLOSSARY_NORMALIZATION) != 0u) {
+                normalized = write_fast_top_level_glossary(
+                    src,
+                    row->glossary_start + row->glossary_length,
+                    row->glossary_start,
+                    row->glossary_start + row->glossary_length,
+                    out,
+                    out_capacity,
+                    cursor
+                );
+                if (experiment_stats != 0) {
+                    if (normalized) { ++experiment_stats[3]; }
+                    else { ++experiment_stats[4]; }
+                }
+            }
+            if (!normalized && !write_normalized_glossary_value(
                 src,
                 row->glossary_start + row->glossary_length,
                 row->glossary_start,
@@ -2492,24 +2542,11 @@ static int encode_term_content_token_binary_row(
                 out,
                 out_capacity,
                 cursor
-            );
-            if (experiment_stats != 0) {
-                if (normalized) { ++experiment_stats[3]; }
-                else { ++experiment_stats[4]; }
-            }
+            )) { return 0; }
+        } else {
+            static const uint8_t EMPTY_ARRAY[] = "[]";
+            if (!write_content_bytes(out, out_capacity, cursor, EMPTY_ARRAY, sizeof(EMPTY_ARRAY) - 1u)) { return 0; }
         }
-        if (!normalized && !write_normalized_glossary_value(
-            src,
-            row->glossary_start + row->glossary_length,
-            row->glossary_start,
-            row->glossary_start + row->glossary_length,
-            out,
-            out_capacity,
-            cursor
-        )) { return 0; }
-    } else {
-        static const uint8_t EMPTY_ARRAY[] = "[]";
-        if (!write_content_bytes(out, out_capacity, cursor, EMPTY_ARRAY, sizeof(EMPTY_ARRAY) - 1u)) { return 0; }
     }
 
     const uint32_t row_length = *cursor - row_start;
