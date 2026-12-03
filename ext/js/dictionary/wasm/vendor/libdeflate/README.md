@@ -15,6 +15,8 @@ The wrapper owns one static decompressor per WebAssembly instance. Parser worker
 
 This deliberately depends on the pinned internal decompressor construction contract: zero-initialized tables and `static_codes_loaded` are sufficient for decoding; the unused `free_func` is never called because the static object is never passed to the upstream free API. A future reentrant/shared-instance execution model requires a different ownership design.
 
+The wasm32 SIMD build copies matches with distances of at least 16 bytes two lanes at a time in the fast loop. Each lane loads after the preceding store. This preserves overlapping matches with distances from 16 through 31 bytes. The maximum extra write of 31 bytes fits the decoder’s existing fast-loop output allowance. Shorter distances and the final bounded loop use the original copy routines.
+
 ## Upgrade requirements
 
 Review the upstream constructor, decoder state after failure, internal structure and full-buffer result semantics before replacing files. Preserve license notices and record a new immutable source hash. Do not disable safety checks or accept trailing bytes. Rebuild and require zero WebAssembly imports.
