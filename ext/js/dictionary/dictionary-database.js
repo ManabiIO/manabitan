@@ -8889,7 +8889,7 @@ db.selectObjects(`
      */
     async _bulkAddTerms(items, start, count) {
         await this._withGroupLocalContentDedupOwner(async () => {
-            if (count > 0) { this._fallbackGroupLocalContentDedup(); }
+            if (count > 0 && this._sparseTermContentSample === null) { this._fallbackGroupLocalContentDedup(); }
             await this._bulkAddTermsAfterGroupLocalFallback(items, start, count);
         });
     }
@@ -11342,7 +11342,7 @@ this._readTermContentSignature(
      */
     async _bulkAddArtifactTermsChunkWithoutContentDedup(chunk) {
         await this._withGroupLocalContentDedupOwner(async () => {
-            if (chunk.rowCount > 0) { this._fallbackGroupLocalContentDedup(); }
+            if (chunk.rowCount > 0 && this._sparseTermContentSample === null) { this._fallbackGroupLocalContentDedup(); }
             await this._bulkAddArtifactTermsChunkWithoutContentDedupOwned(chunk);
         });
     }

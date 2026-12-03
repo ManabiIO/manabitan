@@ -352,7 +352,7 @@ describe('bounded source-group content dedup', () => {
     test('retains the complete pending range without global hash columns or a per-unique journal', async () => {
         const {database} = createDatabase();
         const {chunk} = createChunk();
-        const resolved = await Reflect.get(database, '_resolveArtifactTermContentDedup').call(database, chunk, false, true);
+        const resolved = await Reflect.get(database, '_resolveArtifactTermContentDedup').call(database, chunk, false, false, true);
         expect(resolved.pendingContentCount).toBe(2);
         expect(resolved.pendingPlanUniqueStart).toBe(0);
         expect(resolved.pendingPlanUniqueIndexes).toHaveLength(0);
