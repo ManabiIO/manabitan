@@ -4,7 +4,7 @@
  */
 
 import {Buffer} from 'node:buffer';
-import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -34,7 +34,7 @@ beforeAll(async () => {
     await writeFile(join(directory, 'package.json'), '{"type":"module"}');
     await writeFile(path, bundle);
     await writeFile(join(extension, 'lib/term-bank-parser.wasm'), await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url)));
-    bundledUrl = pathToFileURL(path).href;
+    bundledUrl = pathToFileURL(await realpath(path)).href;
 });
 
 afterAll(async () => {

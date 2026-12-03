@@ -23,7 +23,8 @@ import {
     findSequenceRows,
     parseChecksummedPersistedTermLookupIndex,
 } from '../ext/js/dictionary/term-lookup-index.js';
-import {createCompactIndexValidator} from '../ext/js/dictionary/term-lookup-native-validation.js';
+import {hashTermKeyBytes} from '../ext/js/dictionary/term-key-hash.js';
+import {createCompactIndexValidator, createIndexChecksum} from '../ext/js/dictionary/term-lookup-native-validation.js';
 
 const encoder = new TextEncoder();
 const validatorAsset = new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url);
@@ -129,4 +130,19 @@ test('validates compact columns without growing WASM memory for long key text', 
     expect(validateIndex(payload, index)).toBe(true);
     expect(memory.buffer.byteLength).toBe(initialBytes);
     expect(findSequenceRows(index, 3)).toEqual([2]);
+});
+
+test('matches persisted checksums across stripe boundaries without growing the validator heap', () => {
+    const checksum = createIndexChecksum(instance);
+    const {memory} = instance.exports;
+    if (!(memory instanceof WebAssembly.Memory)) { throw new Error('Missing validator memory'); }
+    const initialBytes = memory.buffer.byteLength;
+    const data = Uint8Array.from({length: 1024 * 1024 + 48}, (_, i) => (i * 73 + (i >>> 9)) & 255);
+    for (const offset of [0, 1, 3, 15]) {
+        for (const length of [0, 16383, 16384, 16399, 65535, 65536, 262145, 1024 * 1024, 1024 * 1024 + 15]) {
+            const bytes = data.subarray(offset, offset + length);
+            expect(checksum(bytes)).toBe(hashTermKeyBytes(bytes));
+        }
+    }
+    expect(memory.buffer.byteLength).toBe(initialBytes);
 });

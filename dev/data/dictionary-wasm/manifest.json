@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "c73296a733378032b73ba357e9e6613b09427d30d445fc20c6a1cceb7672d45b",
+    "sourceDigest": "2ff047d6a43fa79301a0d61542e43a065d8cd3fe6e1baccdd0a4200f07eb4c16",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -73,11 +73,12 @@
                 "-nostdlib",
                 "-Wl,--no-entry",
                 "-Wl,--export=validateCompactIndex",
+                "-Wl,--export=updateTermKeyHashStripes",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "35ff90a1d4cb2ff8b934563c5309652087982c2c2a0d13c475a8d9925f28b7a0"
+            "sha256": "695af6ebaa824819596b0951c6985fc4ea6e76f0d611d85df6d185eda51e229e"
         }
     ]
 }

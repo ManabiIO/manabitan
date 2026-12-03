@@ -176,3 +176,17 @@ int validateCompactIndex(const CompactIndex *index) {
     }
     return has_reading == index->reading_rows_count && has_sequence == index->sequence_rows_count;
 }
+
+/* The caller supplies aligned little-endian 16-byte stripes in validator scratch.
+ * Preserve four independent XXH32 lanes across bounded transfers. The persisted
+ * seed, tail and avalanche are shared with the ordinary JS reader. */
+void updateTermKeyHashStripes(uint32_t* lanes, const uint32_t* words, uint32_t count) {
+    uint32_t a = lanes[0], b = lanes[1], c = lanes[2], d = lanes[3];
+    for (uint32_t i = 0; i < count; ++i, words += 4) {
+        a = __builtin_rotateleft32(a + words[0] * 2246822519u, 13) * 2654435761u;
+        b = __builtin_rotateleft32(b + words[1] * 2246822519u, 13) * 2654435761u;
+        c = __builtin_rotateleft32(c + words[2] * 2246822519u, 13) * 2654435761u;
+        d = __builtin_rotateleft32(d + words[3] * 2246822519u, 13) * 2654435761u;
+    }
+    lanes[0] = a; lanes[1] = b; lanes[2] = c; lanes[3] = d;
+}

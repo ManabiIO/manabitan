@@ -756,6 +756,15 @@ function getContentOffsetDelta(offset, base) {
     return delta;
 }
 
+/** @type {ReturnType<typeof import('./term-lookup-native-validation.js').loadNativeLookupChecks>|null} */
+let nativeLookupChecks = null;
+
+/** @returns {ReturnType<typeof import('./term-lookup-native-validation.js').loadNativeLookupChecks>} */
+function getNativeLookupChecks() {
+    nativeLookupChecks ??= import('./term-lookup-native-validation.js').then(({loadNativeLookupChecks}) => loadNativeLookupChecks()).catch(() => null);
+    return nativeLookupChecks;
+}
+
 /**
  * @param {Uint8Array} bytes
  * @returns {number}
@@ -4731,10 +4740,11 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
      */
     async _readPersistentDictionaryIndex(directory, dictionaryName, states, isCurrent, selection = null) {
         const nativeValidator = selection !== null && [...selection.values()].some(({chunks}) => chunks.length > 0) ?
-            import('./term-lookup-native-validation.js').then(({loadCompactIndexValidator}) => loadCompactIndexValidator()).catch(() => null) :
+            getNativeLookupChecks() :
             null;
         /** @type {import('./term-lookup-native-validation.js').ValidateCompactIndex|null|undefined} */
         let validateCompact = nativeValidator === null ? null : void 0;
+        let checksum = hashLookupIndexBytes;
         /** @type {PersistentRecordChunk[]} */
         const recordChunks = [];
         /** @type {Awaited<ReturnType<TermRecordOpfsStore['_openRangedLookupIndexReader']>>} */
@@ -4998,17 +5008,23 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     } catch (error) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index framing is invalid for ${state.fileName}`, error);
                     }
+                    if (typeof validateCompact === 'undefined') {
+                        const checks = await nativeValidator;
+                        if (!isCurrent()) { return null; }
+                        validateCompact = checks?.validate ?? null;
+                        checksum = checks?.checksum ?? hashLookupIndexBytes;
+                    }
                     if (
                         sections.base.byteLength !== baseLength ||
-                        hashLookupIndexBytes(sections.base) !== baseHash
+                        checksum(sections.base) !== baseHash
                     ) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index authoritative base checksum failed for ${state.fileName}`);
                     }
-                    if (hashLookupIndexBytes(sections.derived) !== derivedHash) {
+                    if (checksum(sections.derived) !== derivedHash) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index derived checksum failed for ${state.fileName}`);
                     }
                     const recordFields = chunkBody.subarray(payloadLength);
-                    if (hashLookupIndexBytes(recordFields) !== recordFieldsHash) {
+                    if (checksum(recordFields) !== recordFieldsHash) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index record fields checksum failed for ${state.fileName}`);
                     }
                     let compactRecordFields;
@@ -5024,10 +5040,6 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     }
                     let lookupIndex;
                     try {
-                        if (typeof validateCompact === 'undefined') {
-                            validateCompact = await nativeValidator;
-                            if (!isCurrent()) { return null; }
-                        }
                         lookupIndex = parseChecksummedPersistedTermLookupIndex(payload, validateCompact);
                     } catch (error) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index payload is invalid for ${state.fileName}`, error);
@@ -6914,6 +6926,11 @@ view.chunks :
             lookupIndexBytes instanceof Uint8Array &&
             lookupIndexBytes.byteLength > 0
         ) {
+            // Amortize module startup only for substantial index outputs. The
+            // checksum implementation independently handles small sections in JS.
+            const checks = this._importSessionActive && lookupIndexBytes.byteLength >= 256 * 1024 ?
+                await getNativeLookupChecks() :
+null;
             const lookupIndexChunk = this._createLookupIndexChunk(
                 firstId,
                 count,
@@ -6921,6 +6938,7 @@ view.chunks :
                 lookupIndexBytes,
                 recordFields,
                 recordFieldsFormat,
+                checks?.checksum,
             );
             if (
                 this._importSessionActive && !this._exactLookupRouteAbandoned &&
@@ -7072,6 +7090,7 @@ view.chunks :
      * @param {Uint8Array} payload
      * @param {Uint8Array|null} recordFields
      * @param {number} [recordFieldsFormat=LOOKUP_INDEX_RECORD_FIELDS_FORMAT_LEGACY]
+     * @param {(bytes: Uint8Array) => number} [checksum]
      * @returns {Uint8Array}
      * @throws {Error} If the authoritative fields do not match the declared record count.
      */
@@ -7082,6 +7101,7 @@ view.chunks :
         payload,
         recordFields,
         recordFieldsFormat = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_LEGACY,
+        checksum = hashLookupIndexBytes,
     ) {
         if (!(recordFields instanceof Uint8Array)) {
             throw new Error('Invalid authoritative term-record fields');
@@ -7104,9 +7124,9 @@ view.chunks :
         writeSafeU64Le(view, 8, contentOffsetBase);
         view.setUint32(16, payload.byteLength, true);
         view.setUint32(20, base.byteLength, true);
-        view.setUint32(24, hashLookupIndexBytes(base), true);
-        view.setUint32(28, hashLookupIndexBytes(derived), true);
-        view.setUint32(32, hashLookupIndexBytes(recordFields), true);
+        view.setUint32(24, checksum(base), true);
+        view.setUint32(28, checksum(derived), true);
+        view.setUint32(32, checksum(recordFields), true);
         view.setUint32(36, recordFieldsFormat, true);
         output.set(payload, LOOKUP_INDEX_CHUNK_HEADER_BYTES);
         output.set(recordFields, LOOKUP_INDEX_CHUNK_HEADER_BYTES + payload.byteLength);
