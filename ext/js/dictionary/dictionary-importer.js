@@ -1627,15 +1627,19 @@ export class DictionaryImporter {
             // Only fresh, complete compressed groups can use the sparse index.
             // The database samples actual overlap and restores the exact index
             // if the source changes shape or exhausts its duplicate-byte budget.
-            const plainSparseSource = !useMediaPipeline && !hasArchiveImageMediaFiles &&
+            const plainSparseSource = (
+                !useMediaPipeline && !hasArchiveImageMediaFiles &&
                 termMetaFiles.length === 0 && termFiles.length >= 40 && termFiles.length <= 80 &&
                 rawTermBankSourceBytes !== null &&
-                rawTermBankSourceBytes >= 128 * 1024 * 1024 && rawTermBankSourceBytes <= 192 * 1024 * 1024;
-            const mediaSparseSource = useMediaPipeline && hasArchiveImageMediaFiles &&
+                rawTermBankSourceBytes >= 128 * 1024 * 1024 && rawTermBankSourceBytes <= 192 * 1024 * 1024
+            );
+            const mediaSparseSource = (
+                useMediaPipeline && hasArchiveImageMediaFiles &&
                 this._skipImageMetadata && this._wasmPassThroughTermContent && this._usePrecomputedContentForMediaRows &&
                 globalThis.navigator?.hardwareConcurrency === 2 && termFiles.length >= 80 && termFiles.length <= 384 &&
                 rawTermBankSourceBytes !== null &&
-                rawTermBankSourceBytes >= 256 * 1024 * 1024 && rawTermBankSourceBytes <= 768 * 1024 * 1024;
+                rawTermBankSourceBytes >= 256 * 1024 * 1024 && rawTermBankSourceBytes <= 768 * 1024 * 1024
+            );
             const sampleSparseTermContent =
                 compressedImportRunPlan !== null && version === 3 &&
                 enableTermEntryContentDedup && effectiveTermContentStorageMode === 'raw-bytes' &&

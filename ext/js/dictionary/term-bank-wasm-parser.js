@@ -3580,10 +3580,14 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
     }
     const workerCount = getParallelTermBankParserWorkerCount(options);
     const pipelineGroupsPerWorker = getParallelSourcePipelineGroupsPerWorker(options);
-    const twoCpuCompressedSource = lazy && overlapFirstCompressedGroup &&
-        workerCount === 2 && typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2;
-    const useSmallerMediaGroups = twoCpuCompressedSource && options.mediaHintFastScan === true &&
-        totalBytes >= 4 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES && sources.length >= 24;
+    const twoCpuCompressedSource = (
+        lazy && overlapFirstCompressedGroup &&
+        workerCount === 2 && typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2
+    );
+    const useSmallerMediaGroups = (
+        twoCpuCompressedSource && options.mediaHintFastScan === true &&
+        totalBytes >= 4 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES && sources.length >= 24
+    );
     const targetGroupBytes = useSmallerMediaGroups ? 12 * 1024 * 1024 : LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES;
     let requestedGroupCount = workerCount * pipelineGroupsPerWorker;
     if (lazy) {
