@@ -226,9 +226,10 @@ int32_t inflate_and_join_term_banks(
     const uint32_t* signatures = (const uint32_t*)(uintptr_t)signatures_ptr;
     uint8_t* output = (uint8_t*)(uintptr_t)output_ptr;
     uint32_t* bank_spans = (uint32_t*)(uintptr_t)bank_spans_ptr;
+    const int contiguous_singleton = source_count == 1u && bank_spans_ptr == 0u;
     uint32_t cursor = bank_spans_ptr == 0u ? 1u : 0u;
     uint32_t nonempty_sources = 0u;
-    if (bank_spans_ptr == 0u) { output[0] = '['; }
+    if (bank_spans_ptr == 0u && !contiguous_singleton) { output[0] = '['; }
 
     for (uint32_t i = 0u; i < source_count; ++i) {
         const uint32_t input_offset = input_offsets[i];
@@ -241,7 +242,9 @@ int32_t inflate_and_join_term_banks(
         ) {
             return -1;
         }
-        uint8_t* inflated = output + cursor;
+        /* Keep the legacy capacity check and align a contiguous singleton
+         * so its verified wrapper can serve as the joined array. */
+        uint8_t* inflated = output + (contiguous_singleton ? 0u : cursor);
         if (compression_methods[i] == 0u) {
             if (compressed_length != uncompressed_length) {
                 return -3;
@@ -278,6 +281,12 @@ int32_t inflate_and_join_term_banks(
         --end;
         while (start < end && is_json_whitespace(inflated[start])) { ++start; }
         while (end > start && is_json_whitespace(inflated[end - 1u])) { --end; }
+        if (contiguous_singleton) {
+            if (start == 1u && end == uncompressed_length - 1u) {
+                return (int32_t)uncompressed_length;
+            }
+            output[0] = '[';
+        }
         const uint32_t content_length = end - start;
         if (content_length == 0u) {
             continue;

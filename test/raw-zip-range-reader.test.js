@@ -16,14 +16,17 @@
  */
 
 import {afterAll, beforeAll, describe, expect, test, vi} from 'vitest';
+import {randomBytes} from 'node:crypto';
 import {existsSync, openAsBlob} from 'node:fs';
 import {mkdir, mkdtemp, open, readFile} from 'node:fs/promises';
 import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
 import {crc32, deflateRawSync, inflateRawSync} from 'node:zlib';
+import {Uint8ArrayReader, Uint8ArrayWriter, ZipWriter} from '@zip.js/zip.js';
 import {preparePackedSourceZipMedia} from '../ext/js/dictionary/source-zip-media-pack.js';
 import {inflateCompressedTermBankSourcesWasm, setTermBankWasmModule} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {AbortableZipReadPool, RawZipPayloadReader, TermBankSourcePipeline} from '../ext/js/dictionary/term-bank-source-pipeline.js';
+import {BlobReader, Uint8ArrayWriter as BundledUint8ArrayWriter, ZipReader} from '../ext/lib/zip.js';
 import {moveFixtureToTrash} from './util/move-fixture-to-trash.js';
 
 const limit = 128 * 1024 * 1024;
@@ -187,6 +190,87 @@ function entriesWithTrailingExtra(extraLength) {
     return sources
 }
 /* eslint-enable @stylistic/semi */
+
+describe('ordered term ZIP window admission', () => {
+    test('admits only contiguous, bounded entries without data descriptors', () => {
+        const archive = new Blob([padding.slice(0, 65 * 1024 * 1024)]);
+        const files = [];
+        let offset = 0;
+        for (let i = 1; i <= 8; ++i) {
+            const filename = `term_bank_${i}.json`;
+            const rawFilename = encoder.encode(filename);
+            const compressedSize = 8 * 1024 * 1024 - 64;
+            files.push({
+                filename,
+                rawFilename,
+                offset,
+                compressionMethod: 8,
+                compressedSize,
+                uncompressedSize: compressedSize * 2,
+                signature: 1,
+                encrypted: false,
+                bitFlag: {dataDescriptor: false},
+                getData() {},
+            });
+            offset += 30 + rawFilename.byteLength + compressedSize;
+        }
+        const reader = new RawZipPayloadReader(archive);
+        expect(reader.admitOrderedTermZipWindows(files)).toBe(true);
+
+        const descriptorFiles = files.map((file) => ({...file, bitFlag: {dataDescriptor: true}}));
+        expect(new RawZipPayloadReader(archive).admitOrderedTermZipWindows(descriptorFiles)).toBe(false);
+        const noncontiguousFiles = files.map((file, index) => ({...file, offset: file.offset + (index === 4 ? 1 : 0)}));
+        expect(new RawZipPayloadReader(archive).admitOrderedTermZipWindows(noncontiguousFiles)).toBe(false);
+    });
+
+    test('declines a real final ZIP data descriptor while zip.js extracts and CRC-checks it', async () => {
+        const payload = randomBytes(8 * 1024 * 1024);
+        const compressed = new Uint8Array(deflateRawSync(payload, {level: 0}));
+        const signature = crc32(payload);
+        /**
+         * @param {number} descriptorIndex
+         * @returns {Promise<{archive: Blob, reader: {close: () => Promise<void>}, files: Parameters<RawZipPayloadReader['admitOrderedTermZipWindows']>[0]}>}
+         */
+        async function createArchive(descriptorIndex) {
+            const writer = new ZipWriter(new Uint8ArrayWriter(), {
+                passThrough: true,
+                compressionMethod: 8,
+                dataDescriptor: false,
+                extendedTimestamp: false,
+                useUnicodeFileNames: false,
+            });
+            for (let i = 0; i < 8; ++i) {
+                await writer.add(`term_bank_${i + 1}.json`, new Uint8ArrayReader(compressed), {
+                    passThrough: true,
+                    compressionMethod: 8,
+                    uncompressedSize: payload.length,
+                    signature,
+                    dataDescriptor: i === descriptorIndex,
+                });
+            }
+            const archive = new Blob([await writer.close()]);
+            const reader = new ZipReader(new BlobReader(archive));
+            return {archive, reader, files: /** @type {Parameters<RawZipPayloadReader['admitOrderedTermZipWindows']>[0]} */ (await reader.getEntries())};
+        }
+
+        const contiguous = await createArchive(-1);
+        expect(contiguous.files.every((file) => Reflect.get(Reflect.get(file, 'bitFlag'), 'dataDescriptor') === false)).toBe(true);
+        expect(new RawZipPayloadReader(contiguous.archive).admitOrderedTermZipWindows(contiguous.files)).toBe(true);
+        await contiguous.reader.close();
+
+        const described = await createArchive(7);
+        const lastFile = described.files.at(-1);
+        if (!lastFile) { throw new Error('Final ZIP member missing'); }
+        expect(Reflect.get(lastFile, 'filename')).toBe('term_bank_8.json');
+        expect(Reflect.get(Reflect.get(lastFile, 'bitFlag'), 'dataDescriptor')).toBe(true);
+        expect(new RawZipPayloadReader(described.archive).admitOrderedTermZipWindows(described.files)).toBe(false);
+        const getData = Reflect.get(lastFile, 'getData');
+        if (typeof getData !== 'function') { throw new Error('Production ZIP reader did not expose entry extraction'); }
+        const extracted = await Reflect.apply(getData, lastFile, [new BundledUint8ArrayWriter(), {checkSignature: true}]);
+        expect(Buffer.compare(Buffer.from(extracted), payload)).toBe(0);
+        await described.reader.close();
+    });
+});
 
 describe('coalesced admitted compressed-source reads', () => {
     test('counts actual dispatched ranges and leaves cached whole-archive reads at zero', async () => {

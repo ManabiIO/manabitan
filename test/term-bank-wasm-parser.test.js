@@ -240,6 +240,25 @@ afterAll(() => {
 });
 
 describe('term-bank WASM parser', () => {
+    maybeTest('preserves compact singleton source bytes and normalizes other wrappers identically', async () => {
+        const row = ['食べる', 'たべる', 'v1', 'v1', 5, ['to eat'], 101, 'common'];
+        const compactJson = JSON.stringify([row]);
+        const compactSource = createCompressedTermBankSource(compactJson, 8);
+        const compact = await inflateCompressedTermBankSourcesWasm([compactSource]);
+        const compactBytes = Uint8Array.from(new Uint8Array(compact.wasm.memory.buffer, compact.jsonPtr, compact.jsonLength));
+        expect(textDecoder.decode(compactBytes)).toBe(compactJson);
+        expect(await parseColumnSnapshot([], compact)).toEqual(await parseColumnSnapshot([textEncoder.encode(compactJson)]));
+
+        for (const json of [` ${compactJson}`, `${compactJson} `, '[]']) {
+            const source = createCompressedTermBankSource(json, 8);
+            const result = await inflateCompressedTermBankSourcesWasm([source]);
+            const actual = new Uint8Array(result.wasm.memory.buffer, result.jsonPtr, result.jsonLength);
+            expect(actual[0]).toBe('['.charCodeAt(0));
+            expect(textDecoder.decode(actual)).toBe(json.trim());
+            expect(await parseColumnSnapshot([], result)).toEqual(await parseColumnSnapshot([textEncoder.encode(json)]));
+        }
+    });
+
     maybeTest('preserves canonical source rows across duplicate distributions and chunk boundaries', async () => {
         for (const uniqueCount of [1, 7, 101]) {
             const rows = Array.from({length: 101}, (_, i) => [
