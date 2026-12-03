@@ -43,6 +43,9 @@ export const RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 /** @typedef {{bytes: Uint8Array, shared: boolean}} ZipRangeRead */
 /** @typedef {{offset: number, length: number, signal: AbortSignal, resolve: (range: ZipRangeRead) => void, reject: (error: unknown) => void}} PendingZipRangeRead */
 
+/** @type {WeakMap<object, {reader: RawZipPayloadReader, offset: number, bytes: Uint8Array}>} */
+const packedMediaWindows = new WeakMap();
+
 /** Reads validated raw payloads directly from the already-owned source ZIP. */
 export class RawZipPayloadReader {
     /** @param {ArrayBuffer|Blob} archiveContent */
@@ -177,6 +180,37 @@ export class RawZipPayloadReader {
         return Uint8Array.from(archiveBytes.subarray(dataOffset, dataOffset + compressedSize));
     }
 
+    /**
+     * Owns a bounded physical read for two stock media batches. The opaque
+     * window is usable only by this reader and never starts another read.
+     * @param {Blob} archive
+     * @param {number} offset
+     * @param {number} length
+     * @param {() => void} checkCancellation
+     * @returns {Promise<{window: object|null, requestedBytes: number}>}
+     */
+    async createPackedMediaWindow(archive, offset, length, checkCancellation) {
+        checkCancellation();
+        if (
+            archive !== this._archiveContent || archive.size <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ||
+            !Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(length) || length <= 0 || length > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
+            offset > archive.size - length
+        ) { return {window: null, requestedBytes: 0}; }
+
+        let bytes;
+        try {
+            bytes = await this._readBlobRange(offset, length, new AbortController().signal);
+        } catch (_) {
+            checkCancellation();
+            return {window: null, requestedBytes: length};
+        }
+        checkCancellation();
+        const window = {};
+        packedMediaWindows.set(window, {reader: this, offset, bytes});
+        return {window, requestedBytes: length};
+    }
+
     /* eslint-disable @stylistic/semi */
     /**
      * Reads nearby ZIP entries through a bounded number of coalesced archive
@@ -186,11 +220,14 @@ export class RawZipPayloadReader {
      * @param {AbortSignal} [signal]
      * @param {() => boolean} [isCancelled]
      * @param {boolean|'cached-media'} [borrowPayloadViews]
+     * @param {object|null} [packedMediaWindow]
      * @returns {Promise<{sources: Array<{file: TermBankSourceFile, bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string, archiveOffset: number}>, rangeReadCount: number, rangeReadBytes: number}|null>}
      */
-    async readBatch(files, signal = new AbortController().signal, isCancelled = () => false, borrowPayloadViews = false) {
+    async readBatch(files, signal = new AbortController().signal, isCancelled = () => false, borrowPayloadViews = false, packedMediaWindow = null) {
         if (!Array.isArray(files) || files.length === 0) { return {sources: [], rangeReadCount: 0, rangeReadBytes: 0}; }
         if (files.length > RAW_ZIP_BATCH_MAX_FILES) { return null; }
+        const window = packedMediaWindow === null ? null : (packedMediaWindows.get(packedMediaWindow) ?? null);
+        if (packedMediaWindow !== null && (window?.reader !== this || borrowPayloadViews !== true)) { return null; }
         const archiveSize = this._archiveContent instanceof Blob ? this._archiveContent.size : this._archiveContent.byteLength;
         const borrowRange = borrowPayloadViews === true;
         if (borrowRange && (!(this._archiveContent instanceof Blob) || archiveSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES)) { return null; }
@@ -291,11 +328,18 @@ export class RawZipPayloadReader {
             // exceptional extra field on the last member can still retry.
             const tightRange = contiguousMedia && endIndex - startIndex >= 2
             const initialLength = tightRange ? minimumRangeEnd - firstOffset : rangeLength
-            let bytes = this._archiveContent instanceof Blob && archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ?
-                await this._readBlobRange(firstOffset, initialLength, signal) :
-                (await this._getArchiveBytes()).subarray(firstOffset, boundedEnd)
-            ++rangeReadCount
-            rangeReadBytes += initialLength
+            let bytes
+            if (window === null) {
+                bytes = this._archiveContent instanceof Blob && archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ?
+                    await this._readBlobRange(firstOffset, initialLength, signal) :
+                    (await this._getArchiveBytes()).subarray(firstOffset, boundedEnd)
+                ++rangeReadCount
+                rangeReadBytes += initialLength
+            } else {
+                const offsetInWindow = firstOffset - window.offset
+                if (offsetInWindow < 0 || initialLength > window.bytes.byteLength - offsetInWindow) { return null }
+                bytes = window.bytes.subarray(offsetInWindow, offsetInWindow + initialLength)
+            }
             signal.throwIfAborted()
             if (isCancelled()) { throw new Error('Dictionary import was cancelled') }
             const rangeResultStart = result.length
@@ -346,6 +390,7 @@ export class RawZipPayloadReader {
                     result.push(entry)
                 }
                 if (!retry) { break }
+                if (window !== null) { return null }
                 // Only an actual local extra field can exceed the minimum
                 // media span. Retry the original bounded range once, dropping
                 // provisional views and revalidating every entry afterward.

@@ -104,12 +104,13 @@ function prepare(mode, archive, files, checkCancellation = () => {}) {
 }
 
 describe('direct source ZIP media entries', () => {
-    test.each(['physical', 'reverse', 'rotated'])('writes the same sealed index and source span for %s input without retaining media records', async (order) => {
+    test.each(['physical', 'reverse', 'rotated'])('uses fewer bounded reads and writes the same sealed index for %s input', async (order) => {
         const {archive, files} = fixture()
         if (order === 'reverse') { files.reverse() }
         if (order === 'rotated') { files.push(...files.splice(0, 100)) }
         const packed = await prepare('entries', archive, files)
         if (packed === null) { throw new Error('Expected packed source media') }
+        expect(packed.rangeReadCount).toBeLessThan(1 + Math.ceil(files.length / 1024))
         const ranges = [...archive.ranges]
         archive.ranges.length = 0
         for (const file of files) { Object.freeze(file) }
