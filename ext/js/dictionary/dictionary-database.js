@@ -974,13 +974,12 @@ export class DictionaryDatabase {
             this._isOpening = true;
             try {
                 await this._openConnection();
-                await initializeTermContentZstd(void 0, {prewarmWorkers: false});
+                // Opening the connection restores the committed dictionary mappings.
+                // Keep the eager first import while allowing populated profiles to open for reads.
+                await initializeTermContentZstd(void 0, {prewarmWorkers: this._termRecordStorageNameByDictionary.size === 0});
                 this._termContentZstdInitialized = true;
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();
-                // An empty profile is ready for its first import. A populated profile
-                // can serve lookups with just the decoder until another import starts.
-                if (this._termRecordStorageNameByDictionary.size === 0) { prewarmTermContentCompression(); }
                 if (this._hasUnresolvedImportJournal()) {
                     // A recovered rollback can remain journal-owned when removing
                     // its journal fails. Cleanup must not remove checkpoint files
