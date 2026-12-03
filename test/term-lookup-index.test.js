@@ -721,6 +721,22 @@ describe('persisted term lookup index', () => {
         );
     });
 
+    test('rejects sequence posting offsets past the posting table', () => {
+        const encoded = encodePersistedTermLookupIndex([
+            {expressionBytes: bytes('alpha'), readingBytes: null, sequence: 1},
+            {expressionBytes: bytes('beta'), readingBytes: null, sequence: 2},
+        ]);
+        const index = parsePersistedTermLookupIndex(encoded);
+        index.sequencePostingOffsets[1] = index.sequencePostingRows.length + 1;
+
+        expect(() => parsePersistedTermLookupIndex(encoded)).toThrow(
+            'Invalid persisted term lookup posting order',
+        );
+        expect(() => parseChecksummedPersistedTermLookupIndex(encoded)).toThrow(
+            'Invalid persisted term lookup posting order',
+        );
+    });
+
     test('rejects duplicate and out-of-range sequence posting rows', () => {
         const duplicate = encodePersistedTermLookupIndex([
             {expressionBytes: bytes('alpha'), readingBytes: null, sequence: 1},
