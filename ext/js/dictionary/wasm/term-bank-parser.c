@@ -3466,9 +3466,17 @@ int32_t encode_term_lookup_index(
         }
         if (sequence_key != TERM_LOOKUP_U16_NULL) { ++sequence_offsets[(uint32_t)sequence_key + 1u]; }
     }
-    for (uint32_t key = 1u; key <= key_count; ++key) {
-        expression_offsets[key] = (uint16_t)(expression_offsets[key] + expression_offsets[key - 1u]);
-        reading_offsets[key] = (uint16_t)(reading_offsets[key] + reading_offsets[key - 1u]);
+    // The validated row pass counted every independent reading. With none,
+    // the offset table remains in its initialized, on-disk all-zero form.
+    if (reading_posting_count == 0u) {
+        for (uint32_t key = 1u; key <= key_count; ++key) {
+            expression_offsets[key] = (uint16_t)(expression_offsets[key] + expression_offsets[key - 1u]);
+        }
+    } else {
+        for (uint32_t key = 1u; key <= key_count; ++key) {
+            expression_offsets[key] = (uint16_t)(expression_offsets[key] + expression_offsets[key - 1u]);
+            reading_offsets[key] = (uint16_t)(reading_offsets[key] + reading_offsets[key - 1u]);
+        }
     }
     for (uint32_t key = 1u; key <= sequence_key_count; ++key) {
         sequence_offsets[key] = (uint16_t)(sequence_offsets[key] + sequence_offsets[key - 1u]);
@@ -3486,9 +3494,15 @@ int32_t encode_term_lookup_index(
             sequence_rows[sequence_offsets[sequence_key]++] = (uint16_t)row;
         }
     }
-    for (uint32_t key = 1u; key < key_count; ++key) {
-        expression_offsets[key] = expression_offsets[key + 1u];
-        reading_offsets[key] = reading_offsets[key + 1u];
+    if (reading_posting_count == 0u) {
+        for (uint32_t key = 1u; key < key_count; ++key) {
+            expression_offsets[key] = expression_offsets[key + 1u];
+        }
+    } else {
+        for (uint32_t key = 1u; key < key_count; ++key) {
+            expression_offsets[key] = expression_offsets[key + 1u];
+            reading_offsets[key] = reading_offsets[key + 1u];
+        }
     }
     expression_offsets[key_count] = (uint16_t)row_count;
     reading_offsets[key_count] = (uint16_t)reading_posting_count;

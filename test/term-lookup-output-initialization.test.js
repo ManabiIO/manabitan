@@ -124,3 +124,15 @@ test.each([1, 2, 31, 32, 63, 64])('initializes populated and empty hash buckets 
 test('keeps long keys and every alignment byte exact in dirty output storage', () => {
     fixture([1, 32767, 65534], 17).encode(0xa5)
 })
+
+test('leaves empty reading offsets initialized across mixed and empty native writer reuse', () => {
+    const input = fixture([3, 7, 5], 31)
+    input.encode(0xa5)
+    input.equals.fill(1)
+    input.sequences.fill(12)
+    input.encode(0xff)
+    input.equals.fill(0)
+    input.encode(0x5a)
+    input.equals.fill(1)
+    input.encode(0x3c)
+})
