@@ -188,6 +188,48 @@ function entriesWithTrailingExtra(extraLength) {
 }
 /* eslint-enable @stylistic/semi */
 
+describe('ordered term ZIP window admission', () => {
+    test('admits only contiguous, bounded entries without data descriptors', () => {
+        const archive = new Blob([padding.slice(0, 65 * 1024 * 1024)]);
+        const files = [];
+        let offset = 0;
+        for (let i = 1; i <= 8; ++i) {
+            const filename = `term_bank_${i}.json`;
+            const rawFilename = encoder.encode(filename);
+            const compressedSize = 8 * 1024 * 1024 - 64;
+            files.push({
+                filename,
+                rawFilename,
+                offset,
+                compressionMethod: 8,
+                compressedSize,
+                uncompressedSize: compressedSize * 2,
+                signature: 1,
+                encrypted: false,
+                bitFlag: {dataDescriptor: false},
+                getData() {},
+            });
+            offset += 30 + rawFilename.byteLength + compressedSize;
+        }
+        const reader = new RawZipPayloadReader(archive);
+        expect(reader.admitOrderedTermZipWindows(files)).toBe(true);
+
+        const descriptorFiles = files.map((file) => ({...file, bitFlag: {dataDescriptor: true}}));
+        expect(new RawZipPayloadReader(archive).admitOrderedTermZipWindows(descriptorFiles)).toBe(false);
+        const noncontiguousFiles = files.map((file, index) => ({...file, offset: file.offset + (index === 4 ? 1 : 0)}));
+        expect(new RawZipPayloadReader(archive).admitOrderedTermZipWindows(noncontiguousFiles)).toBe(false);
+    });
+
+    test('keeps data-descriptor entries on the validated generic ZIP reader', async () => {
+        const {header, payload, file} = entry(8);
+        Object.assign(file, {bitFlag: {dataDescriptor: true}, signature: crc32(content)});
+        const archive = new Blob([header, payload, padding.slice(0, 64 * 1024 * 1024)]);
+        const reader = new RawZipPayloadReader(archive);
+        expect(reader.admitOrderedTermZipWindows([file, ...contiguousEntries(3).map(({file: item}) => item)])).toBe(false);
+        await expect(reader.read(file, signal())).resolves.toEqual(payload);
+    });
+});
+
 describe('coalesced admitted compressed-source reads', () => {
     test('counts actual dispatched ranges and leaves cached whole-archive reads at zero', async () => {
         const sources = contiguousEntries(4);

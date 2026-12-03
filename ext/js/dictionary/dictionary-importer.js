@@ -1656,6 +1656,15 @@ export class DictionaryImporter {
                 rawTermBankSourceBytes !== null &&
                 rawTermBankSourceBytes >= 1024 * 1024 * 1024 && rawTermBankSourceBytes <= 1280 * 1024 * 1024
             );
+            if (
+                version === 3 && compressedImportRunPlan !== null &&
+                compressedImportRunPlan.files.length === termFiles.length &&
+                effectiveTermContentStorageMode === 'raw-bytes' &&
+                !useTermArtifactFiles && !usePackedTermArtifact && !isStagedDictionaryUpdate &&
+                !useMediaPipeline && !hasArchiveImageMediaFiles
+            ) {
+                rawZipPayloadReader?.admitOrderedTermZipWindows(compressedImportRunPlan.files);
+            }
             await importSession.startBulkImport(sampleSparseTermContent, useFreshLegacyContentWriter);
             if (compressedImportRunPlan !== null && !useMediaPipeline && tagFiles.length === 1) {
                 const tagBankMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (firstTagBank));

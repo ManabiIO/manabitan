@@ -31,6 +31,11 @@ const ZIP_LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
 const RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES = 128 * 1024 * 1024;
 const RAW_ZIP_BATCH_MAX_RANGE_BYTES = 16 * 1024 * 1024;
 const RAW_ZIP_BATCH_MAX_GAP_BYTES = 256 * 1024;
+const ORDERED_TERM_WINDOW_MAX_FILES = 96;
+// Four concurrent windows are capped at nine MiB each (36 MiB in flight).
+const ORDERED_TERM_WINDOW_MAX_BYTES = 9 * 1024 * 1024;
+const ORDERED_TERM_WINDOW_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const ORDERED_TERM_WINDOW_MAX_IN_FLIGHT = 4;
 
 export {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 
@@ -57,8 +62,14 @@ export class RawZipPayloadReader {
         this._archiveContent = archiveContent;
         /** @type {Promise<Uint8Array>|null} */
         this._archiveBytesPromise = null;
-        /** @type {PendingZipRangeRead[]} */
-        this._pendingRangeReads = [];
+        /** @type {Map<TermBankSourceFile, {offset: number, compressedSize: number, filenameBytes: number}>|null} */
+        this._orderedTermZipWindows = null;
+        /** @type {number} */
+        this._orderedTermZipPhysicalReads = 0;
+        /** @type {Array<() => void>} */
+        this._orderedTermZipPhysicalWaiters = [];
+        /** @type {[PendingZipRangeRead[], PendingZipRangeRead[]]} */
+        this._pendingRangeReads = [[], []];
         /** @type {number} */
         this._coalescedLogicalRangeReads = 0;
         /** @type {number} */
@@ -95,6 +106,56 @@ export class RawZipPayloadReader {
     }
 
     /**
+     * Certifies that central records in the actual term-loader order describe
+     * almost the whole small ZIP as a contiguous stream. Local headers and CRC
+     * remain authoritative for every bank. This does not start a Blob read.
+     * @param {TermBankSourceFile[]} files
+     * @returns {boolean}
+     */
+    admitOrderedTermZipWindows(files) {
+        const archive = this._archiveContent;
+        if (
+            !(archive instanceof Blob) || this._archiveBytesPromise !== null || this._orderedTermZipWindows !== null ||
+            archive.size < ORDERED_TERM_WINDOW_MIN_ARCHIVE_BYTES || archive.size > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ||
+            // Bound central-catalog scanning and keep each owned read below nine MiB.
+            files.length === 0 || files.length > ORDERED_TERM_WINDOW_MAX_FILES ||
+            (Object.getPrototypeOf(archive) !== Blob.prototype &&
+            (typeof File !== 'function' || Object.getPrototypeOf(archive) !== File.prototype)) ||
+            Object.hasOwn(archive, 'arrayBuffer') || Object.hasOwn(archive, 'slice') ||
+            Object.hasOwn(archive, 'size')
+        ) { return false; }
+        const proof = new Map();
+        let start = 0;
+        let end = 0;
+        for (const file of files) {
+            const offset = /** @type {unknown} */ (Reflect.get(file, 'offset'));
+            const compressedSize = /** @type {unknown} */ (Reflect.get(file, 'compressedSize'));
+            const rawFilename = /** @type {unknown} */ (Reflect.get(file, 'rawFilename'));
+            const flag = /** @type {unknown} */ (Reflect.get(file, 'bitFlag'));
+            const hasDataDescriptor = typeof flag === 'object' && flag !== null && Reflect.get(flag, 'dataDescriptor') === true;
+            if (
+                typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > archive.size ||
+                typeof compressedSize !== 'number' || !Number.isSafeInteger(compressedSize) || compressedSize <= 0 ||
+                Reflect.get(file, 'compressionMethod') !== 8 || Reflect.get(file, 'encrypted') === true ||
+                hasDataDescriptor || !(rawFilename instanceof Uint8Array) ||
+                rawFilename.byteLength !== file.filename.length || rawFilename.byteLength === 0 || rawFilename.byteLength > 128 ||
+                (proof.size > 0 && offset !== end) || proof.has(file)
+            ) { return false; }
+            for (let i = 0; i < rawFilename.length; ++i) {
+                if (rawFilename[i] > 0x7f || rawFilename[i] !== file.filename.charCodeAt(i)) { return false; }
+            }
+            const length = ZIP_LOCAL_FILE_HEADER_LENGTH + rawFilename.byteLength + compressedSize;
+            if (length > ORDERED_TERM_WINDOW_MAX_BYTES || length > archive.size - offset) { return false; }
+            if (proof.size === 0) { start = offset; }
+            end = offset + length;
+            proof.set(file, {offset, compressedSize, filenameBytes: rawFilename.byteLength});
+        }
+        if (end - start < archive.size * 0.95) { return false; }
+        this._orderedTermZipWindows = proof;
+        return true;
+    }
+
+    /**
      * Counts only started Blob range requests from the coalescing path. Cached
      * whole-archive reads and queued requests cancelled before I/O remain zero.
      * @returns {{logicalRequests: number, physicalRanges: number}}
@@ -126,15 +187,23 @@ export class RawZipPayloadReader {
         }
         // Keep the existing small-archive path. Large Files/Blobs read only
         // validated entry ranges; an already-owned ArrayBuffer needs no copy.
-        const ranged = this._archiveContent instanceof Blob && archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES;
         const rawFilename = /** @type {unknown} */ (Reflect.get(file, 'rawFilename'));
         const expectedFilenameLength = rawFilename instanceof Uint8Array && rawFilename.byteLength <= 0xffff ? rawFilename.byteLength : 0;
         // Include a bounded payload in the header read for entries without a
         // local extra field. A larger payload or extra field uses the exact read.
-        const prefetchedPayloadLength = ranged && expectedFilenameLength > 0 && compressedSize <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ? compressedSize : 0;
+        const proof = this._orderedTermZipWindows?.get(file);
+        const provedWindow = proof?.offset === offset && proof.compressedSize === compressedSize &&
+        proof.filenameBytes === expectedFilenameLength && compressionMethod === 8;
+        const ranged = this._archiveContent instanceof Blob && (provedWindow || archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES);
+        const prefetchedPayloadLength =
+            ranged && expectedFilenameLength > 0 && (provedWindow || compressedSize <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES) ?
+                compressedSize :
+                0;
         const readLength = Math.min(archiveSize - offset, ZIP_LOCAL_FILE_HEADER_LENGTH + expectedFilenameLength + prefetchedPayloadLength);
         const archiveBytes = ranged ?
-            (coalesceRanges ? (await this._readCoalescedBlobRange(offset, readLength, signal)).bytes : await this._readBlobRange(offset, readLength, signal)) :
+            (coalesceRanges ?
+                (await this._readCoalescedBlobRange(offset, readLength, signal, provedWindow)).bytes :
+                await this._issueBlobRange(offset, readLength, signal, 0, provedWindow)) :
             await this._getArchiveBytes();
         signal.throwIfAborted();
         const headerOffset = ranged ? 0 : offset;
@@ -169,6 +238,9 @@ export class RawZipPayloadReader {
             if (relativeDataOffset <= archiveBytes.byteLength - compressedSize) {
                 return archiveBytes.slice(relativeDataOffset, relativeDataOffset + compressedSize);
             }
+            // A final local extra field can extend beyond its planned window.
+            // Its now-validated payload extent is a bounded single read.
+            if (provedWindow) { return await this._readOrderedTermZipWindow(dataOffset, compressedSize, signal, 0); }
             // An exact payload read can share a range with a different parser
             // group. Retain independently transferable ownership for each bank.
             if (coalesceRanges) {
@@ -413,6 +485,51 @@ export class RawZipPayloadReader {
      * @param {number} offset
      * @param {number} length
      * @param {AbortSignal} signal
+     * @param {number} coalescedLogicalRequests
+     * @param {boolean} provedWindow
+     * @returns {Promise<Uint8Array>}
+     */
+    _issueBlobRange(offset, length, signal, coalescedLogicalRequests, provedWindow) {
+        return provedWindow ?
+            this._readOrderedTermZipWindow(offset, length, signal, coalescedLogicalRequests) :
+            this._readBlobRange(offset, length, signal, coalescedLogicalRequests);
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @param {AbortSignal} signal
+     * @param {number} coalescedLogicalRequests
+     * @returns {Promise<Uint8Array>}
+     */
+    async _readOrderedTermZipWindow(offset, length, signal, coalescedLogicalRequests) {
+        signal.throwIfAborted();
+        if (length > ORDERED_TERM_WINDOW_MAX_BYTES) {
+            throw new Error('Ordered term ZIP window exceeds its range limit');
+        }
+        if (this._orderedTermZipPhysicalReads >= ORDERED_TERM_WINDOW_MAX_IN_FLIGHT) {
+            await new Promise((resolve) => {
+                this._orderedTermZipPhysicalWaiters.push(() => { resolve(void 0); });
+            });
+        } else {
+            ++this._orderedTermZipPhysicalReads;
+        }
+        try {
+            return await this._readBlobRange(offset, length, signal, coalescedLogicalRequests);
+        } finally {
+            const wake = this._orderedTermZipPhysicalWaiters.shift();
+            if (wake === void 0) {
+                --this._orderedTermZipPhysicalReads;
+            } else {
+                wake();
+            }
+        }
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @param {AbortSignal} signal
      * @param {number} [coalescedLogicalRequests=0]
      * @returns {Promise<Uint8Array>}
      */
@@ -436,28 +553,35 @@ export class RawZipPayloadReader {
      * @param {number} offset
      * @param {number} length
      * @param {AbortSignal} signal
+     * @param {boolean} [provedWindow=false]
      * @returns {Promise<ZipRangeRead>}
      */
-    _readCoalescedBlobRange(offset, length, signal) {
+    _readCoalescedBlobRange(offset, length, signal, provedWindow = false) {
         signal.throwIfAborted();
         const {promise, resolve, reject} = /** @type {import('core').DeferredPromiseDetails<ZipRangeRead>} */ (deferPromise());
-        this._pendingRangeReads.push({offset, length, signal, resolve, reject});
-        if (this._pendingRangeReads.length === 1) {
-            queueMicrotask(() => { this._flushCoalescedBlobRanges(); });
+        const pending = this._pendingRangeReads[provedWindow ? 1 : 0];
+        pending.push({offset, length, signal, resolve, reject});
+        if (pending.length === 1) {
+            queueMicrotask(() => { this._flushCoalescedBlobRanges(provedWindow); });
         }
         return promise;
     }
 
-    /** Starts bounded physical reads without serializing unrelated ranges. */
-    _flushCoalescedBlobRanges() {
-        const pending = this._pendingRangeReads;
-        this._pendingRangeReads = [];
+    /**
+     * Starts bounded physical reads without serializing unrelated ranges.
+     * @param {boolean} provedWindow
+     */
+    _flushCoalescedBlobRanges(provedWindow) {
+        const index = provedWindow ? 1 : 0;
+        const pending = this._pendingRangeReads[index];
+        this._pendingRangeReads[index] = [];
         const active = pending.filter(({signal, reject}) => {
             if (!signal.aborted) { return true; }
             reject(signal.reason);
             return false;
         });
         active.sort((a, b) => a.offset - b.offset);
+        const limit = provedWindow ? ORDERED_TERM_WINDOW_MAX_BYTES : RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES;
         for (let start = 0; start < active.length;) {
             const first = active[start];
             let end = start + 1;
@@ -465,17 +589,17 @@ export class RawZipPayloadReader {
             while (end < active.length) {
                 const next = active[end];
                 const nextEnd = Math.max(rangeEnd, next.offset + next.length);
-                if (next.offset > rangeEnd || nextEnd - first.offset > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES) { break; }
+                if (next.offset > rangeEnd || nextEnd - first.offset > limit) { break; }
                 rangeEnd = nextEnd;
                 ++end;
             }
             if (end === start + 1) {
-                void this._readBlobRange(first.offset, first.length, first.signal, 1).then(
+                void this._issueBlobRange(first.offset, first.length, first.signal, 1, provedWindow).then(
                     (bytes) => { first.resolve({bytes, shared: false}); },
                     first.reject,
                 );
             } else {
-                void this._readSharedBlobRange(active.slice(start, end), first.offset, rangeEnd - first.offset);
+                void this._readSharedBlobRange(active.slice(start, end), first.offset, rangeEnd - first.offset, provedWindow);
             }
             start = end;
         }
@@ -488,9 +612,10 @@ export class RawZipPayloadReader {
      * @param {PendingZipRangeRead[]} requests
      * @param {number} offset
      * @param {number} length
+     * @param {boolean} provedWindow
      * @returns {Promise<void>}
      */
-    async _readSharedBlobRange(requests, offset, length) {
+    async _readSharedBlobRange(requests, offset, length, provedWindow) {
         const controller = new AbortController();
         const abortIfUnused = () => {
             if (requests.every(({signal}) => signal.aborted)) { controller.abort(); }
@@ -498,7 +623,7 @@ export class RawZipPayloadReader {
         for (const {signal} of requests) { signal.addEventListener('abort', abortIfUnused); }
         try {
             abortIfUnused();
-            const bytes = await this._readBlobRange(offset, length, controller.signal, requests.length);
+            const bytes = await this._issueBlobRange(offset, length, controller.signal, requests.length, provedWindow);
             for (const request of requests) {
                 if (request.signal.aborted) {
                     request.reject(request.signal.reason);
