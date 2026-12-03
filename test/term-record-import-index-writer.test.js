@@ -109,6 +109,7 @@ describe('fresh import index writer', () => {
         const writer = await writerFor(file);
         const body = new Uint8Array([1, 2, 3, 4, 5, 6]);
         await Promise.all([writer.write(body), writer.seek(0), writer.write(new Uint8Array([9, 8])), writer.truncate(5)]);
+        expect(writer.position).toBe(2);
         await writer.close();
         expect([...file.bytes]).toEqual([9, 8, 3, 4, 5]);
         expect(file.calls.writes.map((x) => x.at)).toEqual([0, 2, 4, 0]);

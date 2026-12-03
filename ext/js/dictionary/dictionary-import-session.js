@@ -123,9 +123,10 @@ export class DictionaryImportSession {
 
     /**
      * @param {boolean} [sampleSparseTermContent]
+     * @param {boolean} [useFreshLegacyContentWriter]
      * @returns {Promise<void>}
      */
-    startBulkImport(sampleSparseTermContent = false) {
+    startBulkImport(sampleSparseTermContent = false, useFreshLegacyContentWriter = false) {
         if (this._startPromise !== null) { return this._startPromise; }
         if (this._bulkFinalizationPromise !== null || this._resourceDisposalPromise !== null) {
             this._bulkState = 'failed';
@@ -136,7 +137,15 @@ export class DictionaryImportSession {
         // Publish the shared promise before invoking callbacks that can reenter.
         this._startPromise = Promise.resolve().then(async () => {
             try {
-                this._bulkImportSessionId = await this._dictionaryDatabase.startBulkImport(sampleSparseTermContent);
+                this._bulkImportSessionId = await this._dictionaryDatabase.startBulkImport(
+                    sampleSparseTermContent,
+                    useFreshLegacyContentWriter ?
+                        {
+                            primaryKey: this._dictionarySummaryPrimaryKey,
+                            title: this._dictionaryTitle,
+                        } :
+                        null,
+                );
                 this._bulkState = 'active';
             } catch (error) {
                 this._bulkState = 'failed';

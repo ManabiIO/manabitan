@@ -1645,7 +1645,18 @@ export class DictionaryImporter {
                 enableTermEntryContentDedup && effectiveTermContentStorageMode === 'raw-bytes' &&
                 termContentStorageMode === 'raw-bytes' && !isStagedDictionaryUpdate &&
                 (plainSparseSource || mediaSparseSource);
-            await importSession.startBulkImport(sampleSparseTermContent);
+            // The synchronous first-file writer is limited to large, plain,
+            // compressed-bank imports with a bounded source footprint. The
+            // database still validates fresh, exclusive storage before reserve.
+            const useFreshLegacyContentWriter = (
+                version === 3 && compressedImportRunPlan !== null &&
+                effectiveTermContentStorageMode === 'raw-bytes' &&
+                !useTermArtifactFiles && !usePackedTermArtifact && !isStagedDictionaryUpdate &&
+                !useMediaPipeline && !hasArchiveImageMediaFiles &&
+                rawTermBankSourceBytes !== null &&
+                rawTermBankSourceBytes >= 1024 * 1024 * 1024 && rawTermBankSourceBytes <= 1280 * 1024 * 1024
+            );
+            await importSession.startBulkImport(sampleSparseTermContent, useFreshLegacyContentWriter);
             if (compressedImportRunPlan !== null && !useMediaPipeline && tagFiles.length === 1) {
                 const tagBankMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (firstTagBank));
                 const uncompressedSize = tagBankMetadata.uncompressedSize;
