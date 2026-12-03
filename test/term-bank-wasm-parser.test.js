@@ -4273,7 +4273,7 @@ fallback ? i + 0.5 : i,
         ]));
         /**
          * @param {number} initialContentBytesPerRow
-         * @returns {Promise<{contents: Uint8Array[], profile: ReturnType<typeof consumeLastTermBankWasmParseProfile>}>}
+         * @returns {Promise<{contents: Uint8Array[], offsets: number[], profile: ReturnType<typeof consumeLastTermBankWasmParseProfile>}>}
          */
         async function parse(initialContentBytesPerRow) {
             /** @type {Uint8Array[]} */
