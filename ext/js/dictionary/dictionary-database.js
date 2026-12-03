@@ -11790,7 +11790,7 @@ this._readTermContentSignature(
                     // An empty global policy leaves source-plan caching intact.
                     chunk.contentDedupPlan.persistedLookupRequired = null;
                 }
-                if (this._fallbackGroupLocalContentDedup()) {
+                if (this._sparseTermContentSample === null && this._fallbackGroupLocalContentDedup()) {
                     ++importMetrics.dedupGroupLocalFallbackCount;
                 }
                 dedup = await this._resolveArtifactTermContentDedup(chunk, !perGroupContentOnly, perGroupContentOnly);
