@@ -101,6 +101,26 @@ static int validate_postings(const uint16_t *rows, unsigned postings_count,
     return 1;
 }
 
+// Compare four uint16_t slots at a time without requiring eight-byte alignment.
+static int all_u16_equal(const uint16_t *values, unsigned count, uint16_t value) {
+    const uint64_t repeated = UINT64_C(0x0001000100010001) * value;
+    while (count >= 4) {
+        uint64_t word;
+        __builtin_memcpy(&word, values, sizeof(word));
+        if (word != repeated) {
+            return 0;
+        }
+        values += 4;
+        count -= 4;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        if (values[i] != value) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 #define U16(field) ((const uint16_t *)(uintptr_t)index->field)
 
 int validateCompactIndex(const CompactIndex *index) {
@@ -112,14 +132,17 @@ int validateCompactIndex(const CompactIndex *index) {
         key_seen[i] = 0;
     }
 
+    const int no_reading_postings = index->reading_rows_count == 0;
     if (!validate_key_chains(
             U16(key_heads), index->key_slots, U16(key_next), index->key_count, key_seen) ||
         !validate_postings(
             U16(expression_rows), index->row_count, U16(expression_offsets),
             index->key_count, U16(expression_keys), index->row_count, row_seen, 1, 0) ||
-        !validate_postings(
-            U16(reading_rows), index->reading_rows_count, U16(reading_offsets),
-            index->key_count, U16(reading_keys), index->row_count, row_seen, 2, 0) ||
+        !(no_reading_postings ?
+            all_u16_equal(U16(reading_offsets), index->key_count + 1, 0) :
+            validate_postings(
+                U16(reading_rows), index->reading_rows_count, U16(reading_offsets),
+                index->key_count, U16(reading_keys), index->row_count, row_seen, 2, 0)) ||
         !validate_sequence_chains(
             U16(sequence_heads), index->sequence_slots, U16(sequence_next),
             (const int32_t *)(uintptr_t)index->sequence_keys, index->sequence_count, sequence_seen) ||
@@ -127,6 +150,20 @@ int validateCompactIndex(const CompactIndex *index) {
             U16(sequence_rows), index->sequence_rows_count, U16(sequence_offsets),
             index->sequence_count, U16(sequence_row_keys), index->row_count, row_seen, 3, 1)) {
         return 0;
+    }
+
+    if (no_reading_postings) {
+        // The empty posting table is only valid when every row uses the
+        // expression as its reading. Verify the entire column incl. its tail.
+        if (!all_u16_equal(U16(reading_keys), index->row_count, MISSING)) {
+            return 0;
+        }
+        const uint16_t *sequence_keys = U16(sequence_row_keys);
+        unsigned has_sequence = 0;
+        for (unsigned row = 0; row < index->row_count; ++row) {
+            has_sequence += sequence_keys[row] != MISSING;
+        }
+        return has_sequence == index->sequence_rows_count;
     }
 
     unsigned has_reading = 0;
