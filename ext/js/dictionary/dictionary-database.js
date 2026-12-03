@@ -92,6 +92,7 @@ import {
 import {getTermRecordPreinternedPlan, sliceTermRecordPreinternedPlan} from './term-record-preinterned-plan.js';
 import {takeOwnedTermContent, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES} from './term-content-ownership.js';
 import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
+import {GroupLocalContentDedupPolicy} from './group-local-content-dedup-policy.js';
 
 const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
 const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
@@ -730,6 +731,18 @@ export class DictionaryDatabase {
         this._nextRecentTermContentSourceBatchId = 1;
         /** @type {boolean} */
         this._enableTermEntryContentDedup = true;
+        /** @type {boolean} Bounded group-local dedup defaults on; explicit false retains exact global dedup. */
+        this._experimentalGroupLocalContentDedup = true;
+        /** @type {GroupLocalContentDedupPolicy|null} */
+        this._groupLocalContentDedupPolicy = null;
+        /** @type {string|null} */
+        this._groupLocalContentDedupDictionary = null;
+        /** @type {Promise<void>|null} */
+        this._groupLocalContentDedupTail = null;
+        // Keep admission closed even if a flag/cache reset drops the policy
+        // while a finalizer is still awaiting durable rollback or publication.
+        /** @type {boolean} */
+        this._groupLocalContentDedupClosing = false;
         /** @type {Array<{hash1Table: Uint32Array, hash2Table: Uint32Array, indexTable: Uint32Array}>} */
         this._artifactTermContentDedupScratchPool = [];
         /** @type {Map<string, import('@sqlite.org/sqlite-wasm').PreparedStatement>} */
@@ -1066,6 +1079,7 @@ export class DictionaryDatabase {
         /** @type {Error[]} */
         const errors = [];
         try {
+            if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail.catch(() => {}); }
             const db = this._requireDb();
             if (this._bulkImportJournalRecord !== null) {
                 await this._rollbackBulkImport(db, errors, true, true);
@@ -1153,6 +1167,8 @@ export class DictionaryDatabase {
         }
         const db = this._requireDb();
         this._transitionBulkImportState(BULK_IMPORT_STATE_ACTIVE, BULK_IMPORT_STATE_FINALIZING);
+        this._groupLocalContentDedupClosing = this._experimentalGroupLocalContentDedup ||
+        this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
         return db;
     }
 
@@ -1166,6 +1182,8 @@ export class DictionaryDatabase {
         }
         const expectedState = this._bulkImportState;
         this._transitionBulkImportState(expectedState, BULK_IMPORT_STATE_FINALIZING);
+        this._groupLocalContentDedupClosing = this._experimentalGroupLocalContentDedup ||
+        this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
         this._invalidateGenerationMediaReads();
     }
 
@@ -1196,6 +1214,8 @@ export class DictionaryDatabase {
     /** Returns the lifecycle to idle after setup or finalization cleanup. */
     _endBulkImportLifecycle() {
         this._sparseTermContentSample = null;
+        this._resetGroupLocalContentDedupPolicy();
+        this._groupLocalContentDedupClosing = false;
         this._generationMediaWrite = null;
         if (this._bulkImportState === BULK_IMPORT_STATE_IDLE) { return; }
         if (this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
@@ -1704,6 +1724,7 @@ export class DictionaryDatabase {
         const errors = [];
         let rollbackSucceeded = true;
         try {
+            if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail.catch(() => {}); }
             rollbackSucceeded = await this._rollbackBulkImport(db, errors, true, true);
             this._restoreRuntimeAfterBulkImportFailure(db, errors);
             if (!rollbackSucceeded || errors.length > 0) {
@@ -1787,6 +1808,7 @@ export class DictionaryDatabase {
             /** @type {{checkpoint: import('dictionary-import-journal').TermContentArenaCheckpoint, expected: OnlineContentStorageState, rootId: string, plan: OnlineContentIdentityPlan, committed: OnlineContentRootSnapshot|null}|null} */
             let arenaPublication = null;
             try {
+                if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail; }
                 const generationMedia = publication?.summary.generationMedia;
                 if (this._generationMediaWrite !== null || typeof generationMedia !== 'undefined') {
                     await this._awaitGenerationMediaPublication(generationMedia);
@@ -2175,6 +2197,7 @@ export class DictionaryDatabase {
     setImportOptimizationFlags(options = {}) {
         this._termContentBlockStore.setCompressionExperiments(options);
         this._termRecordStore.setImportExperiments(options);
+        this._experimentalGroupLocalContentDedup = typeof options.experimentalGroupLocalContentDedup === 'undefined' || options.experimentalGroupLocalContentDedup === true;
         this._adaptiveTermBulkAddBatchSize = true;
         this._retryBeginImmediateTransaction = false;
         this._skipIntraBatchContentDedup = false;
@@ -2251,12 +2274,14 @@ export class DictionaryDatabase {
             await root.getFileHandle(DICTIONARY_PURGE_MARKER, {create: true});
         } catch (error) {
             this._transitionBulkImportState(BULK_IMPORT_STATE_FINALIZING, previousBulkImportState);
+            this._groupLocalContentDedupClosing = false;
             throw error;
         }
 
         /** @type {Error[]} */
         const errors = [];
         try {
+            if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail.catch(() => {}); }
             // An early media writer may still be waiting for the index the
             // abandoned import will never supply. Cancel before joining it.
             const mediaWrite = this._generationMediaWrite;
@@ -8863,6 +8888,19 @@ db.selectObjects(`
      * @returns {Promise<void>}
      */
     async _bulkAddTerms(items, start, count) {
+        await this._withGroupLocalContentDedupOwner(async () => {
+            if (count > 0) { this._fallbackGroupLocalContentDedup(); }
+            await this._bulkAddTermsAfterGroupLocalFallback(items, start, count);
+        });
+    }
+
+    /**
+     * @param {import('dictionary-database').ObjectStoreData<'terms'>[]} items
+     * @param {number} start
+     * @param {number} count
+     * @returns {Promise<void>}
+     */
+    async _bulkAddTermsAfterGroupLocalFallback(items, start, count) {
         if (!this._enableTermEntryContentDedup) {
             await this._bulkAddTermsWithoutContentDedup(items, start, count);
             return;
@@ -9301,6 +9339,7 @@ db.selectObjects(`
 
     /** */
     _clearTermEntryContentMetaCaches() {
+        this._resetGroupLocalContentDedupPolicy();
         this._termContentMetadataArena = null;
         this._termEntryContentMetaByHash.clear();
         this._termContentBlockStore.clearCache();
@@ -11302,6 +11341,14 @@ this._readTermContentSignature(
      * @returns {Promise<void>}
      */
     async _bulkAddArtifactTermsChunkWithoutContentDedup(chunk) {
+        await this._withGroupLocalContentDedupOwner(async () => {
+            if (chunk.rowCount > 0) { this._fallbackGroupLocalContentDedup(); }
+            await this._bulkAddArtifactTermsChunkWithoutContentDedupOwned(chunk);
+        });
+    }
+
+    /** @param {ArtifactTermRecordChunk} chunk @returns {Promise<void>} */
+    async _bulkAddArtifactTermsChunkWithoutContentDedupOwned(chunk) {
         const useLocalTransaction = !this._bulkImportTransactionOpen;
         const count = chunk.rowCount;
         if (count <= 0) {
@@ -11490,10 +11537,185 @@ this._readTermContentSignature(
     }
 
     /**
+     * Serializes bounded imports and an existing policy's mixed paths.
+     * A queued fallback must see every earlier durable journal publication.
+     * @param {() => Promise<void>} operation
+     * @returns {Promise<void>}
+     * @throws {Error} If finalization already owns this import.
+     */
+    async _withGroupLocalContentDedupOwner(operation) {
+        if (this._groupLocalContentDedupClosing) {
+            throw new Error('Dictionary bulk import finalization is already active');
+        }
+        if (!this._experimentalGroupLocalContentDedup && this._groupLocalContentDedupPolicy === null && this._groupLocalContentDedupTail === null) {
+            await operation();
+            return;
+        }
+        if (this._bulkImportState === BULK_IMPORT_STATE_FINALIZING) {
+            throw new Error('Dictionary bulk import finalization is already active');
+        }
+        const previous = this._groupLocalContentDedupTail;
+        let resolveOwner;
+        let rejectOwner;
+        const owner = new Promise((resolve, reject) => {
+            resolveOwner = resolve;
+            rejectOwner = reject;
+        });
+        this._groupLocalContentDedupTail = owner;
+        void owner.catch(() => {});
+        try {
+            if (previous !== null) { await previous; }
+            await operation();
+            resolveOwner();
+        } catch (error) {
+            rejectOwner(error);
+            throw error;
+        } finally {
+            if (this._groupLocalContentDedupTail === owner) { this._groupLocalContentDedupTail = null; }
+        }
+    }
+
+    /** */
+    _resetGroupLocalContentDedupPolicy() {
+        this._groupLocalContentDedupPolicy?.discard();
+        this._groupLocalContentDedupPolicy = null;
+        this._groupLocalContentDedupDictionary = null;
+    }
+
+    /** @returns {boolean} Whether this call selected the global fallback. */
+    _fallbackGroupLocalContentDedup() {
+        let policy = this._groupLocalContentDedupPolicy;
+        if (policy === null) {
+            if (!this._experimentalGroupLocalContentDedup) { return false; }
+            policy = new GroupLocalContentDedupPolicy();
+            this._groupLocalContentDedupPolicy = policy;
+        }
+        const before = policy.getDiagnostics();
+        if (before.journalEntries > 0) {
+            this._ensureTermEntryContentMetaHashPairCapacity(this._termEntryContentMetaHashPairCount + before.journalEntries);
+        }
+        policy.fallback((hash1, hash2, offset, length, dictName) => {
+            const existing = this._getTermEntryContentMetaByHashPair(hash1, hash2);
+            const meta = {id: 0, offset, length, dictName};
+            if (typeof existing === 'undefined') {
+                this._setTermEntryContentMetaByHashPair(hash1, hash2, meta);
+                return;
+            }
+            if (existing.offset === offset && existing.length === length && existing.dictName === dictName) { return; }
+            // Without source signatures the generic cache helper replaces its
+            // primary. Preserve every collision for later exact byte checks.
+            const key = `${hash1 >>> 0}:${hash2 >>> 0}`;
+            let collisions = this._termEntryContentMetaCollisionsByHashPair.get(key);
+            if (typeof collisions === 'undefined') {
+                collisions = [];
+                this._termEntryContentMetaCollisionsByHashPair.set(key, collisions);
+            }
+            if (!collisions.some((entry) => entry.offset === offset && entry.length === length && entry.dictName === dictName)) {
+                collisions.push(meta);
+            }
+        });
+        return !before.global;
+    }
+
+    /**
+     * Restricts admission to one complete raw-token content group.
+     * Split, already-resolved and other-codec plans retain global dedup.
+     * The existing resolver still validates content spans before persistence.
+     * @param {ArtifactTermRecordChunk} chunk
+     * @returns {boolean}
+     */
+    _canUseGroupLocalContentDedup(chunk) {
+        if (
+            !this._experimentalGroupLocalContentDedup ||
+            this._termEntryContentMetaHashPairCount !== 0 || this._termEntryContentMetaHashPairPendingCount !== 0 ||
+            !this._bulkImportTransactionOpen ||
+            this._termContentStorageMode !== TERM_CONTENT_STORAGE_MODE_RAW_BYTES ||
+            chunk.useResolvedContentReferences !== true ||
+            chunk.uniformContentDictName !== RAW_TERM_CONTENT_TOKEN_DICT_NAME ||
+            chunk.contentDictNameList !== null ||
+            chunk.contentRowStart !== 0 ||
+            !Number.isSafeInteger(chunk.rowCount) || chunk.rowCount <= 0 || chunk.rowCount > 262144 ||
+            !(chunk.contentBytesBuffer instanceof Uint8Array) ||
+            !(chunk.contentMetaList instanceof Uint32Array) ||
+            !(chunk.contentMetaList.buffer instanceof ArrayBuffer) || chunk.contentMetaList.buffer.resizable === true ||
+            !(chunk.contentUniqueIndexList instanceof Uint32Array) ||
+            !(chunk.contentUniqueIndexList.buffer instanceof ArrayBuffer) || chunk.contentUniqueIndexList.buffer.resizable === true ||
+            chunk.contentUniqueIndexList.length !== chunk.rowCount
+        ) {
+            return false;
+        }
+        const plan = chunk.contentDedupPlan;
+        if (
+            typeof plan !== 'object' || plan === null ||
+            plan.sourceRowCount !== chunk.rowCount ||
+            !Number.isSafeInteger(plan.uniqueCount) || plan.uniqueCount <= 0 || plan.uniqueCount > chunk.rowCount ||
+            !(plan.uniqueRowIndexes instanceof Uint32Array) ||
+            !(plan.uniqueRowIndexes.buffer instanceof ArrayBuffer) || plan.uniqueRowIndexes.buffer.resizable === true ||
+            plan.uniqueRowIndexes.length !== plan.uniqueCount ||
+            !(plan.resolvedFlags instanceof Uint8Array) ||
+            !(plan.resolvedOffsets instanceof Float64Array) ||
+            !(plan.resolvedLengths instanceof Uint32Array) ||
+            !(plan.resolvedFlags.buffer instanceof ArrayBuffer) || plan.resolvedFlags.buffer.resizable === true ||
+            !(plan.resolvedOffsets.buffer instanceof ArrayBuffer) || plan.resolvedOffsets.buffer.resizable === true ||
+            !(plan.resolvedLengths.buffer instanceof ArrayBuffer) || plan.resolvedLengths.buffer.resizable === true ||
+            !((plan.pendingEpochs === null && plan.pendingIndexes === null) || (
+                plan.pendingEpochs instanceof Uint32Array && plan.pendingIndexes instanceof Uint32Array
+            )) ||
+            plan.resolvedDictNames !== null || typeof plan.resolvedUniformDictName !== 'undefined' ||
+            (plan.resolutionDeferred !== true && (
+                plan.resolvedFlags.length !== plan.uniqueCount ||
+                plan.resolvedOffsets.length !== plan.uniqueCount ||
+                plan.resolvedLengths.length !== plan.uniqueCount
+            ))
+        ) {
+            return false;
+        }
+        const outputBuffers = [plan.resolvedFlags.buffer, plan.resolvedOffsets.buffer, plan.resolvedLengths.buffer];
+        for (const scratch of [plan.pendingEpochs, plan.pendingIndexes, plan.pendingSpanOffsetsScratch, plan.pendingSpanLengthsScratch]) {
+            if (scratch === null || typeof scratch === 'undefined') { continue; }
+            if (!(scratch instanceof Uint32Array) || !(scratch.buffer instanceof ArrayBuffer) || scratch.buffer.resizable === true) {
+                return false;
+            }
+            outputBuffers.push(scratch.buffer);
+        }
+        if (
+            new Set(outputBuffers).size !== outputBuffers.length ||
+            outputBuffers.some((buffer) => (
+                buffer === chunk.contentBytesBuffer.buffer ||
+                buffer === chunk.contentMetaList.buffer ||
+                buffer === chunk.contentUniqueIndexList.buffer ||
+                buffer === plan.uniqueRowIndexes.buffer
+            ))
+        ) {
+            return false;
+        }
+        for (const flag of plan.resolvedFlags) {
+            if (flag !== 0) { return false; }
+        }
+        let nextUniqueIndex = 0;
+        for (let rowIndex = 0; rowIndex < chunk.rowCount; ++rowIndex) {
+            const uniqueIndex = chunk.contentUniqueIndexList[rowIndex];
+            if (uniqueIndex > nextUniqueIndex || uniqueIndex >= plan.uniqueCount) { return false; }
+            if (uniqueIndex === nextUniqueIndex) {
+                if (plan.uniqueRowIndexes[uniqueIndex] !== rowIndex) { return false; }
+                ++nextUniqueIndex;
+            }
+        }
+        return nextUniqueIndex === plan.uniqueCount;
+    }
+
+    /**
      * @param {ArtifactTermRecordChunk} chunk
      * @returns {Promise<void>}
      */
     async _bulkAddArtifactTermsChunkWithContentDedup(chunk) {
+        await this._withGroupLocalContentDedupOwner(async () => {
+            await this._bulkAddArtifactTermsChunkWithContentDedupOwned(chunk);
+        });
+    }
+
+    /** @param {ArtifactTermRecordChunk} chunk @returns {Promise<void>} */
+    async _bulkAddArtifactTermsChunkWithContentDedupOwned(chunk) {
         const useLocalTransaction = !this._bulkImportTransactionOpen;
         const count = chunk.rowCount;
         if (count <= 0) {
@@ -11516,13 +11738,67 @@ this._readTermContentSignature(
         let dedupPlanRollbackState = null;
         /** @type {UnindexedTermContentGroup|null} */
         let unindexedGroup = null;
+        let groupLocalReservation = null;
+        let groupLocalPersistence = null;
 
         if (useLocalTransaction) {
             await this._beginImmediateTransaction(this._requireDb());
         }
         try {
             const tContentAppendStart = safePerformance.now();
-            const dedup = await this._resolveArtifactTermContentDedup(chunk, !perGroupContentOnly, perGroupContentOnly);
+            let policy = this._groupLocalContentDedupPolicy;
+            let groupLocalContentDedup = (
+                // The current sparse-import policy owns its own sample,
+                // Bloom threshold and fallback journal. Keep the two
+                // mechanisms disjoint so neither can publish stale hints.
+                this._sparseTermContentSample === null &&
+                !perGroupContentOnly &&
+                (policy === null || !policy.getDiagnostics().global) &&
+                this._termEntryContentMetaHashPairCount === 0 &&
+                (this._groupLocalContentDedupDictionary === null || this._groupLocalContentDedupDictionary === chunk.dictionary) &&
+                this._canUseGroupLocalContentDedup(chunk)
+            );
+            /** @type {Awaited<ReturnType<DictionaryDatabase['_resolveArtifactTermContentDedup']>>} */
+            let dedup;
+            if (groupLocalContentDedup) {
+                if (policy === null) {
+                    policy = new GroupLocalContentDedupPolicy();
+                    this._groupLocalContentDedupPolicy = policy;
+                    this._groupLocalContentDedupDictionary = chunk.dictionary;
+                }
+                dedup = await this._resolveArtifactTermContentDedup(chunk, false, false, true);
+                const tGroupLocalPrepareStart = safePerformance.now();
+                const token = policy.prepare(
+                    chunk.contentMetaList,
+                    dedup.contentDedupPlan.uniqueRowIndexes,
+                    dedup.pendingContentSpans.lengths,
+                    chunk.contentMetaByUniqueIndex === true,
+                );
+                importMetrics.dedupGroupLocalPrepareMs += safePerformance.now() - tGroupLocalPrepareStart;
+                if (token !== null) {
+                    groupLocalReservation = {policy, token};
+                } else {
+                    groupLocalContentDedup = false;
+                }
+            }
+            if (!groupLocalContentDedup) {
+                const hasGroupLocalJournal = (this._groupLocalContentDedupPolicy?.getDiagnostics().journalEntries ?? 0) > 0;
+                if (hasGroupLocalJournal && chunk.contentDedupPlan !== null && typeof chunk.contentDedupPlan === 'object') {
+                    // A dry local resolve may have cached false before this
+                    // journal became visible to global dedup. Invalidate before
+                    // a failing seed can be completed by a different owner.
+                    // An empty global policy leaves source-plan caching intact.
+                    chunk.contentDedupPlan.persistedLookupRequired = null;
+                }
+                if (this._fallbackGroupLocalContentDedup()) {
+                    ++importMetrics.dedupGroupLocalFallbackCount;
+                }
+                dedup = await this._resolveArtifactTermContentDedup(chunk, !perGroupContentOnly, perGroupContentOnly);
+            }
+            if (groupLocalContentDedup) {
+                ++importMetrics.dedupGroupLocalChunkCount;
+                importMetrics.dedupGroupLocalUniqueCount += dedup.pendingContentCount;
+            }
             const {
                 contentOffsets,
                 contentLengths,
@@ -11611,7 +11887,7 @@ this._readTermContentSignature(
                     }
                 };
                 try {
-                    if (!perGroupContentOnly && stagedContentMetadata === null) {
+                    if (!perGroupContentOnly && !groupLocalContentDedup && stagedContentMetadata === null) {
                         const tContentMetadataPrepareStart = safePerformance.now();
                         this._ensureTermEntryContentMetaHashPairCapacity(
                             this._getArtifactTermContentMetaCapacityHint(chunk, pendingContentCount),
@@ -11650,6 +11926,16 @@ this._readTermContentSignature(
                         pendingLengths,
                         pendingResolvedDictNames,
                     } = persistenceResult;
+                    if (groupLocalContentDedup && (
+                        pendingOffsets.length !== pendingContentCount ||
+                        pendingLengths.length !== pendingContentCount ||
+                        (Array.isArray(pendingResolvedDictNames) && pendingResolvedDictNames.length !== pendingContentCount)
+                    )) {
+                        throw new RangeError('Group-local term content persistence metadata count is invalid');
+                    }
+                    if (groupLocalContentDedup) {
+                        groupLocalPersistence = {pendingOffsets, pendingLengths, pendingResolvedDictNames};
+                    }
                     if (earlyContentPersistence === null) {
                         this._addTermContentBlockProfile(importMetrics, persistenceResult.blockProfile ?? null);
                         importMetrics.contentStoreMs += safePerformance.now() - tContentStoreStart;
@@ -11667,7 +11953,7 @@ this._readTermContentSignature(
                         )
                         /* eslint-enable @stylistic/semi */
                     }
-                    if (earlyContentPersistence !== null) {
+                    if (earlyContentPersistence !== null && !groupLocalContentDedup) {
                         unregisterInFlightContentSources = this._registerInFlightTermContentSources(
                             pendingOffsets,
                             pendingLengths,
@@ -11696,7 +11982,8 @@ this._readTermContentSignature(
                         importMetrics,
                         metadataValidated: persistenceResult[VALIDATED_TERM_CONTENT_METADATA] === true,
                         useResolvedContentReferences,
-                    }, !perGroupContentOnly);
+                        publishGlobalMetadata: !perGroupContentOnly && !groupLocalContentDedup,
+                    });
                     if (perGroupContentOnly) {
                         // These arrays are owned by the resolver and writer.
                         // Do not retain a view of the parser's content slab.
@@ -11802,6 +12089,23 @@ this._readTermContentSignature(
             if (useLocalTransaction) {
                 this._requireDb().exec('COMMIT');
             }
+            if (groupLocalReservation !== null) {
+                const {policy: owner, token} = groupLocalReservation;
+                if (this._groupLocalContentDedupPolicy !== owner || groupLocalPersistence === null) {
+                    throw new Error('Group-local dedup import ownership changed before commit');
+                }
+                const tGroupLocalCommitStart = safePerformance.now();
+                const {rawBytes, possibleDuplicateBytes} = owner.getPreparedMetrics(token);
+                owner.commit(
+                    token,
+                    groupLocalPersistence.pendingOffsets,
+                    groupLocalPersistence.pendingLengths,
+                    groupLocalPersistence.pendingResolvedDictNames,
+                );
+                importMetrics.dedupGroupLocalCommitMs += safePerformance.now() - tGroupLocalCommitStart;
+                importMetrics.dedupGroupLocalRawBytes += rawBytes;
+                importMetrics.dedupGroupLocalPossibleDuplicateBytes += possibleDuplicateBytes;
+            }
             stagedContentMetadata = null;
             dedupPlanRollbackState = null;
             if (unindexedGroup !== null) {
@@ -11811,6 +12115,7 @@ this._readTermContentSignature(
             this._recordSparseTermContentSample(persistedHitCount, pendingContentCount);
             this._lastBulkAddTermsMetrics = importMetrics;
         } catch (e) {
+            if (groupLocalReservation !== null) { groupLocalReservation.policy.discardPrepared(groupLocalReservation.token); }
             this._rollbackStagedArtifactTermContentMetadata(stagedContentMetadata);
             this._rollbackArtifactTermContentDedupPlan(dedupPlanRollbackState);
             if (useLocalTransaction) {
@@ -11963,9 +12268,10 @@ this._readTermContentSignature(
      * @param {ArtifactTermContentChunk} chunk
      * @param {boolean} [reserveMetadata]
      * @param {boolean} [perGroupContentOnly]
+     * @param {boolean} [groupLocalContentDedup] Complete bounded group-local route.
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingContentDictNames: (string|null)[]|null, pendingRowToUniqueIndex: Int32Array|null, pendingContentCount: number, pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, uniformContentDictName: string|null, pendingHitCount: number, persistedHitCount: number, exactFallbackCount: number, recentSourceHitCount?: number, contentDedupPlan: ArtifactTermContentDedupPlan|null, pendingPlanUniqueIndexes: number[]|Uint32Array, pendingPlanUniqueStart: number|null, nativeScanMetrics?: Record<string, number>, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|undefined}>}
      */
-    async _resolveArtifactTermContentDedup(chunk, reserveMetadata = false, perGroupContentOnly = false) {
+    async _resolveArtifactTermContentDedup(chunk, reserveMetadata = false, perGroupContentOnly = false, groupLocalContentDedup = false) {
         const count = chunk.rowCount;
         const contentBytesBuffer = chunk.contentBytesBuffer instanceof Uint8Array ? chunk.contentBytesBuffer : null;
         const contentMetaList = contentBytesBuffer !== null && chunk.contentMetaList instanceof Uint32Array ? chunk.contentMetaList : null;
@@ -12026,7 +12332,7 @@ null;
         const contentOffsets = new Float64Array(useResolvedContentReferences ? 0 : count);
         const contentLengths = new Uint32Array(useResolvedContentReferences ? 0 : count);
         let pendingPlanEpoch = 0;
-        let persistedLookupRequired = !perGroupContentOnly;
+        let persistedLookupRequired = !perGroupContentOnly && !groupLocalContentDedup;
         if (contentDedupPlan !== null) {
             pendingPlanEpoch = contentDedupPlan.nextEpoch >>> 0;
             if (pendingPlanEpoch === 0) {
@@ -12064,6 +12370,64 @@ null :
         const ensureResolvedContentDictNamesArray = (fillUntil) => (
             resolvedContentDictNames = expandUniformContentDictNames(resolvedContentDictNames, count, fillUntil)
         );
+        if (groupLocalContentDedup) {
+            if (
+                contentDedupPlan === null || contentBytesBuffer === null || contentMetaList === null || uniqueIndexList === null ||
+                !(contentDedupPlan.uniqueRowIndexes instanceof Uint32Array) ||
+                typeof contentDedupPlan.uniqueCount !== 'number' || typeof chunk.contentRowStart !== 'number'
+            ) {
+                throw new Error('Group-local content admission is incomplete');
+            }
+            // Admission proved one complete, unresolved canonical group. Its
+            // persisted unique indexes are exactly 0..uniqueCount-1, so retain
+            // that range for bulk publication instead of a JS index journal.
+            // Global hash columns are unused when no global metadata is built.
+            const scanStart = safePerformance.now();
+            const uniqueCount = contentDedupPlan.uniqueCount;
+            const pendingSpanOffsets = getOrCreateTermContentPlanScratch(contentDedupPlan, 'pendingSpanOffsetsScratch', uniqueCount);
+            const pendingSpanLengths = getOrCreateTermContentPlanScratch(contentDedupPlan, 'pendingSpanLengthsScratch', uniqueCount);
+            for (let uniqueIndex = 0; uniqueIndex < uniqueCount; ++uniqueIndex) {
+                const rowIndex = contentDedupPlan.uniqueRowIndexes[uniqueIndex] - chunk.contentRowStart;
+                if (rowIndex < 0 || rowIndex >= count || uniqueIndexList[rowIndex] !== uniqueIndex) {
+                    throw new Error(`Artifact term content canonical row is invalid for unique index ${uniqueIndex}`);
+                }
+                const meta = (useUniqueContentMetadata ? uniqueIndex : rowIndex) * 4;
+                const offset = contentBytesBaseOffset + contentMetaList[meta];
+                const length = contentMetaList[meta + 1];
+                if (offset < contentBytesBaseOffset || offset + length > contentBytesBuffer.byteLength) {
+                    throw new TypeError(`Artifact term content bytes are invalid at row ${rowIndex}`);
+                }
+                if (offset > 0xffffffff) {
+                    throw new RangeError(`Artifact term content offset exceeds Uint32 at row ${rowIndex}`);
+                }
+                pendingSpanOffsets[uniqueIndex] = offset;
+                pendingSpanLengths[uniqueIndex] = length;
+            }
+            return {
+                contentOffsets,
+                contentLengths,
+                resolvedContentDictNames,
+                pendingContentBytes,
+                pendingContentHash1s,
+                pendingContentHash2s,
+                pendingContentDictNames,
+                pendingRowToUniqueIndex: null,
+                pendingContentCount: uniqueCount,
+                pendingContentSpans: {
+                    buffer: contentBytesBuffer,
+                    offsets: pendingSpanOffsets.subarray(0, uniqueCount),
+                    lengths: pendingSpanLengths.subarray(0, uniqueCount),
+                },
+                uniformContentDictName,
+                pendingHitCount: count - uniqueCount,
+                persistedHitCount: 0,
+                exactFallbackCount: 0,
+                dedupCanonicalScanMs: safePerformance.now() - scanStart,
+                contentDedupPlan,
+                pendingPlanUniqueIndexes,
+                pendingPlanUniqueStart: 0,
+            };
+        }
         if (
             contentDedupPlan !== null &&
             uniqueIndexList !== null &&
@@ -13165,12 +13529,11 @@ null :
 
     /**
      * Publishes persisted offsets to rows and to the in-memory dedup index.
-     * @param {{count: number, contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingRowToUniqueIndex: Int32Array|null, pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingOffsets: number[]|Float64Array, pendingLengths: number[]|Uint32Array, pendingResolvedDictNames: string|string[], pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, contentDedupPlan?: ArtifactTermContentDedupPlan|null, contentUniqueIndexList?: Uint32Array, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null, importMetrics?: Record<string, number>, metadataValidated?: boolean, useResolvedContentReferences?: boolean}} state
-     * @param {boolean} [indexContent]
+     * @param {{count: number, contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingRowToUniqueIndex: Int32Array|null, pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingOffsets: number[]|Float64Array, pendingLengths: number[]|Uint32Array, pendingResolvedDictNames: string|string[], pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, contentDedupPlan?: ArtifactTermContentDedupPlan|null, contentUniqueIndexList?: Uint32Array, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null, importMetrics?: Record<string, number>, metadataValidated?: boolean, useResolvedContentReferences?: boolean, publishGlobalMetadata?: boolean}} state
      * @returns {string|(string|null)[]}
      * @throws {Error} If dedup projections or persisted metadata are invalid.
      */
-    _publishArtifactTermContentMetadata(state, indexContent = true) {
+    _publishArtifactTermContentMetadata(state) {
         const {
             count,
             contentOffsets,
@@ -13189,6 +13552,7 @@ null :
             importMetrics = null,
             metadataValidated = false,
             useResolvedContentReferences = false,
+            publishGlobalMetadata = true,
         } = state;
         let {resolvedContentDictNames} = state;
         /**
@@ -13248,7 +13612,28 @@ null :
         if (importMetrics !== null) {
             importMetrics.contentMetadataProjectionMs += safePerformance.now() - projectionStart;
         }
-        if (!indexContent) { return resolvedContentDictNames; }
+        // The complete-group diagnostic keeps the parser's exact references,
+        // but never publishes global hash slots or retains source-cache slabs.
+        if (!publishGlobalMetadata) {
+            // Preserve the persisted-coordinate validation normally performed
+            // while publishing staged hash slots, without allocating a table.
+            for (let i = 0; i < pendingOffsets.length; ++i) {
+                const offset = pendingOffsets[i];
+                const length = pendingLengths[i];
+                if (!metadataValidated && (!Number.isSafeInteger(offset) || offset < 0)) {
+                    throw new RangeError(`Invalid term content metadata offset: ${offset}`);
+                }
+                if (
+                    (!metadataValidated && (
+                        !Number.isSafeInteger(length) || length < 0 || length >= TERM_CONTENT_META_U32_NULL
+                    )) ||
+                    pendingContentSpans === null || pendingContentSpans.lengths[i] !== length
+                ) {
+                    throw new RangeError(`Invalid staged term content metadata length: ${length}`);
+                }
+            }
+            return resolvedContentDictNames;
+        }
         const indexPublishStart = importMetrics === null ? 0 : safePerformance.now();
         const uniformPendingDictName = Array.isArray(pendingResolvedDictNames) ? null : pendingResolvedDictNames;
         const uniformPendingDictNameId = uniformPendingDictName === null ?

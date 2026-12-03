@@ -22,10 +22,10 @@ import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-l
 /**
  * Resolve import flags before deliberately aborting archive setup.
  * @param {import('dictionary-importer').ImportDetails} details
+ * @param {DictionaryImporter} [importer]
  * @returns {Promise<Record<string, unknown>>}
  */
-async function captureImportFlags(details) {
-    const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+async function captureImportFlags(details, importer = new DictionaryImporter(new DictionaryImporterMediaLoader())) {
     Reflect.set(importer, '_getFilesFromArchive', async () => {
         throw new Error('stop after import flags');
     });
@@ -60,5 +60,25 @@ describe('DictionaryImporter term-content storage mode', () => {
     test('honors an explicit raw-bytes request', async () => {
         const flags = await captureImportFlags({termContentStorageMode: 'raw-bytes'});
         expect(flags.termContentStorageMode).toBe('raw-bytes');
+    });
+});
+
+
+describe('DictionaryImporter bounded content dedup default', () => {
+    test.each([
+        {details: {}, expected: true},
+        {details: {experimentalGroupLocalContentDedup: false}, expected: false},
+        {details: {experimentalGroupLocalContentDedup: true}, expected: true},
+    ])('passes effective options $details to the database', async ({details, expected}) => {
+        const flags = await captureImportFlags(details);
+        expect(flags.experimentalGroupLocalContentDedup).toBe(expected);
+    });
+
+    test('resets an explicit global oracle before the next import', async () => {
+        const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+        const oracle = await captureImportFlags({experimentalGroupLocalContentDedup: false}, importer);
+        const next = await captureImportFlags({}, importer);
+        expect(oracle.experimentalGroupLocalContentDedup).toBe(false);
+        expect(next.experimentalGroupLocalContentDedup).toBe(true);
     });
 });
