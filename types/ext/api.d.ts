@@ -49,7 +49,7 @@ export type DictionaryMaintenanceStatus = {
     dictionaryTitle: string;
     generationId: string | null;
     strategyVersion: string | null;
-    phase: import('../../ext/js/dictionary/term-content-optimization-controller.js').OptimizationPhase | null;
+    phase: 'discover' | 'sample' | 'train' | 'recompress' | 'reclaim' | 'deferred' | 'completed' | 'no-gain' | 'failed' | null;
     indexReady: boolean;
     backendPending: boolean;
     workerPending: boolean;
