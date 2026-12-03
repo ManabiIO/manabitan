@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import type * as Api from './api';
 import type * as Dictionary from './dictionary';
 import type * as DictionaryDatabase from './dictionary-database';
 import type * as DictionaryImporter from './dictionary-importer';
@@ -67,6 +68,13 @@ type ApiSurface = {
     getDictionaryInfoOffscreen: {
         params: void;
         return: DictionaryImporter.Summary[];
+    };
+    getDictionaryMaintenanceStatusOffscreen: {
+        params: Api.ApiParams<'getDictionaryMaintenanceStatus'> & {
+            optimizationSessionId: string;
+            optimizationRevision: number;
+        };
+        return: Omit<Api.DictionaryMaintenanceStatus, 'backendPending'>;
     };
     deleteDictionaryOffscreen: {
         params: {

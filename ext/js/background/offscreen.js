@@ -58,6 +58,7 @@ export class Offscreen {
             ['getDatabaseRuntimeStateOffscreen', this._getDatabaseRuntimeStateHandler.bind(this)],
             ['databaseSetSuspendedOffscreen',  this._setDatabaseSuspendedHandler.bind(this)],
             ['getDictionaryInfoOffscreen',     this._getDictionaryInfoHandler.bind(this)],
+            ['getDictionaryMaintenanceStatusOffscreen', this._getDictionaryMaintenanceStatusHandler.bind(this)],
             ['deleteDictionaryOffscreen',      this._deleteDictionaryHandler.bind(this)],
             ['replaceDictionaryTitleOffscreen', this._replaceDictionaryTitleHandler.bind(this)],
             ['getDictionaryCountsOffscreen',   this._getDictionaryCountsHandler.bind(this)],
@@ -251,6 +252,11 @@ export class Offscreen {
         return await this._invokeDictionaryWorker('getDictionaryInfoOffscreen', {});
     }
 
+    /** @type {import('offscreen').ApiHandler<'getDictionaryMaintenanceStatusOffscreen'>} */
+    async _getDictionaryMaintenanceStatusHandler(params) {
+        return await this._dictionaryWorkerClient.invoke('getDictionaryMaintenanceStatusOffscreen', params);
+    }
+
     /** @type {import('offscreen').ApiHandler<'databaseRefreshOffscreen'>} */
     async _refreshDatabaseHandler() {
         await this._invokeDictionaryWorker('databaseRefreshOffscreen', {});
@@ -350,8 +356,12 @@ export class Offscreen {
     }
 
     /** @type {import('extension').ChromeRuntimeOnMessageCallback<import('offscreen').ApiMessageAny>} */
-    _onMessage({action, params, optimizationState}, _sender, callback) {
-        (this._termContentOptimizationControl ??= new TermContentOptimizationControl()).accept(optimizationState);
+    _onMessage({action, params, optimizationState}, sender, callback) {
+        if (action === 'getDictionaryMaintenanceStatusOffscreen') {
+            if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('sw.js')) { return false; }
+        } else {
+            (this._termContentOptimizationControl ??= new TermContentOptimizationControl()).accept(optimizationState);
+        }
         return invokeApiMapHandler(this._apiMap, action, params, [], callback);
     }
 

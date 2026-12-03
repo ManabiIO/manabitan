@@ -95,6 +95,7 @@ import {initializeTermContentPlanResolution} from './term-content-plan-resolutio
 const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
 const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
 const ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION = 12;
+const ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
 const REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION = 13;
 const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION;
 const DICTIONARY_PURGE_MARKER = 'manabitan-dictionary-purge-pending';
@@ -5159,7 +5160,6 @@ void 0 :
      */
     createOnlineContentOptimizationRunner(batch = {}) {
         /** @typedef {import('./term-content-optimization-controller.js').OptimizationJob} Job */
-        const strategyVersion = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
         /** @type {import('./term-content-optimization-controller.js').OptimizationHost['getJob']} */
         const getJob = (jobId) => {
             this._assertOnlineContentMutationReady();
@@ -5235,7 +5235,7 @@ void 0 :
             dictionaryCapacity: 16 * 1024,
             strategy: 2,
             level: 3,
-            strategyVersion,
+            strategyVersion: ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION,
             compatibleStrategyVersions: ['fastcover-f18-level3-16k-w64k-v2'],
             host: {
                 getJob,
@@ -6108,6 +6108,50 @@ null :
                 WHERE jobId = $jobId AND kind = 'retired-file'
             LIMIT 1
         `, {$jobId: jobId}) === 1;
+    }
+
+    /**
+     * @param {string} title
+     * @returns {string|null} The generation currently mapped by this database owner.
+     */
+    getLoadedDictionaryGeneration(title) {
+        const name = this._termRecordStorageNameByDictionary.get(title);
+        return typeof name === 'string' ? this._termRecordGenerationByStorage.get(name) ?? null : null;
+    }
+
+    /**
+     * Reads only committed maintenance state and already-loaded index health.
+     * @param {string} dictionaryTitle
+     * @returns {{dictionaryTitle: string, generationId: string|null, strategyVersion: string, phase: import('./term-content-optimization-controller.js').OptimizationPhase|null, indexReady: boolean}}
+     */
+    getDictionaryMaintenanceStatus(dictionaryTitle) {
+        const strategyVersion = ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION;
+        const unavailable = {dictionaryTitle, generationId: null, strategyVersion, phase: null, indexReady: false};
+        const db = this._db;
+        if (db === null || this._isOpening || this._closingPromise !== null || this._purgingPromise !== null ||
+        this._isBulkImportInProgress() || this._hasUnresolvedImportJournal() || this._onlineContentPublicationRecoveryRequired ||
+        this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) { return unavailable; }
+
+        const rows = db.selectObjects('SELECT summaryJson FROM dictionaries WHERE title = $title LIMIT 2', {$title: dictionaryTitle});
+        if (rows.length !== 1) { return unavailable; }
+        const summary = /** @type {unknown} */ (this._safeParseJson(this._asString(rows[0].summaryJson), null));
+        if (!summary || typeof summary !== 'object' || Array.isArray(summary) ||
+        Reflect.get(summary, 'title') !== dictionaryTitle || Reflect.get(summary, 'importSuccess') !== true) { return unavailable; }
+
+        const generationId = this._getSummaryStorageGenerationId(summary, dictionaryTitle);
+        const storageName = this._getSummaryTermRecordStorageName(summary, dictionaryTitle);
+        const job = db.selectObject(`
+            SELECT jobId, phase FROM termContentOptimizationJobs
+            WHERE dictionaryGeneration = $generationId AND strategyVersion = $strategyVersion
+        `, {$generationId: generationId, $strategyVersion: strategyVersion});
+        // A renamed dictionary keeps its generation and the original job title.
+        let phase = /** @type {import('./term-content-optimization-controller.js').OptimizationPhase|null} */ (job?.phase ?? null);
+        if ((phase === 'completed' || phase === 'no-gain' || phase === 'failed') &&
+        (typeof job?.jobId !== 'string' || this._hasUnreclaimedOnlineContentFiles(job.jobId))) { phase = null; }
+        const indexReady = this._termRecordStorageNameByDictionary.get(dictionaryTitle) === storageName &&
+        this._termRecordGenerationByStorage.get(storageName) === generationId &&
+        this._termRecordStore.isPersistentTermLookupIndexReady(storageName);
+        return {dictionaryTitle, generationId, strategyVersion, phase, indexReady};
     }
 
     /**

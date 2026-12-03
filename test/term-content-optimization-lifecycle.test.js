@@ -7,6 +7,7 @@ import {termContentOptimizationNotificationId, TermContentOptimizationControl} f
 import {API} from '../ext/js/comm/api.js';
 import {deferPromise} from '../ext/js/core/utilities.js';
 import {log} from '../ext/js/core/log.js';
+import {WebExtension} from '../ext/js/extension/web-extension.js';
 import {TermContentIdleScheduler} from '../ext/js/dictionary/term-content-idle-scheduler.js';
 import {DictionaryImportController} from '../ext/js/pages/settings/dictionary-import-controller.js';
 
@@ -50,6 +51,10 @@ async function workerFixture() {
         usesFallbackStorage: () => false,
         getOpenStorageDiagnostics: () => null,
         getDictionaryInfo: vi.fn(async () => []),
+        getLoadedDictionaryGeneration: vi.fn((/** @type {string} */ title) => (title === 'Fixture' ? 'generation-one' : 'other-generation')),
+        getDictionaryMaintenanceStatus: vi.fn((/** @type {string} */ dictionaryTitle) => ({
+            dictionaryTitle, generationId: 'generation-one', strategyVersion: 'strategy-one', phase: 'completed', indexReady: true,
+        })),
         warmTermLookupCaches: vi.fn(async () => {}),
     };
     const translator = {prepare: vi.fn(), clearDatabaseCaches: vi.fn(), findTerms: vi.fn(async () => ({}))};
@@ -209,6 +214,121 @@ test('retired backend session and out-of-order snapshots cannot resurrect old ho
     expect(control.accept({...state(0, []), sessionId: 'backend-two'})).toBe(true);
     expect(control.accept(state(99, ['page-a']))).toBe(false);
     expect(control.state?.ownerIds).toEqual([]);
+});
+
+test('settings maintenance status is read-only while backend work is delayed or changes during the snapshot', async () => {
+    const getURL = (/** @type {string} */ resource) => 'chrome-extension://fixture/' + resource;
+    vi.stubGlobal('chrome', {runtime: {id: 'fixture', getURL}, offscreen: {createDocument: vi.fn()}});
+    const extension = new WebExtension();
+    const backend = new Backend(extension);
+    Reflect.set(backend, '_isPrepared', true);
+    Reflect.set(backend, '_termContentOptimizationReady', true);
+    const prepare = vi.spyOn(backend, '_ensureDictionaryDatabaseReady');
+    const status = {
+        dictionaryTitle: 'Fixture',
+        generationId: 'generation-one',
+        strategyVersion: 'strategy-one',
+        phase: 'completed',
+        indexReady: true,
+        workerPending: false,
+        lookupWarmError: null,
+    };
+    const sendMessage = vi.spyOn(extension, 'sendMessagePromise').mockResolvedValue({result: status});
+    const sender = {id: 'fixture', url: getURL('settings.html?benchmark=1')};
+    const request = /** @type {import('api').ApiMessage<'getDictionaryMaintenanceStatus'>} */ ({
+        action: 'getDictionaryMaintenanceStatus', params: {dictionaryTitle: 'Fixture', expectedGenerationId: 'generation-one'},
+    });
+    const query = (/** @type {chrome.runtime.MessageSender} */ source) => new Promise((resolve) => {
+        backend._onMessageWrapper(request, source, resolve);
+    });
+
+    await expect(query({id: 'fixture', url: 'https://example.com/settings.html'})).resolves.toMatchObject({
+        error: {message: 'Dictionary maintenance status is available only from extension settings'},
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+    await expect(query(sender)).resolves.toEqual({result: {...status, backendPending: false}});
+
+    for (const field of ['_dictionaryLookupWarmDelayTimer', '_dictionaryLookupWarmQueuedReason', '_dictionaryRefreshRetryTimer', '_dictionaryMutationPromise']) {
+        Reflect.set(backend, field, {});
+        await expect(query(sender)).resolves.toEqual({result: {...status, backendPending: true}});
+        Reflect.set(backend, field, null);
+    }
+    const gate = deferPromise();
+    sendMessage.mockReturnValueOnce(gate.promise);
+    const inFlight = query(sender);
+    await backend._runDictionaryMutation(async () => {});
+    gate.resolve({result: status});
+    await expect(inFlight).resolves.toEqual({result: {...status, backendPending: true}});
+    expect(prepare).not.toHaveBeenCalled();
+    expect(chrome.offscreen.createDocument).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenLastCalledWith({action: 'getDictionaryMaintenanceStatusOffscreen',
+        params: {
+            ...request.params, optimizationSessionId: expect.any(String), optimizationRevision: 0,
+        }});
+});
+
+test('maintenance status observes queued, active, and held work without changing admission', async () => {
+    const {worker, scheduler, runStep, database, send} = await workerFixture();
+    const gate = deferPromise();
+    /** @type {AbortSignal|undefined} */
+    let signal;
+    runStep.mockImplementationOnce(async (value) => {
+        signal = value;
+        await gate.promise;
+        return {pending: false};
+    });
+    const params = {dictionaryTitle: 'Fixture', optimizationSessionId: 'backend-one', optimizationRevision: 1};
+    const query = async (overrides = {}) => {
+        await send('getDictionaryMaintenanceStatusOffscreen', {...params, ...overrides});
+        const response = /** @type {{result?: unknown}|undefined} */ (vi.mocked(self.postMessage).mock.lastCall?.[0]);
+        return response?.result;
+    };
+    try {
+        await expect(query()).resolves.toMatchObject({workerPending: true, generationId: null});
+        expect(database.prepare).not.toHaveBeenCalled();
+        await worker._ensureDatabasePrepared();
+        worker._applyTermContentOptimizationState(state(1, []));
+        await expect(query()).resolves.toMatchObject({workerPending: true, generationId: 'generation-one'});
+        await vi.advanceTimersByTimeAsync(10);
+        await expect(query({optimizationState: state(2, ['must-not-reconcile'])})).resolves.toMatchObject({workerPending: true});
+        expect(signal?.aborted).toBe(false);
+        gate.resolve(void 0);
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(query()).resolves.toMatchObject({workerPending: false, phase: 'completed', indexReady: true});
+        await expect(query({expectedGenerationId: 'different-generation'})).resolves.toMatchObject({
+            workerPending: false, generationId: 'generation-one', phase: null, indexReady: false,
+        });
+        worker._applyTermContentOptimizationState(state(2, ['import-owner']));
+        await expect(query({optimizationRevision: 2})).resolves.toMatchObject({workerPending: true});
+        expect(runStep).toHaveBeenCalledOnce();
+    } finally {
+        gate.resolve(void 0);
+        await scheduler.close();
+    }
+});
+
+test('maintenance status reports an actual warm failure only for the attempted generation', async () => {
+    const {worker, scheduler, database} = await workerFixture();
+    const status = {dictionaryTitle: 'Fixture', optimizationSessionId: 'backend-one', optimizationRevision: 1};
+    try {
+        await worker._ensureDatabasePrepared();
+        worker._applyTermContentOptimizationState(state(1, []));
+        database.warmTermLookupCaches.mockRejectedValueOnce(new Error('Warm failed'));
+        await expect(worker._invokeAction('warmTermLookupCachesOffscreen', {dictionaryNames: ['Fixture']}, [])).rejects.toThrow('Warm failed');
+        database.warmTermLookupCaches.mockRejectedValueOnce(new Error('Different dictionary failed'));
+        await expect(worker._invokeAction('warmTermLookupCachesOffscreen', {dictionaryNames: ['Other']}, [])).rejects.toThrow('Different dictionary failed');
+        expect(database.getDictionaryMaintenanceStatus).not.toHaveBeenCalled();
+
+        await expect(worker._invokeAction('getDictionaryMaintenanceStatusOffscreen', status, [])).resolves.toMatchObject({
+            lookupWarmError: 'Dictionary lookup cache warm failed',
+        });
+        database.getDictionaryMaintenanceStatus.mockImplementationOnce((dictionaryTitle) => ({
+            dictionaryTitle, generationId: 'generation-two', strategyVersion: 'strategy-one', phase: 'completed', indexReady: true,
+        }));
+        await expect(worker._invokeAction('getDictionaryMaintenanceStatusOffscreen', status, [])).resolves.toMatchObject({lookupWarmError: null});
+        await worker._invokeAction('warmTermLookupCachesOffscreen', {dictionaryNames: ['Fixture']}, []);
+        await expect(worker._invokeAction('getDictionaryMaintenanceStatusOffscreen', status, [])).resolves.toMatchObject({lookupWarmError: null});
+    } finally { await scheduler.close(); }
 });
 
 test('diagnostic/status polling and warmup do not preempt; visible lookup preempts before dispatch', async () => {

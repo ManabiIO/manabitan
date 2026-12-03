@@ -73,6 +73,8 @@ export class OffscreenDictionaryWorkerHandler {
         this._termContentOptimizationControl = new TermContentOptimizationControl();
         /** @type {Set<string>} */
         this._termContentOptimizationOwners = new Set();
+        /** @type {Set<string>} */
+        this._failedLookupWarmGenerations = new Set();
         /**
          *
          */
@@ -173,10 +175,16 @@ export class OffscreenDictionaryWorkerHandler {
         }
         const request = /** @type {MessageEvent<WorkerRequest>} */ (event);
         const action = request.data.action;
+        const policy = getDictionaryRuntimeActionPolicy(action);
+        if (policy.concurrency === 'observation') {
+            // Bypass foreground admissions and control-state reconciliation.
+            // The snapshot itself checks whether a transition is in flight.
+            void this._onMessageAsync(request).catch((error) => log.error(error));
+            return;
+        }
         this._applyTermContentOptimizationState(/** @type {import('offscreen').TermContentOptimizationState|undefined} */ (
             request.data.optimizationState ?? request.data.params?.optimizationState
         ));
-        const policy = getDictionaryRuntimeActionPolicy(action);
         if (policy.concurrency === 'cancellation') {
             const releaseMaintenanceAdmission = request.data.params?.lookupOnly === true ?
                 () => {} :
@@ -658,6 +666,8 @@ export class OffscreenDictionaryWorkerHandler {
                 await this._ensureDatabasePrepared();
                 return;
             }
+            case 'getDictionaryMaintenanceStatusOffscreen':
+                return this._getDictionaryMaintenanceStatus(/** @type {import('offscreen').ApiParams<'getDictionaryMaintenanceStatusOffscreen'>} */ (params));
             case 'getDictionaryInfoOffscreen':
                 await this._ensureDatabasePrepared();
                 return await this._dictionaryDatabase.getDictionaryInfo();
@@ -706,9 +716,7 @@ export class OffscreenDictionaryWorkerHandler {
                 );
             case 'warmTermLookupCachesOffscreen':
                 await this._ensureDatabasePrepared();
-                await this._dictionaryDatabase.warmTermLookupCaches(
-                    /** @type {string[]} */ (params.dictionaryNames ?? []),
-                );
+                await this._warmTermLookupCaches(/** @type {string[]} */ (params.dictionaryNames ?? []));
                 return;
             case 'debugDictionaryStorageStateOffscreen':
                 await this._ensureDatabasePrepared();
@@ -870,6 +878,62 @@ export class OffscreenDictionaryWorkerHandler {
             default:
                 throw new Error(`Unknown action: ${action}`);
         }
+    }
+
+    /**
+     * @param {import('offscreen').ApiParams<'getDictionaryMaintenanceStatusOffscreen'>} params
+     * @returns {import('offscreen').ApiReturn<'getDictionaryMaintenanceStatusOffscreen'>}
+     * @throws {TypeError} If the dictionary title or expected generation ID is invalid.
+     */
+    _getDictionaryMaintenanceStatus({dictionaryTitle, expectedGenerationId, optimizationSessionId, optimizationRevision}) {
+        if (typeof dictionaryTitle !== 'string' || dictionaryTitle.length === 0 ||
+        (typeof expectedGenerationId !== 'undefined' && (typeof expectedGenerationId !== 'string' || expectedGenerationId.length === 0))) {
+            throw new TypeError('Invalid dictionary maintenance status target');
+        }
+        const control = this._termContentOptimizationControl.state;
+        if (control === null || control.sessionId !== optimizationSessionId || control.revision !== optimizationRevision || !control.ready ||
+        !this._databaseReady || this._databaseSuspended || this._prepareDatabasePromise !== null ||
+        this._queuedExclusiveRequestCount > 0 || this._queuedImportRequestCount > 0 || this._activeImportAbortController !== null) {
+            return {dictionaryTitle, generationId: null, strategyVersion: null, phase: null, indexReady: false, workerPending: true, lookupWarmError: null};
+        }
+
+        const pendingBefore = this._termContentIdleScheduler.hasPendingWork() || this._activeConcurrentLookupPromises.size > 0;
+        const status = this._dictionaryDatabase.getDictionaryMaintenanceStatus(dictionaryTitle);
+        const pendingAfter = this._termContentIdleScheduler.hasPendingWork() || this._activeConcurrentLookupPromises.size > 0;
+        const workerPending = pendingBefore || pendingAfter;
+        if (typeof expectedGenerationId === 'string' && status.generationId !== expectedGenerationId) {
+            return {...status, phase: null, indexReady: false, workerPending, lookupWarmError: null};
+        }
+        const lookupWarmError = status.generationId !== null && this._failedLookupWarmGenerations.has(status.generationId) ?
+            'Dictionary lookup cache warm failed' :
+null;
+        return {...status, workerPending, lookupWarmError};
+    }
+
+    /**
+     * Attribute a failed warm only to the dictionary generations the worker
+     * actually attempted to warm. A successful retry clears those failures.
+     * @param {string[]} dictionaryNames
+     * @returns {Promise<void>}
+     */
+    async _warmTermLookupCaches(dictionaryNames) {
+        /** @type {Set<string>} */
+        const generations = new Set();
+        for (const title of dictionaryNames) {
+            try {
+                const generationId = this._dictionaryDatabase.getLoadedDictionaryGeneration(title);
+                if (generationId !== null) { generations.add(generationId); }
+            } catch (_) {
+                // Failure to observe an identity must not prevent cache warming.
+            }
+        }
+        try {
+            await this._dictionaryDatabase.warmTermLookupCaches(dictionaryNames);
+        } catch (error) {
+            for (const generationId of generations) { this._failedLookupWarmGenerations.add(generationId); }
+            throw error;
+        }
+        for (const generationId of generations) { this._failedLookupWarmGenerations.delete(generationId); }
     }
 
     /**

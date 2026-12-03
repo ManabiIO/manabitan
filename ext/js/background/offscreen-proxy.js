@@ -271,6 +271,12 @@ export class OffscreenProxy {
                 if (operation) { operation.cancelled = true; }
             }
         }
+        if (message.action === 'getDictionaryMaintenanceStatusOffscreen') {
+            // A missing document is unavailable to this observer. Only normal
+            // runtime traffic owns document creation and control-state replay.
+            const response = await this._webExtension.sendMessagePromise(message);
+            return this._getMessageResponseResult(/** @type {import('core').Response<import('offscreen').ApiReturn<TMessageType>>} */ (response));
+        }
         await this._ensureOffscreenDocument();
         const response = await this._webExtension.sendMessagePromise({...message, ...(this._termContentOptimizationState ? {optimizationState: this._termContentOptimizationState} : {})});
         return this._getMessageResponseResult(/** @type {import('core').Response<import('offscreen').ApiReturn<TMessageType>>} */ (response));
@@ -539,6 +545,9 @@ export class DictionaryRuntimeWorkerProxy {
             typeof message === 'object' && message !== null && !Array.isArray(message) ? message : {}
         );
         const action = payload.action ?? '';
+        if (action === 'getDictionaryMaintenanceStatusOffscreen') {
+            return await this._client.invoke(action, /** @type {import('core').SerializableObject} */ (payload.params));
+        }
         return await this._client.invoke(
             action,
             /** @type {import('core').SerializableObject} */ ({...(/** @type {import('core').SerializableObject} */ (payload.params)), ...(this._termContentOptimizationState && {optimizationState: this._termContentOptimizationState})}),

@@ -92,6 +92,14 @@ export class TermContentIdleScheduler {
         this._active = null;
     }
 
+    /**
+     * Whether existing work or admission prevents observing a settled scheduler.
+     * @returns {boolean}
+     */
+    hasPendingWork() {
+        return this._pending || this._active !== null || this._holds.size > 0 || this._foreground > 0;
+    }
+
     /** Called only after full import/backend ownership release or startup readiness. */
     wake() {
         if (this._closed) { return; }

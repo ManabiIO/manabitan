@@ -16,7 +16,7 @@
  */
 
 /**
- * @typedef {'lookup'|'exclusive'|'cancellation'|'streamed-import'} DictionaryRuntimeConcurrency
+ * @typedef {'lookup'|'exclusive'|'cancellation'|'streamed-import'|'observation'} DictionaryRuntimeConcurrency
  * @typedef {'interactive'|'standard'|'maintenance'|'streamed-import'} DictionaryRuntimeTimeoutClass
  * @typedef {{
  *   concurrency: DictionaryRuntimeConcurrency,
@@ -87,6 +87,10 @@ export const dictionaryRuntimeActionPolicies = Object.freeze({
     // then make later foreground lookups wait behind that best-effort warm.
     // Keep mutation ordering and import rejection through the read scheduler.
     getDictionaryInfoOffscreen: Object.freeze({...concurrentStandardReadPolicy, preemptsMaintenance: false}),
+    // Status probes never enter the foreground or mutation queues.
+    getDictionaryMaintenanceStatusOffscreen: Object.freeze({
+        concurrency: 'observation', timeoutClass: 'standard', retryable: false, requiresDatabase: false, preemptsMaintenance: false,
+    }),
     deleteDictionaryOffscreen: maintenancePolicy,
     replaceDictionaryTitleOffscreen: maintenancePolicy,
     getDictionaryCountsOffscreen: standardReadPolicy,
