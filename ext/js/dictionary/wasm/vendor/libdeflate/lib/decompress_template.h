@@ -587,6 +587,22 @@ have_decode_tables:
 		 * overrun.  FASTLOOP_MAX_BYTES_WRITTEN needs to be updated if
 		 * the maximum possible overrun here is changed.
 		 */
+#if defined(__wasm_simd128__)
+		/* The wasm32 build can copy two 16-byte lanes per iteration.
+		 * Load each lane after the preceding store for overlapping LZ
+		 * matches. The at-most-31-byte overrun fits the existing fast
+		 * loop allowance of five 64-bit words. */
+		if (offset >= 16) {
+			do {
+				__builtin_memcpy(dst, src, 16);
+				dst += 16;
+				src += 16;
+				__builtin_memcpy(dst, src, 16);
+				dst += 16;
+				src += 16;
+			} while (dst < out_next);
+		} else
+#endif
 		if (UNALIGNED_ACCESS_IS_FAST && offset >= WORDBYTES) {
 			store_word_unaligned(load_word_unaligned(src), dst);
 			src += WORDBYTES;
