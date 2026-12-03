@@ -37,18 +37,17 @@ def normalize_release_zip(package):
     fd, temporary_name = tempfile.mkstemp(prefix="canonical-package-", suffix=".zip", dir=package.parent)
     os.close(fd)
     temporary = Path(temporary_name)
-    try:
-        with zipfile.ZipFile(package, "r") as source, zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as target:
-            target.comment = source.comment
-            for original in sorted(source.infolist(), key=lambda entry: entry.filename):
-                normalized = zipfile.ZipInfo(original.filename, date_time=(1980, 1, 1, 0, 0, 0))
-                normalized.compress_type = zipfile.ZIP_DEFLATED
-                normalized.create_system = original.create_system
-                normalized.external_attr = original.external_attr
-                normalized.internal_attr = original.internal_attr
-                normalized.comment = original.comment
-                target.writestr(normalized, source.read(original.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        os.replace(temporary, package)
+    with zipfile.ZipFile(package, "r") as source, zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as target:
+        target.comment = source.comment
+        for original in sorted(source.infolist(), key=lambda entry: entry.filename):
+            normalized = zipfile.ZipInfo(original.filename, date_time=(1980, 1, 1, 0, 0, 0))
+            normalized.compress_type = zipfile.ZIP_DEFLATED
+            normalized.create_system = original.create_system
+            normalized.external_attr = original.external_attr
+            normalized.internal_attr = original.internal_attr
+            normalized.comment = original.comment
+            target.writestr(normalized, source.read(original.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    os.replace(temporary, package)
     return package
 
 
