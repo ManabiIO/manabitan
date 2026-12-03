@@ -37,6 +37,7 @@ import {
     compressTermContentZstd,
     initializeTermContentZstd,
     logTermContentZstdError,
+    prewarmTermContentCompression,
     registerTermContentZstdDictionary,
     resolveTermContentZstdDictName,
 } from './zstd-term-content.js';
@@ -973,10 +974,13 @@ export class DictionaryDatabase {
             this._isOpening = true;
             try {
                 await this._openConnection();
-                await initializeTermContentZstd();
+                await initializeTermContentZstd(void 0, {prewarmWorkers: false});
                 this._termContentZstdInitialized = true;
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();
+                // An empty profile is ready for its first import. A populated profile
+                // can serve lookups with just the decoder until another import starts.
+                if (this._termRecordStorageNameByDictionary.size === 0) { prewarmTermContentCompression(); }
                 if (this._hasUnresolvedImportJournal()) {
                     // A recovered rollback can remain journal-owned when removing
                     // its journal fails. Cleanup must not remove checkpoint files
@@ -1532,6 +1536,7 @@ export class DictionaryDatabase {
         // Reserve ownership before the first await so two import requests cannot
         // initialize overlapping journals and OPFS sessions.
         this._beginBulkImportLifecycle();
+        prewarmTermContentCompression();
         const setupPromise = this._startBulkImportSetup(db, sampleSparseTermContent, firstWriterPlaceholder);
         this._bulkImportSetupPromise = setupPromise;
         try {

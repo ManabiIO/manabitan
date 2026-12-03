@@ -545,9 +545,24 @@ async function loadTermContentZstdDictionary() {
 
 /**
  * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
+ * @param {{prewarmWorkers?: boolean}} [options]
  * @returns {Promise<void>}
  */
-export async function initializeTermContentZstd(assets) {
+export async function initializeTermContentZstd(assets, {prewarmWorkers = true} = {}) {
+    await initializeCodec(assets);
+    if (prewarmWorkers) { prewarmTermContentCompression(); }
+}
+
+/** Prepare the shared pool only after its codec assets are ready. */
+export function prewarmTermContentCompression() {
+    if (isInitialized) { void initializeCompressionPool(); }
+}
+
+/**
+ * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
+ * @returns {Promise<void>}
+ */
+async function initializeCodec(assets) {
     if (isInitialized) { return; }
     if (initializePromise !== null) {
         await initializePromise;
@@ -595,8 +610,6 @@ export async function initializeTermContentZstd(assets) {
         compiledModule = /** @type {WebAssembly.Module|null} */ (initializedModule)
         /* eslint-enable @stylistic/semi */
         isInitialized = true;
-        // Prewarm workers while archive/index preparation continues.
-        void initializeCompressionPool();
     })();
 
     try {

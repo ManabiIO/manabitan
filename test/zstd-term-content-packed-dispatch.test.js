@@ -180,15 +180,18 @@ describe('packing blocks at compression dispatch', () => {
     })
 })
 
-/** @returns {Promise<typeof import('../ext/js/dictionary/zstd-term-content.js')>} */
-async function loadCodec() {
+/**
+ * @param {boolean} [prewarmWorkers]
+ * @returns {Promise<typeof import('../ext/js/dictionary/zstd-term-content.js')>}
+ */
+async function loadCodec(prewarmWorkers = true) {
     vi.stubGlobal('fetch', async (/** @type {RequestInfo|URL} */ input) => {
         const resource = new URL(String(input))
         if (resource.protocol !== 'file:') { throw new Error('Unexpected codec resource') }
         return new Response(await readFile(resource), {headers: {'Content-Type': 'application/wasm'}})
     })
     const api = await import('../ext/js/dictionary/zstd-term-content.js')
-    await api.initializeTermContentZstd()
+    await api.initializeTermContentZstd(void 0, {prewarmWorkers})
     return api
 }
 
@@ -212,8 +215,11 @@ describe('packed source snapshot boundary', () => {
             }
         }
         vi.stubGlobal('Worker', CodecWorker)
-        const api = await loadCodec()
+        const api = await loadCodec(false)
         try {
+            expect(workers).toHaveLength(0)
+            api.prewarmTermContentCompression()
+            api.prewarmTermContentCompression()
             expect(workers).toHaveLength(4)
             if (ready) {
                 for (const worker of workers) { worker.emit('message', {data: {type: 'ready'}}) }
