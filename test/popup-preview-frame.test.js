@@ -46,7 +46,12 @@ describe('PopupPreviewFrame', () => {
         const prepareFrontend = vi.spyOn(Frontend.prototype, 'prepare').mockResolvedValue(void 0);
         const prepareTheme = vi.spyOn(ThemeController.prototype, 'prepare').mockImplementation(() => {});
         try {
-            const termsFind = vi.fn(async (/** @type {string} */ _text) => ({dictionaryEntries: [], originalTextLength: 0}));
+            /** @type {string[]} */
+            const observedTerms = [];
+            const termsFind = vi.fn(async (/** @type {string} */ text) => {
+                observedTerms.push(text);
+                return {dictionaryEntries: [], originalTextLength: 0};
+            });
             const api = {
                 getLanguageSummaries: async () => [{iso: 'ja', exampleText: '読め'}],
                 optionsGet: async () => ({general: {language: 'ja', popupTheme: 'light', popupThemePreset: 'default'}, scanning: {}}),
@@ -62,18 +67,21 @@ describe('PopupPreviewFrame', () => {
             if (frontend === null) { throw new Error('Preview frontend is unavailable'); }
             frontend._textScanner.setOptions({scanLength: 8, layoutAwareScan: true});
             termsFind.mockClear();
+            observedTerms.length = 0;
             await frame._updateSearch();
-            expect(termsFind.mock.calls.map(([text]) => text)).toEqual(['読め']);
+            expect(observedTerms).toEqual(['読め']);
 
             frame._exampleText.textContent = '𠮷';
             termsFind.mockClear();
+            observedTerms.length = 0;
             await frame._updateSearch();
-            expect(termsFind.mock.calls.map(([text]) => text)).toEqual(['𠮷']);
+            expect(observedTerms).toEqual(['𠮷']);
 
             frame._exampleText.textContent = 'あいうえおかきくけこ';
             termsFind.mockClear();
+            observedTerms.length = 0;
             await frame._updateSearch();
-            expect(termsFind.mock.calls.map(([text]) => text)).toEqual(['あいうえおかきく']);
+            expect(observedTerms).toEqual(['あいうえおかきく']);
         } finally {
             prepareFrontend.mockRestore();
             prepareTheme.mockRestore();
