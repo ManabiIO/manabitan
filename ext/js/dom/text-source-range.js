@@ -43,8 +43,9 @@ export class TextSourceRange {
      *   which can be used after the imposter element is removed from the page.
      *   Must not be `null` if imposterElement is specified.
      * @param {boolean} disallowExpandSelection
+     * @param {?Node} [scanRoot] The DOM subtree that bounds range expansion.
      */
-    constructor(range, rangeStartOffset, content, imposterElement, imposterSourceElement, cachedRects, cachedSourceRect, disallowExpandSelection) {
+    constructor(range, rangeStartOffset, content, imposterElement, imposterSourceElement, cachedRects, cachedSourceRect, disallowExpandSelection, scanRoot = null) {
         /** @type {Range} */
         this._range = range;
         /** @type {number} */
@@ -61,6 +62,8 @@ export class TextSourceRange {
         this._cachedSourceRect = cachedSourceRect;
         /** @type {boolean} */
         this._disallowExpandSelection = disallowExpandSelection;
+        /** @type {?Node} */
+        this._scanRoot = scanRoot;
     }
 
     /**
@@ -109,6 +112,7 @@ export class TextSourceRange {
             this._cachedRects,
             this._cachedSourceRect,
             this._disallowExpandSelection,
+            this._scanRoot,
         );
     }
 
@@ -148,7 +152,7 @@ export class TextSourceRange {
             node = this._range.startContainer;
             offset = this._range.startOffset;
         }
-        const state = new DOMTextScanner(node, offset, !layoutAwareScan, layoutAwareScan).seek(length);
+        const state = new DOMTextScanner(node, offset, !layoutAwareScan, layoutAwareScan).seek(length, this._scanRoot);
         this._range.setEnd(state.node, state.offset);
         const expandedContent = fromEnd ? this._content + state.content : state.content;
         this._content = expandedContent;
@@ -167,7 +171,7 @@ export class TextSourceRange {
     setStartOffset(length, layoutAwareScan, stopAtWordBoundary = false) {
         if (this._disallowExpandSelection) { return 0; }
         let state = new DOMTextScanner(this._range.startContainer, this._range.startOffset, !layoutAwareScan, layoutAwareScan, stopAtWordBoundary);
-        state = state.seek(-length);
+        state = state.seek(-length, this._scanRoot);
         this._range.setStart(state.node, state.offset);
         this._rangeStartOffset = this._range.startOffset;
         this._content = state.content + this._content;
@@ -259,10 +263,11 @@ export class TextSourceRange {
     /**
      * Creates a new instance for a given range.
      * @param {Range} range The source range.
+     * @param {?Node} [scanRoot] The DOM subtree that bounds range expansion.
      * @returns {TextSourceRange} A new instance of the class corresponding to the range.
      */
-    static create(range) {
-        return new TextSourceRange(range, range.startOffset, range.toString(), null, null, null, null, false);
+    static create(range, scanRoot = null) {
+        return new TextSourceRange(range, range.startOffset, range.toString(), null, null, null, null, false, scanRoot);
     }
 
     /**
