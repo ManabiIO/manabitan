@@ -3595,12 +3595,10 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         totalBytes >= 2 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES &&
         sources.length >= TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT
     );
-    // Shorter queues keep their existing grouping geometry.
-    const minimumPlainGroups = sources.length >= 20 ? 20 : TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT;
     const groups = partitionSourceBanks(
         sources,
         totalBytes,
-        useSmallerPlainGroups ? Math.max(requestedGroupCount, minimumPlainGroups) : requestedGroupCount,
+        useSmallerPlainGroups ? Math.max(requestedGroupCount, TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT) : requestedGroupCount,
         overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
