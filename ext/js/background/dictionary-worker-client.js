@@ -172,6 +172,8 @@ export class DictionaryWorkerClient {
      * @returns {Promise<TReturn>}
      */
     async _invokeOnce(action, params, transferables, timeoutMs) {
+        const observation = getDictionaryRuntimeActionPolicy(action).concurrency === 'observation';
+        if (observation && this._fatalError !== null) { throw this._fatalError; }
         const worker = this._getWorkerForRequest();
         const id = ++this._requestId;
         return await new Promise((resolve, reject) => {
@@ -207,7 +209,7 @@ export class DictionaryWorkerClient {
                     `${this._context} failed to send ${action}`,
                     {cause: error, retryable: false},
                 );
-                if (!isDataCloneError(error)) {
+                if (!observation && !isDataCloneError(error)) {
                     this._setFatalError(transportError, worker);
                 }
                 reject(transportError);
@@ -230,6 +232,12 @@ export class DictionaryWorkerClient {
         const error = new DictionaryWorkerTransportError(
             `Timed out waiting for ${this._context} response to ${action} after ${String(timeoutMs)}ms`,
         );
+        if (getDictionaryRuntimeActionPolicy(action).concurrency === 'observation') {
+            this._responseHandlers.delete(id);
+            this._retireResponseId(id);
+            handler.reject(error);
+            return;
+        }
         if (handler.interruptsOnTimeout) {
             this._setFatalError(error, worker);
             return;
@@ -394,7 +402,9 @@ export class DictionaryWorkerClient {
                     {cause: error},
                 );
                 handler.reject(transportError);
-                this._setFatalError(transportError, worker);
+                if (getDictionaryRuntimeActionPolicy(handler.action).concurrency !== 'observation') {
+                    this._setFatalError(transportError, worker);
+                }
             }
             return;
         }

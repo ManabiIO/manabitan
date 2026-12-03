@@ -520,6 +520,14 @@ export class API {
     }
 
     /**
+     * @param {import('api').ApiParams<'getDictionaryMaintenanceStatus'>} details
+     * @returns {Promise<import('api').ApiReturn<'getDictionaryMaintenanceStatus'>>}
+     */
+    getDictionaryMaintenanceStatus(details) {
+        return this._invoke('getDictionaryMaintenanceStatus', details);
+    }
+
+    /**
      * @returns {Promise<import('api').ApiReturn<'debugDictionaryStorageState'>>}
      */
     debugDictionaryStorageState() {

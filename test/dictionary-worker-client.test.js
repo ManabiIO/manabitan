@@ -81,6 +81,7 @@ describe('dictionary runtime action policies', () => {
             'getDatabaseRuntimeStateOffscreen',
             'getDictionaryCountsOffscreen',
             'getDictionaryInfoOffscreen',
+            'getDictionaryMaintenanceStatusOffscreen',
             'getDictionaryTermProbeOffscreen',
             'getTermFrequenciesOffscreen',
             'importDictionaryOffscreen',
@@ -159,6 +160,22 @@ describe('DictionaryWorkerClient', () => {
         client.notifyTermContentOptimizationState({...snapshot, revision: 3});
         expect(FakeWorker.instances).toHaveLength(1);
         expect(worker.postMessage).toHaveBeenCalledTimes(3);
+    });
+
+    test('a timed-out maintenance status probe never terminates or restarts the worker', async () => {
+        vi.useFakeTimers();
+        const client = new DictionaryWorkerClient('/dictionary-worker.js');
+        const worker = FakeWorker.instances[0];
+        const status = expect(client.invoke('getDictionaryMaintenanceStatusOffscreen')).rejects.toThrow('Timed out');
+        await vi.advanceTimersByTimeAsync(30_000);
+        await status;
+        expect(worker.terminate).not.toHaveBeenCalled();
+        worker.emit('message', {data: {id: 1, result: {workerPending: false}}});
+        expect(worker.terminate).not.toHaveBeenCalled();
+
+        worker.emit('error', {message: 'worker became unavailable'});
+        await expect(client.invoke('getDictionaryMaintenanceStatusOffscreen')).rejects.toThrow('worker became unavailable');
+        expect(FakeWorker.instances).toHaveLength(1);
     });
 
     test('restarts and retries an interactive lookup after an early worker failure', async () => {

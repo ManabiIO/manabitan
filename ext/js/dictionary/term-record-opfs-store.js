@@ -6017,6 +6017,26 @@ view.chunks :
     }
 
     /**
+     * Reports already-validated persisted lookup state without loading or repairing it.
+     * @param {string} dictionaryName
+     * @returns {boolean}
+     */
+    isPersistentTermLookupIndexReady(dictionaryName) {
+        return (
+            this._recordsDirectoryHandle !== null &&
+            this.hasPersistentTermLookupIndex(dictionaryName) &&
+            this.getDictionaryHealth(dictionaryName).status === 'available' &&
+            !this._storageMutationActive &&
+            !this._pendingDictionaryDeletionNames.has(dictionaryName) &&
+            !this._importSessionDictionaryNames.has(dictionaryName) &&
+            !this._persistentIndexLoadPromiseByDictionary.has(dictionaryName) &&
+            !this._persistentIndexRepairPromiseByDictionary.has(dictionaryName) &&
+            !this._persistentIndexRepairRetryByDictionary.has(dictionaryName) &&
+            !this._persistentIndexFailureByDictionary.has(dictionaryName)
+        );
+    }
+
+    /**
      * @param {string} dictionaryName
      * @returns {boolean}
      */
