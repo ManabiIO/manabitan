@@ -1579,6 +1579,7 @@ export class DictionaryDatabase {
                 // handle before creating a rollback target. A stale physical size
                 // must never create a journal that would truncate another owner.
                 if (
+                    firstWriterPlaceholder !== null &&
                     contentCheckpoint.version !== 2 &&
                     recordCheckpoint.shards.length === 0 &&
                     this._onlineContentSnapshots === null &&
