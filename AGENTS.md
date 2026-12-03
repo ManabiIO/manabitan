@@ -33,6 +33,8 @@ This repository still contains many historic `yomitan` names in package metadata
 - Preserve user-facing `Manabitan` branding where it already exists.
 - Do not mass-rename legacy `yomitan` identifiers, paths, or outputs unless the change is explicitly requested.
 - Prefer modifying source files, not generated artifacts.
+- Use HoshiDicts only as an external benchmark executable. Keep Manabitan implementations independent of HoshiDicts source code.
+- For each new HoshiDicts comparison, resolve upstream `Manhhao/hoshidicts` `main` once and record its full commit SHA. Use that SHA for all machines and samples in the batch.
 
 ## Build and Test Commands
 
