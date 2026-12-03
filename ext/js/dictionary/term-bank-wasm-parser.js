@@ -3580,33 +3580,27 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
     }
     const workerCount = getParallelTermBankParserWorkerCount(options);
     const pipelineGroupsPerWorker = getParallelSourcePipelineGroupsPerWorker(options);
-    const twoCpuCompressedSource = (
+    const requestedGroupCount = lazy ?
+        Math.max(
+            workerCount * pipelineGroupsPerWorker,
+            Math.ceil(totalBytes / LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES),
+        ) :
+        workerCount * pipelineGroupsPerWorker;
+    // Smaller plain groups let the ordered sink start sooner on a two-CPU
+    // device and reduce queued owned content without another parser heap.
+    const useSmallerPlainGroups = (
         lazy && overlapFirstCompressedGroup &&
-        workerCount === 2 && typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2
-    );
-    const useSmallerMediaGroups = (
-        twoCpuCompressedSource && options.mediaHintFastScan === true &&
-        totalBytes >= 4 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES && sources.length >= 24
-    );
-    const targetGroupBytes = useSmallerMediaGroups ? 12 * 1024 * 1024 : LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES;
-    let requestedGroupCount = workerCount * pipelineGroupsPerWorker;
-    if (lazy) {
-        requestedGroupCount = Math.max(requestedGroupCount, Math.ceil(totalBytes / targetGroupBytes));
-    }
-    if (
-        twoCpuCompressedSource && options.mediaHintFastScan !== true &&
+        options.mediaHintFastScan !== true && workerCount === 2 &&
+        typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2 &&
         totalBytes >= 2 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES &&
         sources.length >= TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT
-    ) {
-        // Preserve the existing floor for shorter queues. Long queues let the
-        // ordered sink start sooner without allocating another worker heap.
-        const minimumGroups = sources.length >= 20 ? 20 : TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT;
-        requestedGroupCount = Math.max(requestedGroupCount, minimumGroups);
-    }
+    );
+    // Shorter queues keep their existing grouping geometry.
+    const minimumPlainGroups = sources.length >= 20 ? 20 : TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT;
     const groups = partitionSourceBanks(
         sources,
         totalBytes,
-        requestedGroupCount,
+        useSmallerPlainGroups ? Math.max(requestedGroupCount, minimumPlainGroups) : requestedGroupCount,
         overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
