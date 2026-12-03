@@ -70,6 +70,35 @@ async function getEarlySourceMediaSpanEnd(archive, file, rangeStart, maxSpan) {
     return end;
 }
 
+/**
+ * Bounds two full adjacent logical batches (the archive tail may be shorter).
+ * The first logical batch has already passed its normal planning limits.
+ * @param {import('@zip.js/zip.js').Entry[]} files
+ * @param {number} start
+ * @param {number} end
+ * @param {number} earlySpanEnd
+ * @returns {number|null}
+ */
+function getPairedMediaWindowEnd(files, start, end, earlySpanEnd) {
+    const startOffset = files[start].offset;
+    let nextOffset = startOffset;
+    let uncompressedBytes = 0;
+    for (let i = start; i < end; ++i) {
+        const {offset, rawFilename, compressedSize, uncompressedSize} = files[i];
+        if (offset !== nextOffset) { return null; }
+        nextOffset += ZIP_LOCAL_HEADER_BYTES + rawFilename.byteLength + compressedSize;
+        uncompressedBytes += uncompressedSize;
+        if (
+            nextOffset - startOffset > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
+            uncompressedBytes > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+        ) { return null; }
+    }
+    // The final local header is already known. Keep its ordinary extra-field
+    // retry without first attempting a window known to omit those extra bytes.
+    if (end === files.length && nextOffset !== earlySpanEnd) { return null; }
+    return nextOffset;
+}
+
 /** @typedef {{readMs: number, validationMs: number, rangeReadCount: number, rangeReadBytes: number, compressedBytes: number, uncompressedBytes: number}} SourceMediaMetrics */
 /** @typedef {{blob: Blob, records: import('./dictionary-generation-media-store.js').SourceMediaRange[]} & SourceMediaMetrics} SourceMediaPack */
 /** @typedef {{blob: Blob, plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex} & SourceMediaMetrics} SourceMediaIndexPack */
@@ -292,6 +321,8 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         checkCancellation();
         return false;
     };
+    /** @type {object|null} */
+    let nextBatchWindow = null;
     for (let start = 0; start < fileCount;) {
         checkCancellation();
         let end = start;
@@ -321,7 +352,37 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         // Large-Blob reads use bounded coalesced ranges. Keep payload subviews
         // into that range through validation instead of allocating one owned
         // byte array per image; the validator copies bytes into its WASM arena.
-        const batch = await reader.readBatch(files, void 0, checkRawReadCancelled, true);
+        /** @type {object|null} */
+        let batchWindow = nextBatchWindow;
+        nextBatchWindow = null;
+        if (
+            batchWindow === null && indexFiles !== null && earlySpanEnd !== null &&
+            end - start === RAW_ZIP_BATCH_MAX_FILES && end < fileCount
+        ) {
+            const position = indexFiles[start].offset;
+            const stop = Math.min(fileCount, end + RAW_ZIP_BATCH_MAX_FILES);
+            const windowEnd = getPairedMediaWindowEnd(indexFiles, start, stop, earlySpanEnd);
+            if (windowEnd !== null) {
+                const prepared = /** @type {{window: object|null, requestedBytes: number}} */ (
+                    /** @type {unknown} */ (await reader.createPackedMediaWindow(archive, position, windowEnd - position, checkCancellation))
+                );
+                if (prepared.requestedBytes > 0) {
+                    ++rangeReadCount;
+                    rangeReadBytes += prepared.requestedBytes;
+                }
+                batchWindow = prepared.window;
+                nextBatchWindow = batchWindow;
+            }
+        }
+        let batch = await reader.readBatch(files, void 0, checkRawReadCancelled, true, batchWindow);
+        if (batch === null && batchWindow !== null) {
+            // Discard the window before repeating the same logical batch. Its
+            // physical attempt has already been recorded, even on a miss.
+            batchWindow = null;
+            nextBatchWindow = null;
+            checkCancellation();
+            batch = await reader.readBatch(files, void 0, checkRawReadCancelled, true);
+        }
         if (batch === null || batch.sources.length !== files.length) { return null; }
         readMs += Math.max(0, Date.now() - readStart);
         rangeReadCount += batch.rangeReadCount;
