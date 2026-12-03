@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "base": "0e1821bb97b87c675794b05a538a602b7e6fcae9",
+  "browserVersion": "153.0.8010.12",
+  "candidate": {
+    "commit": "01022477a6a31188bfdc947da540269e4d19524f",
+    "packagedDelta": [
+      "js/dictionary/dictionary-database.js",
+      "js/dictionary/group-local-content-dedup-policy.js",
+      "js/dictionary/term-bank-experiments.js",
+      "js/dictionary/term-bank-wasm-parser-worker.js",
+      "js/dictionary/term-import-metrics.js"
+    ]
+  },
+  "dictionaries": ["jitendex", "jmdict"],
+  "replications": [1, 2],
+  "thresholds": {
+    "maximumMedianPairedIncreasePercent": 5,
+    "maximumIndividualPairedIncreasePercent": 10,
+    "everyObservationQualified": true
+  },
+  "scope": "Current-base group-local content dedup memory qualification. Jitendex must exercise the bounded group-local route in candidate and baseline must not. JMdict is a no-op control whose existing sparse route must remain in effect."
+}
