@@ -52,11 +52,18 @@ def route_receipt(report):
             value = json.loads(match.group(1))
         except json.JSONDecodeError:
             continue
-        if "dedupGroupLocalChunkCount" in value and "dedupPerGroupCount" in value:
+        if "dedupPerGroupCount" in value:
             details.append(value)
     if len(details) != 1:
         raise ValueError(f"Expected one importer route receipt, found {len(details)}")
-    return {key: details[0][key] for key in (
+    group_keys = (
         "dedupGroupLocalChunkCount", "dedupGroupLocalUniqueCount",
         "dedupGroupLocalFallbackCount", "dedupGroupLocalRawBytes",
-        "dedupGroupLocalPossibleDuplicateBytes", "dedupPerGroupCount")}
+        "dedupGroupLocalPossibleDuplicateBytes")
+    present = [key in details[0] for key in group_keys]
+    if any(present) and not all(present):
+        raise ValueError("Incomplete group-local route counters")
+    # The pinned baseline predates these candidate-only counters. Their absence
+    # is equivalent to no group-local route; the shared sparse counter remains required.
+    return {**{key: details[0].get(key, 0) for key in group_keys},
+            "dedupPerGroupCount": details[0]["dedupPerGroupCount"]}

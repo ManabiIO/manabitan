@@ -46,8 +46,13 @@ class ImportWindowWitness(unittest.TestCase):
                    "dedupGroupLocalPossibleDuplicateBytes": 48613, "dedupPerGroupCount": 0}
         report = {"logs": ["prefix details=" + json.dumps(metrics)]}
         self.assertEqual(route_receipt(report), metrics)
+        legacy = {"dedupPerGroupCount": 10}
+        self.assertEqual(route_receipt({"logs": ["prefix details=" + json.dumps(legacy)]}),
+                         {**{key: 0 for key in metrics if key != "dedupPerGroupCount"}, "dedupPerGroupCount": 10})
         with self.assertRaises(ValueError):
             route_receipt({"logs": []})
+        with self.assertRaises(ValueError):
+            route_receipt({"logs": ["prefix details=" + json.dumps({"dedupGroupLocalChunkCount": 1, "dedupPerGroupCount": 10})]})
 
     def test_all_covered_inside_scans_and_brackets_qualify(self):
         samples, markers = inputs()
