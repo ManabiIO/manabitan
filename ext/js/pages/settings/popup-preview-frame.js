@@ -287,8 +287,11 @@ export class PopupPreviewFrame {
         this._optionsContext = optionsContext;
         if (this._frontend === null) { return; }
         this._frontend.setOptionsContextOverride(optionsContext);
-        await this._frontend.updateOptions();
-        await this._updateSearch();
+        // Refresh the example explicitly so it also works after an empty result.
+        await this._frontend.updateOptions(true);
+        if (this._optionsContext === optionsContext) {
+            await this._updateSearch();
+        }
     }
 
     /**
@@ -331,7 +334,7 @@ export class PopupPreviewFrame {
 
         const range = document.createRange();
         range.selectNodeContents(textNode);
-        const source = TextSourceRange.create(range);
+        const source = TextSourceRange.create(range, this._exampleText);
         const frontend = /** @type {Frontend} */ (this._frontend);
 
         try {
