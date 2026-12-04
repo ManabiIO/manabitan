@@ -96,6 +96,39 @@ async function parse(source, overrides = {}) {
 }
 
 /**
+ * Observe the private synchronous handshake without replacing native parsing
+ * or CRC computation. A successful callback returns the real verifier status.
+ * @param {(source: import('../ext/js/dictionary/term-bank-wasm-parser.js').PreloadedTermBankSource, args: number[], verify: (...args: number[]) => number, fusedArgs: number[]) => number} check
+ * @param {Uint8Array[]} [values]
+ * @returns {ReturnType<typeof parse>}
+ */
+async function inspectSourceCrcReceipt(check, values = banks) {
+    const source = await inflateCompressedTermBankSourcesWasm(sourcesFor(values), options, true)
+    expect(source.crcSignaturesPtr).toBeGreaterThan(0)
+    const {wasm} = source
+    const originalParse = wasm.parse_and_encode_term_bank_token_binary_dedup
+    const originalVerify = wasm.verify_term_bank_source_crcs
+    if (typeof originalVerify !== 'function') { throw new Error('Missing native verifier') }
+    /** @type {number[]} */
+    let fusedArgs = []
+    const observeParse = vi.spyOn(wasm, 'parse_and_encode_term_bank_token_binary_dedup').mockImplementation((...args) => {
+        fusedArgs = args
+        return originalParse(...args)
+    })
+    const observeVerify = vi.spyOn(wasm, 'verify_term_bank_source_crcs').mockImplementation((...args) => {
+        expect(args).toHaveLength(10)
+        expect(args[9]).toBeGreaterThan(0)
+        return check(source, args, originalVerify, fusedArgs)
+    })
+    try {
+        return await parse(source)
+    } finally {
+        observeParse.mockRestore()
+        observeVerify.mockRestore()
+    }
+}
+
+/**
  * Overwrite the actual retired allocation, including its descriptors, before
  * parsing. The real native allocator and inflater remain in use throughout.
  * @param {import('../ext/js/dictionary/term-bank-wasm-parser.js').CompressedTermBankSource[]} sources
@@ -339,5 +372,192 @@ describe('raw glossary witness source CRC verification', () => {
         }
         expect(expected).toBeInstanceOf(Error)
         await expect(inflateCompressedTermBankSourcesWasm(source, options, true)).rejects.toThrow(/** @type {Error} */ (expected).message)
+    })
+})
+
+describe('private completed fused source CRC receipt', () => {
+    test('activates once, covers leading/trailing empty banks, and retains legacy witness IDs', async () => {
+        const empty = encoder.encode(' \n[ ]\r\t')
+        const values = [empty, banks[0], empty, empty, banks[2], empty]
+        const expected = await parse(values)
+        const actual = await inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            const witnesses = new Uint32Array(wasm.memory.buffer, args[7], args[6])
+            const original = [...witnesses]
+            expect(original[0]).toBe(0xffffffff)
+            expect(verify(...args)).toBe(0)
+            // Legacy verification consumes the sentinel. Retaining it proves
+            // that this call used the new receipt, rather than its fallback.
+            expect([...witnesses]).toEqual(original)
+            const results = new Uint32Array(wasm.memory.buffer, args[9], values.length * 3)
+            let start = 0
+            for (let bank = 0; bank < values.length; ++bank) {
+                expect([...results.subarray(bank * 3, bank * 3 + 3)]).toEqual([start, values[bank].length, crc32(values[bank])])
+                start += values[bank].length
+            }
+            const stats = [...new Uint32Array(wasm.memory.buffer, args[8], 3)]
+            // Reusing the same receipt pointer must take the ordinary path.
+            expect(verify(...args)).toBe(0)
+            expect(witnesses[0]).not.toBe(0xffffffff)
+            expect([...new Uint32Array(wasm.memory.buffer, args[8], 3)]).toEqual(stats)
+            return 0
+        }, values)
+        expect(actual.digest).toBe(expected.digest)
+    })
+
+    test('reads a distance-four witness before wrapping its CRC slot across banks', async () => {
+        const glossaries = Array.from({length: 4}, (_, i) => `${i}: ${glossary}${'different '.repeat(i * 13)}`)
+        const variedRows = Array.from({length: 1600}, (_, i) => [
+            `term${i}`, '', '', '', i, [glossaries[i < 8 ? 0 : (i - 7) % 4]], i, '',
+        ])
+        const values = [
+            encoder.encode(JSON.stringify(variedRows.slice(0, 801))),
+            encoder.encode('[ ]'),
+            encoder.encode(JSON.stringify(variedRows.slice(801))),
+        ]
+        const expected = await parse(values)
+        const actual = await inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            const witnesses = new Uint32Array(wasm.memory.buffer, args[7], args[6])
+            const original = [...witnesses]
+            expect(original.filter((witness, index) => index - witness === 4).length).toBeGreaterThan(1500)
+            expect(verify(...args)).toBe(0)
+            expect([...witnesses]).toEqual(original)
+            const stats = [...new Uint32Array(wasm.memory.buffer, args[8], 3)]
+            expect(verify(...args.slice(0, 9))).toBe(0)
+            expect([...new Uint32Array(wasm.memory.buffer, args[8], 3)]).toEqual(stats)
+            expect(witnesses[0]).not.toBe(0xffffffff)
+            return 0
+        }, values)
+        expect(actual.digest).toBe(expected.digest)
+    })
+
+    test.each(['omitted', 'mismatched'])('consumes a pending receipt on %s verifier entry', async (mode) => {
+        await inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            const changed = mode === 'omitted' ? args.slice(0, 9) : [...args.slice(0, 9), args[9] + 4]
+            const witnesses = new Uint32Array(wasm.memory.buffer, args[7], args[6])
+            expect(verify(...changed)).toBe(0)
+            expect(witnesses[0]).not.toBe(0xffffffff)
+            // The ordinary verifier consumed the IDs. A stale receipt would
+            // incorrectly succeed instead of rejecting that consumed array.
+            expect(verify(...args)).toBe(-1)
+            return 0
+        })
+    })
+
+    test.each(['source', 'spans', 'signatures', 'metas', 'witnesses'])('requires the original %s pointer', async (field) => {
+        await inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            /** @type {Record<string, [number, number]>} */
+            const ranges = {
+                source: [0, args[1]],
+                spans: [2, args[3] * 8],
+                signatures: [4, args[3] * 4],
+                metas: [5, args[6] * 68],
+                witnesses: [7, args[6] * 4],
+            }
+            const [index, length] = ranges[field]
+            const copied = wasm.wasm_alloc(length)
+            expect(copied).toBeGreaterThan(0)
+            new Uint8Array(wasm.memory.buffer, copied, length).set(new Uint8Array(wasm.memory.buffer, args[index], length))
+            const changed = [...args]
+            changed[index] = copied
+            expect(verify(...changed)).toBe(0)
+            const witnesses = new Uint32Array(wasm.memory.buffer, changed[7], args[6])
+            expect(witnesses[0]).not.toBe(0xffffffff)
+            return 0
+        })
+    })
+
+    test.each(['heap-reset', 'rejected-fused-entry', 'trapping-fused-entry'])('invalidates a pending receipt on %s', async (mode) => {
+        await inspectSourceCrcReceipt(({wasm}, args, verify, fusedArgs) => {
+            if (mode === 'heap-reset') {
+                wasm.wasm_reset_heap()
+            } else if (mode === 'rejected-fused-entry') {
+                expect(wasm.parse_and_encode_term_bank_token_binary_dedup()).toBe(-1)
+            } else {
+                const changed = [...fusedArgs]
+                changed[32] = wasm.memory.buffer.byteLength
+                expect(() => wasm.parse_and_encode_term_bank_token_binary_dedup(...changed)).toThrow(WebAssembly.RuntimeError)
+            }
+            expect(verify(...args)).toBe(0)
+            expect(new Uint32Array(wasm.memory.buffer, args[7], 1)[0]).not.toBe(0xffffffff)
+            return 0
+        })
+    })
+
+    test.each([false, true])('compares current signatures before a later changed span (changed span=%s)', async (changeSpan) => {
+        await expect(inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            new Uint32Array(wasm.memory.buffer, args[4], args[3])[0] ^= 1
+            if (changeSpan) { new Uint32Array(wasm.memory.buffer, args[2], args[3] * 2)[2] += 1 }
+            const result = verify(...args)
+            expect(result).toBe(-4)
+            return result
+        })).rejects.toBeInstanceOf(DictionarySourceIntegrityError)
+    })
+
+    test('rejects changed span contents through the original verifier', async () => {
+        await expect(inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            new Uint32Array(wasm.memory.buffer, args[2], args[3] * 2)[2] += 1
+            const result = verify(...args)
+            expect(result).toBe(-1)
+            expect(new Uint32Array(wasm.memory.buffer, args[7], 1)[0]).not.toBe(0xffffffff)
+            return result
+        })).rejects.toThrow('verifier failed with code -1')
+    })
+
+    test.each([false, true])('keeps an all-empty group on full-source verification (changed bytes=%s)', async (changeBytes) => {
+        const empty = encoder.encode(`${' '.repeat(2 * 1024 * 1024)}[]\n`)
+        const operation = inspectSourceCrcReceipt(({wasm}, args, verify) => {
+            expect(args[6]).toBe(0)
+            if (changeBytes) { new Uint8Array(wasm.memory.buffer, args[0], 1)[0] = 0x09 }
+            const result = verify(...args)
+            expect(result).toBe(changeBytes ? -4 : 0)
+            if (!changeBytes) { expect([...new Uint32Array(wasm.memory.buffer, args[8], 3)]).toEqual([args[1], 0, 0]) }
+            return result
+        }, [empty, empty])
+        if (changeBytes) {
+            await expect(operation).rejects.toBeInstanceOf(DictionarySourceIntegrityError)
+        } else {
+            expect((await operation).rows).toBe(0)
+        }
+    })
+
+    test.each(['legacy-fused-abi', 'capacity-fallback'])('retains ordinary verification for %s', async (mode) => {
+        // Fused and ordinary paths use different private column layouts. The
+        // capacity retry must match the same ordinary path byte-for-byte.
+        const expected = await parse(banks, {experimentalSkipFusedParse: mode === 'capacity-fallback'})
+        const source = await inflateCompressedTermBankSourcesWasm(sourcesFor(), options, true)
+        const {wasm} = source
+        const originalParse = wasm.parse_and_encode_term_bank_token_binary_dedup
+        const originalVerify = wasm.verify_term_bank_source_crcs
+        if (typeof originalVerify !== 'function') { throw new Error('Missing native verifier') }
+        const observeParse = vi.spyOn(wasm, 'parse_and_encode_term_bank_token_binary_dedup').mockImplementation((...args) => {
+            const changed = mode === 'legacy-fused-abi' ? args.slice(0, 39) : [...args]
+            if (mode === 'capacity-fallback') { changed[3] = 1 }
+            return originalParse(...changed)
+        })
+        const observeVerify = vi.spyOn(wasm, 'verify_term_bank_source_crcs').mockImplementation((...args) => {
+            if (mode === 'capacity-fallback') {
+                expect(args[6]).toBe(0)
+                expect(args[9]).toBe(0)
+            }
+            const result = originalVerify(...args)
+            if (mode === 'legacy-fused-abi') { expect(new Uint32Array(wasm.memory.buffer, args[7], 1)[0]).not.toBe(0xffffffff) }
+            return result
+        })
+        try {
+            const actual = await parse(source)
+            expect(actual.rows).toBe(1600)
+            expect(actual.digest).toBe(expected.digest)
+            if (mode === 'capacity-fallback') {
+                expect(source.crcReusedBytes).toBe(0)
+                expect(actual.profile?.fusedParseFallbacks).toBe(1)
+            } else {
+                expect(source.crcReusedBytes).toBeGreaterThan(0)
+                expect(actual.profile?.fusedParseFallbacks).toBe(0)
+            }
+            expect(observeVerify).toHaveBeenCalledTimes(1)
+        } finally {
+            observeParse.mockRestore()
+            observeVerify.mockRestore()
+        }
     })
 })

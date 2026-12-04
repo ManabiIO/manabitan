@@ -474,6 +474,17 @@ static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
     shift->length = length;
 }
 
+/* Both source verifiers combine nonempty glossary spans with the same
+ * polynomial. Only lengths participate in this instance-local cache. */
+static Crc32Shift source_crc_shifts[64];
+
+static Crc32Shift* source_crc_shift_for_length(Crc32Shift* previous, uint32_t length) {
+    if (previous->length == length) { return previous; }
+    Crc32Shift* slot = &source_crc_shifts[length % 64u];
+    if (slot->length != length) { crc32_prepare_shift(slot, length); }
+    return slot;
+}
+
 static uint32_t crc32_shift(const Crc32Shift* shift, uint32_t crc) {
     return shift->table[0][crc & 15u] ^ shift->table[1][(crc >> 4u) & 15u] ^
         shift->table[2][(crc >> 8u) & 15u] ^ shift->table[3][(crc >> 12u) & 15u] ^
@@ -496,6 +507,129 @@ static uint32_t crc32_update_gap(uint32_t crc, const uint8_t* data, uint32_t len
     return ~crc;
 }
 
+/* The parser's only raw-equality witnesses are within this existing lookback
+ * (or the adjacent-row probe when the recent-content window is disabled).
+ * Keep their IDs intact for the ordinary verifier, and retain just these CRCs. */
+#define SOURCE_CRC_RING_SIZE (RECENT_CONTENT_DEDUP_WINDOW > 0u ? RECENT_CONTENT_DEDUP_WINDOW : 1u)
+typedef struct {
+    uint32_t row;
+    uint32_t length;
+    uint32_t crc;
+} SourceCrcRingEntry;
+
+typedef struct {
+    const uint8_t* src;
+    uint32_t* results; /* Per bank: original start, length, computed CRC. */
+    uint32_t active;
+    uint32_t bank;
+    uint32_t bank_count;
+    uint32_t cursor;
+    uint32_t bank_end;
+    uint32_t crc;
+    uint32_t reused_bytes;
+    uint32_t reused_glossaries;
+    Crc32Shift* shift;
+    SourceCrcRingEntry ring[SOURCE_CRC_RING_SIZE];
+} SourceCrcAccumulator;
+
+typedef struct {
+    uint32_t epoch;
+    uint32_t json_ptr;
+    uint32_t json_length;
+    uint32_t spans_ptr;
+    uint32_t bank_count;
+    uint32_t signatures_ptr;
+    uint32_t metas_ptr;
+    uint32_t row_count;
+    uint32_t witnesses_ptr;
+    uint32_t results_ptr;
+    uint32_t reused_bytes;
+    uint32_t reused_glossaries;
+} SourceCrcReceipt;
+
+static SourceCrcReceipt source_crc_receipt;
+static volatile uint32_t source_crc_receipt_ready;
+static uint32_t source_crc_epoch;
+
+static void source_crc_begin(
+    SourceCrcAccumulator* state, const uint8_t* src, uint32_t length,
+    const uint32_t* spans, uint32_t bank_count, uint32_t* results
+) {
+    state->active = 0u;
+    if (spans == 0 || bank_count == 0u || results == 0) { return; }
+    uint32_t end = 0u;
+    for (uint32_t bank = 0u; bank < bank_count; ++bank) {
+        const uint32_t start = spans[bank * 2u];
+        const uint32_t size = spans[bank * 2u + 1u];
+        if (start != end || start > length || size > length - start) { return; }
+        results[bank * 3u] = start;
+        results[bank * 3u + 1u] = size;
+        end = start + size;
+    }
+    if (end != length) { return; }
+    state->src = src;
+    state->results = results;
+    state->bank = 0u;
+    state->bank_count = bank_count;
+    state->cursor = 0u;
+    state->bank_end = results[1];
+    state->crc = 0u;
+    state->reused_bytes = 0u;
+    state->reused_glossaries = 0u;
+    state->shift = &source_crc_shifts[0];
+    for (uint32_t i = 0u; i < SOURCE_CRC_RING_SIZE; ++i) { state->ring[i].row = 0xffffffffu; }
+    (void)crc32_bytes(src, 0u);
+    state->active = 1u;
+}
+
+static void source_crc_finish_bank(SourceCrcAccumulator* state) {
+    state->results[state->bank * 3u + 2u] = crc32_update_gap(
+        state->crc, state->src + state->cursor, state->bank_end - state->cursor);
+    ++state->bank;
+    state->cursor = state->bank_end;
+    state->crc = 0u;
+    if (state->bank < state->bank_count) {
+        state->bank_end = state->cursor + state->results[state->bank * 3u + 1u];
+    }
+}
+
+static void source_crc_add_row(
+    SourceCrcAccumulator* state, const TermRowMeta* row, uint32_t index, uint32_t witness
+) {
+    const uint32_t start = row->glossary_start;
+    const uint32_t length = row->glossary_length;
+    while (state->bank < state->bank_count && start >= state->bank_end) {
+        source_crc_finish_bank(state);
+    }
+    if (state->bank == state->bank_count || start < state->cursor ||
+        length == 0u || length > state->bank_end - start) {
+        state->active = 0u;
+        return;
+    }
+    uint32_t glossary_crc;
+    if (witness == 0xffffffffu) {
+        glossary_crc = crc32_bytes(state->src + start, length);
+    } else {
+        const SourceCrcRingEntry* prior = &state->ring[witness % SOURCE_CRC_RING_SIZE];
+        if (witness >= index || index - witness > SOURCE_CRC_RING_SIZE ||
+            prior->row != witness || prior->length != length) {
+            /* A missed ring entry never grants equality or consumes the IDs.
+             * The unchanged verifier can still use the full witness array. */
+            state->active = 0u;
+            return;
+        }
+        glossary_crc = prior->crc;
+        state->reused_bytes += length;
+        ++state->reused_glossaries;
+    }
+    state->crc = crc32_update_gap(state->crc, state->src + state->cursor, start - state->cursor);
+    state->shift = source_crc_shift_for_length(state->shift, length);
+    state->crc = crc32_shift(state->shift, state->crc) ^ glossary_crc;
+    state->cursor = start + length;
+    /* Read a distance-window witness before replacing the same modulo slot. */
+    state->ring[index % SOURCE_CRC_RING_SIZE] = (SourceCrcRingEntry){index, length, glossary_crc};
+}
+
 #if defined(TERM_BANK_CRC_TEST)
 __attribute__((visibility("default")))
 uint32_t term_bank_crc32_combine_test(uint32_t first, uint32_t second, uint32_t second_length) {
@@ -510,7 +644,10 @@ uint32_t term_bank_crc32_combine_test(uint32_t first, uint32_t second, uint32_t 
  * Canonical content IDs MUST NOT be used here. Consume the IDs in source order,
  * replacing them with CRCs; no content-dependent cache survives this call.
  * Passing no rows performs the ordinary whole-bank verification for failures
- * and non-fused fallback paths. */
+ * and non-fused fallback paths. The optional receipt is only for the private,
+ * synchronous fused-parse-to-verify handshake: no source/result view escapes
+ * and no writer or await intervenes. Pointer identity alone is not proof that
+ * arbitrary caller-owned source bytes stayed unchanged. */
 __attribute__((visibility("default")))
 int32_t verify_term_bank_source_crcs(
     uint32_t json_ptr,
@@ -521,8 +658,12 @@ int32_t verify_term_bank_source_crcs(
     uint32_t metas_ptr,
     uint32_t row_count,
     uint32_t glossary_witnesses_ptr,
-    uint32_t stats_ptr
+    uint32_t stats_ptr,
+    uint32_t source_crc_results_ptr
 ) {
+    const uint32_t receipt_ready = source_crc_receipt_ready;
+    source_crc_receipt_ready = 0u; /* Consume before validation or trapping reads. */
+    const SourceCrcReceipt receipt = source_crc_receipt;
     if (json_ptr == 0u || bank_spans_ptr == 0u || bank_count == 0u || signatures_ptr == 0u ||
         (row_count != 0u && (metas_ptr == 0u || glossary_witnesses_ptr == 0u))) { return -1; }
     const uint8_t* src = (const uint8_t*)(uintptr_t)json_ptr;
@@ -531,14 +672,36 @@ int32_t verify_term_bank_source_crcs(
     const TermRowMeta* rows = (const TermRowMeta*)(uintptr_t)metas_ptr;
     uint32_t* witnesses = (uint32_t*)(uintptr_t)glossary_witnesses_ptr;
     uint32_t* stats = (uint32_t*)(uintptr_t)stats_ptr;
+    if (receipt_ready != 0u && source_crc_results_ptr != 0u && row_count != 0u &&
+        receipt.epoch == source_crc_epoch && receipt.json_ptr == json_ptr &&
+        receipt.json_length == json_length && receipt.spans_ptr == bank_spans_ptr &&
+        receipt.bank_count == bank_count && receipt.signatures_ptr == signatures_ptr &&
+        receipt.metas_ptr == metas_ptr && receipt.row_count == row_count &&
+        receipt.witnesses_ptr == glossary_witnesses_ptr && receipt.results_ptr == source_crc_results_ptr) {
+        const uint32_t* results = (const uint32_t*)(uintptr_t)source_crc_results_ptr;
+        uint32_t bank = 0u;
+        for (; bank < bank_count; ++bank) {
+            if (spans[bank * 2u] != results[bank * 3u] ||
+                spans[bank * 2u + 1u] != results[bank * 3u + 1u]) { break; }
+            /* Compare the current ZIP signatures, never a cached success bit.
+             * Preserve first-bank CRC precedence over later span failures. */
+            if (results[bank * 3u + 2u] != signatures[bank]) { return -4; }
+        }
+        if (bank == bank_count) {
+            if (stats != 0) {
+                stats[0] = json_length - receipt.reused_bytes;
+                stats[1] = receipt.reused_bytes;
+                stats[2] = receipt.reused_glossaries;
+            }
+            return 0;
+        }
+        /* Changed metadata falls through with the original witness IDs. */
+    }
     uint32_t next_row = 0u;
     uint32_t bank_end = 0u;
     uint32_t reused_bytes = 0u;
     uint32_t reused_glossaries = 0u;
-    /* A shift depends only on the byte count and the IEEE polynomial. Keep a
-     * bounded set per parser instance when alternating row lengths recur. */
-    static Crc32Shift shifts[64];
-    Crc32Shift* shift = &shifts[0];
+    Crc32Shift* shift = &source_crc_shifts[0];
     /* Initialize the shared, input-independent slicing tables before gaps. */
     (void)crc32_bytes(src, 0u);
     for (uint32_t bank = 0u; bank < bank_count; ++bank) {
@@ -568,10 +731,7 @@ int32_t verify_term_bank_source_crcs(
                     ++reused_glossaries;
                 }
                 witnesses[next_row] = glossary_crc;
-                if (shift->length != glossary_length) {
-                    shift = &shifts[glossary_length % 64u];
-                    if (shift->length != glossary_length) { crc32_prepare_shift(shift, glossary_length); }
-                }
+                shift = source_crc_shift_for_length(shift, glossary_length);
                 crc = crc32_shift(shift, crc) ^ glossary_crc;
                 cursor = glossary_start + glossary_length;
                 ++next_row;
@@ -633,6 +793,8 @@ static uint32_t read_content_signature(
 
 __attribute__((visibility("default")))
 void wasm_reset_heap(void) {
+    source_crc_receipt_ready = 0u;
+    ++source_crc_epoch;
     heap_ptr = (uint32_t)(uintptr_t)&__heap_base;
 }
 
@@ -3682,8 +3844,11 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     uint32_t raw_content_hashes_ptr,
     uint32_t validate_glossary_types,
     uint32_t glossary_witnesses_ptr,
-    uint32_t media_hint_present_ptr
+    uint32_t media_hint_present_ptr,
+    uint32_t source_crc_results_ptr,
+    uint32_t source_crc_signatures_ptr
 ) {
+    source_crc_receipt_ready = 0u;
     if (
         json_ptr == 0u || json_len == 0u || metas_ptr == 0u || metas_capacity == 0u ||
         out_ptr == 0u || row_meta_ptr == 0u || hash_table_ptr == 0u ||
@@ -3752,6 +3917,12 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
 
     TermBankCursor source = {src, (const uint32_t*)(uintptr_t)bank_spans_ptr,
         json_len, bank_count == 0u ? 1u : bank_count, 0u, 0u, 0u};
+    SourceCrcAccumulator source_crc;
+    source_crc.active = 0u;
+    if (glossary_witnesses_ptr != 0u && source_crc_signatures_ptr != 0u) {
+        source_crc_begin(&source_crc, src, json_len, source.spans, bank_count,
+            (uint32_t*)(uintptr_t)source_crc_results_ptr);
+    }
     int status = next_term_bank(&source);
     while (status > 0) {
         if (row_count >= metas_capacity) {
@@ -3789,6 +3960,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             return -1;
         }
         if (glossary_witnesses != 0) { glossary_witnesses[row_count] = glossary_witness; }
+        if (source_crc.active != 0u) { source_crc_add_row(&source_crc, &rows[row_count], row_count, glossary_witness); }
         if (glossary_witness != 0xffffffffu && experiment_stats != 0) { ++experiment_stats[1]; }
         if (validated_glossary_reuse_enabled && row_count > 0u) {
             if (glossary_witness != 0xffffffffu) {
@@ -4088,6 +4260,17 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     // this optional output pointer and retain their per-row hint scan.
     if (media_hint_present_ptr != 0u) {
         *(uint32_t*)(uintptr_t)media_hint_present_ptr = media_hint_present;
+    }
+    if (source_crc.active != 0u && row_count != 0u) {
+        while (source_crc.bank < source_crc.bank_count) { source_crc_finish_bank(&source_crc); }
+        source_crc_receipt = (SourceCrcReceipt){
+            source_crc_epoch, json_ptr, json_len, bank_spans_ptr, bank_count,
+            source_crc_signatures_ptr, metas_ptr, row_count, glossary_witnesses_ptr,
+            source_crc_results_ptr, source_crc.reused_bytes, source_crc.reused_glossaries
+        };
+        /* Publish last: partial parsing, output traps, and tail failures must
+         * leave the ordinary full-source verifier available. */
+        source_crc_receipt_ready = 1u;
     }
     return (int32_t)cursor;
 }
