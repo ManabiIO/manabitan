@@ -2338,7 +2338,7 @@ export class TermContentOpfsStore {
         const firstPage = Math.floor(start / READ_PAGE_SIZE_BYTES);
         const lastPage = Math.floor((end - 1) / READ_PAGE_SIZE_BYTES);
         const pages = lastPage - firstPage + 1;
-        if (pages < 2 || pages > 4) { return null; }
+        if (pages < 2 || length > 4 * READ_PAGE_SIZE_BYTES) { return null; }
         const generation = this._readStateGeneration;
         for (let page = firstPage; page <= lastPage; ++page) {
             const key = state.index + ':' + page;
