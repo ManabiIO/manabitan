@@ -1,11 +1,11 @@
 # libdeflate portable DEFLATE subset
 
-Source: [libdeflate v1.26](https://github.com/ebiggers/libdeflate/releases/tag/v1.26), released August 22, 2026. License: MIT; the complete notice is retained in `COPYING` and the upstream files.
+Source: [libdeflate v1.27](https://github.com/ebiggers/libdeflate/releases/tag/v1.27). License: MIT; the complete notice is retained in `COPYING` and the upstream files.
 
-Official source archive: `libdeflate-1.26.tar.gz`.
-SHA-256: `125856d4656e0feab660f94842f835923410c9281fedbcee64598c918da42b5a`.
+Official source archive: `libdeflate-1.27.tar.gz`.
+SHA-256: `fd87458fadf2cbac51d66762c81f41ed7c7a2bb42047f3c4e6cb74675bae9c72`.
 
-The retained upstream files are `COPYING`, `libdeflate.h`, `common_defs.h`, `lib/lib_common.h`, `lib/deflate_constants.h`, `lib/deflate_decompress.c`, and `lib/decompress_template.h`. This is a build-time source dependency, not a runtime network download. The extension build compiles it into `term-bank-parser.wasm`.
+The retained portable upstream files are `COPYING`, `libdeflate.h`, `common_defs.h`, `lib/lib_common.h`, `lib/deflate_constants.h`, `lib/deflate_decompress.c`, and `lib/decompress_template.h`. `deflate_constants.h` and `COPYING` are byte-identical to v1.27; the other retained decoder sources are refreshed from the verified archive. This is a build-time source dependency, not a runtime network download. The extension build compiles it into `term-bank-parser.wasm`.
 
 ## Integration boundary
 
@@ -13,7 +13,7 @@ The retained upstream files are `COPYING`, `libdeflate.h`, `common_defs.h`, `lib
 
 The wrapper owns one static decompressor per WebAssembly instance. Parser workers instantiate independent modules; calls within one instance are synchronous and non-reentrant. Heap-arena reset does not reset the decoder, and every call may follow either a valid or rejected stream. No decoder pointer escapes the wrapper. Worker teardown releases the entire instance.
 
-This deliberately depends on the pinned internal decompressor construction contract: zero-initialized tables and `static_codes_loaded` are sufficient for decoding; the unused `free_func` is never called because the static object is never passed to the upstream free API. A future reentrant/shared-instance execution model requires a different ownership design.
+The wrapper follows v1.27's constructor invariants without heap allocation: static zero-initialization clears decode state and `static_codes_loaded`, while the required `free_func` field points to a no-op callback because the object itself has static lifetime. It never calls the upstream free API or exposes the object to another worker. A future reentrant/shared-instance execution model requires a different ownership design.
 
 ## Upgrade requirements
 
@@ -21,6 +21,6 @@ Review the upstream constructor, decoder state after failure, internal structure
 
 Run `test/term-bank-inflater.test.js`, the existing parser/worker/import suites, and the native sanitizer companion `test/native/term-bank-inflater-sanitizer.c`. The latter covers the portable decoder with the native host ABI; it is not a substitute for the production wasm32 tests. Requalify complete checksum-pinned dictionary imports, stored content, memory and package costs. A faster isolated decoder is not sufficient evidence of a faster complete import.
 
-Six upstream files are byte-identical to the verified v1.26 archive. `common_defs.h` contains one local adaptation: on wasm32, `machine_word_t` is `uint64_t`. WebAssembly supplies 64-bit integer operations while addresses, `size_t`, lengths, and the public wrapper ABI remain 32-bit. Native host builds retain the upstream type. Preserve or deliberately requalify this adaptation when updating the dependency.
+`common_defs.h` contains one local adaptation: on wasm32, `machine_word_t` is `uint64_t`. WebAssembly supplies 64-bit integer operations while addresses, `size_t`, lengths, and the public wrapper ABI remain 32-bit. Native host builds retain the upstream type. Preserve or deliberately requalify this adaptation when updating the dependency.
 
 Qualify a contained decoder CPU improvement with realistic phase measurements plus bounded adjacent-parser, cold-start, memory, and browser import non-regression checks. Report a phase gain separately from any demonstrated whole-import improvement.

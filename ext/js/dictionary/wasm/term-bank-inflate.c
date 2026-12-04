@@ -11,9 +11,17 @@
 #define FREESTANDING
 #include "vendor/libdeflate/lib/deflate_decompress.c"
 
-/* Zero initialization satisfies the upstream decompressor construction
- * contract. Never free this static object or expose it to another worker. */
-static struct libdeflate_decompressor term_bank_decompressor;
+/* Mirror the upstream constructor's required initial state without bringing
+ * an allocator into this freestanding module. The object has static lifetime,
+ * so its release callback is intentionally a no-op and the free API is never
+ * called. Unspecified decode-table state is zero-initialized as upstream does. */
+static void term_bank_decompressor_release(void *ptr) {
+    (void)ptr;
+}
+
+static struct libdeflate_decompressor term_bank_decompressor = {
+    .free_func = term_bank_decompressor_release,
+};
 
 int32_t term_bank_inflate(
     const uint8_t* input,
