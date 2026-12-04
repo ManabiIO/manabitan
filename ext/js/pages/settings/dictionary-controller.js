@@ -1329,7 +1329,8 @@ export class DictionaryController {
             this._settingsController.getOptionsContext().index !== optionsContext.index ||
             this._settingsController.getOptionsContext().profileId !== optionsContext.profileId
         ) { return; }
-        this._updateDictionariesEnabledWarnings(options);
+        // The preview already handles optionsChanged for a render-only refresh.
+        this._updateDictionariesEnabledWarnings(options, reconcileSettings);
 
         /** @type {Map<string, import('dictionary-importer').Summary>} */
         const dictionaryInfoMap = new Map();
