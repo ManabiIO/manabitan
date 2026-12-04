@@ -6195,7 +6195,7 @@ null :
     /**
      * Reads only committed maintenance state and already-loaded index health.
      * @param {string} dictionaryTitle
-     * @returns {{dictionaryTitle: string, generationId: string|null, strategyVersion: string, phase: import('./term-content-optimization-controller.js').OptimizationPhase|null, indexReady: boolean}}
+     * @returns {{dictionaryTitle: string, generationId: string|null, strategyVersion: string, phase: import('./term-content-optimization-controller.js').OptimizationPhase|null, indexReady: boolean, checkpointVersion?: number}}
      */
     getDictionaryMaintenanceStatus(dictionaryTitle) {
         const strategyVersion = ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION;
@@ -6214,7 +6214,7 @@ null :
         const generationId = this._getSummaryStorageGenerationId(summary, dictionaryTitle);
         const storageName = this._getSummaryTermRecordStorageName(summary, dictionaryTitle);
         const job = db.selectObject(`
-            SELECT jobId, phase FROM termContentOptimizationJobs
+            SELECT jobId, phase, checkpointVersion FROM termContentOptimizationJobs
             WHERE dictionaryGeneration = $generationId AND strategyVersion = $strategyVersion
         `, {$generationId: generationId, $strategyVersion: strategyVersion});
         // A renamed dictionary keeps its generation and the original job title.
@@ -6224,7 +6224,12 @@ null :
         const indexReady = this._termRecordStorageNameByDictionary.get(dictionaryTitle) === storageName &&
         this._termRecordGenerationByStorage.get(storageName) === generationId &&
         this._termRecordStore.isPersistentTermLookupIndexReady(storageName);
-        return {dictionaryTitle, generationId, strategyVersion, phase, indexReady};
+        const checkpointVersion = job?.checkpointVersion;
+        const status = {dictionaryTitle, generationId, strategyVersion, phase, indexReady};
+        if (phase !== null && typeof checkpointVersion === 'number' && Number.isSafeInteger(checkpointVersion) && checkpointVersion >= 0) {
+            return {...status, checkpointVersion};
+        }
+        return status;
     }
 
     /**
