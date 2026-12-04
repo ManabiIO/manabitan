@@ -3161,6 +3161,29 @@ describe('term-bank WASM parser', () => {
         }
     });
 
+    maybeTest('does not dispatch a buffered valid row before malformed data and ruby fast paths reject', async () => {
+        const malformedNodes = [
+            '{"data": {"content": "sense-group",}, "tag": "span"}',
+            '{"data": {"content": "bad\\u00xy"}, "tag": "span"}',
+            '{"data": {"content": "sense-group" "extra": 1}, "tag": "span"}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"},]}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "bad\\u00zz"}]}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt" "content": "ご"}]}',
+        ];
+        const validRow = '["buffered-valid","","","",0,[{"type":"structured-content","content":[{"data":{"content":"sense-group"},"tag":"span"}]}],1,""]';
+        for (const [index, node] of malformedNodes.entries()) {
+            const malformedRow = '["malformed-' + index + '","","","",0,[{"type":"structured-content","content":[' + node + ']}],2,""]';
+            let chunkCount = 0;
+            await expect(parseTermBankWithWasmColumnChunks(
+                textEncoder.encode('[' + validRow + ',' + malformedRow + ']'),
+                3,
+                () => { ++chunkCount; },
+                1,
+                {validateGlossaryTypes: true},
+            )).rejects.toThrow(/term-bank parser failed/);
+            expect(chunkCount).toBe(0);
+        }
+    });
 
     maybeTest('reports exact image media markers without matching ordinary words', async () => {
         const rows = await parseRows([
