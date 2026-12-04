@@ -423,10 +423,17 @@ test('options changes update dictionary warnings without a second preview refres
         _noDictionariesEnabledWarnings: [warning],
         _dictionaryEnabledCountNode: count,
         _allCheckbox: {checked: false},
-        _refreshEntriesAfterOptionsChanged: vi.fn(),
+        _updateMainDictionarySelectOptions: vi.fn(),
+        _updateDictionaryEntryCount: vi.fn(),
+        _dictionaryInstallCountNode: null,
+        _noDictionariesInstalledWarnings: [],
+        _createDictionaryEntry: vi.fn(),
     });
+    const refreshed = vi.spyOn(controller, '_refreshEntriesAfterOptionsChanged');
 
     controller._onOptionsChanged({options});
+    await refreshed.mock.results[0].value;
+    expect(controller._createDictionaryEntry).toHaveBeenCalledOnce();
     expect(warning.hidden).toBe(true);
     expect(count.textContent).toBe('1');
     expect(trigger).not.toHaveBeenCalled();
