@@ -719,7 +719,9 @@ describe('TermContentOpfsStore', () => {
                 const pending = store.readSlice(1, maxFrameBytes, true);
                 await started.promise;
                 Reflect.get(store, '_invalidateReadState').call(store);
-                Reflect.get(store, '_fileHandle').getFile = async () => second.file;
+                const handle = Reflect.get(store, '_fileHandle');
+                if (handle === null) { throw new Error('Expected a file handle for the test segment'); }
+                handle.getFile = async () => second.file;
                 release.resolve(void 0);
 
                 await expect(pending).resolves.toStrictEqual(new Uint8Array(maxFrameBytes).fill(9));
