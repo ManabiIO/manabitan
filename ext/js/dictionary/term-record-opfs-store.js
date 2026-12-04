@@ -17,7 +17,7 @@
 
 import {openSyncImportIndexWriter, SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
-import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain} from './term-lookup-route.js';
+import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain} from './term-lookup-route.js';
 import {createTermKeyHashState, finishTermKeyHashState, updateTermKeyHashState} from './term-key-hash.js';
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
@@ -42,6 +42,7 @@ import {
     getPersistedTermKeyBytes,
     getPersistedTermSequence,
     hashTermLookupKeyBytes,
+    ownedTermLookupIndexHasAnyKey,
     parseChecksummedPersistedTermLookupIndex,
     rebuildPersistedTermLookupIndexFromBase,
     splitPersistedTermLookupIndex,
@@ -1142,7 +1143,7 @@ class DenseIdRecordStore {
 /** @typedef {PersistentRecordRange & {start: number, end: number, header: Uint8Array}} ExactLookupChunkRange */
 /** @typedef {ExactLookupChunkRange & {bytes: Uint8Array|null}} ExactLookupCachedChunk */
 /** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardSelection */
-/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array})[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardRoute */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array|null, payloadLength: number})[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardRoute */
 /** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, cachedBytes: number, chunkCount: number, published: boolean}} ExactLookupRoute */
 /** @typedef {{dictionaryName: string, chunks: PersistentRecordChunk[], terms: Set<string>, isCurrent: () => boolean}} ExactLookupView */
 
@@ -5133,7 +5134,13 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
         const states = this._getDictionaryShardStates(dictionaryName);
         if (states.length === 0 || route.shards.size !== states.length) { return null; }
         const queryTerms = new Set(terms);
-        const hashes = [...new Set([...queryTerms].map((term) => hashTermLookupKeyBytes(this._textEncoder.encode(term))))];
+        const queryKeys = [...queryTerms].map((term) => {
+            const bytes = this._textEncoder.encode(term);
+            return {bytes, hash: hashTermLookupKeyBytes(bytes)};
+        });
+        const hashes = [...new Set(queryKeys.map(({hash}) => hash))];
+        /** @type {Uint32Array|null} */
+        let keyOffsetScratch = null;
         /** @type {Map<TermRecordShardState, ExactLookupShardSelection>} */
         const selection = new Map();
         /** @type {PersistentRecordRange[]} */
@@ -5147,9 +5154,20 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
             /** @type {ExactLookupCachedChunk[]} */
             const chunks = [];
             for (const chunk of shard.chunks) {
-                const {firstId, count, start, end, header, filter} = chunk;
+                const {firstId, count, start, end, header, filter, bytes, payloadLength} = chunk;
                 recordRanges.push({firstId, count});
-                if (!hashes.some((hash) => termLookupFilterMayContain(filter, hash))) { continue; }
+                if (filter === null) {
+                    // Only this import's complete, immutable chunks can rule out a key.
+                    if (bytes === null) { return null; }
+                    try {
+                        const payload = bytes.subarray(LOOKUP_INDEX_CHUNK_HEADER_BYTES, LOOKUP_INDEX_CHUNK_HEADER_BYTES + payloadLength);
+                        keyOffsetScratch ??= new Uint32Array(U16_NULL);
+                        if (!ownedTermLookupIndexHasAnyKey(payload, queryKeys, keyOffsetScratch)) { continue; }
+                    } catch (_) {
+                        this._exactLookupRoute = null;
+                        return null;
+                    }
+                } else if (!hashes.some((hash) => termLookupFilterMayContain(filter, hash))) { continue; }
                 selectedBytes += end - start;
                 if (selectedBytes > MAX_EXACT_LOOKUP_SELECTED_BYTES) { return null; }
                 chunks.push({firstId, count, start, end, header, bytes: chunk.bytes});
@@ -6942,7 +6960,7 @@ null;
             );
             if (
                 this._importSessionActive && !this._exactLookupRouteAbandoned &&
-                (this._rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES
+                (this._rawTermBankSourceBytes ?? 0) >= MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES
             ) {
                 this._recordExactLookupRouteChunk(state, firstId, count, lookupIndexChunk, lookupIndexBytes, routeFilter);
             }
@@ -6990,24 +7008,24 @@ null;
         const route = this._exactLookupRoute ?? {
             dictionaryName, shards: new Map(), bytes: 0, cachedBytes: 0, chunkCount: 0, published: false,
         };
-        const base = splitPersistedTermLookupIndex(payload).base;
-        const filter = buildTermLookupFilterFromBase(base, preparedFilter);
+        const sourceBytes = this._rawTermBankSourceBytes ?? 0;
+        const retainedOnly = sourceBytes < MIN_EXACT_LOOKUP_SOURCE_BYTES;
+        const workerMayOwnChunk = sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null;
+        const canRetainChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES;
+        const filter = retainedOnly ? null : buildTermLookupFilterFromBase(splitPersistedTermLookupIndex(payload).base, preparedFilter);
+        const filterBytes = filter?.byteLength ?? 0;
         if (
-            filter === null || route.dictionaryName !== dictionaryName ||
+            (retainedOnly ? !canRetainChunk || workerMayOwnChunk : filter === null) ||
+            route.dictionaryName !== dictionaryName ||
             route.chunkCount >= MAX_EXACT_LOOKUP_ROUTE_CHUNKS ||
-            route.bytes + filter.byteLength > MAX_EXACT_LOOKUP_ROUTE_BYTES
+            route.bytes + filterBytes > MAX_EXACT_LOOKUP_ROUTE_BYTES
         ) {
             this._exactLookupRoute = null;
             this._exactLookupRouteAbandoned = true;
             return;
         }
-        /* eslint-disable @stylistic/semi */
-        const workerMayOwnChunk = (this._rawTermBankSourceBytes ?? 0) >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null
-        const retainedChunk = route.cachedBytes + chunk.byteLength <= MAX_EXACT_LOOKUP_CACHED_BYTES ?
-            (workerMayOwnChunk ? new Uint8Array(chunk) : chunk) :
-            null
-        if (retainedChunk === chunk) { this._retainedLookupIndexChunks.add(chunk) }
-        /* eslint-enable @stylistic/semi */
+        const retainedChunk = canRetainChunk ? (workerMayOwnChunk ? new Uint8Array(chunk) : chunk) : null;
+        if (retainedChunk === chunk) { this._retainedLookupIndexChunks.add(chunk); }
         let shard = route.shards.get(state);
         if (typeof shard === 'undefined') {
             shard = {end: LOOKUP_INDEX_FILE_HEADER_BYTES, generationId: new Uint8Array(state.generationId), recordCount: 0, chunks: [], indexFileHandle: null};
@@ -7024,8 +7042,9 @@ null;
             header: (retainedChunk ?? chunk).slice(0, LOOKUP_INDEX_CHUNK_HEADER_BYTES),
             filter,
             bytes: retainedChunk,
+            payloadLength: payload.byteLength,
         });
-        route.bytes += filter.byteLength;
+        route.bytes += filterBytes;
         route.cachedBytes += retainedChunk?.byteLength ?? 0;
         ++route.chunkCount;
         this._exactLookupRoute = route;

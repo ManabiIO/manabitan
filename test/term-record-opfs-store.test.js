@@ -6552,16 +6552,16 @@ describe('TermRecordOpfsStore preserves length-delimited Unicode fields', () => 
 
 describe('TermRecordOpfsStore query-scoped exact reads', () => {
     /**
-     * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null, beforeClose?: (name: string) => void, onGetFile?: (name: string) => void, finish?: boolean}} [options]
+     * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null, beforeClose?: (name: string) => void, onGetFile?: (name: string) => void, finish?: boolean, sourceBytes?: number}} [options]
      * @returns {Promise<{dictionaryName: string, store: TermRecordOpfsStore, files: Map<string, Uint8Array>}>}
      */
-    async function importFixture({fileFactory = () => null, beforeClose = () => {}, onGetFile = () => {}, finish = true} = {}) {
+    async function importFixture({fileFactory = () => null, beforeClose = () => {}, onGetFile = () => {}, finish = true, sourceBytes = 128 * 1024 * 1024} = {}) {
         const dictionaryName = 'Scoped';
         /** @type {Map<string, Uint8Array>} */
         const files = new Map();
         const store = new TermRecordOpfsStore();
         store._recordsDirectoryHandle = createFakeDirectoryHandle(files, {fileFactory, beforeClose, onGetFile});
-        store.setRawTermBankSourceBytes(128 * 1024 * 1024);
+        store.setRawTermBankSourceBytes(sourceBytes);
         await store.beginImportSession();
         for (const [i, expression, reading] of /** @type {const} */ ([[0, '猫', 'ねこ'], [1, '犬', 'いぬ']])) {
             await store.appendBatch([{
@@ -6603,6 +6603,53 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         }
     })
     /* eslint-enable @stylistic/semi */
+
+    test('probes retained medium-source keys without building filters or conflating expression and reading', async () => {
+        const {store, dictionaryName} = await importFixture({sourceBytes: 32 * 1024 * 1024});
+        store.publishExactLookupRoute(dictionaryName);
+        const route = store._exactLookupRoute;
+        assert.ok(route);
+        assert.equal(route.bytes, 0);
+        assert.equal(route.chunkCount, 2);
+        for (const shard of route.shards.values()) {
+            assert.ok(shard.chunks.every(({filter, bytes}) => filter === null && bytes !== null));
+        }
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫', 'ねこ', '𠮷']);
+        assert.ok(view);
+        assert.equal(view.chunks.length, 1);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], 'ねこ', view), [{expression: [], reading: [1]}]);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '𠮷', view), [{expression: [], reading: []}]);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫', '犬']), null);
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(store.findTermIds(dictionaryName, '猫', 'expression'), [1]);
+        assert.deepEqual(store.findTermIds(dictionaryName, 'いぬ', 'reading'), [2]);
+    });
+
+    test('abandons a medium-source route rather than skipping an unretained chunk', async () => {
+        const {store, dictionaryName} = await importFixture({sourceBytes: 32 * 1024 * 1024, finish: false});
+        const route = store._exactLookupRoute;
+        assert.ok(route);
+        route.cachedBytes = 32 * 1024 * 1024;
+        await store.appendBatch([{
+            dictionary: dictionaryName,
+            expression: '鳥',
+            reading: 'とり',
+            expressionReverse: null,
+            readingReverse: null,
+            entryContentOffset: 16,
+            entryContentLength: 8,
+            entryContentDictName: 'raw',
+            score: 2,
+            sequence: 2,
+        }]);
+        await store.endImportSession();
+        store.publishExactLookupRoute(dictionaryName);
+        assert.equal(store.getExactLookupRouteOwner(), null);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['鳥']), null);
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(store.findTermIds(dictionaryName, '鳥', 'expression'), [3]);
+    });
 
     test('reuses retained route chunks for native File snapshots', async () => {
         const {store, dictionaryName} = await importFixture({
@@ -6646,9 +6693,10 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
     });
 
-    test('rejects a same-path recreated sidecar generation and recovers through the full reader', async () => {
+    test.each([32, 128])('rejects a recreated sidecar generation after a %s MiB import and recovers through the full reader', async (sourceMiB) => {
         const {store, dictionaryName, files} = await importFixture({
             fileFactory: (name, bytes) => new File([bytes], name),
+            sourceBytes: sourceMiB * 1024 * 1024,
         });
         store.publishExactLookupRoute(dictionaryName);
         const indexName = [...files.keys()].find((name) => name.endsWith('.mbti'));
