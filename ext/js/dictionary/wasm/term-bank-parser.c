@@ -535,8 +535,10 @@ int32_t verify_term_bank_source_crcs(
     uint32_t bank_end = 0u;
     uint32_t reused_bytes = 0u;
     uint32_t reused_glossaries = 0u;
-    Crc32Shift shift;
-    shift.length = 0xffffffffu;
+    /* A shift depends only on the byte count and the IEEE polynomial. Keep a
+     * bounded set per parser instance when alternating row lengths recur. */
+    static Crc32Shift shifts[64];
+    Crc32Shift* shift = &shifts[0];
     /* Initialize the shared, input-independent slicing tables before gaps. */
     (void)crc32_bytes(src, 0u);
     for (uint32_t bank = 0u; bank < bank_count; ++bank) {
@@ -566,8 +568,11 @@ int32_t verify_term_bank_source_crcs(
                     ++reused_glossaries;
                 }
                 witnesses[next_row] = glossary_crc;
-                if (shift.length != glossary_length) { crc32_prepare_shift(&shift, glossary_length); }
-                crc = crc32_shift(&shift, crc) ^ glossary_crc;
+                if (shift->length != glossary_length) {
+                    shift = &shifts[glossary_length % 64u];
+                    if (shift->length != glossary_length) { crc32_prepare_shift(shift, glossary_length); }
+                }
+                crc = crc32_shift(shift, crc) ^ glossary_crc;
                 cursor = glossary_start + glossary_length;
                 ++next_row;
             }

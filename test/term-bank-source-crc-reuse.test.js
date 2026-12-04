@@ -191,6 +191,25 @@ describe('raw glossary witness source CRC verification', () => {
         expect(preloaded.crcReusedBytes).toBeGreaterThan(preloaded.uncompressedBytes * 0.9)
     })
 
+    test('verifies alternating glossary lengths that share a shift-table slot', async () => {
+        const suffixes = ['', 'x', 'x'.repeat(64), 'x']
+        const varyingRows = rows.map((row, i) => [
+            ...row.slice(0, 5), [glossary + suffixes[i % suffixes.length]], ...row.slice(6),
+        ])
+        const source = sourcesFor([
+            encoder.encode(JSON.stringify(varyingRows)),
+            encoder.encode(JSON.stringify([...varyingRows].reverse())),
+        ])
+        const ordinary = await parse(await inflateCompressedTermBankSourcesWasm(source, options))
+        const preloaded = await inflateCompressedTermBankSourcesWasm(source, options, true)
+        expect(preloaded.crcSignaturesPtr).toBeGreaterThan(0)
+        const verified = await parse(preloaded)
+        expect(preloaded.crcVerified).toBe(true)
+        expect(preloaded.crcReusedGlossaryCount).toBeGreaterThan(0)
+        expect(verified.rows).toBe(ordinary.rows)
+        expect(verified.digest).toBe(ordinary.digest)
+    })
+
     test('keeps canonical-equal but raw-distinct glossary encodings independent', async () => {
         const variants = rows.map((row, i) => [...row.slice(0, 5), i % 2 ? [{type: 'text', text: glossary}] : [glossary], ...row.slice(6)])
         const literal = JSON.stringify(variants)
