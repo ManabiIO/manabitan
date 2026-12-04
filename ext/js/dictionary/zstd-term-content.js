@@ -880,7 +880,8 @@ async function initializeCompressionPool() {
         /** @type {Promise<void>[]} */
         const readyPromises = [];
         try {
-            for (let i = 0; i < COMPRESSION_WORKER_COUNT; ++i) {
+            const workerCount = globalThis.navigator?.hardwareConcurrency === 2 ? 2 : COMPRESSION_WORKER_COUNT;
+            for (let i = 0; i < workerCount; ++i) {
                 const worker = new Worker(
                     new URL('zstd-term-content-compression-worker.js', import.meta.url),
                     {type: 'module'},

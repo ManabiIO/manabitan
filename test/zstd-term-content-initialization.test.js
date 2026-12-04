@@ -201,6 +201,7 @@ describe('term content zstd initialization', () => {
             zstd.createDCtx.mockReturnValue(22);
             zstd.compressUsingDictWithPrefix.mockReturnValue(Uint8Array.of(7));
             vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+            vi.stubGlobal('navigator', {hardwareConcurrency: 2});
             vi.stubGlobal('Worker', StartupWorker);
             try {
                 const {initializeTermContentZstd, compressWrappedTermContentZstdBatch} = await import('../ext/js/dictionary/zstd-term-content.js');
@@ -222,6 +223,7 @@ describe('term content zstd initialization', () => {
                     chunks: [Uint8Array.of(9), Uint8Array.of(9)],
                 });
                 expect(zstd.compressUsingDictWithPrefix).not.toHaveBeenCalled();
+                expect(instances.filter((worker) => !worker.terminated)).toHaveLength(2);
                 expect(vi.getTimerCount()).toBe(0);
             } finally {
                 vi.clearAllTimers();
@@ -352,6 +354,7 @@ describe('term content zstd initialization', () => {
         const flush = () => new Promise((resolve) => { setImmediate(resolve); });
         zstd.createCCtx.mockReturnValue(11);
         zstd.createDCtx.mockReturnValue(22);
+        vi.stubGlobal('navigator', {hardwareConcurrency: 4});
         vi.stubGlobal('Worker', RecoveryWorker);
         const {
             initializeTermContentZstd,
