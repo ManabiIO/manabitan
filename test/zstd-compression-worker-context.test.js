@@ -128,8 +128,10 @@ describe('compression worker native contexts', {timeout: 10_000}, () => {
         const content = new TextEncoder().encode('日本語の辞書内容を圧縮する。'.repeat(4096))
         const reference = native.createCCtx()
         let expected
+        let stock
         try {
-            expected = native.compressUsingDictWithPrefix(reference, content, dictionary, 12, -1, true)
+            expected = native.compressUsingDictWithPrefix(reference, content, dictionary, 12, -2, true)
+            stock = native.compressUsingDictWithPrefix(reference, content, dictionary, 12, -1, true)
         } finally { native.freeCCtx(reference) }
         let compressed
         if (route === 'owned') {
@@ -156,6 +158,7 @@ describe('compression worker native contexts', {timeout: 10_000}, () => {
         expect(api.decompressTermContentZstd(generic, null)).toEqual(content.subarray(0, 50))
         expect(createDecoder).toHaveBeenCalledOnce()
         expect(api.decompressTermContentZstd(compressed.subarray(12), 'jmdict')).toEqual(content)
+        expect(api.decompressTermContentZstd(stock.subarray(12), 'jmdict')).toEqual(content)
         expect(createDecoder).toHaveBeenCalledOnce()
         expect(api.decompressTermContentZstd(compressed.subarray(12), 'jmdict')).toEqual(content)
         expect(createDecoder).toHaveBeenCalledOnce()
