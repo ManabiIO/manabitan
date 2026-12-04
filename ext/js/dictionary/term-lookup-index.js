@@ -1209,7 +1209,8 @@ function validateIndex(index, validateKeyHashBuckets) {
  */
 function reconstructKeyOffsets(lengths, keyBytesLength, scratch = void 0) {
     const offsets = typeof scratch !== 'undefined' && scratch.length > lengths.length ?
-        scratch.subarray(0, lengths.length + 1) : new Uint32Array(lengths.length + 1);
+        scratch.subarray(0, lengths.length + 1) :
+        new Uint32Array(lengths.length + 1);
     let offset = 0;
     for (let key = 0; key < lengths.length; ++key) {
         offsets[key] = offset;
