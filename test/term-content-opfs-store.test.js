@@ -625,6 +625,114 @@ describe('TermContentOpfsStore', () => {
         }
     });
 
+    describe('byte-bounded cold frames', () => {
+        const pageSize = 64 * 1024;
+        const maxFrameBytes = pageSize * 4;
+
+        /**
+         * @param {File[]} files
+         * @returns {TermContentOpfsStore}
+         */
+        function createStore(files) {
+            const store = new TermContentOpfsStore();
+            let startOffset = 0;
+            const states = files.map((readFile, index) => {
+                const state = {index, fileName: readFile.name, fileHandle: {getFile: async () => readFile}, fileLength: readFile.size, startOffset, readFile};
+                startOffset += readFile.size;
+                return state;
+            });
+            store.setExactSliceCacheEnabled(false);
+            Reflect.set(store, '_fileHandle', states[states.length - 1].fileHandle);
+            Reflect.set(store, '_loadedForRead', true);
+            Reflect.set(store, '_length', startOffset);
+            Reflect.set(store, '_segmentStates', states);
+            return store;
+        }
+
+        test.each([
+            {offset: 43006, length: 225019, reads: 1, exact: true},
+            {offset: 1, length: maxFrameBytes, reads: 1, exact: true},
+            {offset: 1, length: maxFrameBytes + 1, reads: 5, exact: false},
+            {offset: 1, length: pageSize - 1, reads: 1, exact: false},
+        ])('uses the byte limit for a frame at $offset with $length bytes', async ({offset, length, reads, exact}) => {
+            const bytes = new Uint8Array(pageSize * 5);
+            for (let page = 0; page < 5; ++page) {
+                bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+            }
+            const nativeFile = createNativeReadableFile(bytes);
+            const store = createStore([nativeFile.file]);
+
+            await expect(store.readSlice(offset, length, true)).resolves.toStrictEqual(bytes.slice(offset, offset + length));
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(reads);
+            expect(nativeFile.sliceSpy.mock.calls[0]).toEqual(exact ? [offset, offset + length] : [0, pageSize]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(exact ? 0 : reads);
+        });
+
+        test('joins a pending fifth page and leaves it reusable', async () => {
+            const bytes = new Uint8Array(pageSize * 5).fill(7);
+            const readStarted = deferPromise();
+            const releaseRead = deferPromise();
+            const nativeFile = createNativeReadableFile(bytes, async () => {
+                readStarted.resolve(void 0);
+                await releaseRead.promise;
+            });
+            const store = createStore([nativeFile.file]);
+            try {
+                const pageRead = store.readSlice(maxFrameBytes, 1);
+                await readStarted.promise;
+                const frameRead = store.readSlice(1, maxFrameBytes, true);
+                releaseRead.resolve(void 0);
+                await expect(pageRead).resolves.toStrictEqual(new Uint8Array([7]));
+                await expect(frameRead).resolves.toStrictEqual(bytes.slice(1, 1 + maxFrameBytes));
+                expect(nativeFile.sliceSpy.mock.calls.filter(([start]) => start === maxFrameBytes)).toEqual([[maxFrameBytes, pageSize * 5]]);
+                expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(5);
+                await expect(store.readSlice(1, maxFrameBytes, true)).resolves.toStrictEqual(bytes.slice(1, 1 + maxFrameBytes));
+                expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(5);
+            } finally {
+                releaseRead.resolve(void 0);
+            }
+        });
+
+        test('keeps cross-segment frames on the page path', async () => {
+            const first = createNativeReadableFile(new Uint8Array(maxFrameBytes).fill(3));
+            const second = createNativeReadableFile(new Uint8Array(pageSize).fill(9));
+            const store = createStore([first.file, second.file]);
+            const expected = new Uint8Array(maxFrameBytes).fill(3);
+            expected[maxFrameBytes - 1] = 9;
+
+            await expect(store.readSlice(1, maxFrameBytes, true)).resolves.toStrictEqual(expected);
+            expect(first.sliceSpy.mock.calls).toEqual([[0, maxFrameBytes]]);
+            expect(second.sliceSpy.mock.calls).toEqual([[0, pageSize]]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(5);
+        });
+
+        test('retries an exact five-page frame after its file generation changes', async () => {
+            const started = deferPromise();
+            const release = deferPromise();
+            const first = createNativeReadableFile(new Uint8Array(pageSize * 5).fill(3), async () => {
+                started.resolve(void 0);
+                await release.promise;
+            });
+            const second = createNativeReadableFile(new Uint8Array(pageSize * 5).fill(9));
+            const store = createStore([first.file]);
+            try {
+                const pending = store.readSlice(1, maxFrameBytes, true);
+                await started.promise;
+                Reflect.get(store, '_invalidateReadState').call(store);
+                const handle = Reflect.get(store, '_fileHandle');
+                if (handle === null) { throw new Error('Expected a file handle for the test segment'); }
+                handle.getFile = async () => second.file;
+                release.resolve(void 0);
+
+                await expect(pending).resolves.toStrictEqual(new Uint8Array(maxFrameBytes).fill(9));
+                expect(first.sliceSpy.mock.calls).toEqual([[1, 1 + maxFrameBytes]]);
+                expect(second.sliceSpy.mock.calls).toEqual([[1, 1 + maxFrameBytes]]);
+            } finally {
+                release.resolve(void 0);
+            }
+        });
+    });
+
     test('adjacent cold frames preserve shared-page reuse for later reference reads', async () => {
         const pageSize = 64 * 1024;
         const bytes = new Uint8Array(pageSize * 4);
