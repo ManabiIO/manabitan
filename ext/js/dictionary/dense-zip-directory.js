@@ -126,6 +126,7 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
     // This narrow directory has no extra fields or comments. Filename views
     // retain a compact arena so catalog entries can release central headers.
     const filenameBytes = new Uint8Array(length - count * DIRECTORY_HEADER_BYTES)
+    const filenameView = new DataView(filenameBytes.buffer)
     const fileMap = getData === null ? null : new DenseZipFileMap(count, filenameBytes, getData)
     /** @type {string|null} */
     let duplicateFilename = null
@@ -158,7 +159,15 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
             localOffset !== localEnd ||
             localOffset + LOCAL_HEADER_BYTES + filenameLength + compressedSize > offset
         ) { return null; }
-        for (let i = 0; i < filenameLength; ++i) {
+        let i = 0
+        for (; i + 4 <= filenameLength; i += 4) {
+            const word = view.getUint32(filenameStart + i, true)
+            // In printable ASCII, subtracting 0x20 and adding 1 both leave
+            // each byte's high bit clear. The original word excludes high bytes.
+            if (((word | (word - 0x20202020) | (word + 0x01010101)) & 0x80808080) !== 0) { return null }
+            filenameView.setUint32(filenamePosition + i, word, true)
+        }
+        for (; i < filenameLength; ++i) {
             const value = bytes[filenameStart + i]
             if (value < 0x20 || value > 0x7e) { return null; }
             filenameBytes[filenamePosition + i] = value

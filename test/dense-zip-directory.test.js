@@ -148,6 +148,19 @@ describe('dense ZIP directory', () => {
         expect(entries?.[0].rawFilename).toEqual(new TextEncoder().encode(' 000.pn~'))
     })
 
+    test('rejects nonprintable bytes in every packed filename lane', async () => {
+        const archive = new SparseZipDirectory()
+        for (let lane = 0; lane < 4; ++lane) {
+            const index = 46 + lane
+            const saved = archive.directory[index]
+            for (const invalid of [0x00, 0x1f, 0x7f, 0x80, 0xff]) {
+                archive.directory[index] = invalid
+                expect(await readDenseZipDirectory(archive)).toBeNull()
+            }
+            archive.directory[index] = saved
+        }
+    })
+
     test('packs variable-length names without gaps or overlap', async () => {
         const archive = new SparseZipDirectory()
         const encoder = new TextEncoder()
