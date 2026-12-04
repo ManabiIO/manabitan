@@ -870,6 +870,40 @@ export function findExactKey(index, query, queryHash = hashBytes(query)) {
 }
 
 /**
+ * Probes the key table of a complete, writer-owned index payload without reading
+ * postings or validating file snapshots. Never use this to route persisted input.
+ * @param {Uint8Array} bytes
+ * @param {Array<{bytes: Uint8Array, hash: number}>} queries
+ * @param {Uint32Array} keyOffsetScratch
+ * @returns {boolean}
+ * @throws {Error} If the encoded key layout is invalid.
+ */
+export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) {
+    const {base, derived} = splitPersistedTermLookupIndex(bytes);
+    const baseHeader = new Uint32Array(base.buffer, base.byteOffset, BASE_HEADER_U32_COUNT);
+    const derivedHeader = new Uint32Array(derived.buffer, derived.byteOffset, DERIVED_HEADER_U32_COUNT);
+    const keyCount = baseHeader[1];
+    const keyBytesLength = baseHeader[2];
+    const keySlotCount = derivedHeader[2];
+    const lengthsStart = BASE_HEADER_BYTES + align4(keyBytesLength);
+    if (
+        keyCount === 0 || keyCount >= U16_NULL || derivedHeader[1] !== keyCount ||
+        !isPowerOfTwo(keySlotCount) || lengthsStart + keyCount * 2 > base.byteLength ||
+        DERIVED_HEADER_BYTES + (keySlotCount + keyCount) * 2 > derived.byteLength
+    ) {
+        throw new Error('Invalid owned term lookup key table');
+    }
+    const keyHeads = new Uint16Array(derived.buffer, derived.byteOffset + DERIVED_HEADER_BYTES, keySlotCount);
+    if (!queries.some(({bytes: query, hash}) => query.length > 0 && keyHeads[hash & (keySlotCount - 1)] !== U16_NULL)) { return false; }
+    const keyNext = new Uint16Array(derived.buffer, keyHeads.byteOffset + keyHeads.byteLength, keyCount);
+    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + keyBytesLength);
+    const keyLengths = new Uint16Array(base.buffer, base.byteOffset + lengthsStart, keyCount);
+    const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength, keyOffsetScratch);
+    const keyTable = {keyBytes, keyOffsets, keyHeads, keyNext};
+    return queries.some(({bytes: query, hash}) => findKey(keyTable, query, hash) >= 0);
+}
+
+/**
  * Appends both exact-match posting lists after a single key hash-table probe.
  * @param {PersistedTermLookupIndex} index
  * @param {Uint8Array} query
@@ -1059,11 +1093,11 @@ export function getPersistedTermSequence(index, row) {
 }
 
 /**
- * @param {PersistedTermLookupIndex} index
+ * @param {Pick<PersistedTermLookupIndex, 'keyBytes'|'keyOffsets'|'keyHeads'|'keyNext'>} index
  * @param {Uint8Array} query
  * @param {number} [queryHash]
  * @returns {number}
- * @throws {Error} If a persisted key hash chain is cyclic.
+ * @throws {Error} If a persisted key hash chain is invalid.
  */
 function findKey(index, query, queryHash = hashBytes(query)) {
     if (query.byteLength === 0) { return -1; }
@@ -1074,6 +1108,7 @@ function findKey(index, query, queryHash = hashBytes(query)) {
         key = index.keyNext[key]
     ) {
         if (++visited > index.keyNext.length) { throw new Error('Cyclic persisted term lookup hash chain'); }
+        if (key >= index.keyNext.length) { throw new Error('Invalid persisted term lookup hash key'); }
         if (keyBytesEqual(index.keyBytes, index.keyOffsets, key, query)) { return key; }
     }
     return -1;
@@ -1168,11 +1203,13 @@ function validateIndex(index, validateKeyHashBuckets) {
  * Reconstructs cumulative key offsets from compact persisted UTF-8 lengths.
  * @param {Uint16Array} lengths
  * @param {number} keyBytesLength
+ * @param {Uint32Array} [scratch]
  * @returns {Uint32Array}
  * @throws {Error} If a key is empty or lengths do not cover the key arena.
  */
-function reconstructKeyOffsets(lengths, keyBytesLength) {
-    const offsets = new Uint32Array(lengths.length + 1);
+function reconstructKeyOffsets(lengths, keyBytesLength, scratch = void 0) {
+    const offsets = typeof scratch !== 'undefined' && scratch.length > lengths.length ?
+        scratch.subarray(0, lengths.length + 1) : new Uint32Array(lengths.length + 1);
     let offset = 0;
     for (let key = 0; key < lengths.length; ++key) {
         offsets[key] = offset;
