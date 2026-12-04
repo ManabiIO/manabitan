@@ -196,8 +196,15 @@ async function loadCodec(prewarmWorkers = true) {
 }
 
 describe('packed source snapshot boundary', () => {
-    test.each([false, true])('snapshots source before await with workers ready=%s', async (ready) => {
+    test.each([
+        {ready: false, hardwareConcurrency: 2, workerCount: 2},
+        {ready: true, hardwareConcurrency: 2, workerCount: 2},
+        {ready: true, hardwareConcurrency: 1, workerCount: 4},
+        {ready: true, hardwareConcurrency: 4, workerCount: 4},
+        {ready: true, hardwareConcurrency: void 0, workerCount: 4},
+    ])('snapshots source with workers ready=$ready and hardwareConcurrency=$hardwareConcurrency', async ({ready, hardwareConcurrency, workerCount}) => {
         vi.resetModules()
+        vi.stubGlobal('navigator', typeof hardwareConcurrency === 'undefined' ? void 0 : {hardwareConcurrency})
         /** @type {ControlledWorker[]} */
         const workers = []
         class CodecWorker extends ControlledWorker {
@@ -220,7 +227,7 @@ describe('packed source snapshot boundary', () => {
             expect(workers).toHaveLength(0)
             api.prewarmTermContentCompression()
             api.prewarmTermContentCompression()
-            expect(workers).toHaveLength(4)
+            expect(workers).toHaveLength(workerCount)
             if (ready) {
                 for (const worker of workers) { worker.emit('message', {data: {type: 'ready'}}) }
                 await flush()
@@ -246,10 +253,11 @@ describe('packed source snapshot boundary', () => {
             for (let index = 0; index < expected.length; ++index) {
                 expect(await blockStore.read(result.contentOffsets[index], lengths[index], result.contentDictName)).toEqual(expected[index])
             }
-            expect(workers.reduce((count, worker) => count + worker.calls.length, 0)).toBe(3)
+            expect(workers.map(({calls}) => calls.length)).toEqual(workerCount === 2 ? [2, 1] : [1, 1, 1, 0])
         } finally {
             for (const worker of workers) { worker.emit('error', {message: 'test cleanup'}) }
         }
+        expect(workers.every(({terminateCount}) => terminateCount === 1)).toBe(true)
     })
 })
 
