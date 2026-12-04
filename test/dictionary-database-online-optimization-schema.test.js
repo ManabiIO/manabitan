@@ -305,7 +305,9 @@ test('maintenance status belongs to the committed generation and stays passive',
         bind: [generationId, strategyVersion],
     });
     const readStatus = () => database.getDictionaryMaintenanceStatus(dictionaryTitle);
-    expect(readStatus()).toEqual({...current, phase: 'reclaim'});
+    expect(readStatus()).toEqual({...current, phase: 'reclaim', checkpointVersion: 0});
+    connection.exec("UPDATE termContentOptimizationJobs SET checkpointVersion = 7 WHERE jobId = 'current-job'");
+    expect(readStatus()).toEqual({...current, phase: 'reclaim', checkpointVersion: 7});
 
     const store = database._termRecordStore;
     const prepareIndex = vi.spyOn(store, 'ensureDictionariesLoaded');
@@ -339,7 +341,7 @@ test('maintenance status belongs to the committed generation and stays passive',
         VALUES ('current-job', 1, 'retired-file', 0, 0, '{}');`);
     expect(readStatus()).toEqual({...current, indexReady: true});
     connection.exec('DELETE FROM termContentOptimizationCheckpoints');
-    expect(readStatus()).toEqual({...current, phase: 'no-gain', indexReady: true});
+    expect(readStatus()).toEqual({...current, phase: 'no-gain', indexReady: true, checkpointVersion: 7});
 
     connection.exec('BEGIN IMMEDIATE');
     try {

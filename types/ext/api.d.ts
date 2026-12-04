@@ -53,6 +53,7 @@ export type DictionaryMaintenanceStatus = {
     indexReady: boolean;
     backendPending: boolean;
     workerPending: boolean;
+    checkpointVersion?: number;
     lookupWarmError: string | null;
 };
 
