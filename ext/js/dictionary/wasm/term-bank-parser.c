@@ -2046,6 +2046,13 @@ static uint32_t hash_content_xxh32(const uint8_t* src, uint32_t length, uint32_t
     return h32;
 }
 
+// Capture the persisted XXH32 while the encoded lookup section is still in
+// the parser's private output arena. The writer reuses these two hashes.
+__attribute__((visibility("default")))
+uint32_t hash_term_lookup_index_section(uint32_t bytes_ptr, uint32_t length) {
+    return hash_content_xxh32((const uint8_t*)(uintptr_t)bytes_ptr, length, FNV1A_OFFSET);
+}
+
 static inline uint32_t xxh32_finalize(uint32_t h32) {
     h32 ^= h32 >> 15u;
     h32 *= 2246822519u;

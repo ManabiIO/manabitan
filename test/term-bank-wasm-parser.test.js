@@ -28,7 +28,7 @@ import {DictionarySourceIntegrityError} from '../ext/js/dictionary/dictionary-so
 import {hashTermEntryContentBytesPair} from '../ext/js/dictionary/term-entry-content-hash.js';
 import {hashTermKeyBytes} from '../ext/js/dictionary/term-key-hash.js';
 import {prepareTermLookupIndexesFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index-preparation.js';
-import {encodePersistedTermLookupIndexFromPreinternedPlan, findExactRows, parsePersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
+import {encodePersistedTermLookupIndexFromPreinternedPlan, findExactRows, getNativeTermLookupEncoding, parsePersistedTermLookupIndex, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
 import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js';
 import {
     consumeLastTermBankWasmParseProfile,
@@ -3574,6 +3574,14 @@ fallback ? i + 0.5 : i,
         );
 
         expect(nativeBytes).toStrictEqual(javascriptBytes);
+        if (typeof nativeBytes === 'undefined') { throw new Error('Expected native lookup bytes'); }
+        const {base, derived} = splitPersistedTermLookupIndex(nativeBytes);
+        expect(getNativeTermLookupEncoding(nativeBytes)).toStrictEqual({
+            baseLength: base.byteLength,
+            derivedLength: derived.byteLength,
+            baseHash: hashTermKeyBytes(base),
+            derivedHash: hashTermKeyBytes(derived),
+        });
         expect(chunk.preparedLookupIndexes?.get(`0:${chunk.rowCount}`)?.preinternedPlan).toBe(
             chunk.termRecordPreinternedPlan,
         );

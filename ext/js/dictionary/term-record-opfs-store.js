@@ -32,6 +32,7 @@ import {
 import {
     appendExactRowMatches,
     appendPrefixIdMatches,
+    copyTermLookupWriterPayload,
     encodePersistedTermLookupIndex,
     encodePersistedTermLookupIndexFromPreinternedPlan,
     findExactKey,
@@ -41,6 +42,7 @@ import {
     getPersistedTermLookupBaseBytes,
     getPersistedTermKeyBytes,
     getPersistedTermSequence,
+    getNativeTermLookupEncoding,
     hashTermLookupKeyBytes,
     ownedTermLookupIndexHasAnyKey,
     parseChecksummedPersistedTermLookupIndex,
@@ -5041,7 +5043,15 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     }
                     let lookupIndex;
                     try {
-                        lookupIndex = parseChecksummedPersistedTermLookupIndex(payload, validateCompact);
+                        // Only the exact retained writer buffer can carry a
+                        // native encoding proof. All fresh file headers and
+                        // all three chunk checksums above remain required.
+                        const retained = hasCachedSelection ? selectedChunk?.bytes ?? null : null;
+                        lookupIndex = parseChecksummedPersistedTermLookupIndex(
+                            payload,
+                            validateCompact,
+                            retained === null ? null : {chunk: retained, baseHash, derivedHash},
+                        );
                     } catch (error) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index payload is invalid for ${state.fileName}`, error);
                     }
@@ -7143,11 +7153,29 @@ null;
         writeSafeU64Le(view, 8, contentOffsetBase);
         view.setUint32(16, payload.byteLength, true);
         view.setUint32(20, base.byteLength, true);
-        view.setUint32(24, checksum(base), true);
-        view.setUint32(28, checksum(derived), true);
+        const origin = getNativeTermLookupEncoding(payload);
+        const producerProof = origin !== null &&
+        origin.baseLength === base.byteLength && origin.derivedLength === derived.byteLength ?
+origin :
+null;
+        // Keep the checksum of the bytes as emitted. Rehashing the current
+        // buffer here would bless an accidental write between encoding and
+        // copying into the private retained chunk.
+        view.setUint32(24, producerProof?.baseHash ?? checksum(base), true);
+        view.setUint32(28, producerProof?.derivedHash ?? checksum(derived), true);
         view.setUint32(32, checksum(recordFields), true);
         view.setUint32(36, recordFieldsFormat, true);
-        output.set(payload, LOOKUP_INDEX_CHUNK_HEADER_BYTES);
+        copyTermLookupWriterPayload(
+            output,
+            LOOKUP_INDEX_CHUNK_HEADER_BYTES,
+            payload,
+            this._importSessionActive && !this._exactLookupRouteAbandoned &&
+            (this._rawTermBankSourceBytes ?? 0) >= MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES &&
+            (this._rawTermBankSourceBytes ?? 0) < MIN_INDEX_WORKER_SOURCE_BYTES &&
+            this._importIndexWorkerPromise === null ?
+producerProof :
+null,
+        );
         output.set(recordFields, LOOKUP_INDEX_CHUNK_HEADER_BYTES + payload.byteLength);
         return output;
     }

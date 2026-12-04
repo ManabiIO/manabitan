@@ -26,6 +26,7 @@ import {RetryablePromiseCache} from '../core/retryable-promise-cache.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {createTermRecordPreinternedPlanBuilder} from './term-record-preinterned-plan.js';
 import {createRetiredLookupScratchAllocator} from './term-lookup-scratch.js';
+import {getNativeTermLookupEncoding, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from './term-lookup-index.js';
 import {MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS} from './term-lookup-index-preparation.js';
 import {getTermBankExperimentMask, snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
@@ -91,7 +92,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -256,6 +257,7 @@ async function getWasm() {
             parse_and_encode_term_bank_token_binary_dedup: exports.parse_and_encode_term_bank_token_binary_dedup,
             build_term_string_plan: exports.build_term_string_plan,
             encode_term_lookup_index: exports.encode_term_lookup_index,
+            hash_term_lookup_index_section: typeof exports.hash_term_lookup_index_section === 'function' ? exports.hash_term_lookup_index_section : void 0,
             compact_term_lookup_keys: typeof exports.compact_term_lookup_keys === 'function' ? exports.compact_term_lookup_keys : void 0,
             encode_term_content: exports.encode_term_content,
             encode_term_content_no_hash: exports.encode_term_content_no_hash,
@@ -1770,7 +1772,20 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         scratch.sequenceSlotsPtr,
         scratch.sequenceSlotsCount,
     );
-    return length > 0 ? new Uint8Array(new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length)) : null;
+    if (length <= 0) { return null; }
+    const emitted = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length);
+    const bytes = new Uint8Array(emitted);
+    const hashSection = wasm.hash_term_lookup_index_section;
+    if (typeof hashSection === 'function') {
+        const {base, derived} = splitPersistedTermLookupIndex(emitted);
+        rememberNativeTermLookupEncoding(bytes, {
+            baseLength: base.byteLength,
+            derivedLength: derived.byteLength,
+            baseHash: hashSection(base.byteOffset, base.byteLength) >>> 0,
+            derivedHash: hashSection(derived.byteOffset, derived.byteLength) >>> 0,
+        });
+    }
+    return bytes;
 }
 
 /**
@@ -3962,6 +3977,13 @@ function runParallelParserJob(worker, id, sources, version, options, shouldCance
                     profile.resultDeliveryMs = Math.max(0, Date.now() - /** @type {number} */ (data.resultSentEpochMs));
                 }
                 const chunk = /** @type {TermBankColumnChunk|null} */ (data.chunk ?? null);
+                // Only this request-scoped channel from the bundled parser
+                // worker can restore producer provenance after transfer.
+                if (chunk?.preparedLookupIndexes instanceof Map) {
+                    for (const index of chunk.preparedLookupIndexes.values()) {
+                        if (index.nativeEncodingProof) { rememberNativeTermLookupEncoding(index.bytes, index.nativeEncodingProof); }
+                    }
+                }
                 const ownsContentBytes = (
                     data.ownsContentBytes === true && data.borrowsWorkerMemory !== true &&
                     registerOwnedTermContent(chunk?.contentBytesBuffer)
@@ -4518,12 +4540,18 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
     if (chunk.preparedLookupIndexes instanceof Map) {
         preparedLookupIndexes = new Map();
         for (const [key, prepared] of chunk.preparedLookupIndexes) {
+            const bytes = prepared.bytes.buffer === plan.stringsBuffer.buffer ?
+                new Uint8Array(prepared.bytes) :
+                prepared.bytes;
+            const nativeEncodingProof = getNativeTermLookupEncoding(prepared.bytes);
+            if (nativeEncodingProof !== null && bytes !== prepared.bytes) {
+                rememberNativeTermLookupEncoding(bytes, nativeEncodingProof);
+            }
             preparedLookupIndexes.set(key, {
-                bytes: prepared.bytes.buffer === plan.stringsBuffer.buffer ?
-                    new Uint8Array(prepared.bytes) :
-                    prepared.bytes,
+                bytes,
                 preinternedPlan: prepared.preinternedPlan === plan ? stablePlan : prepared.preinternedPlan,
                 ...(prepareLookupRoute ? {routeFilter: buildTermLookupFilter(prepared.preinternedPlan.stringHashes)} : {}),
+                ...(nativeEncodingProof === null ? {} : {nativeEncodingProof}),
             });
         }
     }

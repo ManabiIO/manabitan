@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
-import {encodePersistedTermLookupIndex, hashTermLookupKeyBytes} from '../ext/js/dictionary/term-lookup-index.js';
+import {encodePersistedTermLookupIndex, hashTermLookupKeyBytes, parseChecksummedPersistedTermLookupIndex, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
@@ -6550,6 +6550,21 @@ describe('TermRecordOpfsStore preserves length-delimited Unicode fields', () => 
     }
 });
 
+
+/**
+ * @param {Uint8Array} payload
+ * @returns {import('../ext/js/dictionary/term-lookup-index.js').NativeTermLookupEncodingProof}
+ */
+function nativeProof(payload) {
+    const {base, derived} = splitPersistedTermLookupIndex(payload);
+    return {
+        baseLength: base.byteLength,
+        derivedLength: derived.byteLength,
+        baseHash: hashTermLookupKeyBytes(base),
+        derivedHash: hashTermLookupKeyBytes(derived),
+    };
+}
+
 describe('TermRecordOpfsStore query-scoped exact reads', () => {
     /**
      * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null, beforeClose?: (name: string) => void, onGetFile?: (name: string) => void, finish?: boolean, sourceBytes?: number}} [options]
@@ -6663,6 +6678,101 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
             readRange.mock.calls.filter(([file, start]) => file.name.endsWith('.mbti') && start >= 40).length,
             0,
         );
+    });
+
+    test.each([false, true])('rejects a posting changed after native emission before the writer copies it (copy: %s)', async (copy) => {
+        const create = TermRecordOpfsStore.prototype._createLookupIndexChunk;
+        let mutated = false;
+        const hook = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk').mockImplementation(
+            /**
+             * @param {...any} args
+             * @this {TermRecordOpfsStore}
+             * @returns {ReturnType<typeof create>}
+             */ function interceptChunkCreation(...args) {
+                if (mutated) { return create.apply(this, /** @type {Parameters<typeof create>} */ (args)); }
+                mutated = true;
+                const encoded = args[3];
+                const emitted = nativeProof(encoded);
+                rememberNativeTermLookupEncoding(encoded, emitted);
+                const originalIndex = parseChecksummedPersistedTermLookupIndex(encoded);
+                // Mutate a posting without touching shape, key routing, or
+                // framing. The proof and the writer must keep the old hash.
+                originalIndex.expressionPostingRows[0] = 0xfffe;
+                const delivered = copy ? new Uint8Array(encoded) : encoded;
+                assert.throws(() => parseChecksummedPersistedTermLookupIndex(delivered));
+                if (copy) { rememberNativeTermLookupEncoding(delivered, {...emitted}); }
+                args[3] = delivered;
+                const written = create.apply(this, /** @type {Parameters<typeof create>} */ (args));
+                const header = new DataView(written.buffer, written.byteOffset, written.byteLength);
+                assert.equal(header.getUint32(28, true), emitted.derivedHash);
+                assert.notEqual(header.getUint32(28, true), nativeProof(delivered).derivedHash);
+                return written;
+            },
+        );
+        try {
+            const {store, dictionaryName} = await importFixture({
+                sourceBytes: 32 * 1024 * 1024,
+                fileFactory: (name, bytes) => new File([bytes], name),
+            });
+            store.publishExactLookupRoute(dictionaryName);
+            assert.equal(mutated, true);
+            assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+            assert.equal(store.getExactLookupRouteOwner(), null);
+        } finally {
+            hook.mockRestore();
+        }
+    });
+
+    test.each([
+        {sourceBytes: 32 * 1024 * 1024, proofExpected: true},
+        {sourceBytes: 256 * 1024 * 1024, proofExpected: true},
+        {sourceBytes: 256 * 1024 * 1024, proofExpected: false, workerOwns: true},
+        {sourceBytes: 1024 * 1024 * 1024, proofExpected: false},
+    ])('rejects changed writer-owned bytes at source size $sourceBytes with proof=$proofExpected, worker=$workerOwns', async ({sourceBytes, proofExpected, workerOwns = false}) => {
+        const create = TermRecordOpfsStore.prototype._createLookupIndexChunk;
+        const hook = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk').mockImplementation(
+            /**
+             * @param {...any} args
+             * @this {TermRecordOpfsStore}
+             * @returns {ReturnType<typeof create>}
+             */ function interceptChunkCreation(...args) {
+                if (workerOwns) { this._importIndexWorkerPromise ??= Promise.resolve(null); }
+                const proof = nativeProof(args[3]);
+                rememberNativeTermLookupEncoding(args[3], proof);
+                const output = create.apply(this, /** @type {Parameters<typeof create>} */ (args));
+                const payload = output.subarray(40, 40 + args[3].byteLength);
+                let validationCount = 0;
+                parseChecksummedPersistedTermLookupIndex(
+                    payload,
+                    () => { ++validationCount; return false; },
+                    {chunk: output, baseHash: proof.baseHash, derivedHash: proof.derivedHash},
+                );
+                expect(validationCount).toBe(proofExpected ? 0 : 1);
+                return output;
+            },
+        );
+        try {
+            const {store, dictionaryName} = await importFixture({
+                sourceBytes,
+                fileFactory: (name, bytes) => new File([bytes], name),
+            });
+            store.publishExactLookupRoute(dictionaryName);
+            const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+            assert.ok(view);
+            assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
+
+            const retained = [...(store._exactLookupRoute?.shards.values() ?? [])][0]?.chunks[0];
+            assert.ok(retained?.bytes);
+            const payload = retained.bytes.subarray(40, 40 + retained.payloadLength);
+            const {derived} = splitPersistedTermLookupIndex(payload);
+            derived[derived.length - 1] ^= 1;
+            assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+            assert.equal(store.getExactLookupRouteOwner(), null);
+            await store.ensureDictionariesLoaded([dictionaryName]);
+            assert.deepEqual(store.findTermIds(dictionaryName, 'ねこ', 'reading'), [1]);
+        } finally {
+            hook.mockRestore();
+        }
     });
 
     test('reuses the finalized sidecar handle while validating fresh snapshots', async () => {

@@ -12,6 +12,7 @@ import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-
 import {
     appendExactRowMatches,
     encodePersistedTermLookupIndexFromPreinternedPlan,
+    copyTermLookupWriterPayload,
     encodePersistedTermLookupIndexFromValidatedPreinternedPlan,
     encodePersistedTermLookupIndex,
     findExactRows,
@@ -20,8 +21,11 @@ import {
     findSequenceRows,
     getPersistedTermKeyBytes,
     getPersistedTermSequence,
+    getNativeTermLookupEncoding,
+    hashTermLookupKeyBytes,
     parseChecksummedPersistedTermLookupIndex,
     parsePersistedTermLookupIndex,
+    rememberNativeTermLookupEncoding,
     rebuildPersistedTermLookupIndexFromBase,
     splitPersistedTermLookupIndex,
 } from '../ext/js/dictionary/term-lookup-index.js';
@@ -67,7 +71,91 @@ function createIndex(rows) {
     }))));
 }
 
+
+/**
+ * @param {Uint8Array} payload
+ * @returns {import('../ext/js/dictionary/term-lookup-index.js').NativeTermLookupEncodingProof}
+ */
+function nativeProof(payload) {
+    const {base, derived} = splitPersistedTermLookupIndex(payload);
+    return {
+        baseLength: base.byteLength,
+        derivedLength: derived.byteLength,
+        baseHash: hashTermLookupKeyBytes(base),
+        derivedHash: hashTermLookupKeyBytes(derived),
+    };
+}
+
 describe('persisted term lookup index', () => {
+    test('reuses native structural proof only for the checksummed writer range', () => {
+        const input = encodePersistedTermLookupIndex([
+            {expressionBytes: bytes('𠮷野'), readingBytes: bytes('よしの'), sequence: 5},
+            {expressionBytes: bytes('日本'), readingBytes: bytes('にほん'), sequence: 3},
+            {expressionBytes: bytes('日本'), readingBytes: null, sequence: 3},
+        ]);
+        const expected = parseChecksummedPersistedTermLookupIndex(input);
+        let validations = 0;
+        const validate = () => {
+            ++validations;
+            return false;
+        };
+        const retained = new Uint8Array(40 + input.byteLength);
+        rememberNativeTermLookupEncoding(input, nativeProof(input));
+        const proof = getNativeTermLookupEncoding(input);
+        if (proof === null) { throw new Error('Expected native proof'); }
+        copyTermLookupWriterPayload(retained, 40, input, proof);
+        const payload = retained.subarray(40);
+        const evidence = {chunk: retained, baseHash: proof.baseHash, derivedHash: proof.derivedHash};
+        const actual = parseChecksummedPersistedTermLookupIndex(payload, validate, evidence);
+        expect(validations).toBe(0);
+        for (const query of ['𠮷野', 'よしの', '日本', 'にほん', '両ゃ測', 'missing']) {
+            for (const field of /** @type {const} */ (['expression', 'reading'])) {
+                expect(findExactRows(actual, bytes(query), field)).toEqual(findExactRows(expected, bytes(query), field));
+            }
+        }
+        expect(findSequenceRows(actual, 3)).toEqual(findSequenceRows(expected, 3));
+        parseChecksummedPersistedTermLookupIndex(payload, validate, {...evidence, chunk: retained.subarray(0)});
+        parseChecksummedPersistedTermLookupIndex(new Uint8Array(payload), validate, evidence);
+        parseChecksummedPersistedTermLookupIndex(payload, validate);
+        parseChecksummedPersistedTermLookupIndex(payload, validate, {...evidence, derivedHash: evidence.derivedHash ^ 1});
+        expect(validations).toBe(4);
+        copyTermLookupWriterPayload(retained, 40, new Uint8Array(input), proof);
+        parseChecksummedPersistedTermLookupIndex(payload, validate, evidence);
+        expect(validations).toBe(5);
+    });
+
+    test('fully validates unproven and wide-format lookup payloads', () => {
+        const malformed = encodePersistedTermLookupIndex([
+            {expressionBytes: bytes('猫'), readingBytes: null, sequence: null},
+        ]);
+        const {derived} = splitPersistedTermLookupIndex(malformed);
+        new Uint16Array(derived.buffer, derived.byteOffset + 32, 1)[0] = 0xfffe;
+        const forged = {bytes: malformed, nativeEncodingProof: nativeProof(malformed)};
+        const plain = new Uint8Array(40 + forged.bytes.byteLength);
+        copyTermLookupWriterPayload(plain, 40, forged.bytes, forged.nativeEncodingProof);
+        expect(() => parseChecksummedPersistedTermLookupIndex(plain.subarray(40), null, {
+            chunk: plain,
+            ...forged.nativeEncodingProof,
+        })).toThrow();
+
+        const wide = encodePersistedTermLookupIndex([
+            {expressionBytes: bytes('𠮷'), readingBytes: null, sequence: 0x100000000},
+        ]);
+        rememberNativeTermLookupEncoding(wide, nativeProof(wide));
+        const retained = new Uint8Array(40 + wide.byteLength);
+        copyTermLookupWriterPayload(retained, 40, wide, getNativeTermLookupEncoding(wide));
+        let checked = false;
+        const validate = () => {
+            checked = true;
+            return false;
+        };
+        const index = parseChecksummedPersistedTermLookupIndex(retained.subarray(40), validate, {
+            chunk: retained,
+            ...nativeProof(wide),
+        });
+        expect(checked).toBe(true);
+        expect(getPersistedTermSequence(index, 0)).toBe(0x100000000);
+    });
     test('preinterns duplicate strings exactly across capacity growth', () => {
         const planBuilder = createTermRecordPreinternedPlanBuilder(2);
         const values = Array.from({length: 257}, (_, index) => bytes(`term-${index}`));
