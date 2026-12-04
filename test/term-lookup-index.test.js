@@ -20,6 +20,8 @@ import {
     findSequenceRows,
     getPersistedTermKeyBytes,
     getPersistedTermSequence,
+    hashTermLookupKeyBytes,
+    ownedTermLookupIndexHasAnyKey,
     parseChecksummedPersistedTermLookupIndex,
     parsePersistedTermLookupIndex,
     rebuildPersistedTermLookupIndexFromBase,
@@ -379,6 +381,27 @@ describe('persisted term lookup index', () => {
         }
         expect(findExactRows(index, bytes('missing'), 'expression')).toEqual([]);
         expect(findSequenceRows(index, rows.length)).toEqual([]);
+    });
+
+    test('routes a retained chunk through UTF-8 length collisions to matching expressions and readings', () => {
+        const encoded = encodePersistedTermLookupIndex([
+            {expressionBytes: bytes('日本'), readingBytes: bytes('にほん'), sequence: 1},
+            {expressionBytes: bytes('日'), readingBytes: bytes('ひ'), sequence: 2},
+        ]);
+        const scratch = new Uint32Array(16);
+        const index = parsePersistedTermLookupIndex(encoded);
+        for (const term of ['日本', 'にほん', '日', 'ひ', '', '日本語', '本日', 'missing']) {
+            const query = bytes(term);
+            const expressionRows = findExactRows(index, query, 'expression');
+            const readingRows = findExactRows(index, query, 'reading');
+            expect(ownedTermLookupIndexHasAnyKey(encoded, [{bytes: query, hash: hashTermLookupKeyBytes(query)}], scratch))
+                .toBe(expressionRows.length + readingRows.length > 0);
+        }
+        // Deliberately put a miss in the same hash bucket as a known key.
+        const hash = hashTermLookupKeyBytes(bytes('日本'));
+        const miss = {bytes: bytes('本日'), hash};
+        expect(ownedTermLookupIndexHasAnyKey(encoded, [miss], scratch)).toBe(false);
+        expect(ownedTermLookupIndexHasAnyKey(encoded, [miss, {bytes: bytes('日本'), hash}], scratch)).toBe(true);
     });
 
     test('finds forward prefixes and Unicode suffixes at code point boundaries', () => {

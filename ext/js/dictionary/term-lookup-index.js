@@ -896,8 +896,20 @@ export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) 
     const keyHeads = new Uint16Array(derived.buffer, derived.byteOffset + DERIVED_HEADER_BYTES, keySlotCount);
     if (!queries.some(({bytes: query, hash}) => query.length > 0 && keyHeads[hash & (keySlotCount - 1)] !== U16_NULL)) { return false; }
     const keyNext = new Uint16Array(derived.buffer, keyHeads.byteOffset + keyHeads.byteLength, keyCount);
-    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + keyBytesLength);
     const keyLengths = new Uint16Array(base.buffer, base.byteOffset + lengthsStart, keyCount);
+    // A hash-chain candidate must have the same UTF-8 length. Most occupied
+    // buckets in an unrelated writer-owned chunk can be ruled out here.
+    const possibleMatch = queries.some(({bytes: query, hash}) => {
+        if (query.length === 0) { return false; }
+        let visited = 0;
+        for (let key = keyHeads[hash & (keySlotCount - 1)]; key !== U16_NULL; key = keyNext[key]) {
+            if (key >= keyCount || ++visited > keyCount) { throw new Error('Invalid owned term lookup hash chain'); }
+            if (keyLengths[key] === query.length) { return true; }
+        }
+        return false;
+    });
+    if (!possibleMatch) { return false; }
+    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + keyBytesLength);
     const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength, keyOffsetScratch);
     const keyTable = {keyBytes, keyOffsets, keyHeads, keyNext};
     return queries.some(({bytes: query, hash}) => findKey(keyTable, query, hash) >= 0);
