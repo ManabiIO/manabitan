@@ -121,6 +121,8 @@ export class PopupPreviewFrame {
             pageType: 'web',
             allowRootFramePopupProxy: false,
             childrenSupported: false,
+            // Settings refreshes this example on dictionary changes, including after a miss.
+            observeDictionaryUpdates: false,
             hotkeyHandler: this._hotkeyHandler,
             browser: null,
         });

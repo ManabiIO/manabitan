@@ -67,9 +67,10 @@ function environment() {
 
 /**
  * @param {boolean} [prepared]
+ * @param {boolean} [observeDictionaryUpdates]
  * @returns {{frontend: Frontend, application: import('../ext/js/application.js').Application, api: ReturnType<typeof environment>['api'], hotkeys: HotkeyHandler}}
  */
-function createFrontend(prepared = true) {
+function createFrontend(prepared = true, observeDictionaryUpdates) {
     const {application, api, hotkeys} = environment();
     const frontend = new Frontend({
         application,
@@ -84,6 +85,7 @@ function createFrontend(prepared = true) {
         browser: 'chrome',
         canUseWindowPopup: true,
         childrenSupported: true,
+        observeDictionaryUpdates,
     });
     frontend._prepared = prepared;
     vi.spyOn(frontend, '_updatePopup').mockResolvedValue(void 0);
@@ -225,6 +227,15 @@ describe('Frontend preparation', () => {
         expect(api.optionsGet).toHaveBeenCalledTimes(1);
         expect(api.broadcastTab).toHaveBeenCalledTimes(1);
     });
+
+    for (const observe of [undefined, false]) {
+        test(`dictionary update listener follows host ownership (${observe ?? 'default'})`, async ({window: _window}) => {
+            const {frontend, application} = createFrontend(false, observe);
+            await frontend.prepare();
+            expect(application.hasListeners('databaseUpdated')).toBe(observe !== false);
+            expect(application.hasListeners('optionsUpdated')).toBe(true);
+        });
+    }
 
     for (const stage of ['options', 'site', 'ready']) {
         test(`failure during ${stage} is cleaned up and the same instance can retry`, async ({window: _window}) => {

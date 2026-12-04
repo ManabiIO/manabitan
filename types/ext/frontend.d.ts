@@ -42,6 +42,8 @@ export type ConstructorDetails = {
     allowRootFramePopupProxy: boolean;
     /** Whether popups can create child popups or not. */
     childrenSupported: boolean;
+    /** Whether the frontend handles dictionary changes itself. */
+    observeDictionaryUpdates?: boolean;
     /** A HotkeyHandler instance. */
     hotkeyHandler: HotkeyHandler;
     /** The detected browser */

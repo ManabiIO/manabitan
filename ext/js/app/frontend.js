@@ -53,6 +53,7 @@ export class Frontend {
         canUseWindowPopup = true,
         allowRootFramePopupProxy,
         childrenSupported = true,
+        observeDictionaryUpdates = true,
         hotkeyHandler,
         browser,
     }) {
@@ -76,6 +77,8 @@ export class Frontend {
         this._allowRootFramePopupProxy = allowRootFramePopupProxy;
         /** @type {boolean} */
         this._childrenSupported = childrenSupported;
+        /** @type {boolean} */
+        this._observeDictionaryUpdates = observeDictionaryUpdates;
         /** @type {import('../input/hotkey-handler.js').HotkeyHandler} */
         this._hotkeyHandler = hotkeyHandler;
         /** @type {?import('popup').PopupAny} */
@@ -257,7 +260,9 @@ export class Frontend {
             listeners.on(this._application, 'optionsUpdated', this._onOptionsUpdated.bind(this));
             listeners.on(this._application, 'zoomChanged', this._onZoomChanged.bind(this));
             listeners.on(this._application, 'closePopups', this._onClosePopups.bind(this));
-            listeners.on(this._application, 'databaseUpdated', this._onDatabaseUpdated.bind(this));
+            if (this._observeDictionaryUpdates) {
+                listeners.on(this._application, 'databaseUpdated', this._onDatabaseUpdated.bind(this));
+            }
             listeners.addListener(chrome.runtime.onMessage, this._onRuntimeMessage.bind(this));
 
             listeners.on(this._textScanner, 'clear', this._onTextScannerClear.bind(this));
