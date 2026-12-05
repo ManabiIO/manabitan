@@ -175,6 +175,40 @@ describe('Backend shared-worker bridge recovery', () => {
         expect(calls).toStrictEqual(['register', 'ready']);
     });
 
+    test('readiness also broadcasts via runtime messaging for extension tab callers', () => {
+        const {backend} = createBridgeHarness();
+        const sendTab = vi.spyOn(backend, '_sendMessageTabIgnoreResponse').mockImplementation(() => {});
+        const sendRuntime = vi.spyOn(backend, '_sendMessageIgnoreResponse').mockImplementation(() => {});
+        backend._webExtension = /** @type {any} */ ({isExtensionUrl: vi.fn(() => true)});
+        const result = backend._onApiRequestBackendReadySignal(undefined, {
+            tab: /** @type {chrome.tabs.Tab} */ ({id: 7}),
+            url: 'moz-extension://test-uuid/settings.html',
+        });
+        expect(result).toBe(true);
+        expect(sendTab).toHaveBeenCalledWith(7, {action: 'applicationBackendReady'}, {});
+        expect(sendRuntime).toHaveBeenCalledWith({action: 'applicationBackendReady'});
+    });
+
+    test('_onMessageWrapper surfaces startup failure to requestBackendReadySignal immediately', async () => {
+        const {backend} = createBridgeHarness();
+        backend._isPrepared = false;
+        backend._prepareCompletePromise = Promise.reject(new Error('backend prepare exploded'));
+        backend._prepareCompletePromise.catch(() => {});
+        const response = await new Promise((resolve) => {
+            const isAsync = backend._onMessageWrapper(
+                {action: 'requestBackendReadySignal', params: undefined},
+                {},
+                resolve,
+            );
+            expect(isAsync).toBe(true);
+        });
+        expect(response).toMatchObject({
+            error: expect.objectContaining({
+                message: 'backend prepare exploded',
+            }),
+        });
+    });
+
     test('_resetSharedWorkerBridge schedules reconnect for current bridge', async () => {
         vi.spyOn(log, 'error').mockImplementation(() => {});
         const currentBridge = /** @type {SharedWorker} */ (/** @type {unknown} */ ({
