@@ -70,6 +70,177 @@ export function asRecord(value) {
         null;
 }
 
+const importFailureDiagnosticMaxTextLength = 2048;
+const importFailureDiagnosticMaxItems = 6;
+
+/**
+ * Convert error detail exposed by the browser into a bounded JSON-safe value.
+ * @param {unknown} value
+ * @param {number} [depth]
+ * @returns {Record<string, unknown>|null}
+ */
+function summarizeSerializedImportError(value, depth = 0) {
+    if (typeof value === 'string') {
+        const message = boundedImportFailureText(value);
+        return message === null ? null : {message};
+    }
+    const error = asRecord(value);
+    if (error === null) { return null; }
+    /** @type {Record<string, unknown>} */
+    const result = {};
+    const name = boundedImportFailureText(error.name, 128);
+    const message = boundedImportFailureText(error.message ?? error.error, importFailureDiagnosticMaxTextLength);
+    const code = boundedImportFailureText(error.code, 128);
+    if (name !== null) { result.name = name; }
+    if (message !== null) { result.message = message; }
+    if (code !== null) { result.code = code; }
+    if (depth < 2 && Object.hasOwn(error, 'cause') && error.cause !== null) {
+        const cause = summarizeSerializedImportError(error.cause, depth + 1);
+        if (cause !== null) { result.cause = cause; }
+    }
+    return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} [maxLength]
+ * @returns {string|null}
+ */
+function boundedImportFailureText(value, maxLength = importFailureDiagnosticMaxTextLength) {
+    if (typeof value !== 'string') { return null; }
+    const text = value.trim();
+    if (text.length === 0) { return null; }
+    return text.length <= maxLength ? text : `${text.slice(0, maxLength)}…[truncated]`;
+}
+
+/**
+ * Capture the strongest bounded import-failure detail exposed to the browser
+ * qualification harness. The current completion event reports counts and
+ * imported titles, but does not normally serialize the underlying Error list.
+ * @param {unknown} value
+ * @returns {Record<string, unknown>}
+ */
+export function summarizeImportFailureDiagnostics(value) {
+    const data = asRecord(value) ?? {};
+    const completion = asRecord(data.completion) ?? {};
+    const debug = asRecord(data.lastImportDebug);
+    /** @type {[string, unknown][]} */
+    const candidateErrors = [
+        ['completion.errors[0]', Array.isArray(completion.errors) ? completion.errors[0] : null],
+        ['completion.firstError', completion.firstError],
+        ['lastImportDebug.errors[0]', Array.isArray(debug?.errors) ? debug.errors[0] : null],
+        ['lastImportDebug.firstError', debug?.firstError],
+        ['lastImportDebug.error', debug?.error],
+    ];
+    let firstUnderlyingError = null;
+    for (const [source, value1] of candidateErrors) {
+        const error = summarizeSerializedImportError(value1);
+        if (error !== null) {
+            firstUnderlyingError = {source, error};
+            break;
+        }
+    }
+    const importedTitles = Array.isArray(completion.importedTitles) ?
+completion.importedTitles
+    .slice(0, importFailureDiagnosticMaxItems)
+    .map((title) => boundedImportFailureText(title, 256))
+    .filter((title) => title !== null) :
+[];
+    const completionSummary = {
+        importRunGeneration: optionalMetric(completion.importRunGeneration),
+        importRunCurrent: typeof completion.importRunCurrent === 'boolean' ? completion.importRunCurrent : null,
+        errorCount: optionalMetric(completion.errorCount),
+        importedTitles,
+        sequence: optionalMetric(completion.sequence),
+        completedAtEpochMs: optionalMetric(completion.completedAtEpochMs),
+        completedAtMonotonicMs: optionalMetric(completion.completedAtMonotonicMs),
+    };
+    /**
+     * @param {unknown} items
+     * @returns {unknown[]}
+     */
+    const phases = (items) => (Array.isArray(items) ?
+items.slice(-importFailureDiagnosticMaxItems).map((item) => {
+    const phase = asRecord(item);
+    return phase === null ?
+null :
+{
+    phase: boundedImportFailureText(phase.phase, 256) ?? boundedImportFailureText(phase.label, 256),
+    elapsedMs: optionalMetric(phase.elapsedMs),
+};
+}).filter((item) => item !== null) :
+[]);
+    const debugSummary = debug === null ?
+null :
+{
+    dictionaryTitle: boundedImportFailureText(debug.dictionaryTitle, 256),
+    hasResult: typeof debug.hasResult === 'boolean' ? debug.hasResult : null,
+    resultTitle: boundedImportFailureText(debug.resultTitle, 256),
+    errorCount: optionalMetric(debug.errorCount),
+    addSettingsErrorCount: optionalMetric(debug.addSettingsErrorCount),
+    usesFallbackStorage: typeof debug.usesFallbackStorage === 'boolean' ? debug.usesFallbackStorage : null,
+    importerPhases: phases(debug.importerPhaseTimings),
+    localPhases: phases(debug.localPhaseTimings),
+    operationCorrelation: 'latest global snapshot; completion-operation correlation is not guaranteed',
+};
+    const stepHistory = Array.isArray(data.stepTimingHistory) ?
+data.stepTimingHistory.slice(-importFailureDiagnosticMaxItems).map((item) => {
+    const step = asRecord(item);
+    return step === null ?
+null :
+{
+    dictionaryIndex: optionalMetric(step.dictionaryIndex),
+    stepDisplay: boundedImportFailureText(step.stepDisplay, 128),
+    label: boundedImportFailureText(step.label, 256),
+    elapsedMs: optionalMetric(step.elapsedMs),
+    heapDeltaBytes: optionalMetric(step.heapDeltaBytes),
+    finalOpenStep: step.finalOpenStep === true,
+};
+}).filter((item) => item !== null) :
+[];
+    const visibleErrorText = boundedImportFailureText(data.visibleErrorText ?? data.errorText);
+    const progressLabel = boundedImportFailureText(data.progressLabel, 256);
+    const consoleErrors = Array.isArray(data.consoleErrors) ?
+data.consoleErrors.slice(-importFailureDiagnosticMaxItems)
+    .map((message) => boundedImportFailureText(message, 1024))
+    .filter((message) => message !== null) :
+[];
+    const storage = asRecord(data.openStorageDiagnostics);
+    const openStorageDiagnostics = storage === null ?
+null :
+{
+    mode: boundedImportFailureText(storage.mode, 128),
+    openFailureClass: boundedImportFailureText(storage.openFailureClass, 128),
+    lastError: boundedImportFailureText(storage.lastError, 1024),
+    opfsVfsPtr: optionalMetric(storage.opfsVfsPtr),
+    opfsReadyTimeoutMs: optionalMetric(storage.opfsReadyTimeoutMs),
+};
+    let detailAvailability = 'completion-and-progress-only';
+    if (firstUnderlyingError !== null) {
+        detailAvailability = 'serialized-underlying-error';
+    } else if (visibleErrorText !== null) {
+        detailAvailability = 'visible-error-text-only';
+    } else if (consoleErrors.length > 0) {
+        detailAvailability = 'browser-console-errors-only';
+    }
+    return {
+        schemaVersion: 1,
+        dictionary: boundedImportFailureText(data.dictionary, 256),
+        detailAvailability,
+        firstUnderlyingError,
+        visibleErrorText,
+        progressLabel,
+        completion: completionSummary,
+        recentImportSteps: stepHistory,
+        lastImportDebug: debugSummary,
+        openStorageDiagnostics,
+        browserConsoleErrors: consoleErrors,
+        note: firstUnderlyingError !== null ?
+            'The first serialized importer error is retained above.' :
+            'The completion signal exposes an error count but no underlying Error list; this is the strongest bounded evidence exposed to the qualification page.',
+    };
+}
+
 /**
  * Missing diagnostic metrics are not measurements of zero work.
  * @param {unknown} value
@@ -98,13 +269,35 @@ function validateExperimentReceipts(debug, importFlags) {
     }
     let receipts = 0;
     const phases = Array.isArray(debug.importerPhaseTimings) ? debug.importerPhaseTimings : [];
+    const bankPhases = phases.map(asRecord).filter((phase) => phase?.phase === 'import-data-banks');
+    if (bankPhases.length > 1) { throw new Error('Duplicate parser policy context'); }
+    const bankDetails = asRecord(bankPhases[0]?.details);
     for (const phase of phases) {
         const details = asRecord(asRecord(phase)?.details);
         if (details === null) { continue; }
-        for (const key of ['parserExperiments', 'fastPathParserEffectiveExperiments']) {
+        for (const key of ['parserExperiments', 'fastPathParserEffectiveExperiments', 'fastPathParserExperiments', 'compressionExperiments']) {
             if (!Object.hasOwn(details, key)) { continue; }
-            ++receipts;
-            if (!isDeepStrictEqual(details[key], expected)) {
+            const effective = key === 'parserExperiments' || key === 'fastPathParserEffectiveExperiments';
+            if (effective) { ++receipts; }
+            const prefix = key === 'parserExperiments' ? 'parser' : 'fastPathParser';
+            const sourceBytes = details[`${prefix}SourceUncompressedBytes`];
+            const workerCount = details[`${prefix}ParallelWorkerCount`];
+            // The importer admits native image projection at >=1 GiB, which
+            // also satisfies ParallelTermBankPipelineRun's >=512 MiB gate.
+            // Establish that production path from independent
+            // media/source/native receipts, never from the flag being checked.
+            const largeProjectedNativeImport = (
+                effective &&
+                bankDetails?.useMediaPipeline === true &&
+                bankDetails.hasArchiveImageMediaFiles === true &&
+                flags.skipImageMetadata !== false &&
+                flags.skipMediaImport !== true &&
+                Number.isSafeInteger(workerCount) && Number(workerCount) > 0 &&
+                details[`${prefix}ParallelSkipReason`] === null &&
+                Number.isSafeInteger(sourceBytes) && Number(sourceBytes) >= 1024 * 1024 * 1024
+            );
+            const roleExpected = largeProjectedNativeImport ? {...expected, experimentalNativeEscapedKeys: true} : expected;
+            if (!isDeepStrictEqual(details[key], roleExpected)) {
                 throw new Error(`Import experiment receipt mismatch: ${key}`);
             }
         }
@@ -118,10 +311,11 @@ function validateExperimentReceipts(debug, importFlags) {
  * @param {import('./dictionary-fixtures.js').DictionaryFixture} fixture
  * @param {boolean} traceEnabled
  * @param {unknown} importFlags
+ * @param {'all'|'sample'} [mediaCheck]
  * @returns {{totalImportMs: number, automationObservedImportMs: number, workerImportMs: number|null, stepTimingSummary: unknown, step4Breakdown: unknown, importDebug: Record<string, unknown>, validation: Record<string, unknown>}}
  * @throws {Error}
  */
-export function extractImportResult(value, dictionaryId, fixture, traceEnabled, importFlags) {
+export function extractImportResult(value, dictionaryId, fixture, traceEnabled, importFlags, mediaCheck = 'all') {
     const report = asRecord(value);
     if (report?.status !== 'success' || report.skippedVerification !== false) {
         throw new Error('Import report failed or skipped verification');
@@ -131,6 +325,7 @@ export function extractImportResult(value, dictionaryId, fixture, traceEnabled, 
     benchmark.productionImportDefaults !== true || benchmark.traceEnabled !== traceEnabled ||
     benchmark.authoritativeTiming !== !traceEnabled ||
     benchmark.phaseProfiling !== false || benchmark.phaseScreenshots !== false || benchmark.processSampling !== false ||
+    (benchmark.mediaCheck ?? 'all') !== mediaCheck ||
     !isDeepStrictEqual(benchmark.importFlags, importFlags)) {
         throw new Error('Import report benchmark configuration does not match the requested run');
     }
@@ -167,10 +362,52 @@ export function extractImportResult(value, dictionaryId, fixture, traceEnabled, 
     }
     validateExperimentReceipts(debug, importFlags);
     const validation = asRecord(benchmark.validation);
+    const probeTerms = Array.isArray(validation?.probeTerms) ? validation.probeTerms : [];
+    const probeSet = new Set(probeTerms);
     if (validation?.title !== fixture.expectedTitle || validation.revision !== fixture.revision ||
     validation.termRows !== fixture.termRows || validation.contentReadable !== true ||
-    typeof validation.probeCount !== 'number' || validation.probeCount < 12) {
+    validation.probeCount !== 12 || probeTerms.length !== 12 || probeSet.size !== 12 ||
+    probeTerms.some((term) => typeof term !== 'string' || term.length === 0)) {
         throw new Error(`Missing or invalid post-import validation for ${fixture.expectedTitle}`);
+    }
+    const restart = asRecord(validation.restart);
+    if (restart?.title !== fixture.expectedTitle || restart.revision !== fixture.revision ||
+    restart.termRows !== fixture.termRows || restart.contentReadable !== true || restart.probeCount !== probeTerms.length) {
+        throw new Error(`Missing or invalid restart validation for ${fixture.expectedTitle}`);
+    }
+    const lookup = asRecord(validation.lookup);
+    const observations = Array.isArray(lookup?.observations) ? lookup.observations.map(asRecord) : [];
+    const observationKeys = new Set();
+    const invalidLookup = observations.length !== 72 || observations.some((row) => {
+        if (row === null || typeof row.pass !== 'number' || !Number.isSafeInteger(row.pass) || row.pass < 0 || row.pass >= 6 ||
+        typeof row.term !== 'string' || !probeSet.has(row.term) ||
+        row.originalTextLength !== row.term.length || row.hasExactHeadwordMatch !== true ||
+        optionalMetric(row.elapsedMs) === null || typeof row.results !== 'number' || !Number.isSafeInteger(row.results) || row.results <= 0 ||
+        typeof row.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.sha256)) { return true; }
+        const key = JSON.stringify([row.pass, row.term]);
+        if (observationKeys.has(key)) { return true; }
+        observationKeys.add(key);
+        return false;
+    });
+    if (invalidLookup) {
+        throw new Error(`Missing or invalid storage/lookup observations for ${fixture.expectedTitle}`);
+    }
+    if (typeof fixture.mediaFiles === 'number') {
+        const media = asRecord(validation.media);
+        const expectedFiles = mediaCheck === 'all' ? fixture.mediaFiles : Math.min(fixture.mediaFiles, 64);
+        if (media?.mode !== mediaCheck || media.totalFiles !== fixture.mediaFiles || media.totalBytes !== fixture.mediaBytes ||
+        media.files !== expectedFiles || restart?.mediaFiles !== fixture.mediaFiles ||
+        typeof media.bytes !== 'number' || !Number.isSafeInteger(media.bytes) || media.bytes < 0 || media.bytes > Number(fixture.mediaBytes) ||
+        (expectedFiles > 0 && media.bytes === 0) ||
+        (mediaCheck === 'all' && media.bytes !== fixture.mediaBytes) ||
+        typeof media.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(media.sha256) ||
+        (expectedFiles === 0 && (media.bytes !== 0 || media.sha256 !== createHash('sha256').digest('hex')))) {
+            throw new Error(`Missing or invalid persisted media validation for ${fixture.expectedTitle}`);
+        }
+        const storage = asRecord(validation.storage);
+        if (typeof storage?.bytes !== 'number' || !Number.isSafeInteger(storage.bytes) || storage.bytes <= 0) {
+            throw new Error(`Missing or invalid storage/lookup observations for ${fixture.expectedTitle}`);
+        }
     }
     const localPhases = Array.isArray(debug.localPhaseTimings) ? debug.localPhaseTimings.map(asRecord) : [];
     const workerPhases = localPhases.filter((entry) => entry?.phase === 'worker-import-dictionary');

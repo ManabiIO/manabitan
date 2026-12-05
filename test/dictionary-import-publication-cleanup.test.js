@@ -9,6 +9,7 @@ import {afterEach, beforeAll, describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {DictionaryImportSession} from '../ext/js/dictionary/dictionary-import-session.js';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
+import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
 import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-loader.js';
 
 /** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static} */
@@ -24,12 +25,17 @@ afterEach(() => {
     for (const connection of connections.splice(0)) { connection.close(); }
 });
 
-/** @returns {Promise<void>} */
+/**
+ * @returns {Promise<void>}
+ */
 async function resolveVoid() {}
 
-/** @returns {{database: DictionaryDatabase, connection: import('@sqlite.org/sqlite-wasm').Database}} */
-function createDatabase() {
-    const connection = new sqlite3.oo1.DB(':memory:');
+/**
+ * @param {string} [filename]
+ * @returns {{database: DictionaryDatabase, connection: import('@sqlite.org/sqlite-wasm').Database}}
+ */
+function createDatabase(filename = ':memory:') {
+    const connection = new sqlite3.oo1.DB(filename, 'c');
     connections.push(connection);
     connection.exec(`
         CREATE TABLE dictionaries(id INTEGER PRIMARY KEY, title TEXT, version INTEGER, summaryJson TEXT);
@@ -49,9 +55,14 @@ function createDatabase() {
             beginImportSession: vi.fn(resolveVoid),
             endImportSession: vi.fn(resolveVoid),
             getLastEndImportSessionMetrics: () => null,
+            ...(key === '_termContentStore' ? {getLogicalLength: vi.fn(() => 0)} : {}),
             rollbackImportSession: vi.fn(resolveVoid),
         });
     }
+    // This is a real SQLite fixture: keep the additive online-content roots
+    // and cursor present so publication exercises the actual atomic updates.
+    database._initializeOnlineContentSchema();
+    database._seedTermContentStorageState();
     return {database, connection};
 }
 
@@ -104,7 +115,90 @@ const summary = /** @type {import('dictionary-importer').Summary} */ ({
     title: 'Dictionary 42', version: 3, importSuccess: true,
 });
 
-/** @returns {Promise<ArrayBuffer>} */
+/**
+ * @param {number} chunks
+ * @returns {Promise<NonNullable<ReturnType<TermRecordOpfsStore['getLastEndImportSessionMetrics']>>>}
+ */
+async function referenceTableMetrics(chunks) {
+    const store = new TermRecordOpfsStore();
+    await store.beginImportSession();
+    await store.endImportSession();
+    const metrics = store.getLastEndImportSessionMetrics();
+    if (metrics === null) { throw new Error('Missing finalized record-store metrics'); }
+    return {...metrics, referenceTableFieldChunkCount: chunks};
+}
+
+describe('record-field reader floor publication', () => {
+    test.each([
+        [10, 0, false, 10],
+        [10, 1, false, 13],
+        [10, 0, true, 11],
+        [10, 1, true, 13],
+        [11, 1, false, 13],
+        [12, 1, false, 13],
+        [13, 0, false, 13],
+        [13, 0, true, 13],
+    ])('publishes floor %i with %i actual format4 chunks and packed media=%s as %i', async (installed, chunks, packedMedia, expected) => {
+        const {database, connection} = createDatabase();
+        connection.exec(`PRAGMA user_version = ${installed}`);
+        insertSummary(connection, 42, {importSuccess: false});
+        const recordStore = Reflect.get(database, '_termRecordStore');
+        const metrics = await referenceTableMetrics(chunks);
+        recordStore.getLastEndImportSessionMetrics = () => metrics;
+        vi.mocked(recordStore.endImportSession).mockImplementation(async () => {
+            expect(connection.selectValue('PRAGMA user_version')).toBe(installed);
+        });
+        const nextSummary = {...summary};
+        if (packedMedia) {
+            nextSummary.generationMedia = {version: 2, prefix: 'img/cc', suffix: '.webp', firstId: 1, slotCount: 1, count: 1, dataBytes: 7};
+            vi.spyOn(database, '_awaitGenerationMediaPublication').mockResolvedValue();
+        }
+        const owner = await database.startBulkImport();
+        const result = await database.finishBulkImport(null, {summary: nextSummary, primaryKey: 42}, owner);
+        expect(result).toMatchObject({published: true, housekeepingErrors: []});
+        expect(connection.selectValue('PRAGMA user_version')).toBe(expected);
+        expect(JSON.parse(String(connection.selectValue('SELECT summaryJson FROM dictionaries')))).toMatchObject({importSuccess: true, storageGenerationId: owner});
+    });
+
+    test('rolls the reader floor back with a failed SQLite publication', async () => {
+        const {database, connection} = createDatabase();
+        connection.exec('PRAGMA user_version = 10');
+        insertSummary(connection, 42, {importSuccess: false});
+        connection.exec(`CREATE TRIGGER fail_publication BEFORE INSERT ON dictionaryImportPublications
+            BEGIN SELECT RAISE(ABORT, 'Injected publication failure'); END;`);
+        const recordStore = Reflect.get(database, '_termRecordStore');
+        const metrics = await referenceTableMetrics(1);
+        recordStore.getLastEndImportSessionMetrics = () => metrics;
+        const owner = await database.startBulkImport();
+        await expect(database.finishBulkImport(null, {summary: {...summary}, primaryKey: 42}, owner)).rejects.toThrow('Injected publication failure');
+        expect(connection.selectValue('PRAGMA user_version')).toBe(10);
+        expect(JSON.parse(String(connection.selectValue('SELECT summaryJson FROM dictionaries')))).toEqual({importSuccess: false});
+        expect(connection.selectValue('SELECT COUNT(*) FROM dictionaryImportPublications')).toBe(0);
+        expect(recordStore.rollbackImportSession).toHaveBeenCalledOnce();
+        expect(Reflect.get(database, '_termContentStore').rollbackImportSession).toHaveBeenCalledOnce();
+    });
+
+    test('keeps the reader floor and publication after post-COMMIT cleanup fails', async () => {
+        const {database, connection} = createDatabase();
+        connection.exec('PRAGMA user_version = 10');
+        insertSummary(connection, 42, {importSuccess: false});
+        const recordStore = Reflect.get(database, '_termRecordStore');
+        const metrics = await referenceTableMetrics(1);
+        recordStore.getLastEndImportSessionMetrics = () => metrics;
+        const failure = new Error('Injected journal cleanup failure');
+        vi.mocked(Reflect.get(database, '_importJournal').clear).mockRejectedValueOnce(failure);
+        const owner = await database.startBulkImport();
+        const result = await database.finishBulkImport(null, {summary: {...summary}, primaryKey: 42}, owner);
+        expect(result).toMatchObject({published: true, housekeepingErrors: [failure]});
+        expect(connection.selectValue('PRAGMA user_version')).toBe(13);
+        expect(connection.selectValue('SELECT sessionId FROM dictionaryImportPublications')).toBe(owner);
+        expect(recordStore.rollbackImportSession).not.toHaveBeenCalled();
+    });
+});
+
+/**
+ * @returns {Promise<ArrayBuffer>}
+ */
 async function createArchive() {
     const writer = new ZipWriter(new Uint8ArrayWriter(), {level: 0});
     await writer.add('index.json', new TextReader(JSON.stringify({title: summary.title, revision: '1', format: 3})));
@@ -184,6 +278,59 @@ describe('importer reports durable publication to the settings UI', () => {
 });
 
 describe('committed dictionary cleanup uses real SQLite metadata', () => {
+    test('keeps committed files and reconciles the receipt after runtime map publication fails', async () => {
+        const filename = '/dictionary-post-commit-map-failure.sqlite3';
+        const {database, connection} = createDatabase(filename);
+        /** @type {import('dictionary-import-journal').DictionaryImportJournalRecord|null} */
+        let durableRecord = null;
+        const journal = {
+            read: vi.fn(async () => durableRecord),
+            write: vi.fn(async (/** @type {import('dictionary-import-journal').DictionaryImportJournalRecord} */ record) => { durableRecord = record; }),
+            clear: vi.fn(async () => { durableRecord = null; }),
+        };
+        Reflect.set(database, '_importJournal', journal);
+        const contentRollback = Reflect.get(database, '_termContentStore').rollbackImportSession;
+        const recordRollback = Reflect.get(database, '_termRecordStore').rollbackImportSession;
+        insertSummary(connection, 42, {importSuccess: false});
+        const owner = await database.startBulkImport();
+        const failure = new Error('Injected post-COMMIT generation map failure');
+        vi.spyOn(Reflect.get(database, '_termRecordGenerationByStorage'), 'set').mockImplementationOnce(() => { throw failure; });
+        const result = await database.finishBulkImport(null, {summary: {...summary}, primaryKey: 42}, owner);
+
+        expect(result).toMatchObject({published: true, housekeepingErrors: [failure]});
+        expect(Reflect.get(database, '_bulkImportJournalRecord')).toBeNull();
+        expect(Reflect.get(database, '_importJournalRecoveryPending')).toBe(true);
+        expect(journal.clear).not.toHaveBeenCalled();
+        expect(durableRecord).toMatchObject({sessionId: owner});
+        expect(connection.selectValue('SELECT sessionId FROM dictionaryImportPublications')).toBe(owner);
+
+        await database.close();
+        expect(database.isPrepared()).toBe(false);
+        expect(contentRollback).not.toHaveBeenCalled();
+        expect(recordRollback).not.toHaveBeenCalled();
+        expect(durableRecord).toMatchObject({sessionId: owner});
+
+        const reopened = new sqlite3.oo1.DB(filename, 'w');
+        connections.push(reopened);
+        expect(reopened.selectValue('SELECT sessionId FROM dictionaryImportPublications')).toBe(owner);
+        const recovered = new DictionaryDatabase();
+        Reflect.set(recovered, '_db', reopened);
+        Reflect.set(recovered, '_importJournal', journal);
+        const reopenContentRollback = vi.spyOn(Reflect.get(recovered, '_termContentStore'), 'rollbackImportSession');
+        const reopenRecordRollback = vi.spyOn(Reflect.get(recovered, '_termRecordStore'), 'rollbackImportSession');
+        await recovered._recoverInterruptedImportSession();
+
+        expect(journal.read).toHaveBeenCalledOnce();
+        expect(journal.clear).toHaveBeenCalledOnce();
+        expect(durableRecord).toBeNull();
+        expect(reopenContentRollback).not.toHaveBeenCalled();
+        expect(reopenRecordRollback).not.toHaveBeenCalled();
+        expect(Reflect.get(recovered, '_importJournalRecoveryPending')).toBe(false);
+        expect(reopened.selectValue('SELECT COUNT(*) FROM dictionaryImportPublications')).toBe(0);
+        expect(reopened.selectValue("SELECT json_type(summaryJson, '$.importSuccess') FROM dictionaries WHERE id = 42")).toBe('true');
+        expect(reopened.selectValue("SELECT json_extract(summaryJson, '$.storageGenerationId') FROM dictionaries WHERE id = 42")).toBe(owner);
+    });
+
     test('a failed SQLite rollback cannot expose staged receipts during asynchronous storage cleanup', async () => {
         const {database, connection} = createDatabase();
         activateImport(database, connection);
@@ -193,7 +340,7 @@ describe('committed dictionary cleanup uses real SQLite metadata', () => {
         let release = () => {};
         const gate = new Promise((resolve) => { release = () => resolve(void 0); });
         let cleanupStarted = false;
-        vi.mocked(Reflect.get(database, '_termContentStore').rollbackImportSession).mockImplementationOnce(async () => {
+        vi.mocked(Reflect.get(database, '_termContentStore').endImportSession).mockImplementationOnce(async () => {
             cleanupStarted = true;
             await gate;
         });
@@ -214,6 +361,8 @@ describe('committed dictionary cleanup uses real SQLite metadata', () => {
         }
         expect(receipt).toBeNull();
         expect(fenced).toBe(true);
+        expect(Reflect.get(database, '_termContentStore').rollbackImportSession).not.toHaveBeenCalled();
+        expect(Reflect.get(database, '_termRecordStore').rollbackImportSession).not.toHaveBeenCalled();
         expect(database.isPrepared()).toBe(false);
         expect(Reflect.get(database, '_bulkImportTransactionOpen')).toBe(false);
     });

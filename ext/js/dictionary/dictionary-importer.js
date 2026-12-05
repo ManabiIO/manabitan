@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {MIN_EXACT_LOOKUP_SOURCE_BYTES} from './term-lookup-route.js';
 import {
     BlobReader as BlobReader0,
     BlobWriter as BlobWriter0,
@@ -61,6 +62,7 @@ import {
     parseTermBankWithWasmColumnChunksParallelDeferred,
     parseTermBankWithWasmColumnChunksParallelLazy,
     prewarmParallelTermBankParser,
+    registerFinalParallelTermBankSourceRun,
     TermBankWasmResourceError,
 } from './term-bank-wasm-parser.js';
 import {hashPairToHex, hashTermEntryContentBytesPair} from './term-entry-content-hash.js';
@@ -69,8 +71,16 @@ import {createTermRecordPreinternedPlanBuilder} from './term-record-preinterned-
 import {DictionaryImportSession} from './dictionary-import-session.js';
 import {DictionaryZipReadScope} from './dictionary-zip-read-scope.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
-import {RawZipPayloadReader, TermBankSourcePipeline} from './term-bank-source-pipeline.js';
+import {RAW_ZIP_BATCH_MAX_FILES, RawZipPayloadReader, TermBankSourcePipeline} from './term-bank-source-pipeline.js';
+import {readDenseZipFileMap} from './dense-zip-directory.js';
+import {copyMediaDiagnosticKeys} from './dictionary-media-diagnostics.js';
+// eslint-disable-next-line @stylistic/semi
+import {DenseZipFileMap} from './dense-zip-file-map.js'
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
+import {MIN_SOURCE_ZIP_IMAGE_COUNT, preparePackedSourceZipMedia} from './source-zip-media-pack.js';
+import {createGenerationMediaIndex, restrictGenerationMediaIndex} from './dictionary-generation-media-store.js';
+import {startSourceZipMediaPreparation} from './source-zip-media-preparation.js';
+import {tryCollectGlossaryImagePaths} from './dictionary-image-references.js';
 
 const BlobReader = /** @type {typeof import('@zip.js/zip.js').BlobReader} */ (/** @type {unknown} */ (BlobReader0));
 const BlobWriter = /** @type {typeof import('@zip.js/zip.js').BlobWriter} */ (/** @type {unknown} */ (BlobWriter0));
@@ -87,6 +97,22 @@ const TERM_BANK_WASM_ROW_CHUNK_SIZE = 12000;
 const TERM_BANK_WASM_INITIAL_CONTENT_BYTES_PER_ROW = 48;
 const TERM_ARTIFACT_ROW_CHUNK_SIZE = 75000;
 const NO_MEDIA_FAST_PATH_TERM_BANK_WASM_ROW_CHUNK_SIZE = 8192;
+const MIN_NATIVE_IMAGE_PROJECTION_SOURCE_BYTES = 1024 * 1024 * 1024;
+
+/**
+ * Native single-image projection is admitted only for large ordinary source imports.
+ * Unknown or malformed source totals preserve the JavaScript collector path.
+ * @param {number|null} rawTermBankSourceBytes
+ * @returns {boolean}
+ */
+export function isNativeImageProjectionSourceSizeEligible(rawTermBankSourceBytes) {
+    return (
+        typeof rawTermBankSourceBytes === 'number' &&
+        Number.isSafeInteger(rawTermBankSourceBytes) &&
+        rawTermBankSourceBytes >= MIN_NATIVE_IMAGE_PROJECTION_SOURCE_BYTES
+    );
+}
+
 const ADAPTIVE_TERM_BANK_WASM_ROW_CHUNK_SIZE_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const ADAPTIVE_TERM_BANK_WASM_ROW_CHUNK_SIZE_UPPER_BOUND_BYTES = 128 * 1024 * 1024;
 const SOURCE_TERM_BANK_BATCH_WASM_ROW_CHUNK_SIZE = 262_144;
@@ -129,8 +155,6 @@ const ARCHIVE_BANK_QUERY_DETAILS = [
 const TERM_ARTIFACT_PRELOAD_CONCURRENCY = 4;
 const ZIP_COMPRESSION_METHOD_STORE = 0;
 const ZIP_COMPRESSION_METHOD_DEFLATE = 8;
-const GLOSSARY_IMAGE_PATH_PATTERN = /"path"\s*:\s*"((?:\\.|[^"\\])*)"/g;
-const JSON_PATH_KEY_BYTES = new Uint8Array([0x22, 0x70, 0x61, 0x74, 0x68, 0x22]);
 const FREQUENCY_DATA_KEYS = ['value', 'displayValue'];
 const TERM_FREQUENCY_DATA_KEYS = ['reading', 'frequency'];
 const PITCH_DATA_KEYS = ['reading', 'pitches'];
@@ -155,8 +179,12 @@ const EMPTY_TERM_GLOSSARY = [];
  *   contentHash2List?: number[]|Uint32Array,
  *   contentBytesBuffer?: Uint8Array,
  *   contentBytesBaseOffset?: number,
+ *   contentRowStart?: number,
+ *   contentDedupPlan?: {sourceRowCount?: number}|null,
  *   contentMetaList?: Uint32Array,
+ *   contentMetaByUniqueIndex?: boolean,
  *   releaseBorrowedContent?: () => void,
+ *   isCompleteCompressedSourceGroup?: boolean,
  *   contentDictNameList: ((string|null)[]|null),
  *   uniformContentDictName?: string|null,
  *   termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null,
@@ -756,6 +784,8 @@ export class DictionaryImporter {
         this._ignoreCancellation = false;
         /** @type {DictionaryZipReadScope|null} */
         this._directZipReads = null;
+        /** @type {boolean} */
+        this._importInProgress = false;
         /** @type {import('dictionary-importer').ProgressData} */
         this._progressData = this._createProgressData();
         /** @type {number} */
@@ -828,6 +858,8 @@ export class DictionaryImporter {
         this._reverseStringCache = new Map();
         /** @type {boolean} */
         this._fastPrefixReverse = true;
+        /** @type {boolean} */
+        this._prepareExactLookupRoute = false;
         /** @type {ReturnType<typeof snapshotTermBankExperiments>} */
         this._termBankExperiments = snapshotTermBankExperiments();
     }
@@ -840,8 +872,12 @@ export class DictionaryImporter {
      * @throws {Error} If import setup throws before returning a structured import error.
      */
     async importDictionary(dictionaryDatabase, archiveContent, details) {
+        // This instance owns mutable cancellation, progress, parser and read
+        // state before the database acquires its separate bulk-import owner.
+        if (this._importInProgress) { throw new Error('Dictionary importer already has an active import'); }
         const archiveOwnership = new DictionaryArchiveOwnership();
         const directZipReads = new DictionaryZipReadScope(() => { this._throwIfCancelled(); });
+        this._importInProgress = true;
         this._directZipReads = directZipReads;
         try {
             let result;
@@ -870,6 +906,8 @@ export class DictionaryImporter {
                 );
             }
             throw error;
+        } finally {
+            this._importInProgress = false;
         }
     }
 
@@ -1048,13 +1086,14 @@ export class DictionaryImporter {
         let fileMap;
         /** @type {import('@zip.js/zip.js').ZipReader<import('@zip.js/zip.js').BlobReader|import('@zip.js/zip.js').Uint8ArrayReader>|null} */
         let archiveReader = null;
+        let archiveCatalog = 'zip.js';
         /** @type {import('dictionary-data').Index} */
         let index;
         try {
             if (archiveContent === null) {
                 throw new Error('Archive content is no longer available');
             }
-            ({fileMap, zipReader: archiveReader} = await this._getFilesFromArchive(archiveContent));
+            ({fileMap, zipReader: archiveReader, catalog: archiveCatalog} = await this._getFilesFromArchive(archiveContent));
             archiveOwnership.own(archiveReader);
             index = await this._readAndValidateIndex(fileMap);
         } catch (e) {
@@ -1069,6 +1108,7 @@ export class DictionaryImporter {
         recordPhaseTiming('archive-and-index', tArchiveStart, {
             ok: true,
             fileCount: fileMap.size,
+            catalog: archiveCatalog,
             indexVersion: typeof index.version === 'number' ? index.version : null,
             zipMaxWorkers,
             zipChunkSize,
@@ -1399,7 +1439,10 @@ export class DictionaryImporter {
             ) :
             null;
         const expectedTermRecordImportBytes = this._getExpectedTermRecordImportBytes(totalArtifactTermRows);
-        /** @type {import('dictionary-importer').ImportExperiments & {termContentStorageMode: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, artifactFixedPackMinTotalRows: number|null, queueTermContentWrites: boolean}} */
+        const rawTermBankSourceBytes = useTermArtifactFiles || usePackedTermArtifact ? null : this._getRawTermBankSourceBytes(termFiles);
+        const allowNativeImageProjection = isNativeImageProjectionSourceSizeEligible(rawTermBankSourceBytes);
+        this._prepareExactLookupRoute = (rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES;
+        /** @type {import('dictionary-importer').ImportExperiments & {termContentStorageMode: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows: number|null, queueTermContentWrites: boolean}} */
         const importOptimizationOptions = {
             ...snapshotTermBankExperiments(details),
             termContentStorageMode: effectiveTermContentStorageMode,
@@ -1411,6 +1454,9 @@ export class DictionaryImporter {
         }
         if (expectedTermRecordImportBytes !== null) {
             importOptimizationOptions.expectedTermRecordImportBytes = expectedTermRecordImportBytes;
+        }
+        if (rawTermBankSourceBytes !== null) {
+            importOptimizationOptions.rawTermBankSourceBytes = rawTermBankSourceBytes;
         }
         dictionaryDatabase.setImportOptimizationFlags(importOptimizationOptions);
         /** @type {Array<import('@zip.js/zip.js').Entry|{filename: string}>} */
@@ -1425,7 +1471,8 @@ export class DictionaryImporter {
             `termContentDedup=${String(enableTermEntryContentDedup)} ` +
             `preloadedTermArtifacts=${String(preloadedTermArtifactBytes !== null)} ` +
             `expectedTermContentImportBytes=${String(expectedTermContentImportBytes)} ` +
-            `expectedTermRecordImportBytes=${String(expectedTermRecordImportBytes)}`,
+            `expectedTermRecordImportBytes=${String(expectedTermRecordImportBytes)} ` +
+            `rawTermBankSourceBytes=${String(rawTermBankSourceBytes)}`,
         );
 
         // Load and import data
@@ -1491,7 +1538,7 @@ export class DictionaryImporter {
             ),
             ...(rawZipPayloadReader === null ?
                 {} :
-                {readCompressed: async (termFile, signal) => await rawZipPayloadReader.read(termFile, signal)}),
+                {readCompressed: async (termFile, signal) => await rawZipPayloadReader.read(termFile, signal, true)}),
         });
         const uncompressedImportRunPlan = termBankSourcePipeline.createImportRunPlan(0);
         const compressedImportRunPlan = termBankSourcePipeline.createCompressedImportRunPlan(0);
@@ -1519,6 +1566,29 @@ export class DictionaryImporter {
         const prefetchedNoMetadataMedia = [];
         let mediaPrefetchRemainingBytes = 4 * 1024 * 1024;
         let mediaPrefetchRemainingEntries = 256;
+        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaDescriptor|null} */
+        let sourceGenerationMedia = null;
+        let sourcePackedMediaEntryCount = 0;
+        let sourcePackedMediaBytes = 0;
+        let sourcePackedMediaAppendMs = 0;
+        let sourcePackedMediaParallel = false;
+        let sourcePackedMediaEarlyPayload = false;
+        /** @type {ReturnType<typeof startSourceZipMediaPreparation>} */
+        let sourceMediaPreparation = null;
+        const stagedSourceMedia = {
+            preparation: /** @type {Promise<import('./source-zip-media-preparation.js').SpeculativeSourceMedia|null>|null} */ (null),
+            write: /** @type {ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayload']>|ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayloadRanges']>|null} */ (null),
+            failure: /** @type {Error|null} */ (null),
+        };
+        /** @type {Promise<import('dictionary-database').Tag[]>|null} */
+        let prefetchedTagBank = null;
+        const convertTag = this._convertTagBankEntry.bind(this);
+        const firstTagBank = tagFiles[0];
+        const discardStagedSourceMedia = async () => {
+            await stagedSourceMedia.preparation;
+            await stagedSourceMedia.write?.discard();
+            stagedSourceMedia.write = null;
+        };
 
         try {
             // Start the bounded first read before transaction and media setup so
@@ -1535,7 +1605,81 @@ export class DictionaryImporter {
                 await importSession.closeArchive();
                 this._logImport('released source archive after packed artifact preload');
             }
-            await importSession.startBulkImport();
+            const hasArchiveImageMediaFiles = this._archiveHasImageMediaFiles(fileMap);
+            const hasUsableArtifactMediaFiles = termArtifactManifest?.includesMediaFiles === true;
+            const useMediaPipeline = (
+                !this._skipMediaImport &&
+                (hasArchiveImageMediaFiles || hasUsableArtifactMediaFiles)
+            );
+            // Overlap parser startup with opening the bulk import session.
+            if (
+                version === 3 &&
+                !this._disableTermBankWasmFastPath &&
+                !useTermArtifactFiles &&
+                !usePackedTermArtifact &&
+                !useMediaPipeline &&
+                enableTermEntryContentDedup &&
+                effectiveTermContentStorageMode === 'raw-bytes' &&
+                activeTermFiles.length >= 4
+            ) {
+                void prewarmParallelTermBankParser(this._termBankExperiments);
+            }
+            // Only fresh, complete compressed groups can use the sparse index.
+            // The database samples actual overlap and restores the exact index
+            // if the source changes shape or exhausts its duplicate-byte budget.
+            const plainSparseSource = (
+                !useMediaPipeline && !hasArchiveImageMediaFiles &&
+                termMetaFiles.length === 0 && termFiles.length >= 40 && termFiles.length <= 80 &&
+                rawTermBankSourceBytes !== null &&
+                rawTermBankSourceBytes >= 128 * 1024 * 1024 && rawTermBankSourceBytes <= 192 * 1024 * 1024
+            );
+            const mediaSparseSource = (
+                useMediaPipeline && hasArchiveImageMediaFiles &&
+                this._skipImageMetadata && this._wasmPassThroughTermContent && this._usePrecomputedContentForMediaRows &&
+                globalThis.navigator?.hardwareConcurrency === 2 && termFiles.length >= 80 && termFiles.length <= 384 &&
+                rawTermBankSourceBytes !== null &&
+                rawTermBankSourceBytes >= 256 * 1024 * 1024 && rawTermBankSourceBytes <= 768 * 1024 * 1024
+            );
+            const sampleSparseTermContent =
+                compressedImportRunPlan !== null && version === 3 &&
+                enableTermEntryContentDedup && effectiveTermContentStorageMode === 'raw-bytes' &&
+                termContentStorageMode === 'raw-bytes' && !isStagedDictionaryUpdate &&
+                (plainSparseSource || mediaSparseSource);
+            // The synchronous first-file writer is limited to large, plain,
+            // compressed-bank imports with a bounded source footprint. The
+            // database still validates fresh, exclusive storage before reserve.
+            const useFreshLegacyContentWriter = (
+                version === 3 && compressedImportRunPlan !== null &&
+                effectiveTermContentStorageMode === 'raw-bytes' &&
+                !useTermArtifactFiles && !usePackedTermArtifact && !isStagedDictionaryUpdate &&
+                !useMediaPipeline && !hasArchiveImageMediaFiles &&
+                rawTermBankSourceBytes !== null &&
+                rawTermBankSourceBytes >= 1024 * 1024 * 1024 && rawTermBankSourceBytes <= 1280 * 1024 * 1024
+            );
+            if (
+                version === 3 && compressedImportRunPlan !== null &&
+                compressedImportRunPlan.files.length === termFiles.length &&
+                effectiveTermContentStorageMode === 'raw-bytes' &&
+                !useTermArtifactFiles && !usePackedTermArtifact && !isStagedDictionaryUpdate &&
+                !useMediaPipeline && !hasArchiveImageMediaFiles
+            ) {
+                rawZipPayloadReader?.admitOrderedTermZipWindows(compressedImportRunPlan.files);
+            }
+            await importSession.startBulkImport(sampleSparseTermContent, useFreshLegacyContentWriter);
+            if (compressedImportRunPlan !== null && !useMediaPipeline && tagFiles.length === 1) {
+                const tagBankMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (firstTagBank));
+                const uncompressedSize = tagBankMetadata.uncompressedSize;
+                const compressedSize = tagBankMetadata.compressedSize;
+                if (
+                    typeof uncompressedSize === 'number' && Number.isSafeInteger(uncompressedSize) &&
+                    uncompressedSize >= 0 && uncompressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES &&
+                    typeof compressedSize === 'number' && Number.isSafeInteger(compressedSize) &&
+                    compressedSize >= 0 && compressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES
+                ) {
+                    prefetchedTagBank = this._readFileSequence([firstTagBank], convertTag, dictionaryTitle);
+                    void prefetchedTagBank.catch(() => {});
+                }
+            }
             if (sharedGlossaryArtifactBytes instanceof Uint8Array && sharedGlossaryArtifactBytes.byteLength > 0) {
                 const tSharedGlossaryAppendStart = Date.now();
                 const sharedGlossarySpan = await dictionaryDatabase.appendRawSharedGlossaryArtifact(
@@ -1549,13 +1693,7 @@ export class DictionaryImporter {
                 }
                 sharedGlossaryArtifactAppendMs = Math.max(0, Date.now() - tSharedGlossaryAppendStart);
             }
-            const hasArchiveImageMediaFiles = this._archiveHasImageMediaFiles(fileMap);
-            const hasUsableArtifactMediaFiles = termArtifactManifest?.includesMediaFiles === true;
-            const useMediaPipeline = (
-                !this._skipMediaImport &&
-                (hasArchiveImageMediaFiles || hasUsableArtifactMediaFiles)
-            );
-                /** @type {Array<{path: string, mediaType: string, packedOffset?: number, packedLength?: number, compressionMethod?: number, uncompressedLength?: number, fileEntry?: ImportFileEntry}>} */
+            /** @type {Array<{path: string, mediaType: string, packedOffset?: number, packedLength?: number, compressionMethod?: number, uncompressedLength?: number, fileEntry?: ImportFileEntry}>} */
             const artifactArchiveImageFileEntries = (() => {
                 if (
                     !useMediaPipeline ||
@@ -1597,8 +1735,54 @@ export class DictionaryImporter {
                 `externalPackedMediaStorage=${String(useExternalPackedMediaStorage)}`,
             );
             const uniqueMediaPaths = useTermMediaRequirements ? new Set() : null;
-            /** @type {import('dictionary-importer').ImportRequirement[]} */
+            /** @type {import('dictionary-importer').DeferredMediaImportRequirement[]} */
             const deferredNoMetadataMediaRequirements = [];
+
+            const canPackSourceMedia = (
+                useTermMediaRequirements &&
+                this._skipImageMetadata &&
+                termArtifactManifest === null &&
+                !usePackedTermArtifact &&
+                !useTermArtifactFiles &&
+                !fileMap.has('styles.css') &&
+                fileMap.size >= MIN_SOURCE_ZIP_IMAGE_COUNT &&
+                archiveContent instanceof Blob &&
+                rawZipPayloadReader !== null &&
+                dictionaryDatabase.canWriteGenerationMedia()
+            );
+            if (canPackSourceMedia && archiveCatalog === 'dense-zip' && archiveContent instanceof Blob) {
+                sourceMediaPreparation = startSourceZipMediaPreparation(archiveContent, () => this._isCancelled(), (geometry, offset, blob) => {
+                    if (!acceptMediaPrefetch || this._isCancelled() || stagedSourceMedia.failure !== null) { return; }
+                    try {
+                        if (stagedSourceMedia.write === null) {
+                            stagedSourceMedia.write = dictionaryDatabase.stageGenerationMediaPayloadRanges(geometry);
+                        }
+                        const staged = stagedSourceMedia.write;
+                        if (!('appendRange' in staged)) { return; }
+                        void staged.appendRange(offset, blob).catch((error) => {
+                            stagedSourceMedia.failure = toError(error);
+                        });
+                    } catch (error) {
+                        stagedSourceMedia.failure = toError(error);
+                    }
+                });
+                if (sourceMediaPreparation !== null) {
+                    stagedSourceMedia.preparation = sourceMediaPreparation.result.then((prepared) => {
+                        if (prepared === null || !acceptMediaPrefetch || this._isCancelled()) { return prepared; }
+                        try {
+                            if (stagedSourceMedia.failure !== null) { return prepared; }
+                            if (stagedSourceMedia.write !== null) { return prepared; }
+                            stagedSourceMedia.write = dictionaryDatabase.stageGenerationMediaPayload(prepared.blob, prepared.plan);
+                        } catch (error) {
+                            // A staging admission failure leaves the readonly
+                            // result available to the ordinary one-shot writer.
+                            this._logImport(toError(error).message);
+                        }
+                        return prepared;
+                    });
+                    void stagedSourceMedia.preparation.catch(() => {});
+                }
+            }
             const termFileProgressAllowance = bulkAddProgressAllowance * 2;
             const step4ArtifactPreloadMs = (
                 packedTermArtifactPreloadMs +
@@ -1894,25 +2078,6 @@ export class DictionaryImporter {
                     }
 
                     const tMediaResolveStart = Date.now();
-                    const tResolveExisting = Date.now();
-                    if (alreadyAddedRequirements.length > 0) {
-                        if (this._skipImageMetadata) {
-                            for (const requirement of alreadyAddedRequirements) {
-                                this._assignRequirementNoMetadata(requirement);
-                            }
-                        } else {
-                            /** @type {import('dictionary-importer').ImportRequirement[]} */
-                            const unresolvedRequirements = [];
-                            for (const requirement of alreadyAddedRequirements) {
-                                if (!this._tryResolveRequirementFromCachedImageMetadata(requirement)) {
-                                    unresolvedRequirements.push(requirement);
-                                }
-                            }
-                            if (unresolvedRequirements.length > 0) {
-                                await this._resolveAsyncRequirements(unresolvedRequirements, fileMap);
-                            }
-                        }
-                    }
                     const tResolveNew = Date.now();
                     /** @type {import('dictionary-database').MediaDataArrayBufferContent[]} */
                     let media = [];
@@ -1923,18 +2088,37 @@ export class DictionaryImporter {
                             }
                             /** @type {import('dictionary-importer').ImportRequirement[]} */
                             const prefetchRequirements = [];
-                            // Source reads have now populated any reusable archive cache.
-                            // Drain its media after term sinks release borrowed WASM views.
-                            const deferCachedArchiveImages = rawZipPayloadReader?.supportsCachedBatchReads() === true;
+                            // Let the speculative packer handle images it already reads.
+                            // Drain reusable archive bytes after term sinks release borrowed views.
+                            const deferArchiveImages = sourceMediaPreparation !== null || rawZipPayloadReader?.supportsCachedBatchReads() === true;
                             for (const requirement of notAddedRequirements) {
+                                if (mediaPrefetchRemainingEntries === 0 && !deferArchiveImages) {
+                                    deferredNoMetadataMediaRequirements.push(this._createDeferredMediaRequirement(requirement));
+                                    continue;
+                                }
+                                /* eslint-disable @stylistic/semi */
+                                // Prepared media owns its own checked catalog. Keep
+                                // unopened image entries compact in this owner until
+                                // a real payload fallback needs their metadata.
+                                if (
+                                    deferArchiveImages &&
+                                    (requirement.type === 'image' || requirement.type === 'structured-content-image' || requirement.type === 'image-reference') &&
+                                    fileMap instanceof DenseZipFileMap &&
+                                    fileMap.hasUnmaterializedEntry(requirement.source.path) &&
+                                    getImageMediaTypeFromFileName(requirement.source.path) !== null
+                                ) {
+                                    deferredNoMetadataMediaRequirements.push(this._createDeferredMediaRequirement(requirement))
+                                    continue
+                                }
+                                /* eslint-enable @stylistic/semi */
                                 const file = fileMap.get(requirement.source.path);
                                 if (
-                                    deferCachedArchiveImages &&
-                                    (requirement.type === 'image' || requirement.type === 'structured-content-image') &&
+                                    deferArchiveImages &&
+                                    (requirement.type === 'image' || requirement.type === 'structured-content-image' || requirement.type === 'image-reference') &&
                                     typeof file !== 'undefined' && !Reflect.has(file, 'bytes') &&
                                     getImageMediaTypeFromFileName(requirement.source.path) !== null
                                 ) {
-                                    deferredNoMetadataMediaRequirements.push(requirement);
+                                    deferredNoMetadataMediaRequirements.push(this._createDeferredMediaRequirement(requirement));
                                     continue;
                                 }
                                 const size = /** @type {unknown} */ (typeof file === 'undefined' ? void 0 : Reflect.get(file, 'uncompressedSize'));
@@ -1942,7 +2126,7 @@ export class DictionaryImporter {
                                     typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 ||
                                     size > mediaPrefetchRemainingBytes || mediaPrefetchRemainingEntries === 0
                                 ) {
-                                    deferredNoMetadataMediaRequirements.push(requirement);
+                                    deferredNoMetadataMediaRequirements.push(this._createDeferredMediaRequirement(requirement));
                                     continue;
                                 }
                                 mediaPrefetchRemainingBytes -= size;
@@ -1964,13 +2148,34 @@ export class DictionaryImporter {
                             ({media} = await this._resolveAsyncRequirements(notAddedRequirements, fileMap));
                         }
                     }
+                    // Resolve first references before duplicates so their payloads
+                    // remain in the media batch and repeated targets use the cache.
+                    const tResolveExisting = Date.now();
+                    if (alreadyAddedRequirements.length > 0) {
+                        if (this._skipImageMetadata) {
+                            for (const requirement of alreadyAddedRequirements) {
+                                this._assignRequirementNoMetadata(requirement);
+                            }
+                        } else {
+                            /** @type {import('dictionary-importer').ImportRequirement[]} */
+                            const unresolvedRequirements = [];
+                            for (const requirement of alreadyAddedRequirements) {
+                                if (!this._tryResolveRequirementFromCachedImageMetadata(requirement)) {
+                                    unresolvedRequirements.push(requirement);
+                                }
+                            }
+                            if (unresolvedRequirements.length > 0) {
+                                await this._resolveAsyncRequirements(unresolvedRequirements, fileMap);
+                            }
+                        }
+                    }
                     const tResolved = Date.now();
                     importMetrics.mediaResolveMs += Math.max(0, tResolved - tMediaResolveStart);
                     step4TimingBreakdown.mediaResolveMs += importMetrics.mediaResolveMs;
                     this._logImport(
                         `term file ${termFile.filename}: resolve existing=${alreadyAddedRequirements.length} ` +
-                        `${tResolveNew - tResolveExisting}ms new=${notAddedRequirements.length} ` +
-                        `${tResolved - tResolveNew}ms`,
+                        `${tResolved - tResolveExisting}ms new=${notAddedRequirements.length} ` +
+                        `${tResolveExisting - tResolveNew}ms`,
                     );
                     this._logImport(`term file ${termFile.filename}: requirements=${requirements.length} newMedia=${media.length}`);
                     const tMediaWriteStart = Date.now();
@@ -2034,18 +2239,6 @@ export class DictionaryImporter {
             if (useExternalPackedMediaStorage && this._skipImageMetadata) {
                 packedMediaArtifactBytes = null;
                 packedMediaArtifactBlob = null;
-            }
-            if (
-                version === 3 &&
-                !this._disableTermBankWasmFastPath &&
-                !useTermArtifactFiles &&
-                !usePackedTermArtifact &&
-                !useTermMediaRequirements &&
-                enableTermEntryContentDedup &&
-                effectiveTermContentStorageMode === 'raw-bytes' &&
-                activeTermFiles.length >= 4
-            ) {
-                void prewarmParallelTermBankParser(this._termBankExperiments);
             }
             let importWideSourceRunEnabled = true;
             for (let termFileIndex = 0; termFileIndex < activeTermFiles.length; ++termFileIndex) {
@@ -2212,6 +2405,9 @@ export class DictionaryImporter {
                         if (!usedImportWideSourceRun) {
                             termBankSourcePipeline.prefetchNext(termFileIndex + sourceTermFileBatchCount);
                         }
+                        if (importRunPlan !== null) {
+                            registerFinalParallelTermBankSourceRun(importRunPlan, activeTermFiles, termFileIndex);
+                        }
                         await this._readTermBankFileFast(
                             sourceTermFileBatchCount > 1 ? /** @type {import('@zip.js/zip.js').Entry} */ (/** @type {unknown} */ (sourceTermFileForProcessing)) : termFileEntry,
                             version,
@@ -2234,6 +2430,7 @@ export class DictionaryImporter {
                             },
                             preloadedTermFileBytes,
                             sourceTermFileBatchCount > 1 ? SOURCE_TERM_BANK_BATCH_WASM_ROW_CHUNK_SIZE : null,
+                            allowNativeImageProjection,
                         );
                         termBankSourcePipeline.releaseBatch(sourceTermFileBatch);
                         lastFastTermBankReadProfile = this._lastFastTermBankReadProfile ?? null;
@@ -2315,14 +2512,21 @@ export class DictionaryImporter {
                             parserEncodeContentMs: parserProfile.encodeContentMs ?? null,
                             parserRecentContentDedupHitCount: parserProfile.recentContentDedupHitCount ?? null,
                             parserRowDecodeMs: parserProfile.rowDecodeMs ?? null,
+                            parserMediaHintRowsSkipped: parserProfile.mediaHintRowsSkipped ?? 0,
                             parserChunkDispatchMs: parserProfile.chunkDispatchMs ?? null,
                             parserSourcePreparationMs: parserProfile.sourcePreparationMs ?? null,
                             parserSourceDeliveryMs: parserProfile.sourceDeliveryMs ?? null,
                             parserSourceTransferredBytes: parserProfile.sourceTransferredBytes ?? null,
                             parserSourceInflateMs: parserProfile.sourceInflateMs ?? null,
+                            parserSourceCrcMs: parserProfile.sourceCrcMs ?? null,
+                            parserSourceCrcScannedBytes: parserProfile.sourceCrcScannedBytes ?? null,
+                            parserSourceCrcReusedBytes: parserProfile.sourceCrcReusedBytes ?? null,
+                            parserSourceCrcReusedGlossaryCount: parserProfile.sourceCrcReusedGlossaryCount ?? null,
                             parserSourceCompressedBytes: parserProfile.sourceCompressedBytes ?? null,
                             parserSourceUncompressedBytes: parserProfile.sourceUncompressedBytes ?? null,
                             parserResultCopyMs: parserProfile.resultCopyMs ?? null,
+                            parserCompactContentMetadataGroups: parserProfile.compactContentMetadataGroups ?? 0,
+                            parserCompactContentMetadataBytesAvoided: parserProfile.compactContentMetadataBytesAvoided ?? 0,
                             parserResultDeliveryMs: parserProfile.resultDeliveryMs ?? null,
                             parserOrderedSinkWaitMs: parserProfile.orderedSinkWaitMs ?? null,
                             parserBorrowedContentResultCount: parserProfile.borrowedContentResultCount ?? null,
@@ -2330,10 +2534,13 @@ export class DictionaryImporter {
                             parserLookupIndexCompactMs: parserProfile.lookupIndexCompactMs ?? null,
                             parserLookupIndexEncodeMs: parserProfile.lookupIndexEncodeMs ?? null,
                             parserParallelWorkerCount: parserProfile.parallelWorkerCount ?? null,
+                            parserParallelRetiredWorkerCount: parserProfile.parallelRetiredWorkerCount ?? null,
                             parserParallelPipelineGroupsPerWorker: parserProfile.parallelPipelineGroupsPerWorker ?? null,
                             parserParallelGroupCount: parserProfile.parallelGroupCount ?? null,
                             parserParallelWorkerWallMs: parserProfile.parallelWorkerWallMs ?? null,
                             parserParallelSourceReadWallMs: parserProfile.parallelSourceReadWallMs ?? null,
+                            parserParallelOwnedContentBytes: parserProfile.parallelOwnedContentBytes ?? null,
+                            parserParallelPeakQueuedOwnedContentBytes: parserProfile.parallelPeakQueuedOwnedContentBytes ?? null,
                             parserParallelSkipReason: parserProfile.parallelSkipReason ?? null,
                             parserMetaCapacity: parserProfile.metaCapacity ?? null,
                             parserMetaAllocatedBytes: parserProfile.metaAllocatedBytes ?? null,
@@ -2413,19 +2620,92 @@ export class DictionaryImporter {
                 await mediaPrefetch;
                 if (mediaPrefetchFailure !== null) { throw toError(mediaPrefetchFailure); }
                 let mediaWriteMs = 0;
-                const mediaCount = await this._importDeferredMediaRequirements(
-                    deferredNoMetadataMediaRequirements,
+                const mediaProgressTotal = deferredNoMetadataMediaRequirements.length + prefetchedNoMetadataMedia.length;
+                let packedCandidate = null;
+                if (canPackSourceMedia && deferredNoMetadataMediaRequirements.length >= MIN_SOURCE_ZIP_IMAGE_COUNT &&
+                archiveContent instanceof Blob && rawZipPayloadReader !== null) {
+                    const prepared = await stagedSourceMedia.preparation;
+                    this._throwIfCancelled();
+                    if (prepared !== null) {
+                        const plan = restrictGenerationMediaIndex(prepared.plan, deferredNoMetadataMediaRequirements.map(({source}) => source.path));
+                        if (plan !== null) {
+                            packedCandidate = {...prepared, plan};
+                            sourcePackedMediaParallel = true;
+                        }
+                    }
+                    if (packedCandidate === null) {
+                        await discardStagedSourceMedia();
+                        this._throwIfCancelled();
+                        const original = await preparePackedSourceZipMedia(archiveContent, deferredNoMetadataMediaRequirements, fileMap, rawZipPayloadReader, () => this._throwIfCancelled());
+                        if (original !== null) {
+                            const {blob, records, ...metrics} = original;
+                            const plan = createGenerationMediaIndex(records, blob.size);
+                            if (plan !== null) { packedCandidate = {blob, plan, metrics}; }
+                        }
+                    }
+                }
+                sourceMediaPreparation?.cancel();
+                if (!sourcePackedMediaParallel && stagedSourceMedia.preparation !== null) {
+                    await discardStagedSourceMedia();
+                }
+                let mediaCount = 0;
+                let generationMediaPlan = packedCandidate?.plan ?? null;
+                if (packedCandidate !== null && generationMediaPlan !== null) {
+                    this._throwIfCancelled();
+                    const {blob, metrics} = packedCandidate;
+                    const recordCount = generationMediaPlan.descriptor.count;
+                    const appendStart = Date.now();
+                    if (stagedSourceMedia.write !== null) {
+                        const staged = stagedSourceMedia.write;
+                        try {
+                            await staged.seal(generationMediaPlan);
+                            sourcePackedMediaEarlyPayload = true;
+                        } catch (error) {
+                            // The source plan still contains verified bytes.
+                            // Reclaim the staging writer before retrying.
+                            await staged.discard();
+                            this._logImport(toError(error).message);
+                        }
+                        stagedSourceMedia.write = null;
+                    }
+                    if (!sourcePackedMediaEarlyPayload) {
+                        this._throwIfCancelled();
+                        if (!await dictionaryDatabase.writeGenerationMedia(blob, generationMediaPlan)) {
+                            generationMediaPlan = null;
+                            sourcePackedMediaParallel = false;
+                        }
+                    }
+                    this._throwIfCancelled();
+                    if (generationMediaPlan !== null) {
+                        sourcePackedMediaAppendMs = Math.max(0, Date.now() - appendStart);
+                        mediaWriteMs += sourcePackedMediaAppendMs;
+                        sourcePackedMediaBytes = blob.size;
+                        sourceGenerationMedia = generationMediaPlan.descriptor;
+                        mediaCount += recordCount;
+                        counts.media.total += recordCount;
+                        sourcePackedMediaEntryCount = recordCount;
+                        step4TimingBreakdown.mediaZipBatchReadMs += metrics.readMs;
+                        step4TimingBreakdown.mediaZipBatchInflateMs += metrics.validationMs;
+                        step4TimingBreakdown.mediaZipBatchCount += metrics.rangeReadCount;
+                        step4TimingBreakdown.mediaZipBatchEntryCount += recordCount;
+                        step4TimingBreakdown.mediaZipBatchRangeBytes += metrics.rangeReadBytes;
+                        step4TimingBreakdown.mediaZipBatchCompressedBytes += metrics.compressedBytes;
+                        step4TimingBreakdown.mediaZipBatchUncompressedBytes += metrics.uncompressedBytes;
+                    }
+                }
+                mediaCount += await this._importDeferredMediaRequirements(
+                    generationMediaPlan === null ? deferredNoMetadataMediaRequirements : [],
                     prefetchedNoMetadataMedia,
                     fileMap,
-                    async (media, processed, total) => {
+                    async (media, processed) => {
                         const tMediaWriteStart = Date.now();
                         await bulkAdd('media', media, {trackProgress: false});
                         const writeMs = Math.max(0, Date.now() - tMediaWriteStart);
                         mediaWriteMs += writeMs;
                         counts.media.total += media.length;
-                        this._progressData.index = mediaProgressStartIndex + deferredMediaProgressAllowance * processed / total;
+                        this._progressData.index = mediaProgressStartIndex + deferredMediaProgressAllowance * processed / mediaProgressTotal;
                         this._progress();
-                        this._logImport(`deferred media batch: processed=${processed}/${total} rows=${media.length} write=${writeMs}ms`);
+                        this._logImport(`deferred media batch: processed=${processed}/${mediaProgressTotal} rows=${media.length} write=${writeMs}ms`);
                     },
                     rawZipPayloadReader,
                     step4TimingBreakdown,
@@ -2521,7 +2801,7 @@ export class DictionaryImporter {
 
             for (const tagFile of tagFiles) {
                 const tTagFile = Date.now();
-                let tagList = /** @type {import('dictionary-database').Tag[]} */ (await this._readFileSequence([tagFile], this._convertTagBankEntry.bind(this), dictionaryTitle));
+                let tagList = await (prefetchedTagBank ?? this._readFileSequence([tagFile], convertTag, dictionaryTitle));
                 step4TimingBreakdown.tagReadMs += Math.max(0, Date.now() - tTagFile);
 
                 const tTagWriteStart = Date.now();
@@ -2544,6 +2824,7 @@ export class DictionaryImporter {
             }
             const importDataBanksElapsedMs = Math.max(0, Date.now() - tImportBanksStart);
             const fastPathProfile = lastFastTermBankReadProfile?.parserProfile ?? null;
+            const sourceRangeReadCounts = rawZipPayloadReader?.getCoalescedRangeReadCounts() ?? {logicalRequests: 0, physicalRanges: 0};
             const step4AccountedMs = (
                 step4TimingBreakdown.termParseMs +
                 step4TimingBreakdown.termSerializationMs +
@@ -2573,6 +2854,11 @@ export class DictionaryImporter {
                 step4MediaZipBatchRangeBytes: step4TimingBreakdown.mediaZipBatchRangeBytes,
                 step4MediaZipBatchCompressedBytes: step4TimingBreakdown.mediaZipBatchCompressedBytes,
                 step4MediaZipBatchUncompressedBytes: step4TimingBreakdown.mediaZipBatchUncompressedBytes,
+                step4SourcePackedMediaEntryCount: sourcePackedMediaEntryCount,
+                step4SourcePackedMediaBytes: sourcePackedMediaBytes,
+                step4SourcePackedMediaAppendMs: sourcePackedMediaAppendMs,
+                step4SourcePackedMediaParallel: sourcePackedMediaParallel,
+                step4SourcePackedMediaEarlyPayload: sourcePackedMediaEarlyPayload,
                 step4TermFileNonParseWriteMs: Math.max(0, step4TimingBreakdown.termFileNonParseWriteMs),
                 step4ArtifactPreloadMs: Math.max(0, step4ArtifactPreloadMs),
                 step4ArtifactReadBytesMs: Math.max(0, step4ArtifactReadBytesMs),
@@ -2583,6 +2869,7 @@ export class DictionaryImporter {
                 step4KanjiReadMs: Math.max(0, step4TimingBreakdown.kanjiReadMs),
                 step4KanjiMetaReadMs: Math.max(0, step4TimingBreakdown.kanjiMetaReadMs),
                 step4TagReadMs: Math.max(0, step4TimingBreakdown.tagReadMs),
+                step4TagPrefetchUsed: prefetchedTagBank !== null,
                 step4AccountedMs: Math.max(0, step4AccountedMs),
                 step4OtherMs: Math.max(0, importDataBanksElapsedMs - step4AccountedMs),
                 fastPathChunkCount: lastFastTermBankReadProfile?.chunkCount ?? null,
@@ -2616,15 +2903,24 @@ export class DictionaryImporter {
                 fastPathParserEncodeContentMs: fastPathProfile?.encodeContentMs ?? null,
                 fastPathParserRecentContentDedupHitCount: fastPathProfile?.recentContentDedupHitCount ?? null,
                 fastPathParserRowDecodeMs: fastPathProfile?.rowDecodeMs ?? null,
+                fastPathParserMediaHintRowsSkipped: fastPathProfile?.mediaHintRowsSkipped ?? 0,
                 fastPathParserStringPlanMs: fastPathProfile?.nativeStringPlanMs ?? null,
                 fastPathParserChunkDispatchMs: fastPathProfile?.chunkDispatchMs ?? null,
                 fastPathParserSourcePreparationMs: fastPathProfile?.sourcePreparationMs ?? null,
                 fastPathParserSourceDeliveryMs: fastPathProfile?.sourceDeliveryMs ?? null,
                 fastPathParserSourceTransferredBytes: fastPathProfile?.sourceTransferredBytes ?? null,
                 fastPathParserSourceInflateMs: fastPathProfile?.sourceInflateMs ?? null,
+                fastPathParserSourceCrcMs: fastPathProfile?.sourceCrcMs ?? null,
+                fastPathParserSourceCrcScannedBytes: fastPathProfile?.sourceCrcScannedBytes ?? null,
+                fastPathParserSourceCrcReusedBytes: fastPathProfile?.sourceCrcReusedBytes ?? null,
+                fastPathParserSourceCrcReusedGlossaryCount: fastPathProfile?.sourceCrcReusedGlossaryCount ?? null,
                 fastPathParserSourceCompressedBytes: fastPathProfile?.sourceCompressedBytes ?? null,
                 fastPathParserSourceUncompressedBytes: fastPathProfile?.sourceUncompressedBytes ?? null,
+                fastPathParserMaxDenseFormMetaCapacity: fastPathProfile?.maxDenseFormMetaCapacity ?? 0,
+                fastPathParserMaxCompressedRetryInputBytes: fastPathProfile?.maxCompressedRetryInputBytes ?? 0,
                 fastPathParserResultCopyMs: fastPathProfile?.resultCopyMs ?? null,
+                fastPathParserCompactContentMetadataGroups: fastPathProfile?.compactContentMetadataGroups ?? 0,
+                fastPathParserCompactContentMetadataBytesAvoided: fastPathProfile?.compactContentMetadataBytesAvoided ?? 0,
                 fastPathParserResultDeliveryMs: fastPathProfile?.resultDeliveryMs ?? null,
                 fastPathParserOrderedSinkWaitMs: fastPathProfile?.orderedSinkWaitMs ?? null,
                 fastPathParserBorrowedContentResultCount: fastPathProfile?.borrowedContentResultCount ?? null,
@@ -2632,11 +2928,16 @@ export class DictionaryImporter {
                 fastPathParserLookupIndexCompactMs: fastPathProfile?.lookupIndexCompactMs ?? null,
                 fastPathParserLookupIndexEncodeMs: fastPathProfile?.lookupIndexEncodeMs ?? null,
                 fastPathParserParallelWorkerCount: fastPathProfile?.parallelWorkerCount ?? null,
+                fastPathParserParallelRetiredWorkerCount: fastPathProfile?.parallelRetiredWorkerCount ?? null,
                 fastPathParserParallelPipelineGroupsPerWorker: fastPathProfile?.parallelPipelineGroupsPerWorker ?? null,
                 fastPathParserParallelGroupCount: fastPathProfile?.parallelGroupCount ?? null,
                 fastPathParserParallelWorkerWallMs: fastPathProfile?.parallelWorkerWallMs ?? null,
                 fastPathParserParallelSourceReadWallMs: fastPathProfile?.parallelSourceReadWallMs ?? null,
+                fastPathParserParallelOwnedContentBytes: fastPathProfile?.parallelOwnedContentBytes ?? null,
+                fastPathParserParallelPeakQueuedOwnedContentBytes: fastPathProfile?.parallelPeakQueuedOwnedContentBytes ?? null,
                 fastPathParserParallelSkipReason: fastPathProfile?.parallelSkipReason ?? null,
+                sourceZipLogicalRangeReadCount: sourceRangeReadCounts.logicalRequests,
+                sourceZipPhysicalRangeReadCount: sourceRangeReadCounts.physicalRanges,
                 sourceInitialPrefetchFileCount: initialSourcePrefetch.fileCount,
                 sourceInitialPrefetchEstimatedBytes: initialSourcePrefetch.estimatedBytes,
                 zipUseWebWorkers: zipWorkerPolicy.useWebWorkers,
@@ -2675,6 +2976,7 @@ export class DictionaryImporter {
             importSuccess = true;
             summaryDetails = {prefixWildcardsSupported, counts, styles, yomitanVersion, importSuccess};
             summary = this._createSummary(dictionaryTitle, version, index, summaryDetails);
+            if (sourceGenerationMedia !== null) { summary.generationMedia = sourceGenerationMedia; }
             if (sourceDictionaryTitle !== dictionaryTitle) {
                 summary.sourceTitle = sourceDictionaryTitle;
             }
@@ -2694,9 +2996,18 @@ export class DictionaryImporter {
             });
         } finally {
             acceptMediaPrefetch = false;
+            sourceMediaPreparation?.cancel();
+            if (stagedSourceMedia.preparation !== null) {
+                try {
+                    await discardStagedSourceMedia();
+                } catch (error) {
+                    importSession.recordFailure(error);
+                }
+            }
             // A failed sink can leave media decoders pending. Abort and join
             // direct reads before waiting for prefetch or closing the archive.
             await this._directZipReads?.dispose();
+            await prefetchedTagBank?.catch(() => {});
             await mediaPrefetch;
             prefetchedNoMetadataMedia.length = 0;
             eventLoopYielder.close();
@@ -2805,7 +3116,7 @@ export class DictionaryImporter {
 
     /**
      * @param {ArrayBuffer|Blob} archiveContent
-     * @returns {Promise<{fileMap: import('dictionary-importer').ArchiveFileMap, zipReader: import('@zip.js/zip.js').ZipReader<import('@zip.js/zip.js').BlobReader|import('@zip.js/zip.js').Uint8ArrayReader>}>}
+     * @returns {Promise<{fileMap: import('dictionary-importer').ArchiveFileMap, zipReader: import('@zip.js/zip.js').ZipReader<import('@zip.js/zip.js').BlobReader|import('@zip.js/zip.js').Uint8ArrayReader>, catalog: string}>}
      * @throws {Error}
      */
     async _getFilesFromArchive(archiveContent) {
@@ -2816,9 +3127,46 @@ export class DictionaryImporter {
         );
         const zipReader = /** @type {import('@zip.js/zip.js').ZipReader<import('@zip.js/zip.js').BlobReader|import('@zip.js/zip.js').Uint8ArrayReader>} */ (new ZipReader(zipFileReader));
         try {
+            if (archiveContent instanceof Blob) {
+                /** @type {RawZipPayloadReader|null} */
+                let rawReader = null;
+                const textDecoder = new TextDecoder();
+                /** @type {Promise<Map<string, import('@zip.js/zip.js').Entry>>|null} */
+                let fallback = null;
+                /**
+                 * @this {import('./dense-zip-directory.js').DenseZipEntry}
+                 * @param {import('@zip.js/zip.js').Writer<unknown>|import('@zip.js/zip.js').WritableWriter} writer
+                 * @param {import('@zip.js/zip.js').EntryGetDataOptions} [options]
+                 * @returns {Promise<unknown>}
+                 */
+                const getData = async function getDenseEntryData(writer, options = {}) {
+                    if (
+                        this.compressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES &&
+                        this.uncompressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES &&
+                        (writer instanceof TextWriter || writer instanceof Uint8ArrayWriter)
+                    ) {
+                        const signal = options.signal ?? new AbortController().signal;
+                        rawReader ??= new RawZipPayloadReader(archiveContent);
+                        const bytes = await rawReader.read(this, signal);
+                        const decoded = await inflateCompressedZipMediaBatchWasm([{...this, bytes}]);
+                        signal.throwIfAborted();
+                        return writer instanceof TextWriter ? textDecoder.decode(decoded.sources[0]) : decoded.sources[0];
+                    }
+                    fallback ??= zipReader.getEntries().then((all) => new Map(all.map((entry) => [entry.filename, entry])));
+                    const entry = (await fallback).get(this.filename);
+                    if (typeof entry?.getData !== 'function') {
+                        throw new Error(`Cannot read ${this.filename}`);
+                    }
+                    return await entry.getData(writer, options);
+                };
+                const fileMap = await readDenseZipFileMap(archiveContent, getData, () => this._throwIfCancelled());
+                if (fileMap !== null) {
+                    return {fileMap, zipReader, catalog: 'dense-zip'};
+                }
+            }
             const zipEntries = await zipReader.getEntries();
             const fileMap = this._createArchiveFileMap(zipEntries);
-            return {fileMap, zipReader};
+            return {fileMap, zipReader, catalog: 'zip.js'};
         } catch (e) {
             try {
                 await zipReader.close();
@@ -2867,9 +3215,9 @@ export class DictionaryImporter {
      */
     _findRedundantDirectories(fileMap) {
         let indexPath = '';
-        for (const file of fileMap) {
-            if (file[0].replace(/.*\//, '') === INDEX_FILE_NAME) {
-                indexPath = file[0];
+        for (const filename of fileMap.keys()) {
+            if (filename.replace(/.*\//, '') === INDEX_FILE_NAME) {
+                indexPath = filename;
             }
         }
         const redundantDirectoriesRegex = new RegExp(`.*(?=${INDEX_FILE_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`);
@@ -3141,36 +3489,14 @@ export class DictionaryImporter {
     }
 
     /**
-     * @param {string} glossaryJson
+     * Read semantic image references from rows already selected by the media hint.
+     * @param {{glossaryJson?: string, glossaryJsonBytes?: Uint8Array}} row
      * @param {import('dictionary-database').DatabaseTermEntry} entry
      * @param {import('dictionary-importer').ImportRequirement[]} requirements
      * @returns {boolean}
      */
-    _tryAddFastMediaRequirementsFromGlossaryJson(glossaryJson, entry, requirements) {
-        // Escaped property names require semantic traversal, not a partial path scan.
-        if (glossaryJson.includes('\\u')) { return false; }
-        GLOSSARY_IMAGE_PATH_PATTERN.lastIndex = 0;
-        let hasImagePathCandidate = false;
-        for (const match of glossaryJson.matchAll(GLOSSARY_IMAGE_PATH_PATTERN)) {
-            let path;
-            try {
-                path = /** @type {string} */ (parseJson(`"${match[1]}"`));
-            } catch (_) {
-                return false;
-            }
-            if (typeof path === 'string' && getImageMediaTypeFromFileName(path) !== null) {
-                hasImagePathCandidate = true;
-                break;
-            }
-        }
-        if (!hasImagePathCandidate) { return false; }
-        let glossary;
-        try {
-            glossary = /** @type {unknown} */ (parseJson(glossaryJson));
-        } catch (_) {
-            return false;
-        }
-        const paths = this._collectGlossaryImagePaths(glossary);
+    _tryAddFastMediaRequirementsFromFastRow(row, entry, requirements) {
+        const paths = tryCollectGlossaryImagePaths(this._getFastRowGlossaryJson(row));
         for (const path of paths) {
             this._addFastMediaRequirement(path, entry, requirements);
         }
@@ -3178,173 +3504,48 @@ export class DictionaryImporter {
     }
 
     /**
-     * @param {{glossaryJson?: string, glossaryJsonBytes?: Uint8Array}} row
-     * @param {import('dictionary-database').DatabaseTermEntry} entry
-     * @param {import('dictionary-importer').ImportRequirement[]} requirements
-     * @returns {boolean}
-     */
-    _tryAddFastMediaRequirementsFromFastRow(row, entry, requirements) {
-        if (row.glossaryJsonBytes instanceof Uint8Array) {
-            const candidatePaths = this._extractImagePathsFromGlossaryJsonBytes(row.glossaryJsonBytes);
-            if (candidatePaths === null || candidatePaths.length === 0) {
-                return false;
-            }
-            let glossary;
-            try {
-                glossary = /** @type {unknown} */ (parseJson(decodeUtf8Bytes(this._textDecoder, row.glossaryJsonBytes)));
-            } catch (_) {
-                return false;
-            }
-            const paths = this._collectGlossaryImagePaths(glossary);
-            for (const path of paths) {
-                this._addFastMediaRequirement(path, entry, requirements);
-            }
-            return paths.length > 0;
-        }
-        return this._tryAddFastMediaRequirementsFromGlossaryJson(this._getFastRowGlossaryJson(row), entry, requirements);
-    }
-
-    /**
-     * @param {unknown} glossary
-     * @returns {string[]}
-     */
-    _collectGlossaryImagePaths(glossary) {
-        /** @type {string[]} */
-        const paths = [];
-        if (!Array.isArray(glossary)) { return paths; }
-        for (const value of /** @type {unknown[]} */ (glossary)) {
-            if (!isJsonObject(value)) { continue; }
-            if (value.type === 'image') {
-                if (typeof value.path === 'string' && getImageMediaTypeFromFileName(value.path) !== null) {
-                    paths.push(value.path);
-                }
-                continue;
-            }
-            if (value.type === 'structured-content') {
-                this._collectStructuredContentImagePaths(value.content, paths);
-            }
-        }
-        return paths;
-    }
-
-    /**
-     * @param {unknown} content
-     * @param {string[]} paths
-     */
-    _collectStructuredContentImagePaths(content, paths) {
-        if (Array.isArray(content)) {
-            for (const item of content) {
-                this._collectStructuredContentImagePaths(item, paths);
-            }
-            return;
-        }
-        if (!(typeof content === 'object' && content !== null)) { return; }
-        const value = /** @type {Record<string, unknown>} */ (content);
-        if (value.tag === 'img') {
-            if (typeof value.path === 'string' && getImageMediaTypeFromFileName(value.path) !== null) {
-                paths.push(value.path);
-            }
-            return;
-        }
-        if (typeof value.content !== 'undefined') {
-            this._collectStructuredContentImagePaths(value.content, paths);
-        }
-    }
-
-    /**
-     * @param {Uint8Array} bytes
-     * @returns {string[]|null}
-     */
-    _extractImagePathsFromGlossaryJsonBytes(bytes) {
-        /** @type {string[]} */
-        const paths = [];
-        for (let i = 0, ii = bytes.length - JSON_PATH_KEY_BYTES.length; i <= ii; ++i) {
-            // No caller-visible requirements have been added yet; discard partial results.
-            if (bytes[i] === 0x5c && bytes[i + 1] === 0x75) { return null; }
-            if (!this._bytesMatch(bytes, i, JSON_PATH_KEY_BYTES)) { continue; }
-            let cursor = i + JSON_PATH_KEY_BYTES.length;
-            cursor = this._skipJsonWhitespaceBytes(bytes, cursor);
-            if (bytes[cursor] !== 0x3a) { continue; }
-            cursor = this._skipJsonWhitespaceBytes(bytes, cursor + 1);
-            if (bytes[cursor] !== 0x22) { continue; }
-            const tokenStart = cursor + 1;
-            cursor = tokenStart;
-            let hasEscape = false;
-            while (cursor < bytes.length) {
-                const value = bytes[cursor];
-                if (value === 0x5c) {
-                    hasEscape = true;
-                    cursor += 2;
-                    continue;
-                }
-                if (value === 0x22) { break; }
-                ++cursor;
-            }
-            if (cursor >= bytes.length) {
-                return null;
-            }
-            const tokenBytes = bytes.subarray(tokenStart, cursor);
-            let path;
-            if (hasEscape) {
-                try {
-                    path = /** @type {string} */ (parseJson(`"${decodeUtf8Bytes(this._textDecoder, tokenBytes)}"`));
-                } catch (_) {
-                    return null;
-                }
-            } else {
-                path = decodeUtf8Bytes(UTF8_FIELD_TEXT_DECODER, tokenBytes);
-            }
-            if (getImageMediaTypeFromFileName(path) !== null) {
-                paths.push(path);
-            }
-            i = cursor;
-        }
-        return paths;
-    }
-
-    /**
-     * @param {Uint8Array} bytes
-     * @param {number} offset
-     * @param {Uint8Array} needle
-     * @returns {boolean}
-     */
-    _bytesMatch(bytes, offset, needle) {
-        for (let i = 0, ii = needle.length; i < ii; ++i) {
-            if (bytes[offset + i] !== needle[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * @param {Uint8Array} bytes
-     * @param {number} offset
-     * @returns {number}
-     */
-    _skipJsonWhitespaceBytes(bytes, offset) {
-        while (offset < bytes.length) {
-            const value = bytes[offset];
-            if (value !== 0x20 && value !== 0x0a && value !== 0x0d && value !== 0x09) {
-                break;
-            }
-            ++offset;
-        }
-        return offset;
-    }
-
-    /**
      * @param {string} path
-     * @param {import('dictionary-database').DatabaseTermEntry} entry
+     * @param {import('dictionary-importer').MediaImportEntry} entry
      * @param {import('dictionary-importer').ImportRequirement[]} requirements
      */
     _addFastMediaRequirement(path, entry, requirements) {
         requirements.push({
-            type: 'structured-content-image',
-            target: {tag: 'img', path: ''},
-            source: {tag: 'img', path},
+            type: 'image-reference',
+            source: {path},
             entry,
         });
+    }
+
+    /**
+     * Keep diagnostic keys in one owned arena per projected chunk. Successful
+     * image imports need neither decoded headwords nor one retained buffer per
+     * key. Copying the exact key bytes also releases borrowed source/WASM views.
+     * @param {DirectTermChunk & {mediaRows: Array<{index: number, row: ParsedTermBankChunkRow, imagePaths?: string[]}>}} chunk
+     * @returns {import('dictionary-importer').MediaImportDiagnosticKeys|null}
+     * @throws {TermBankWasmResourceError} If key offsets would exceed the arena's index width.
+     */
+    _createMediaReferenceDiagnostics(chunk) {
+        /** @type {Array<string|Uint8Array>} */
+        const keys = [];
+        const keyBytes = (/** @type {string} */ value, /** @type {Uint8Array|undefined} */ bytes) => (
+            value.length > 0 || typeof bytes === 'undefined' ? value : bytes
+        );
+        let byteLength = 0;
+        for (const {index, row, imagePaths} of chunk.mediaRows) {
+            if (typeof imagePaths === 'undefined') { continue; }
+            const expression = keyBytes(row.expression, row.expressionBytes ?? chunk.expressionBytesList[index]);
+            const reading = chunk.readingEqualsExpressionList[index] === 1 ?
+                expression :
+                keyBytes(row.reading, row.readingBytes ?? chunk.readingBytesList[index]);
+            keys.push(expression, reading);
+            if (typeof expression !== 'string') { byteLength += expression.byteLength; }
+            if (reading !== expression && typeof reading !== 'string') { byteLength += reading.byteLength; }
+        }
+        if (keys.length === 0) { return null; }
+        if (!Number.isSafeInteger(byteLength) || byteLength > 0xffffffff) {
+            throw new TermBankWasmResourceError('Media diagnostic keys exceed their offset budget');
+        }
+        return copyMediaDiagnosticKeys(keys, byteLength);
     }
 
     /**
@@ -3416,9 +3617,26 @@ export class DictionaryImporter {
     }
 
     /**
-     * Drain media before reading the next bounded batch. In particular, do not
-     * retain the entire image corpus until one final database bulkAdd.
-     * @param {import('dictionary-importer').ImportRequirement[]} requirements
+     * No-metadata targets are already assigned before term serialization. Keep
+     * only the path and diagnostic text until the later media drain, so neither
+     * a full glossary nor its parser-backed content stays alive through here.
+     * @param {import('dictionary-importer').ImportRequirement} requirement
+     * @returns {import('dictionary-importer').DeferredMediaImportRequirement}
+     */
+    _createDeferredMediaRequirement({type, source: {path}, entry}) {
+        const {dictionary} = entry;
+        if ('diagnosticKeys' in entry) {
+            const {diagnosticKeys, diagnosticIndex} = entry;
+            return {type, source: {path}, dictionary, diagnosticKeys, diagnosticIndex};
+        }
+        const {expression, reading} = entry;
+        return {type, source: {path}, dictionary, expression, reading};
+    }
+
+    /**
+     * Resolve and store bounded media batches in order. One raw ZIP read
+     * may overlap the preceding batch’s write.
+     * @param {import('dictionary-importer').DeferredMediaImportRequirement[]} requirements
      * @param {import('dictionary-database').MediaDataArrayBufferContent[]} prefetched
      * @param {import('dictionary-importer').ArchiveFileMap} fileMap
      * @param {(media: import('dictionary-database').MediaDataArrayBufferContent[], processed: number, total: number) => Promise<void>} writeMedia
@@ -3427,7 +3645,7 @@ export class DictionaryImporter {
      * @returns {Promise<number>}
      */
     async _importDeferredMediaRequirements(requirements, prefetched, fileMap, writeMedia, rawZipPayloadReader = null, mediaMetrics = null) {
-        const maxBatchEntries = 256;
+        const maxBatchEntries = RAW_ZIP_BATCH_MAX_FILES;
         const maxBatchBytes = 4 * 1024 * 1024;
         const total = requirements.length + prefetched.length;
         let processed = 0;
@@ -3440,7 +3658,8 @@ export class DictionaryImporter {
             mediaCount += media.length;
         }
         prefetched.length = 0;
-        for (let start = 0; start < requirements.length;) {
+        const controller = new AbortController();
+        const prepareBatch = async (/** @type {number} */ start) => {
             this._throwIfCancelled();
             let end = start;
             let batchBytes = 0;
@@ -3455,14 +3674,13 @@ export class DictionaryImporter {
                 ++end;
             }
             const batchRequirements = requirements.slice(start, end);
-            let rawMediaBytesByPath;
             if (rawZipPayloadReader !== null && rawZipPayloadReader.supportsBatchReads() && batchBytes <= maxBatchBytes) {
                 /** @type {Map<string, import('dictionary-importer').ImportFileEntry>} */
                 const filesByPath = new Map();
                 /** @type {Map<import('@zip.js/zip.js').Entry, string>} */
                 const pathByFile = new Map();
                 for (const requirement of batchRequirements) {
-                    if (requirement.type !== 'image' && requirement.type !== 'structured-content-image') { continue; }
+                    if (requirement.type !== 'image' && requirement.type !== 'structured-content-image' && requirement.type !== 'image-reference') { continue; }
                     const path = requirement.source.path;
                     if (
                         filesByPath.has(path) ||
@@ -3493,8 +3711,9 @@ export class DictionaryImporter {
                     const readStart = Date.now();
                     const rawBatch = await rawZipPayloadReader.readBatch(
                         /** @type {import('@zip.js/zip.js').Entry[]} */ (files),
-                        void 0,
+                        controller.signal,
                         () => !this._ignoreCancellation && this._isCancelled(),
+                        'cached-media',
                     );
                     if (rawBatch !== null && rawBatch.sources.length === files.length) {
                         this._throwIfCancelled();
@@ -3504,29 +3723,59 @@ export class DictionaryImporter {
                             mediaMetrics.mediaZipBatchEntryCount += rawBatch.sources.length;
                             mediaMetrics.mediaZipBatchRangeBytes += rawBatch.rangeReadBytes;
                         }
-                        const inflateStart = Date.now();
-                        const inflated = await inflateCompressedZipMediaBatchWasm(rawBatch.sources);
-                        this._throwIfCancelled();
-                        rawMediaBytesByPath = new Map();
-                        for (let i = 0; i < rawBatch.sources.length; ++i) {
-                            const source = rawBatch.sources[i];
-                            const path = pathByFile.get(/** @type {import('@zip.js/zip.js').Entry} */ (source.file));
-                            if (typeof path !== 'undefined') { rawMediaBytesByPath.set(path, inflated.sources[i]); }
-                        }
-                        if (mediaMetrics !== null) {
-                            mediaMetrics.mediaZipBatchInflateMs += Math.max(0, Date.now() - inflateStart);
-                            mediaMetrics.mediaZipBatchCompressedBytes += inflated.compressedBytes;
-                            mediaMetrics.mediaZipBatchUncompressedBytes += inflated.uncompressedBytes;
-                        }
+                        return {batchRequirements, end, rawBatch, pathByFile};
                     }
                 }
             }
-            const {media} = await this._resolveAsyncRequirements(batchRequirements, fileMap, rawMediaBytesByPath);
-            this._throwIfCancelled();
-            processed += end - start;
-            await writeMedia(media, processed, total);
-            mediaCount += media.length;
-            start = end;
+            return {batchRequirements, end, rawBatch: null, pathByFile: null};
+        };
+
+        let pending = requirements.length === 0 ? null : prepareBatch(0);
+        let start = 0;
+        try {
+            while (pending !== null) {
+                const {batchRequirements, end, rawBatch, pathByFile} = await pending;
+                this._throwIfCancelled();
+                let rawMediaBytesByPath;
+                if (rawBatch !== null && pathByFile !== null) {
+                    const inflateStart = Date.now();
+                    const inflated = await inflateCompressedZipMediaBatchWasm(rawBatch.sources);
+                    this._throwIfCancelled();
+                    rawMediaBytesByPath = new Map();
+                    for (let i = 0; i < rawBatch.sources.length; ++i) {
+                        const source = rawBatch.sources[i];
+                        const path = pathByFile.get(/** @type {import('@zip.js/zip.js').Entry} */ (source.file));
+                        if (typeof path !== 'undefined') { rawMediaBytesByPath.set(path, inflated.sources[i]); }
+                    }
+                    if (mediaMetrics !== null) {
+                        mediaMetrics.mediaZipBatchInflateMs += Math.max(0, Date.now() - inflateStart);
+                        mediaMetrics.mediaZipBatchCompressedBytes += inflated.compressedBytes;
+                        mediaMetrics.mediaZipBatchUncompressedBytes += inflated.uncompressedBytes;
+                    }
+                }
+                /** @type {Map<string, import('dictionary-database').MediaDataArrayBufferContent>} */
+                const mediaByPath = new Map();
+                /** @type {import('dictionary-importer').ImportRequirementContext} */
+                const context = {fileMap, media: mediaByPath, ...(typeof rawMediaBytesByPath === 'undefined' ? {} : {rawMediaBytesByPath})};
+                await this._runWithConcurrencyLimit(batchRequirements, this._mediaResolutionConcurrency, async (requirement) => {
+                    await this._getImageMedia(context, requirement.source.path, requirement);
+                });
+                this._throwIfCancelled();
+                const media = [...mediaByPath.values()];
+                processed += end - start;
+                // Start only the next raw read. The current resolver has
+                // settled so its cache updates are visible to the next plan.
+                pending = end < requirements.length ? prepareBatch(end) : null;
+                void pending?.catch(() => {});
+                await writeMedia(media, processed, total);
+                mediaCount += media.length;
+                start = end;
+            }
+        } finally {
+            // Blob reads themselves cannot be cancelled mid-flight. Join
+            // the lookahead before the import session can close the archive.
+            controller.abort();
+            await pending?.catch(() => {});
         }
         return mediaCount;
     }
@@ -3588,6 +3837,9 @@ export class DictionaryImporter {
      */
     async _resolveAsyncRequirement(context, requirement) {
         switch (requirement.type) {
+            case 'image-reference':
+                await this._getImageMedia(context, requirement.source.path, requirement.entry);
+                break;
             case 'image':
                 await this._resolveDictionaryTermGlossaryImage(
                     context,
@@ -3621,6 +3873,8 @@ export class DictionaryImporter {
         }
 
         switch (requirement.type) {
+            case 'image-reference':
+                return true;
             case 'image':
                 this._assignResolvedImageData(requirement.target, requirement.source, cachedMetadata.width, cachedMetadata.height);
                 return true;
@@ -3743,7 +3997,7 @@ export class DictionaryImporter {
     /**
      * @param {import('dictionary-importer').ImportRequirementContext} context
      * @param {string} path
-     * @param {import('dictionary-database').DatabaseTermEntry} entry
+     * @param {import('dictionary-importer').MediaImportEntry} entry
      * @returns {Promise<import('dictionary-database').MediaDataArrayBufferContent>}
      */
     async _getImageMedia(context, path, entry) {
@@ -3755,7 +4009,16 @@ export class DictionaryImporter {
          * @returns {Error}
          */
         const createError = (message) => {
-            const {expression, reading} = entry;
+            let expression;
+            let reading;
+            if ('diagnosticKeys' in entry) {
+                const {bytes, spans, decodedKeys} = entry.diagnosticKeys;
+                const index = entry.diagnosticIndex * 4;
+                expression = decodedKeys?.get(index / 2) ?? decodeUtf8Bytes(UTF8_FIELD_TEXT_DECODER, bytes.subarray(spans[index], spans[index] + spans[index + 1]));
+                reading = decodedKeys?.get(index / 2 + 1) ?? decodeUtf8Bytes(UTF8_FIELD_TEXT_DECODER, bytes.subarray(spans[index + 2], spans[index + 2] + spans[index + 3]));
+            } else {
+                ({expression, reading} = entry);
+            }
             const readingSource = reading.length > 0 ? ` (${reading})` : '';
             return new Error(`${message} at path ${JSON.stringify(path)} for ${expression}${readingSource} in ${dictionary}`);
         };
@@ -4203,10 +4466,10 @@ export class DictionaryImporter {
 
     /**
      * @param {import('dictionary-importer').ArchiveFileMap} fileMap
-     * @param {import('dictionary-importer').QueryDetails} queryDetails
+     * @param {import('dictionary-importer').QueryDetails} [queryDetails]
      * @returns {import('dictionary-importer').QueryResult}
      */
-    _getArchiveFiles(fileMap, queryDetails) {
+    _getArchiveFiles(fileMap, queryDetails = ARCHIVE_BANK_QUERY_DETAILS) {
         /** @type {import('dictionary-importer').QueryResult} */
         const results = new Map();
 
@@ -4214,13 +4477,21 @@ export class DictionaryImporter {
             results.set(fileType, []);
         }
 
-        for (const [fileName, fileEntry] of fileMap.entries()) {
+        const standardBankQueries = queryDetails === ARCHIVE_BANK_QUERY_DETAILS;
+        for (const fileName of fileMap.keys()) {
+            // Every built-in bank pattern starts with "t" or "k". Most media
+            // names cannot match; keep custom patterns on their original path.
+            if (standardBankQueries) {
+                const firstCharacter = fileName.charCodeAt(0);
+                if (firstCharacter !== 0x74 && firstCharacter !== 0x6b) { continue; }
+            }
             for (const [fileType, fileNameFormat] of queryDetails) {
                 if (!fileNameFormat.test(fileName)) { continue; }
                 const entries = results.get(fileType);
 
                 if (typeof entries !== 'undefined') {
-                    entries.push(fileEntry);
+                    const fileEntry = fileMap.get(fileName);
+                    if (typeof fileEntry !== 'undefined') { entries.push(fileEntry); }
                     break;
                 }
             }
@@ -4253,9 +4524,10 @@ export class DictionaryImporter {
         if (manifest.termBanksByArtifact.size === 0) { return false; }
         /** @type {ImportFileEntry[]} */
         const termFiles = [];
-        for (const [filename, fileEntry] of fileMap.entries()) {
+        for (const filename of fileMap.keys()) {
             if (/^term_bank_(\d+)\.json$/.test(filename)) {
-                termFiles.push(fileEntry);
+                const fileEntry = fileMap.get(filename);
+                if (typeof fileEntry !== 'undefined') { termFiles.push(fileEntry); }
             }
         }
 
@@ -4621,6 +4893,33 @@ export class DictionaryImporter {
     }
 
     /**
+     * This is an eligibility hint from the selected raw term banks, not an
+     * output-size estimate. Check every entry even after the worker threshold
+     * is reached so missing or malformed metadata always declines the hint.
+     * @param {ImportFileEntry[]} termFiles
+     * @returns {number|null}
+     */
+    _getRawTermBankSourceBytes(termFiles) {
+        let total = 0;
+        try {
+            for (const file of termFiles) {
+                const size = /** @type {unknown} */ (Reflect.get(file, 'uncompressedSize'));
+                if (
+                    typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 ||
+                    size > Number.MAX_SAFE_INTEGER - total
+                ) {
+                    return null;
+                }
+                total += size;
+            }
+        } catch (_) {
+            // A performance hint must not add a failure to the import path.
+            return null;
+        }
+        return total;
+    }
+
+    /**
      * @param {Uint8Array|null} packedTermArtifactBytes
      * @param {Uint8Array|null} sharedGlossaryArtifactBytes
      * @param {{termBanksByArtifact: Map<string, {packedOffset: number, packedLength: number, rows: number|null}>}|null} termArtifactManifest
@@ -4834,9 +5133,10 @@ export class DictionaryImporter {
      * @param {(termList: import('dictionary-database').DatabaseTermEntry[], requirements: import('dictionary-importer').ImportRequirement[]|null, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void} [onChunk]
      * @param {Uint8Array|Uint8Array[]|Promise<Uint8Array|Uint8Array[]>|import('./term-bank-source-pipeline.js').DeferredTermBankSourceBatch|{loaders: Array<() => Promise<Uint8Array|{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string}>>, estimatedByteLengths: number[], compressed?: boolean}|null} [preloadedBytes]
      * @param {number|null} [wasmRowChunkSizeOverride]
+     * @param {boolean} [allowNativeImageProjection]
      * @returns {Promise<{termList: import('dictionary-database').DatabaseTermEntry[], requirements: import('dictionary-importer').ImportRequirement[]|null}>}
      */
-    async _readTermBankFileFast(termFile, version, dictionaryTitle, prefixWildcardsSupported, useMediaPipeline, enableTermEntryContentDedup, termContentStorageMode, onChunk = void 0, preloadedBytes = null, wasmRowChunkSizeOverride = null) {
+    async _readTermBankFileFast(termFile, version, dictionaryTitle, prefixWildcardsSupported, useMediaPipeline, enableTermEntryContentDedup, termContentStorageMode, onChunk = void 0, preloadedBytes = null, wasmRowChunkSizeOverride = null, allowNativeImageProjection = false) {
         this._lastFastTermBankReadProfile = null;
         /** @type {import('./term-bank-source-pipeline.js').DeferredTermBankSourceBatch|null} */
         let deferredSourceBatch = null;
@@ -4943,10 +5243,33 @@ export class DictionaryImporter {
                 }
                 if (useDirectArtifactChunkImport) {
                     const tMaterializationStart = Date.now();
-                    const columnChunk = /** @type {DirectTermChunk & {mediaRows: Array<{index: number, row: ParsedTermBankChunkRow}>}} */ (/** @type {unknown} */ (parsedRows));
-                    const {mediaRows, ...columnPayload} = columnChunk;
+                    const columnChunk = /** @type {DirectTermChunk & {mediaRows: Array<{index: number, row: ParsedTermBankChunkRow, imagePaths?: string[]}>, projectedMedia?: import('./term-bank-wasm-parser.js').ProjectedMediaReferences}} */ (/** @type {unknown} */ (parsedRows));
+                    const {mediaRows, projectedMedia, ...columnPayload} = columnChunk;
                     if (requirementsForChunk !== null) {
-                        for (const {index, row} of mediaRows) {
+                        const diagnosticKeys = this._createMediaReferenceDiagnostics(columnChunk);
+                        let diagnosticIndex = 0;
+                        let projectedIndex = 0;
+                        let projectedPathStart = 0;
+                        const addProjectedReferencesBefore = (/** @type {number} */ nextIndex) => {
+                            if (typeof projectedMedia === 'undefined') { return; }
+                            const {rowIndexes, pathEnds, paths, diagnosticKeys: projectedDiagnosticKeys} = projectedMedia;
+                            while (projectedIndex < rowIndexes.length && rowIndexes[projectedIndex] < nextIndex) {
+                                const entry = {dictionary: dictionaryTitle, diagnosticKeys: projectedDiagnosticKeys, diagnosticIndex: projectedIndex};
+                                const pathEnd = pathEnds[projectedIndex];
+                                for (let i = projectedPathStart; i < pathEnd; ++i) {
+                                    this._addFastMediaRequirement(paths[i], entry, requirementsForChunk);
+                                }
+                                projectedPathStart = pathEnd;
+                                ++projectedIndex;
+                            }
+                        };
+                        for (const {index, row, imagePaths} of mediaRows) {
+                            addProjectedReferencesBefore(index);
+                            if (typeof imagePaths !== 'undefined' && diagnosticKeys !== null) {
+                                const entry = {dictionary: dictionaryTitle, diagnosticKeys, diagnosticIndex: diagnosticIndex++};
+                                for (const path of imagePaths) { this._addFastMediaRequirement(path, entry, requirementsForChunk); }
+                                continue;
+                            }
                             const expression = row.expression.length > 0 ? row.expression : decodeUtf8Bytes(UTF8_FIELD_TEXT_DECODER, row.expressionBytes ?? columnChunk.expressionBytesList[index]);
                             let reading = expression;
                             if (columnChunk.readingEqualsExpressionList[index] !== 1) {
@@ -4985,6 +5308,7 @@ export class DictionaryImporter {
                                 }
                             }
                         }
+                        addProjectedReferencesBefore(Infinity);
                     }
                     importerMaterializationMs += Math.max(0, Date.now() - tMaterializationStart);
                     const tChunkSinkStart = Date.now();
@@ -4993,6 +5317,12 @@ export class DictionaryImporter {
                             ...columnPayload,
                             dictionary: dictionaryTitle,
                             dictionaryTotalRows: chunkProgress.totalRows,
+                            isCompleteCompressedSourceGroup: (
+                                lazySourceBatch?.compressed === true &&
+                                (requirementsForChunk === null || useMediaDirectArtifactChunkImport) &&
+                                columnPayload.contentRowStart === 0 &&
+                                columnPayload.contentDedupPlan?.sourceRowCount === columnPayload.rowCount
+                            ),
                             contentDictNameList: null,
                             uniformContentDictName: RAW_TERM_CONTENT_TOKEN_DICT_NAME,
                         },
@@ -5190,12 +5520,14 @@ export class DictionaryImporter {
                 skipTagRuleDecode: usePrecomputedContentForMediaRows,
                 lazyGlossaryDecode: useLazyGlossaryDecode,
                 mediaHintFastScan: useMediaHintFastScan,
+                projectImagePaths: useMediaDirectArtifactChunkImport && allowNativeImageProjection,
                 validateGlossaryTypes: true,
                 computeContentHashes: enableTermEntryContentDedup,
                 emitContentSlab: useDirectArtifactChunkImport && enableTermEntryContentDedup,
                 emitTokenBinaryContent: useDirectArtifactChunkImport,
                 emitTermByteLists: !useDirectArtifactChunkImport,
                 prepareLookupIndexes: useDirectArtifactChunkImport,
+                prepareLookupRoute: useDirectArtifactChunkImport && this._prepareExactLookupRoute,
                 maxPendingChunks: useDirectArtifactChunkImport ? 2 : 1,
             };
             const parseTermBankChunks = useDirectArtifactChunkImport ? parseTermBankWithWasmColumnChunks : parseTermBankWithWasmChunks;

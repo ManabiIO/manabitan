@@ -26,12 +26,65 @@ const DERIVED_HEADER_U32_COUNT = 8;
 const DERIVED_HEADER_BYTES = DERIVED_HEADER_U32_COUNT * 4;
 const CONTAINER_MAGIC = 0x37494c4d;
 const RADIX_SIZE = 257;
-const U32_NULL = 0xffffffff;
 const U16_NULL = 0xffff;
 const READING_EQUALS_EXPRESSION_U32 = 0xffffffff;
 const COMPACT_INDEX_FORMAT_VERSION = 7;
 const WIDE_SEQUENCE_INDEX_FORMAT_VERSION = 8;
 const HASH_SLOT_TARGET_LOAD = 4;
+
+/** @typedef {Readonly<{baseLength: number, derivedLength: number, baseHash: number, derivedHash: number}>} NativeTermLookupEncodingProof */
+/** @type {WeakMap<Uint8Array, NativeTermLookupEncodingProof>} */
+const nativeTermLookupEncodings = new WeakMap();
+/** @type {WeakMap<Uint8Array, {offset: number, length: number, proof: NativeTermLookupEncodingProof}>} */
+const nativeTermLookupWriterPayloads = new WeakMap();
+
+/**
+ * The bundled native encoder validates its inputs and writes all v7 key,
+ * posting, and sequence columns by construction. The supplied checksums were
+ * computed on the encoder's output before it was exposed. A worker transfer
+ * or internal copy must carry those original checksums, without rehashing.
+ * @param {Uint8Array} bytes
+ * @param {NativeTermLookupEncodingProof} proof
+ */
+export function rememberNativeTermLookupEncoding(bytes, proof) {
+    if (
+        bytes instanceof Uint8Array && bytes.buffer instanceof ArrayBuffer &&
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength &&
+        Number.isSafeInteger(proof?.baseLength) && proof.baseLength >= BASE_HEADER_BYTES &&
+        Number.isSafeInteger(proof.derivedLength) && proof.derivedLength >= DERIVED_HEADER_BYTES &&
+        CONTAINER_HEADER_BYTES + proof.baseLength + proof.derivedLength === bytes.byteLength &&
+        Number.isInteger(proof.baseHash) && (proof.baseHash >>> 0) === proof.baseHash &&
+        Number.isInteger(proof.derivedHash) && (proof.derivedHash >>> 0) === proof.derivedHash
+    ) {
+        nativeTermLookupEncodings.set(bytes, Object.freeze({...proof}));
+    }
+}
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {NativeTermLookupEncodingProof|null}
+ */
+export function getNativeTermLookupEncoding(bytes) {
+    return nativeTermLookupEncodings.get(bytes) ?? null;
+}
+
+/**
+ * Copies the payload into the same private writer chunk that is used both for
+ * the durable index and for the retained route. The proof covers only this
+ * copied range; it never attaches to a disk read or a borrowed buffer.
+ * @param {Uint8Array} chunk
+ * @param {number} offset
+ * @param {Uint8Array} bytes
+ * @param {NativeTermLookupEncodingProof|null} nativeProof
+ */
+export function copyTermLookupWriterPayload(chunk, offset, bytes, nativeProof) {
+    chunk.set(bytes, offset);
+    if (nativeProof !== null && nativeTermLookupEncodings.get(bytes) === nativeProof) {
+        nativeTermLookupWriterPayloads.set(chunk, {offset, length: bytes.byteLength, proof: nativeProof});
+    } else {
+        nativeTermLookupWriterPayloads.delete(chunk);
+    }
+}
 
 /**
  * @typedef {object} PersistedTermLookupIndex
@@ -283,7 +336,7 @@ export function encodePersistedTermLookupIndex(rows) {
 }
 
 /**
- * @param {{keyBytes: Uint8Array, keyOffsets: Uint32Array, keyCount?: number, expressionKeys: Uint32Array, readingKeys: Uint32Array, readingEqualsExpressionList?: boolean[]|Uint8Array, sequenceValues: Int32Array|Float64Array, readingPostingCount: number, keyHashes?: Uint32Array}} plan
+ * @param {{keyBytes: Uint8Array, keyOffsets: Uint32Array, keyCount?: number, expressionKeys: Uint16Array|Uint32Array, readingKeys: Uint16Array|Uint32Array, readingEqualsExpressionList?: boolean[]|Uint8Array, sequenceValues: Int32Array|Float64Array, readingPostingCount: number, keyHashes?: Uint32Array}} plan
  * @param {boolean} [directArena=false]
  * @returns {Uint8Array}
  * @throws {RangeError} If one chunk cannot represent all interned keys.
@@ -688,20 +741,33 @@ export function parsePersistedTermLookupIndex(bytes) {
  * checksum. Structural validation remains strict, but recalculating every key
  * hash would duplicate the immediately preceding full-payload integrity pass.
  * @param {Uint8Array} bytes
+ * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
+ * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
-export function parseChecksummedPersistedTermLookupIndex(bytes) {
-    return parsePersistedTermLookupIndexInternal(bytes, false);
+export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null, writerEvidence = null) {
+    const writerRange = writerEvidence === null ? void 0 : nativeTermLookupWriterPayloads.get(writerEvidence.chunk);
+    const hasNativeWriterProof = (
+        typeof writerRange !== 'undefined' && writerEvidence !== null &&
+        bytes.buffer === writerEvidence.chunk.buffer &&
+        bytes.byteOffset === writerEvidence.chunk.byteOffset + writerRange.offset &&
+        bytes.byteLength === writerRange.length &&
+        writerEvidence.baseHash === writerRange.proof.baseHash &&
+        writerEvidence.derivedHash === writerRange.proof.derivedHash
+    );
+    return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact, hasNativeWriterProof);
 }
 
 /**
  * @param {Uint8Array} bytes
  * @param {boolean} validateKeyHashBuckets
+ * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @returns {PersistedTermLookupIndex}
+ * @param {boolean} [hasNativeWriterProof=false]
  * @throws {Error} If the persisted index is malformed.
  */
-function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets) {
+function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, validateCompact = null, hasNativeWriterProof = false) {
     if (bytes.byteLength < (CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES + DERIVED_HEADER_BYTES) || (bytes.byteOffset & 3) !== 0) {
         throw new Error('Invalid persisted term lookup index header');
     }
@@ -813,8 +879,6 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets) {
     const sequenceNext = takeCompact(sequenceKeyCount);
     const sequencePostingOffsets = takeCompact(sequenceKeyCount + 1);
     const sequencePostingRows = takeCompact(sequencePostingCount);
-    validateOffsets(expressionPostingOffsets, expressionPostingRows.length);
-    validateOffsets(readingPostingOffsets, readingPostingRows.length);
     const index = {
         keyBytes,
         keyOffsets,
@@ -839,7 +903,12 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets) {
         forwardReady: false,
         reverseReady: false,
     };
-    validateIndex(index, validateKeyHashBuckets, false);
+    if (
+        (!hasNativeWriterProof || formatVersion !== COMPACT_INDEX_FORMAT_VERSION) &&
+        (validateCompact === null || !validateCompact(bytes, index))
+    ) {
+        validateIndex(index, validateKeyHashBuckets);
+    }
     return index;
 }
 
@@ -854,6 +923,52 @@ export function findExactRows(index, query, field, queryHash = hashBytes(query))
     const key = findKey(index, query, queryHash);
     if (key < 0) { return []; }
     return getPostingRows(index, key, field);
+}
+
+/**
+ * Returns the chunk-local key ID for an exact byte match, or -1 on a miss.
+ * Key IDs can be compared with validated per-row expression/reading columns.
+ * @param {PersistedTermLookupIndex} index
+ * @param {Uint8Array} query
+ * @param {number} [queryHash]
+ * @returns {number}
+ */
+export function findExactKey(index, query, queryHash = hashBytes(query)) {
+    return findKey(index, query, queryHash);
+}
+
+/**
+ * Probes the key table of a complete, writer-owned index payload without reading
+ * postings or validating file snapshots. Never use this to route persisted input.
+ * @param {Uint8Array} bytes
+ * @param {Array<{bytes: Uint8Array, hash: number}>} queries
+ * @param {Uint32Array} keyOffsetScratch
+ * @returns {boolean}
+ * @throws {Error} If the encoded key layout is invalid.
+ */
+export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) {
+    const {base, derived} = splitPersistedTermLookupIndex(bytes);
+    const baseHeader = new Uint32Array(base.buffer, base.byteOffset, BASE_HEADER_U32_COUNT);
+    const derivedHeader = new Uint32Array(derived.buffer, derived.byteOffset, DERIVED_HEADER_U32_COUNT);
+    const keyCount = baseHeader[1];
+    const keyBytesLength = baseHeader[2];
+    const keySlotCount = derivedHeader[2];
+    const lengthsStart = BASE_HEADER_BYTES + align4(keyBytesLength);
+    if (
+        keyCount === 0 || keyCount >= U16_NULL || derivedHeader[1] !== keyCount ||
+        !isPowerOfTwo(keySlotCount) || lengthsStart + keyCount * 2 > base.byteLength ||
+        DERIVED_HEADER_BYTES + (keySlotCount + keyCount) * 2 > derived.byteLength
+    ) {
+        throw new Error('Invalid owned term lookup key table');
+    }
+    const keyHeads = new Uint16Array(derived.buffer, derived.byteOffset + DERIVED_HEADER_BYTES, keySlotCount);
+    if (!queries.some(({bytes: query, hash}) => query.length > 0 && keyHeads[hash & (keySlotCount - 1)] !== U16_NULL)) { return false; }
+    const keyNext = new Uint16Array(derived.buffer, keyHeads.byteOffset + keyHeads.byteLength, keyCount);
+    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + keyBytesLength);
+    const keyLengths = new Uint16Array(base.buffer, base.byteOffset + lengthsStart, keyCount);
+    const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength, keyOffsetScratch);
+    const keyTable = {keyBytes, keyOffsets, keyHeads, keyNext};
+    return queries.some(({bytes: query, hash}) => findKey(keyTable, query, hash) >= 0);
 }
 
 /**
@@ -1046,11 +1161,11 @@ export function getPersistedTermSequence(index, row) {
 }
 
 /**
- * @param {PersistedTermLookupIndex} index
+ * @param {Pick<PersistedTermLookupIndex, 'keyBytes'|'keyOffsets'|'keyHeads'|'keyNext'>} index
  * @param {Uint8Array} query
  * @param {number} [queryHash]
  * @returns {number}
- * @throws {Error} If a persisted key hash chain is cyclic.
+ * @throws {Error} If a persisted key hash chain is invalid.
  */
 function findKey(index, query, queryHash = hashBytes(query)) {
     if (query.byteLength === 0) { return -1; }
@@ -1061,6 +1176,7 @@ function findKey(index, query, queryHash = hashBytes(query)) {
         key = index.keyNext[key]
     ) {
         if (++visited > index.keyNext.length) { throw new Error('Cyclic persisted term lookup hash chain'); }
+        if (key >= index.keyNext.length) { throw new Error('Invalid persisted term lookup hash key'); }
         if (keyBytesEqual(index.keyBytes, index.keyOffsets, key, query)) { return key; }
     }
     return -1;
@@ -1094,27 +1210,13 @@ function appendPostingRows(index, key, field, output, rowOffset) {
 }
 
 /**
+ * Checks the lookup tables after the parser has established all dimensions and
+ * key boundaries.
  * @param {PersistedTermLookupIndex} index
- * @param {boolean} [validateKeyHashBuckets=true]
- * @param {boolean} [postingKeysValidated=false]
- * @throws {Error} If an index reference or boundary is invalid.
+ * @param {boolean} validateKeyHashBuckets
+ * @throws {Error} If a posting has an invalid, missing or duplicate row reference.
  */
-function validateIndex(index, validateKeyHashBuckets = true, postingKeysValidated = false) {
-    const keyCount = index.keyOffsets.length - 1;
-    const rowCount = index.expressionKeys.length;
-    if (
-        index.keyOffsets[0] !== 0 ||
-        index.keyOffsets[keyCount] !== index.keyBytes.byteLength ||
-        index.readingKeys.length !== rowCount ||
-        index.sequenceRowKeys.length !== rowCount ||
-        index.sequenceNext.length !== index.sequenceKeys.length ||
-        index.sequencePostingOffsets.length !== index.sequenceKeys.length + 1
-    ) {
-        throw new Error('Invalid persisted term lookup index boundaries');
-    }
-    for (let key = 0; key < keyCount; ++key) {
-        if (index.keyOffsets[key] >= index.keyOffsets[key + 1]) { throw new Error('Invalid persisted term lookup key boundary'); }
-    }
+function validateIndex(index, validateKeyHashBuckets) {
     validateKeyHashChains(
         index.keyHeads,
         index.keyNext,
@@ -1122,29 +1224,22 @@ function validateIndex(index, validateKeyHashBuckets = true, postingKeysValidate
         index.keyOffsets,
         validateKeyHashBuckets,
     );
-    if (!postingKeysValidated) {
-        validateOffsets(index.expressionPostingOffsets, index.expressionPostingRows.length);
-        validateOffsets(index.readingPostingOffsets, index.readingPostingRows.length);
-    }
+    const rowCount = index.expressionKeys.length;
     const rowSeen = new Uint8Array(rowCount);
-    if (!postingKeysValidated) {
-        validatePostingRows(
-            index.expressionPostingOffsets,
-            index.expressionPostingRows,
-            index.expressionKeys,
-            U16_NULL,
-            rowSeen,
-            1,
-        );
-        validatePostingRows(
-            index.readingPostingOffsets,
-            index.readingPostingRows,
-            index.readingKeys,
-            U16_NULL,
-            rowSeen,
-            2,
-        );
-    }
+    validatePostingRows(
+        index.expressionPostingOffsets,
+        index.expressionPostingRows,
+        index.expressionKeys,
+        rowSeen,
+        1,
+    );
+    validatePostingRows(
+        index.readingPostingOffsets,
+        index.readingPostingRows,
+        index.readingKeys,
+        rowSeen,
+        2,
+    );
     validateSequenceIndex(
         index.sequenceHeads,
         index.sequenceNext,
@@ -1155,14 +1250,20 @@ function validateIndex(index, validateKeyHashBuckets = true, postingKeysValidate
         rowSeen,
         3,
     );
-    if (index.forwardReady) {
-        validateForwardIndex(index);
+    // Every posting has a distinct row with the corresponding key. Expression
+    // postings already number exactly one per row. For optional columns, check
+    // that the posting counts cover every row where the key is present.
+    let readingKeyCount = 0;
+    let sequenceKeyCount = 0;
+    for (let row = 0; row < rowCount; ++row) {
+        if (index.readingKeys[row] !== U16_NULL) { ++readingKeyCount; }
+        if (index.sequenceRowKeys[row] !== U16_NULL) { ++sequenceKeyCount; }
     }
-    if (index.reverseReady) {
-        if (index.keyReverseOrder === null || index.keyReverseRadix === null) {
-            throw new Error('Invalid persisted reverse term lookup index');
-        }
-        validateReferences(index.keyReverseOrder, keyCount);
+    if (readingKeyCount !== index.readingPostingRows.length) {
+        throw new Error('Incomplete persisted term lookup posting rows');
+    }
+    if (sequenceKeyCount !== index.sequencePostingRows.length) {
+        throw new Error('Incomplete persisted sequence lookup postings');
     }
 }
 
@@ -1170,11 +1271,14 @@ function validateIndex(index, validateKeyHashBuckets = true, postingKeysValidate
  * Reconstructs cumulative key offsets from compact persisted UTF-8 lengths.
  * @param {Uint16Array} lengths
  * @param {number} keyBytesLength
+ * @param {Uint32Array} [scratch]
  * @returns {Uint32Array}
  * @throws {Error} If a key is empty or lengths do not cover the key arena.
  */
-function reconstructKeyOffsets(lengths, keyBytesLength) {
-    const offsets = new Uint32Array(lengths.length + 1);
+function reconstructKeyOffsets(lengths, keyBytesLength, scratch = void 0) {
+    const offsets = typeof scratch !== 'undefined' && scratch.length > lengths.length ?
+        scratch.subarray(0, lengths.length + 1) :
+        new Uint32Array(lengths.length + 1);
     let offset = 0;
     for (let key = 0; key < lengths.length; ++key) {
         offsets[key] = offset;
@@ -1231,25 +1335,30 @@ function validateKeyHashChains(heads, next, keyBytes, keyOffsets, validateHashBu
  * @param {Uint16Array|Uint32Array} offsets
  * @param {Uint16Array|Uint32Array} rows
  * @param {Uint16Array|Uint32Array} keys
- * @param {number} skipKey
  * @param {Uint8Array} seen
  * @param {number} marker
  * @throws {Error} If a posting is duplicated, missing, or assigned to the wrong key.
  */
-function validatePostingRows(offsets, rows, keys, skipKey, seen, marker) {
+function validatePostingRows(offsets, rows, keys, seen, marker) {
+    const end = rows.length;
+    if (offsets[0] !== 0 || offsets[offsets.length - 1] !== end) {
+        throw new Error('Invalid persisted term lookup posting offsets');
+    }
+    let start = 0;
     for (let key = 0; key < offsets.length - 1; ++key) {
-        for (let i = offsets[key]; i < offsets[key + 1]; ++i) {
+        const stop = offsets[key + 1];
+        // Check each range before reading its postings.
+        if (stop < start || stop > end) {
+            throw new Error('Invalid persisted term lookup posting order');
+        }
+        for (let i = start; i < stop; ++i) {
             const row = rows[i];
             if (keys[row] !== key || seen[row] === marker) {
                 throw new Error('Invalid persisted term lookup posting row');
             }
             seen[row] = marker;
         }
-    }
-    for (let row = 0; row < keys.length; ++row) {
-        if ((keys[row] !== skipKey) !== (seen[row] === marker)) {
-            throw new Error('Incomplete persisted term lookup posting rows');
-        }
+        start = stop;
     }
 }
 
@@ -1265,7 +1374,9 @@ function validatePostingRows(offsets, rows, keys, skipKey, seen, marker) {
  * @throws {Error} If a sequence key or posting is invalid, duplicated, or missing.
  */
 function validateSequenceIndex(heads, next, keys, postingOffsets, postingRows, rowKeys, seen, marker) {
-    validateOffsets(postingOffsets, postingRows.length);
+    if (postingOffsets[0] !== 0 || postingOffsets[postingOffsets.length - 1] !== postingRows.length) {
+        throw new Error('Invalid persisted term lookup posting offsets');
+    }
     const keySeen = new Uint8Array(keys.length);
     let seenKeyCount = 0;
     for (let slot = 0; slot < heads.length; ++slot) {
@@ -1295,62 +1406,20 @@ function validateSequenceIndex(heads, next, keys, postingOffsets, postingRows, r
         throw new Error('Incomplete persisted sequence lookup hash chains');
     }
     for (let key = 0; key < keys.length; ++key) {
-        if (postingOffsets[key] >= postingOffsets[key + 1]) {
+        const start = postingOffsets[key];
+        const stop = postingOffsets[key + 1];
+        if (stop < start || stop > postingRows.length) {
+            throw new Error('Invalid persisted term lookup posting order');
+        }
+        if (start >= stop) {
             throw new Error('Incomplete persisted sequence lookup postings');
         }
-        for (let i = postingOffsets[key]; i < postingOffsets[key + 1]; ++i) {
+        for (let i = start; i < stop; ++i) {
             const row = postingRows[i];
             if (row >= seen.length || seen[row] === marker || rowKeys[row] !== key) {
                 throw new Error('Invalid persisted sequence lookup posting row');
             }
             seen[row] = marker;
-        }
-    }
-    for (let row = 0; row < rowKeys.length; ++row) {
-        const key = Number(rowKeys[row]);
-        if (
-            (key === U16_NULL) !== (seen[row] !== marker) ||
-            (key !== U16_NULL && key >= keys.length)
-        ) {
-            throw new Error('Incomplete persisted sequence lookup postings');
-        }
-    }
-}
-
-/**
- * @param {PersistedTermLookupIndex} index
- * @throws {Error} If the persisted forward order is not a sorted permutation.
- */
-function validateForwardIndex(index) {
-    const {keyOrder, keyRadix, keyBytes, keyOffsets} = index;
-    const keyCount = keyOffsets.length - 1;
-    if (
-        !(keyOrder instanceof Uint16Array) ||
-        !(keyRadix instanceof Uint32Array) ||
-        keyOrder.length !== keyCount ||
-        keyRadix.length !== RADIX_SIZE
-    ) {
-        throw new Error('Invalid persisted forward term lookup index dimensions');
-    }
-    const seen = new Uint8Array(keyCount);
-    for (let i = 0; i < keyCount; ++i) {
-        const key = keyOrder[i];
-        if (key >= keyCount || seen[key] !== 0) {
-            throw new Error('Invalid persisted forward term lookup key order');
-        }
-        seen[key] = 1;
-        if (
-            i > 0 &&
-            compareKeyRanges(keyBytes, keyOffsets, keyOrder[i - 1], key, false) >= 0
-        ) {
-            throw new Error('Unsorted persisted forward term lookup key order');
-        }
-    }
-    const expectedRadix = new Uint32Array(RADIX_SIZE);
-    fillRadix(expectedRadix, keyOrder, keyBytes, keyOffsets, false);
-    for (let i = 0; i < RADIX_SIZE; ++i) {
-        if (keyRadix[i] !== expectedRadix[i]) {
-            throw new Error('Invalid persisted forward term lookup radix');
         }
     }
 }
@@ -1386,31 +1455,6 @@ function ensureReverseIndex(index) {
     index.keyReverseOrder = keyReverseOrder;
     index.keyReverseRadix = keyReverseRadix;
     index.reverseReady = true;
-}
-
-/**
- * @param {Uint16Array|Uint32Array} values
- * @param {number} limit
- * @throws {Error} If a reference is outside its valid range.
- */
-function validateReferences(values, limit) {
-    for (const value of values) {
-        if (value !== U32_NULL && value >= limit) { throw new Error('Invalid persisted term lookup reference'); }
-    }
-}
-
-/**
- * @param {Uint16Array|Uint32Array} offsets
- * @param {number} end
- * @throws {Error} If offsets are non-monotonic or out of bounds.
- */
-function validateOffsets(offsets, end) {
-    if (offsets[0] !== 0 || offsets[offsets.length - 1] !== end) {
-        throw new Error('Invalid persisted term lookup posting offsets');
-    }
-    for (let i = 1; i < offsets.length; ++i) {
-        if (offsets[i] < offsets[i - 1]) { throw new Error('Invalid persisted term lookup posting order'); }
-    }
 }
 
 /**

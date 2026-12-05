@@ -30,8 +30,8 @@ import {ZipReader, Uint8ArrayReader, Uint8ArrayWriter} from '@zip.js/zip.js'
 /** @typedef {import('dictionary-importer').ImportExperiments} Flags */
 /** @typedef {Parameters<Parameters<typeof import('../../ext/js/dictionary/term-bank-wasm-parser.js').parseTermBankWithWasmColumnChunks>[2]>[0] & {preparedLookupIndexes?: Map<string, import('../../ext/js/dictionary/term-lookup-index-preparation.js').PreparedTermLookupIndex>}} Chunk */
 /** @typedef {{cacheFile: string, sha256: string, termRows: number}} Lock */
-/** @typedef {{elapsedMs: number, lookupMs: number, rows: number, scratchReusedBytes: number, scratchReuseMisses: number, nativeSegments: number, indexBytes: number, maxWasmHeapBytes: number, directArenaSegments: number, validationPasses: number, digest: string|null}} Measurement */
-/** @typedef {Measurement & {flags: Flags, dictionary: string, filesPerGroup: number, node: string, sourceRoot: string, sourceHashes: Record<string, string>, wasmSha256: string, lockSha256: string, archiveSha256: string, runnerSha256: string, afterVerificationMemory: {rss: number, heapTotal: number, heapUsed: number, external: number, arrayBuffers: number}, lifetimeMaxRssKiB: number}} ScreenResult */
+/** @typedef {{elapsedMs: number, wasmParserMs: number, wasmContentEncodeMs: number, lookupMs: number, rows: number, scratchReusedBytes: number, scratchReuseMisses: number, nativeSegments: number, indexBytes: number, ownedCompactExpressionRows: number, maxWasmHeapBytes: number, directArenaSegments: number, validationPasses: number, digest: string|null}} Measurement */
+/** @typedef {Measurement & {flags: Flags, validateGlossaryTypes: boolean, dictionary: string, filesPerGroup: number, node: string, sourceRoot: string, sourceHashes: Record<string, string>, wasmSha256: string, lockSha256: string, archiveSha256: string, runnerSha256: string, afterVerificationMemory: {rss: number, heapTotal: number, heapUsed: number, external: number, arrayBuffers: number}, lifetimeMaxRssKiB: number}} ScreenResult */
 /** @typedef {{pair: number, arm: string, result: ScreenResult}} Observation */
 const root = fileURLToPath(new URL('../../', import.meta.url))
 /** @type {Record<string, number>} */
@@ -70,7 +70,7 @@ async function sourceHash(filename) {
 
 /**
  * Sequential parser + completed lookup construction, not end-to-end import.
- * Fixture I/O, compilation, warmups, GC and digest verification are outside time.
+ * Fixture I/O, compilation, warmups, explicit GC and digest verification are outside time.
  * Grouping is fixed component-fixture grouping, not a production planner override.
  * @param {string} dictionary
  * @param {string} cache
@@ -118,6 +118,9 @@ async function measure(dictionary, cache, sourceRoot, flags) {
         emitContentSlab: true,
         emitTokenBinaryContent: true,
         mediaHintFastScan: true,
+        // Match the production importer: supported glossary types and their
+        // required fields are part of the native parser workload.
+        validateGlossaryTypes: true,
         prepareLookupIndexes: true}
     /**
      * @param {boolean} verify
@@ -126,12 +129,15 @@ async function measure(dictionary, cache, sourceRoot, flags) {
      */
     const execute = async (verify) => {
         let elapsedMs = 0
+        let wasmParserMs = 0
+        let wasmContentEncodeMs = 0
         let lookupMs = 0
         let rows = 0
         let nativeSegments = 0
         let scratchReusedBytes = 0
         let scratchReuseMisses = 0
         let indexBytes = 0
+        let ownedCompactExpressionRows = 0
         let maxWasmHeapBytes = 0
         let directArenaSegments = 0
         let validationPasses = 0
@@ -155,6 +161,8 @@ async function measure(dictionary, cache, sourceRoot, flags) {
             elapsedMs += safePerformance.now() - before
             const profile = parser.consumeLastTermBankWasmParseProfile()
             if (resultChunk === null || !profile) { throw new Error('Missing parser results') }
+            wasmParserMs += profile.parseBankMs
+            wasmContentEncodeMs += profile.encodeContentMs
             const chunk = /** @type {Chunk} */ (resultChunk)
             const indexes = chunk.preparedLookupIndexes
             if (!indexes || !prep.hasCompletePreparedTermLookupIndexes(indexes, chunk.rowCount)) { throw new Error('Incomplete indexes') }
@@ -170,11 +178,17 @@ async function measure(dictionary, cache, sourceRoot, flags) {
                 digest.update(key)
                 digest.update(entry.bytes)
                 indexBytes += entry.bytes.byteLength
+                const expressions = entry.preinternedPlan.expressionIndexes
+                if (expressions instanceof Uint16Array && expressions.buffer === entry.bytes.buffer) {
+                    ownedCompactExpressionRows += expressions.length
+                }
                 for (const view of [entry.preinternedPlan.stringLengths,
                     entry.preinternedPlan.stringOffsets,
                     entry.preinternedPlan.stringHashes,
                     entry.preinternedPlan.stringsBuffer,
-                    entry.preinternedPlan.expressionIndexes,
+                    // Normalize only this in-memory representation outside the
+                    // timed region; persisted index and key bytes stay exact.
+                    Uint32Array.from(expressions),
                     entry.preinternedPlan.readingIndexes]) {
                     if (view) { updateView(digest, view) }
                 }
@@ -194,10 +208,13 @@ async function measure(dictionary, cache, sourceRoot, flags) {
         return {scratchReusedBytes,
             scratchReuseMisses,
             elapsedMs,
+            wasmParserMs,
+            wasmContentEncodeMs,
             lookupMs,
             rows,
             nativeSegments,
             indexBytes,
+            ownedCompactExpressionRows,
             maxWasmHeapBytes,
             directArenaSegments,
             validationPasses,
@@ -211,6 +228,7 @@ async function measure(dictionary, cache, sourceRoot, flags) {
     }
     return {...result,
         flags,
+        validateGlossaryTypes: options.validateGlossaryTypes,
         dictionary,
         filesPerGroup: filesPerGroup[dictionary],
         node: process.version,
@@ -253,24 +271,42 @@ if (values.child) {
     await mkdir(path.dirname(values.out), {recursive: true})
     /** @type {Observation[]} */
     const observations = []
-    const plan = {dictionary, pairs, flags, initialOrder: values['initial-order'], baselineRoot: values['baseline-root'] ?? root}
+    const plan = {
+        dictionary,
+        pairs,
+        flags,
+        validateGlossaryTypes: true,
+        initialOrder: values['initial-order'],
+        baselineRoot: path.resolve(values['baseline-root'] ?? root),
+        sourceRoot: path.resolve(values['source-root']),
+    }
+    const expectedWasmHashes = new Map(await Promise.all([plan.baselineRoot, plan.sourceRoot].map(async (sourceRoot) => (
+        /** @type {[string, string]} */ ([sourceRoot, sha256(await readFile(path.join(sourceRoot, 'ext/lib/term-bank-parser.wasm')))])
+    ))))
     const save = async (/** @type {object} */ status) => writeFile(values.out, JSON.stringify({...plan, ...status, observations}, null, 2))
     try {
         for (let pair = 0; pair < pairs; ++pair) {
             const order = pair % 2 === 0 ? values['initial-order'] : [...values['initial-order']].reverse().join('')
             for (const arm of order) {
+                const expectedSourceRoot = arm === 'A' ? plan.baselineRoot : plan.sourceRoot
                 const args = [fileURLToPath(import.meta.url),
                     dictionary,
                     '--child',
                     '--cache-dir',
                     values['cache-dir'],
                     '--source-root',
-arm === 'A' ? values['baseline-root'] ?? root : root,
-'--flags',
-JSON.stringify(arm === 'A' ? {} : flags)]
+                    expectedSourceRoot,
+                    '--flags',
+                    JSON.stringify(arm === 'A' ? {} : flags)]
                 const child = spawnSync(process.execPath, ['--expose-gc', ...args], {encoding: 'utf8', timeout: 180000, maxBuffer: 4 * 1024 * 1024})
                 if (child.status !== 0) { throw new Error(`Child failed (${child.status}): ${child.error ?? ''}\n${child.stderr}`) }
                 const result = /** @type {Awaited<ReturnType<typeof measure>>} */ (parseJson(child.stdout))
+                if (path.resolve(result.sourceRoot) !== expectedSourceRoot || result.wasmSha256 !== expectedWasmHashes.get(expectedSourceRoot)) {
+                    throw new Error(`Child ${arm} did not measure the requested source root and WASM`)
+                }
+                if (result.dictionary !== dictionary || result.validateGlossaryTypes !== plan.validateGlossaryTypes) {
+                    throw new Error(`Child ${arm} did not use the requested production workload`)
+                }
                 observations.push({pair, arm, result})
                 await save({complete: false})
                 console.log(`${dictionary} pair ${pair + 1}/${pairs} ${arm}: ${result.elapsedMs.toFixed(2)}ms`)

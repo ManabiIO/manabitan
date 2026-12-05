@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import type * as Api from './api';
 import type * as Dictionary from './dictionary';
 import type * as DictionaryDatabase from './dictionary-database';
 import type * as DictionaryImporter from './dictionary-importer';
@@ -30,8 +31,19 @@ import type {
     ApiNames as BaseApiNames,
 } from './api-map';
 
+export type TermContentOptimizationState = {
+    sessionId: string;
+    revision: number;
+    ready: boolean;
+    ownerIds: string[];
+};
+
 type ApiSurface = {
     databasePrepareOffscreen: {
+        params: void;
+        return: void;
+    };
+    setTermContentOptimizationHoldOffscreen: {
         params: void;
         return: void;
     };
@@ -56,6 +68,13 @@ type ApiSurface = {
     getDictionaryInfoOffscreen: {
         params: void;
         return: DictionaryImporter.Summary[];
+    };
+    getDictionaryMaintenanceStatusOffscreen: {
+        params: Api.ApiParams<'getDictionaryMaintenanceStatus'> & {
+            optimizationSessionId: string;
+            optimizationRevision: number;
+        };
+        return: Omit<Api.DictionaryMaintenanceStatus, 'backendPending'>;
     };
     deleteDictionaryOffscreen: {
         params: {
@@ -134,10 +153,6 @@ type ApiSurface = {
         };
         return: DictionaryDatabase.Media<string>[];
     };
-    translatorPrepareOffscreen: {
-        params: void;
-        return: void;
-    };
     findKanjiOffscreen: {
         params: {
             text: string;
@@ -196,7 +211,7 @@ type ApiSurface = {
     };
 };
 
-export type ApiMessage<TName extends ApiNames> = (
+export type ApiMessage<TName extends ApiNames> = {optimizationState?: TermContentOptimizationState} & (
     ApiParams<TName> extends void ?
         {action: TName, params?: never} :
         {action: TName, params: ApiParams<TName>}
@@ -259,6 +274,7 @@ type McApiSurface = {
             mode: Translator.FindTermsMode;
             text: string;
             options: Translation.FindTermsOptions;
+            responseLimit?: number;
         };
         return: Translator.FindTermsResult;
     };
@@ -285,7 +301,7 @@ export type ImportOperationStatus = {
 
 type McApiExtraArgs = [ports: readonly MessagePort[]];
 
-export type McApiMessage<TName extends McApiNames> = (
+export type McApiMessage<TName extends McApiNames> = {optimizationState?: TermContentOptimizationState} & (
     McApiParams<TName> extends void ?
         {action: TName, params?: never} :
         {action: TName, params: McApiParams<TName>}

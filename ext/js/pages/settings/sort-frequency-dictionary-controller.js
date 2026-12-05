@@ -17,6 +17,7 @@
  */
 
 import {isDictionaryImportBusyError} from '../../core/dictionary-import-busy-error.js';
+import {isDictionaryStorageUnavailableError} from '../../core/dictionary-storage-unavailable-error.js';
 import {ExtensionError} from '../../core/extension-error.js';
 import {log} from '../../core/log.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
@@ -58,7 +59,7 @@ export class SortFrequencyDictionaryController {
 
     /** */
     async prepare() {
-        this._settingsController.application.on('databaseUpdated', () => this._onDatabaseUpdated().catch((error) => { log.error(error); }));
+        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdated(details).catch((error) => { log.error(error); }));
         this._settingsController.on('optionsChanged', this._onOptionsChanged.bind(this));
         this._sortFrequencyDictionarySelect.addEventListener('change', this._onSortFrequencyDictionarySelectChange.bind(this));
         this._sortFrequencyDictionaryOrderSelect.addEventListener('change', this._onSortFrequencyDictionaryOrderSelectChange.bind(this));
@@ -69,19 +70,24 @@ export class SortFrequencyDictionaryController {
 
     // Private
 
-    /** */
-    async _onDatabaseUpdated() {
+    /** @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate] */
+    async _onDatabaseUpdated(databaseUpdate) {
         /** @type {import('core').TokenObject} */
         const token = {};
         this._getDictionaryInfoToken = token;
         try {
             let dictionaries;
             try {
-                dictionaries = await this._settingsController.getDictionaryInfo();
+                dictionaries = await this._settingsController.getDictionaryInfo(databaseUpdate);
             } catch (error) {
                 // Mutation owns metadata until its databaseUpdated publication.
                 // Keep the last usable controls and wait for that event.
                 if (isDictionaryImportBusyError(error)) { return; }
+                if (isDictionaryStorageUnavailableError(error)) {
+                    // A later database update can refresh this section after reset.
+                    log.error(error);
+                    return;
+                }
                 throw error;
             }
             if (this._getDictionaryInfoToken !== token) { return; }

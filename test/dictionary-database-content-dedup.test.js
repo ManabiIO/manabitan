@@ -19,10 +19,14 @@ import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {
     encodeRawTermContentSharedGlossaryBinary,
+    RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
 } from '../ext/js/dictionary/raw-term-content.js';
 import {hashTermEntryContentBytes, hashTermEntryContentBytesPair} from '../ext/js/dictionary/term-entry-content-hash.js';
 import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
+import {TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
+import {registerOwnedTermContent, takeOwnedTermContent} from '../ext/js/dictionary/term-content-ownership.js';
 
 /**
  * @typedef {object} TermContentMeta
@@ -409,6 +413,11 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
             const database = new DictionaryDatabase();
             const source = new Uint8Array([1, 2, 3, 4]);
             const {meta} = publishSlabMeta(database, source, 0, source.length, 10, 20);
+            // Include the optional legacy-ID column in this allocation matrix.
+            // eslint-disable-next-line @stylistic/semi
+            meta.id = 1
+            // eslint-disable-next-line @stylistic/semi
+            Reflect.get(database, '_setTermEntryContentMetaByHashPair').call(database, 10, 20, meta)
             const stage = Reflect.get(database, '_stageArtifactTermContentMetadata').bind(database);
             const pending = stage([30], [40], [source], null);
             const tableNames = [
@@ -475,10 +484,24 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
         },
     );
 
-    test('reports recent source hits from canonical plan deduplication', async () => {
+    test('uses an owned aligned copy of misaligned shared spans for exact deduplication', async () => {
         const database = new DictionaryDatabase();
-        const source = new Uint8Array([1, 2, 3, 4]);
-        publishSlabMeta(database, source, 0, source.length, 10, 20);
+        const source = new Uint8Array(new SharedArrayBuffer(32), 3, 12);
+        source.set([5, 6, 7, 8], 2);
+        const first = publishSlabMeta(database, source, 2, 4, 10, 20);
+        const recentBatch = Reflect.get(database, '_recentTermContentSourceBatches').get(1);
+        if (typeof recentBatch === 'undefined') { throw new Error('Expected the published shared source to be cached'); }
+        expect(recentBatch.byteLength).toBe(4);
+        expect(recentBatch.byteOffset % 8).toBe((source.byteOffset + 2) % 8);
+        expect(recentBatch.buffer.byteLength).toBe(9);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(9);
+        source.fill(0);
+        const findRecent = Reflect.get(database, '_findRecentTermContentSource').bind(database);
+        const cachedSource = findRecent(first.meta);
+        if (typeof cachedSource === 'undefined') { throw new Error('Expected a recent shared source lookup hit'); }
+        expect([...cachedSource.buffer]).toEqual([5, 6, 7, 8]);
+        const readStorage = vi.fn();
+        Reflect.set(database, '_readTermEntryContentBytesDetailedBatch', readStorage);
         const plan = /** @type {ArtifactTermContentDedupPlan} */ ({
             uniqueCount: 1,
             sourceRowCount: 1,
@@ -501,9 +524,9 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
             contentBytesList: [],
             contentHash1List: new Uint32Array(0),
             contentHash2List: new Uint32Array(0),
-            contentBytesBuffer: source,
+            contentBytesBuffer: Uint8Array.of(5, 6, 7, 8),
             contentBytesBaseOffset: 0,
-            contentMetaList: new Uint32Array([0, source.length, 10, 20]),
+            contentMetaList: new Uint32Array([0, 4, 10, 20]),
             contentUniqueIndexList: new Uint32Array([0]),
             contentDedupPlan: plan,
             contentDictNameList: null,
@@ -514,6 +537,10 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
         expect(result.persistedHitCount).toBe(1);
         expect(result.exactFallbackCount).toBe(1);
         expect(result.recentSourceHitCount).toBe(1);
+        expect(readStorage).not.toHaveBeenCalled();
+        Reflect.get(database, '_rollbackStagedArtifactTermContentMetadata').call(database, first.staged);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(0);
     });
 
     test('removes recent source mappings on rollback and cache reset', () => {
@@ -532,6 +559,47 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
         expect(findRecent(second.meta)).toBeDefined();
         Reflect.get(database, '_clearTermEntryContentMetaCaches').call(database);
         expect(findRecent(second.meta)).toBeUndefined();
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(0);
+    });
+
+    test('charges padded shared backing bytes on cache admission and eviction', () => {
+        const database = new DictionaryDatabase();
+        const seed = publishSlabMeta(database, Uint8Array.of(42), 0, 1, 10, 20);
+        const published = Reflect.get(database, '_termEntryContentMetaStateTable')[seed.staged.indexes[0]];
+        const cacheRecent = Reflect.get(database, '_cacheRecentPublishedTermContentSources');
+        const owner = {
+            _termEntryContentMetaStateTable: new Uint8Array(2).fill(published),
+            _termEntryContentMetaRecentSourceBatchIdTable: new Uint32Array(2),
+            _termEntryContentMetaRecentSourceOffsetTable: new Uint32Array(2),
+            _recentTermContentSourceBatches: new Map(),
+            _recentTermContentSourceBatchBytes: 0,
+            _recentTermContentSourceCacheMaxBytes: 8,
+            _nextRecentTermContentSourceBatchId: 1,
+        };
+
+        const firstSource = new Uint8Array(new SharedArrayBuffer(32), 3, 12);
+        firstSource.set([5, 6, 7, 8], 2);
+        const firstSpans = {buffer: firstSource, offsets: new Uint32Array([2]), lengths: new Uint32Array([4])};
+        const firstStage = {indexes: new Int32Array([0]), active: true};
+        expect(cacheRecent.call(owner, firstStage, firstSpans)).toBe(0);
+        expect(owner._recentTermContentSourceBatches.size).toBe(0);
+        expect(owner._recentTermContentSourceBatchBytes).toBe(0);
+
+        owner._recentTermContentSourceCacheMaxBytes = 9;
+        expect(cacheRecent.call(owner, firstStage, firstSpans)).toBe(4);
+        expect(owner._recentTermContentSourceBatchBytes).toBe(9);
+        const secondSource = new Uint8Array(new SharedArrayBuffer(32), 5, 12);
+        secondSource.set([9, 10, 11, 12], 2);
+        owner._recentTermContentSourceCacheMaxBytes = 11;
+        expect(cacheRecent.call(owner, {indexes: new Int32Array([1]), active: true}, {
+            buffer: secondSource,
+            offsets: new Uint32Array([2]),
+            lengths: new Uint32Array([4]),
+        })).toBe(4);
+        expect(owner._recentTermContentSourceBatches.size).toBe(1);
+        expect(owner._recentTermContentSourceBatches.has(1)).toBe(false);
+        expect(owner._recentTermContentSourceBatches.get(2).buffer.byteLength).toBe(11);
+        expect(owner._recentTermContentSourceBatchBytes).toBe(11);
     });
 
     test('ignores incomplete recent source span metadata', () => {
@@ -549,15 +617,67 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
         expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
     });
 
-    test('does not retain batches dominated by large definitions', () => {
+    test('reuses the synchronous contiguous publication proof for recent source caching', () => {
+        const database = new DictionaryDatabase();
+        const source = Uint8Array.of(1, 2, 3, 4);
+        const spans = {buffer: source, offsets: Uint32Array.of(0, 2), lengths: Uint32Array.of(2, 2)};
+        const hash1s = Uint32Array.of(10, 11);
+        const hash2s = Uint32Array.of(20, 21);
+        const stage = Reflect.get(database, '_stageArtifactTermContentMetadata').bind(database);
+        const staged = stage(hash1s, hash2s, [], spans);
+        const internDictionaryName = Reflect.get(database, '_internTermEntryContentMetaDictName').bind(database);
+        const publishContiguous = Reflect.get(database, '_tryPublishContiguousArtifactTermContentMetadata').bind(database);
+        const publishedContiguous = publishContiguous(
+            staged,
+            hash1s,
+            hash2s,
+            Float64Array.of(100, 102),
+            Uint32Array.of(2, 2),
+            internDictionaryName('raw'),
+            false,
+        );
+        expect(publishedContiguous).toBe(true);
+
+        const stateTable = Reflect.get(database, '_termEntryContentMetaStateTable');
+        const stateTableWithReadGuard = new Proxy(stateTable, {
+            get(target, property) {
+                if (typeof property === 'string' && /^\d+$/.test(property)) {
+                    throw new Error('published-range proof should skip per-row state reads');
+                }
+                return Reflect.get(target, property, target);
+            },
+        });
+        Reflect.set(database, '_termEntryContentMetaStateTable', stateTableWithReadGuard);
+        const cacheRecent = Reflect.get(database, '_cacheRecentPublishedTermContentSources').bind(database);
+
+        expect(cacheRecent(staged, spans, null, publishedContiguous)).toBe(source.byteLength);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').get(1)).toEqual(source);
+        expect(
+            Reflect.get(database, '_termEntryContentMetaRecentSourceBatchIdTable')
+                .slice(staged.indexes[0], staged.indexes[0] + 2),
+        ).toEqual(Uint32Array.of(1, 1));
+        expect(
+            Reflect.get(database, '_termEntryContentMetaRecentSourceOffsetTable')
+                .slice(staged.indexes[0], staged.indexes[0] + 2),
+        ).toEqual(Uint32Array.of(0, 2));
+    });
+
+    /* eslint-disable @stylistic/semi */
+    test('retains a detached boundary snapshot for a large definition', () => {
         const database = new DictionaryDatabase();
         const source = new Uint8Array(513);
 
         const {meta} = publishSlabMeta(database, source, 0, source.length, 10, 20);
 
-        expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
-        expect(Reflect.get(database, '_findRecentTermContentSource').call(database, meta)).toBeUndefined();
-    });
+        const retained = Reflect.get(database, '_findRecentTermContentSource').call(database, meta)
+        expect(retained?.length).toBe(source.length)
+        expect(retained?.buffer).toEqual(source)
+        expect(retained?.buffer.buffer).not.toBe(source.buffer)
+        source.fill(99)
+        expect(retained?.buffer).toEqual(new Uint8Array(513))
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(513)
+    })
+    /* eslint-enable @stylistic/semi */
 
     test('fails fast when metadata insertion is attempted without reserved capacity', () => {
         const database = new DictionaryDatabase();
@@ -851,7 +971,7 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
 
     test('keeps exact hash-pair matches distinct through collisions and resize', () => {
         const database = new DictionaryDatabase();
-        Reflect.set(database, '_getTermEntryContentMetaHashPairSlot', () => 0);
+        Reflect.set(database, '_getTermEntryContentMetaHashPairHash', () => 0);
 
         for (let i = 0; i < 64; ++i) {
             cacheMeta(database, null, i * 10, i + 1, `raw-${i}`, 0x1000 + i, 0x2000 + (i * 17));
@@ -966,7 +1086,7 @@ describe('DictionaryDatabase term content dedup metadata cache', () => {
 
     test('retains colliding published keys through free-ID reuse and pending rehash rollback', () => {
         const database = new DictionaryDatabase();
-        Reflect.set(database, '_getTermEntryContentMetaHashPairSlot', () => 0);
+        Reflect.set(database, '_getTermEntryContentMetaHashPairHash', () => 0);
         const stage = Reflect.get(database, '_stageArtifactTermContentMetadata').bind(database);
         const rollback = Reflect.get(database, '_rollbackStagedArtifactTermContentMetadata').bind(database);
         const ensureCapacity = Reflect.get(database, '_ensureTermEntryContentMetaHashPairCapacity').bind(database);
@@ -2490,6 +2610,28 @@ describe('DictionaryDatabase artifact term content dedup import', () => {
         expect(Reflect.get(database, '_inFlightTermContentSourceBatches').size).toBe(0);
     });
 
+    test.each(['raw', 'raw-block-v2:jmdict'])('matches persisted empty %s spans without reading storage', async (dictName) => {
+        const database = new DictionaryDatabase();
+        const contentBytes = new Uint8Array(0);
+        const meta = {id: 1, offset: 1234, length: 0, dictName};
+        const read = vi.fn(() => { throw new Error('Expected no storage read'); });
+        Reflect.set(database, '_readTermEntryContentBytesDetailed', read);
+        const find = Reflect.get(database, '_findMatchingPersistedTermEntryContentMeta').bind(database);
+        const findBatch = Reflect.get(database, '_findMatchingPersistedTermEntryContentMetaBatch').bind(database);
+        const nonempty = {...meta, length: 1};
+
+        await expect(find([nonempty, meta], contentBytes)).resolves.toBe(meta);
+        await expect(find([nonempty], contentBytes)).resolves.toBeUndefined();
+        await expect(findBatch([
+            {hash1: 10, hash2: 20, contentBytes, primary: meta},
+            {hash1: 10, hash2: 20, contentBytes, primary: nonempty},
+        ])).resolves.toStrictEqual([
+            {existingMeta: meta, exactFallback: true},
+            {existingMeta: undefined, exactFallback: false},
+        ]);
+        expect(read).not.toHaveBeenCalled();
+    });
+
     test('bounds persisted signatures for short slab content', async () => {
         const database = new DictionaryDatabase();
         const contentBytes = new Uint8Array([1, 2, 3]);
@@ -2573,6 +2715,26 @@ describe('DictionaryDatabase artifact term content dedup import', () => {
             stagedContentMetadata,
         );
         expect(Reflect.get(harness.database, '_termEntryContentMetaHashPairPendingCount')).toBe(0);
+    });
+
+    test('drains failed reserved content when record preparation throws', async () => {
+        const harness = createArtifactOverlapHarness();
+        const failure = new Error('injected record preparation failure');
+        const prepareRecords = vi.fn(() => { throw failure; });
+        Reflect.set(harness.database, '_createResolvedArtifactTermRecordChunk', prepareRecords);
+        const importing = harness.run();
+        const rejected = expect(importing).rejects.toBe(failure);
+
+        await vi.waitFor(() => expect(prepareRecords).toHaveBeenCalledOnce());
+        expect(harness.releaseBorrowedContent).not.toHaveBeenCalled();
+        harness.rejectContent(new Error('injected reserved content failure'));
+
+        await rejected;
+        expect(harness.appendRecords).not.toHaveBeenCalled();
+        expect(getMeta(harness.database, 10, 20)).toBeUndefined();
+        expect(harness.plan.resolvedFlags).toStrictEqual(new Uint8Array([0]));
+        expect(Reflect.get(harness.database, '_inFlightTermContentSourceBatches').size).toBe(0);
+        expect(harness.releaseBorrowedContent).toHaveBeenCalledOnce();
     });
 
     test('reports source-driven initial content reservation', async () => {
@@ -2766,6 +2928,73 @@ describe('DictionaryDatabase artifact term content dedup import', () => {
 });
 
 describe('DictionaryDatabase term lookup warming', () => {
+    test('warms physical block-reference spans for recognized storage formats only', async () => {
+        const database = new DictionaryDatabase();
+        const iterateSpans = /** @type {(records: Iterable<Pick<import('../ext/js/dictionary/term-record-opfs-store.js').TermRecord, 'entryContentOffset'|'entryContentLength'|'entryContentDictName'>>) => IterableIterator<{offset: number, length: number}>} */ (
+            Reflect.get(database, '_iterateTermRecordContentSpans').bind(database)
+        );
+        const logicalLength = 972;
+        const records = [
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v1'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v1:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v3:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:unknown-codec'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-v2'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: ''},
+            {entryContentOffset: -1, entryContentLength: 0, entryContentDictName: 'raw-block-v2:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: 0, entryContentDictName: 'raw-block-v2:jmdict'},
+        ];
+
+        expect([...iterateSpans(records)]).toStrictEqual([
+            {offset: 64_640, length: RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: logicalLength},
+            {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: logicalLength},
+            {offset: 64_640, length: logicalLength},
+            {offset: -1, length: 0},
+            {offset: 64_640, length: 0},
+        ]);
+
+        const pageSize = 64 * 1024;
+        const contentStore = new TermContentOpfsStore();
+        const pageReads = vi.fn(/** @type {(start: number, end: number) => Promise<ArrayBuffer>} */ (
+            async (start, end) => new ArrayBuffer(end - start)
+        ));
+        const file = {size: pageSize * 2, slice: (/** @type {number} */ start, /** @type {number} */ end) => ({arrayBuffer: () => pageReads(start, end)})};
+        const fileHandle = {getFile: vi.fn(async () => file)};
+        Reflect.set(contentStore, '_fileHandle', fileHandle);
+        Reflect.set(contentStore, '_loadedForRead', true);
+        Reflect.set(contentStore, '_length', file.size);
+        Reflect.set(contentStore, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: file.size,
+            startOffset: 0,
+            readFile: file,
+        }]);
+        await contentStore.warmSlices(iterateSpans([
+            {entryContentOffset: 65_526, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:jmdict'},
+        ]));
+        expect(pageReads).toHaveBeenCalledTimes(2);
+        expect(pageReads.mock.calls).toStrictEqual([[0, pageSize], [pageSize, pageSize * 2]]);
+
+        pageReads.mockClear();
+        Reflect.get(contentStore, '_readPageCache').clear();
+        await contentStore.warmSlices(iterateSpans([
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:jmdict'},
+        ]));
+        expect(pageReads).toHaveBeenCalledTimes(1);
+        expect(pageReads).toHaveBeenCalledWith(0, pageSize);
+    });
+
     test('does not reload direct term indexes already cached for lookup', async () => {
         const database = new DictionaryDatabase();
         Reflect.get(database, '_directTermIndexByDictionary').set('JMdict', {
@@ -2966,5 +3195,276 @@ describe('TermRecordOpfsStore batch dictionary indexes', () => {
         expect(jitendex.reading.get('にほん')).toEqual([2]);
         expect(jitendex.sequence.get(200)).toEqual([2]);
         expect(Reflect.get(store, '_indexByDictionary').has('Other')).toBe(false);
+    });
+});
+
+
+describe('recent-source cache metadata mapping', () => {
+    test('adopts independently owned shared memory while unmarked shared memory is copied', () => {
+        const database = new DictionaryDatabase();
+        const owned = new Uint8Array(new SharedArrayBuffer(4));
+        owned.set([1, 2, 3, 4]);
+        registerOwnedTermContent(owned);
+        const adopted = publishSlabMeta(database, owned, 0, owned.length, 10, 20);
+        const findRecent = Reflect.get(database, '_findRecentTermContentSource').bind(database);
+        expect(findRecent(adopted.meta)?.buffer).toBe(owned);
+        const borrowed = new Uint8Array(new SharedArrayBuffer(4));
+        borrowed.set([5, 6, 7, 8]);
+        const copied = publishSlabMeta(database, borrowed, 0, borrowed.length, 30, 40);
+        borrowed.fill(0);
+        expect(findRecent(copied.meta)?.buffer).toEqual(Uint8Array.of(5, 6, 7, 8));
+        expect(findRecent(copied.meta)?.buffer.buffer).not.toBe(borrowed.buffer);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(8);
+    });
+
+    test('adopts the entire transferred slab and releases it on rollback', () => {
+        const database = new DictionaryDatabase();
+        const source = Uint8Array.of(1, 2, 3, 4);
+        const transferred = structuredClone(source, {transfer: [source.buffer]});
+        registerOwnedTermContent(transferred);
+        const published = publishSlabMeta(database, transferred, 0, transferred.length, 10, 20);
+        const cached = Reflect.get(database, '_findRecentTermContentSource').call(database, published.meta);
+        if (typeof cached === 'undefined') { throw new Error('Expected adopted content'); }
+        expect(source.byteLength).toBe(0);
+        expect(cached.buffer).toBe(transferred);
+        expect([...cached.buffer]).toEqual([1, 2, 3, 4]);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(4);
+        expect(takeOwnedTermContent(transferred)).toBe(false);
+        Reflect.get(database, '_rollbackStagedArtifactTermContentMetadata').call(database, published.staged);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(0);
+    });
+
+    test.each([false, true])('retains a partial immutable slab view with its full budget charge; shared=%s', async (shared) => {
+        const database = new DictionaryDatabase();
+        const source = new Uint8Array(shared ? new SharedArrayBuffer(24) : new ArrayBuffer(24));
+        source.set([90, 91, ...Array.from({length: 20}, (_, i) => i + 1), 92, 93]);
+        registerOwnedTermContent(source);
+        const {meta, staged} = publishSlabMeta(database, source, 2, 20, 10, 20);
+        const cached = Reflect.get(database, '_findRecentTermContentSource').call(database, meta);
+        if (typeof cached === 'undefined') { throw new Error('Expected retained content'); }
+        expect(cached.buffer.buffer).toBe(source.buffer);
+        expect(cached.buffer.byteOffset).toBe(2);
+        expect(cached.buffer.byteLength).toBe(20);
+        expect(cached.offset).toBe(0);
+        expect(cached.length).toBe(20);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(24);
+        expect(takeOwnedTermContent(source)).toBe(false);
+        const read = vi.fn(() => { throw new Error('Retained source must avoid a storage read'); });
+        Reflect.set(database, '_readTermEntryContentBytesDetailed', read);
+        const match = Reflect.get(database, '_findMatchingTermEntryContentMeta').bind(database);
+        expect(await match(10, 20, source.slice(2, 22))).toMatchObject(meta);
+        const collision = source.slice(2, 22);
+        collision[5] ^= 1; // Preserve all three sampled signatures; exact bytes must still differ.
+        expect(await match(10, 20, collision)).toBeUndefined();
+        expect(read).not.toHaveBeenCalled();
+        Reflect.get(database, '_rollbackStagedArtifactTermContentMetadata').call(database, staged);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(0);
+    });
+
+    test('copies the retained range when the owned backing buffer exceeds the budget', () => {
+        const database = new DictionaryDatabase();
+        Reflect.set(database, '_recentTermContentSourceCacheMaxBytes', 4);
+        const source = Uint8Array.of(1, 2, 3, 4, 5, 6);
+        registerOwnedTermContent(source);
+        const {meta} = publishSlabMeta(database, source, 1, 4, 10, 20);
+        const cached = Reflect.get(database, '_findRecentTermContentSource').call(database, meta);
+        if (typeof cached === 'undefined') { throw new Error('Expected copied content'); }
+        expect(cached.buffer.buffer).not.toBe(source.buffer);
+        expect(cached.buffer).toEqual(Uint8Array.of(2, 3, 4, 5));
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(4);
+        expect(takeOwnedTermContent(source)).toBe(true);
+        source.fill(0);
+        expect(cached.buffer).toEqual(Uint8Array.of(2, 3, 4, 5));
+    });
+
+    test('evicts by the entire adopted backing buffer and releases that charge on rollback', () => {
+        const database = new DictionaryDatabase();
+        Reflect.set(database, '_recentTermContentSourceCacheMaxBytes', 10);
+        const first = Uint8Array.of(1, 2, 3, 4);
+        registerOwnedTermContent(first);
+        const firstPublished = publishSlabMeta(database, first, 0, 4, 10, 20);
+        const source = Uint8Array.of(90, 91, 5, 6, 7, 8, 92, 93);
+        registerOwnedTermContent(source);
+        const published = publishSlabMeta(database, source, 2, 4, 30, 40);
+        const findRecent = Reflect.get(database, '_findRecentTermContentSource').bind(database);
+        expect(findRecent(firstPublished.meta)).toBeUndefined();
+        expect(findRecent(published.meta)?.buffer.buffer).toBe(source.buffer);
+        expect(findRecent(published.meta)?.buffer).toEqual(Uint8Array.of(5, 6, 7, 8));
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(8);
+        Reflect.get(database, '_rollbackStagedArtifactTermContentMetadata').call(database, published.staged);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(0);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(0);
+    });
+
+    test.each([false, true])('copies an unowned partial source without consuming a complete owner; shared=%s', (shared) => {
+        const database = new DictionaryDatabase();
+        const source = new Uint8Array(shared ? new SharedArrayBuffer(8) : new ArrayBuffer(8));
+        source.set([90, 1, 2, 3, 4, 5, 6, 91]);
+        registerOwnedTermContent(source);
+        const borrowed = source.subarray(1, 7);
+        const {meta} = publishSlabMeta(database, borrowed, 1, 4, 10, 20);
+        const cached = Reflect.get(database, '_findRecentTermContentSource').call(database, meta);
+        if (typeof cached === 'undefined') { throw new Error('Expected copied content'); }
+        expect(cached.buffer.buffer).not.toBe(source.buffer);
+        expect(cached.buffer).toEqual(Uint8Array.of(2, 3, 4, 5));
+        expect(takeOwnedTermContent(source)).toBe(true);
+        source.fill(0);
+        expect(cached.buffer).toEqual(Uint8Array.of(2, 3, 4, 5));
+    });
+
+    test('preserves exact admission and FIFO eviction for adopted slabs', () => {
+        const database = new DictionaryDatabase();
+        Reflect.set(database, '_recentTermContentSourceCacheMaxBytes', 6);
+        const first = Uint8Array.of(1, 2, 3, 4);
+        registerOwnedTermContent(first);
+        const firstPublished = publishSlabMeta(database, first, 0, first.length, 10, 20);
+        const second = Uint8Array.of(5, 6, 7, 8);
+        registerOwnedTermContent(second);
+        const secondPublished = publishSlabMeta(database, second, 0, second.length, 30, 40);
+        const findRecent = Reflect.get(database, '_findRecentTermContentSource').bind(database);
+        expect(findRecent(firstPublished.meta)).toBeUndefined();
+        expect(findRecent(secondPublished.meta)?.buffer).toBe(second);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(4);
+        expect(Reflect.get(database, '_recentTermContentSourceBatches').size).toBe(1);
+        const oversized = new Uint8Array(7).fill(9);
+        registerOwnedTermContent(oversized);
+        const oversizedPublished = publishSlabMeta(database, oversized, 0, oversized.length, 50, 60);
+        expect(findRecent(oversizedPublished.meta)).toBeUndefined();
+        expect(findRecent(secondPublished.meta)?.buffer).toBe(second);
+        expect(Reflect.get(database, '_recentTermContentSourceBatchBytes')).toBe(4);
+        expect(takeOwnedTermContent(oversized)).toBe(true);
+    });
+
+    test.each([0, 2])('joins in-flight readers before rolling back adopted content with edge padding %s', async (padding) => {
+        const harness = createArtifactOverlapHarness();
+        const source = new Uint8Array(new SharedArrayBuffer(3 + 2 * padding)).fill(90);
+        source.set([1, 2, 3], padding);
+        const expected = Uint8Array.from(source);
+        registerOwnedTermContent(source);
+        harness.chunk.contentBytesBuffer = source;
+        harness.chunk.contentBytesBaseOffset = padding;
+        Reflect.deleteProperty(harness.chunk, 'releaseBorrowedContent');
+        const outcome = harness.run().then(() => null, (error) => error);
+        await vi.waitFor(() => expect(harness.appendRecords).toHaveBeenCalledOnce());
+        const retained = Reflect.get(harness.database, '_recentTermContentSourceBatches').get(1);
+        expect(retained?.buffer).toBe(source.buffer);
+        expect(retained?.byteOffset).toBe(padding);
+        expect(retained).toEqual(Uint8Array.of(1, 2, 3));
+        expect(Reflect.get(harness.database, '_recentTermContentSourceBatchBytes')).toBe(source.byteLength);
+        harness.rejectContent(new Error('cancelled owned content write'));
+        let settled = false;
+        void outcome.then(() => { settled = true; });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(settled).toBe(false);
+        expect(source).toEqual(expected);
+        harness.resolveRecords();
+        expect(await outcome).toMatchObject({message: 'cancelled owned content write'});
+        expect(Reflect.get(harness.database, '_recentTermContentSourceBatches').size).toBe(0);
+        expect(Reflect.get(harness.database, '_recentTermContentSourceBatchBytes')).toBe(0);
+        expect(harness.plan.resolvedFlags[0]).toBe(0);
+        expect(harness.releaseBorrowedContent).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        [null, 48],
+        [4, 48],
+        [8, 96],
+    ])('sets the import cache budget for a device reporting %s GiB', (memoryGiB, expectedMiB) => {
+        const detectMemory = vi.spyOn(DictionaryDatabase.prototype, '_getApproximateDeviceMemoryGiB').mockReturnValue(memoryGiB);
+        try {
+            const database = new DictionaryDatabase();
+            expect(Reflect.get(database, '_recentTermContentSourceCacheMaxBytes')).toBe(expectedMiB * 1024 * 1024);
+        } finally {
+            detectMemory.mockRestore();
+        }
+    });
+
+    const cases = [
+        {name: 'dense zero-base spans', indexes: [2, 3, 4], offsets: [0, 4, 8, 999], lengths: [2, 2, 2], unpublished: [], mapping: [[2, 0], [3, 4], [4, 8]], minimum: 0, end: 10, wrap: false},
+        {name: 'dense relative spans', indexes: [2, 3, 4], offsets: [3, 7, 11, 999], lengths: [2, 2, 2], unpublished: [], mapping: [[2, 0], [3, 4], [4, 8]], minimum: 3, end: 13, wrap: false},
+        {name: 'permuted published slots', indexes: [4, 2, 3], offsets: [0, 4, 8, 999], lengths: [2, 2, 2], unpublished: [], mapping: [[4, 0], [2, 4], [3, 8]], minimum: 0, end: 10, wrap: false},
+        {name: 'skipped collision slots', indexes: [4, -1, 1], offsets: [0, 12345, 8, 999], lengths: [2, 99999, 2], unpublished: [], mapping: [[4, 0], [1, 8]], minimum: 0, end: 10, wrap: false},
+        {name: 'unpublished slots', indexes: [2, 3, 4], offsets: [0, 12345, 8, 999], lengths: [2, 99999, 2], unpublished: [3], mapping: [[2, 0], [4, 8]], minimum: 0, end: 10, wrap: false},
+        {name: 'repeated slot fallback', indexes: [2, 2, 4], offsets: [0, 4, 8, 999], lengths: [2, 2, 2], unpublished: [], mapping: [[2, 4], [4, 8]], minimum: 0, end: 10, wrap: false},
+        {name: 'dense identifier wrap', indexes: [2, 3, 4], offsets: [0, 4, 8, 999], lengths: [2, 2, 2], unpublished: [], mapping: [[2, 0], [3, 4], [4, 8]], minimum: 0, end: 10, wrap: true},
+        {name: 'permuted identifier wrap', indexes: [4, 2, 3], offsets: [0, 4, 8, 999], lengths: [2, 2, 2], unpublished: [], mapping: [[4, 0], [2, 4], [3, 8]], minimum: 0, end: 10, wrap: true},
+    ];
+
+    test.each(cases.flatMap((fixture) => [false, true].map((owned) => ({...fixture, owned}))))('preserves exact mappings for $name with owned=$owned', (fixture) => {
+        const database = new DictionaryDatabase();
+        const seed = publishSlabMeta(database, Uint8Array.of(42), 0, 1, 10, 20);
+        const published = Reflect.get(database, '_termEntryContentMetaStateTable')[seed.staged.indexes[0]];
+        const cache = Reflect.get(database, '_cacheRecentPublishedTermContentSources');
+        const states = new Uint8Array(8);
+        for (const index of fixture.indexes) {
+            if (index >= 0) { states[index] = published; }
+        }
+        for (const index of fixture.unpublished) { states[index] = published + 1; }
+        const batchIds = new Uint32Array(8).fill(99);
+        const offsets = new Uint32Array(8).fill(77);
+        const owner = {
+            _termEntryContentMetaStateTable: states,
+            _termEntryContentMetaRecentSourceBatchIdTable: batchIds,
+            _termEntryContentMetaRecentSourceOffsetTable: offsets,
+            _recentTermContentSourceBatches: fixture.wrap ? new Map([[99, Uint8Array.of(1)]]) : new Map(),
+            _recentTermContentSourceBatchBytes: fixture.wrap ? 1 : 0,
+            _recentTermContentSourceCacheMaxBytes: 48 * 1024 * 1024,
+            _nextRecentTermContentSourceBatchId: fixture.wrap ? 0x100000000 : 1,
+        };
+        const source = Uint8Array.from({length: 20}, (_, i) => i + 1);
+        if (fixture.owned) { registerOwnedTermContent(source); }
+        const expectedBytes = source.slice(fixture.minimum, fixture.end);
+        const offsetBacking = new Uint32Array(fixture.offsets.length + 2).fill(9999);
+        offsetBacking.set(fixture.offsets, 1);
+        const spans = {buffer: source, offsets: offsetBacking.subarray(1, fixture.offsets.length + 1), lengths: Uint32Array.from(fixture.lengths)};
+        /** @type {Record<string, number>} */
+        const metrics = {};
+        expect(cache.call(owner, {indexes: Int32Array.from(fixture.indexes), active: true}, spans, metrics)).toBe(expectedBytes.length);
+        const expectedIds = new Uint32Array(8).fill(fixture.wrap ? 0 : 99);
+        const expectedOffsets = new Uint32Array(8).fill(77);
+        for (const [index, offset] of fixture.mapping) {
+            expectedIds[index] = 1;
+            expectedOffsets[index] = offset;
+        }
+        expect(batchIds).toEqual(expectedIds);
+        expect(offsets).toEqual(expectedOffsets);
+        expect([...spans.offsets]).toEqual(fixture.offsets);
+        expect(owner._recentTermContentSourceBatchBytes).toBe(fixture.owned ? source.byteLength : expectedBytes.length);
+        expect(owner._recentTermContentSourceBatches.size).toBe(1);
+        if (fixture.owned) {
+            expect(owner._recentTermContentSourceBatches.get(1)?.buffer).toBe(source.buffer);
+            expect(takeOwnedTermContent(source)).toBe(false);
+            expect(metrics).toEqual({dedupRecentSourceAdoptedBytes: expectedBytes.length});
+        } else {
+            source.fill(0);
+            expect(metrics).toEqual({});
+        }
+        expect(owner._recentTermContentSourceBatches.get(1)).toEqual(expectedBytes);
+    });
+
+    test('rejects an invalid later span without publishing any cache mappings', () => {
+        const database = new DictionaryDatabase();
+        const seed = publishSlabMeta(database, Uint8Array.of(42), 0, 1, 10, 20);
+        const published = Reflect.get(database, '_termEntryContentMetaStateTable')[seed.staged.indexes[0]];
+        const owner = {
+            _termEntryContentMetaStateTable: new Uint8Array(2).fill(published),
+            _termEntryContentMetaRecentSourceBatchIdTable: new Uint32Array(2),
+            _termEntryContentMetaRecentSourceOffsetTable: new Uint32Array(2),
+            _recentTermContentSourceBatches: new Map(),
+            _recentTermContentSourceBatchBytes: 0,
+            _recentTermContentSourceCacheMaxBytes: 48 * 1024 * 1024,
+            _nextRecentTermContentSourceBatchId: 1,
+        };
+        const cache = Reflect.get(database, '_cacheRecentPublishedTermContentSources');
+        expect(cache.call(owner, {indexes: new Int32Array([0, 1]), active: true}, {
+            buffer: new Uint8Array(4), offsets: new Uint32Array([0, 3]), lengths: new Uint32Array([2, 2]),
+        })).toBe(0);
+        expect(owner._recentTermContentSourceBatches.size).toBe(0);
+        expect([...owner._termEntryContentMetaRecentSourceBatchIdTable]).toEqual([0, 0]);
+        expect([...owner._termEntryContentMetaRecentSourceOffsetTable]).toEqual([0, 0]);
+        expect(owner._nextRecentTermContentSourceBatchId).toBe(1);
     });
 });

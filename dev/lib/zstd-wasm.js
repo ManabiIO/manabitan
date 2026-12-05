@@ -21,34 +21,82 @@ import createZstdModule from './zstd-simd-module.js';
 
 /** @type {import('./zstd-simd-module.js').ZstdModule|null} */
 let moduleInstance = null;
-/** @type {Promise<void>|null} */
+/** @type {Promise<WebAssembly.Module|null>|null} */
 let initialization = null;
+/** @type {WebAssembly.Module|null} */
+// eslint-disable-next-line @stylistic/semi
+let compiledModule = null
 /** @type {Map<number, {source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, prepared: object|null}>} */
 const contextBuffers = new Map();
 const TERM_CONTENT_BLOCK_ENVELOPE_BYTES = 12;
 
+/* eslint-disable @stylistic/semi */
 /**
+ * @param {string} path
+ * @param {WebAssembly.Imports} imports
+ * @returns {Promise<WebAssembly.WebAssemblyInstantiatedSource>}
+ */
+async function instantiateZstdModule(path, imports) {
+    const response = await fetch(path, {credentials: 'same-origin'})
+    if (!response.ok) { throw new Error(`Failed to load Zstd WASM: ${response.status}`) }
+    if (typeof WebAssembly.instantiateStreaming === 'function') {
+        try {
+            return await WebAssembly.instantiateStreaming(response.clone(), imports)
+        } catch { /* Fall back for servers which do not use the WASM MIME type. */ }
+    }
+    return await WebAssembly.instantiate(await response.arrayBuffer(), imports)
+}
+
+/**
+ * Initializes a private native instance and retains its immutable compiled code
+ * so compression workers can instantiate it without loading the same asset.
  * @param {string} [path='/lib/zstd.wasm']
- * @returns {Promise<void>}
+ * @param {WebAssembly.Module} [suppliedModule]
+ * @returns {Promise<WebAssembly.Module|null>}
  * @throws {Error} If the module cannot be initialized.
  */
-export async function init(path = '/lib/zstd.wasm') {
-    if (moduleInstance !== null) { return; }
-    if (initialization !== null) { return await initialization; }
+export async function init(path = '/lib/zstd.wasm', suppliedModule) {
+    if (moduleInstance !== null) { return compiledModule }
+    if (initialization !== null) { return await initialization }
     initialization = (async () => {
-        moduleInstance = await createZstdModule({
+        /** @type {WebAssembly.Module|null} */
+        let initializedModule = null
+        /** @type {(reason: unknown) => void} */
+        let rejectInitializationFailure = () => {}
+        /** @type {Promise<never>} */
+        const failure = new Promise((resolve, reject) => {
+            rejectInitializationFailure = reject
+        })
+        const loading = createZstdModule({
             locateFile(fileName) {
-                return fileName.endsWith('.wasm') ? path : fileName;
+                return fileName.endsWith('.wasm') ? path : fileName
             },
-        });
-    })();
+            instantiateWasm(imports, receiveInstance) {
+                const pending = typeof suppliedModule === 'undefined' ?
+                    instantiateZstdModule(path, imports) :
+                    WebAssembly.instantiate(suppliedModule, imports).then((instance) => ({instance, module: suppliedModule}))
+                void pending.then(({instance, module}) => {
+                    initializedModule = module
+                    receiveInstance(instance, module)
+                }).catch(rejectInitializationFailure)
+                return {}
+            },
+        })
+        // Emscripten's callback hook has no asynchronous rejection channel.
+        // Join its success promise with our load/instantiation failures so the
+        // same retryable initializer also settles failures before the callback.
+        moduleInstance = await Promise.race([loading, failure])
+        compiledModule = initializedModule
+        return compiledModule
+    })()
     try {
-        await initialization;
+        return await initialization
     } catch (error) {
-        initialization = null;
-        throw error;
+        initialization = null
+        throw error
     }
 }
+/* eslint-enable @stylistic/semi */
 
 /**
  * @returns {import('./zstd-simd-module.js').ZstdModule}
@@ -291,7 +339,7 @@ export function compressSpansUsingDictWithPrefix(
  * @param {number} prefixBytes
  * @param {number} [level=3]
  * @param {boolean} [writeBlockEnvelope=false]
- * @returns {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, contentBytes: number, dictionaryBytes: number, prefixBytes: number, level: number, writeBlockEnvelope: boolean}}
+ * @returns {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, contentBytes: number, dictionaryBytes: number, prefixBytes: number, level: number, writeBlockEnvelope: boolean}}
  * @throws {Error} If a span is invalid or allocation fails.
  */
 export function prepareSpanCompression(
@@ -323,7 +371,24 @@ export function prepareSpanCompression(
     if (!Number.isSafeInteger(destinationSize)) {
         throw new RangeError('Zstd output buffer size exceeds the safe integer range');
     }
-    const buffers = ensureContextBuffers(context, contentBytes, destinationSize, dictionary.byteLength);
+    const useAlignedSharedCopy = (
+        contentBytes >= 1024 &&
+        sourceOffsets.length > 0 &&
+        typeof SharedArrayBuffer !== 'undefined' &&
+        source.buffer instanceof SharedArrayBuffer &&
+        !(module.HEAPU8.buffer instanceof SharedArrayBuffer)
+    );
+    const sourceSize = contentBytes + (useAlignedSharedCopy ? 7 : 0);
+    if (sourceSize > 0xffffffff) {
+        throw new RangeError('Zstd source allocation exceeds the WASM address range');
+    }
+    const buffers = ensureContextBuffers(context, sourceSize, destinationSize, dictionary.byteLength);
+    const heap = module.HEAPU8;
+    // Align the first contiguous run by choosing an address within the retained
+    // allocation. Later runs may require a different alignment.
+    const sourcePointer = buffers.source + (
+        useAlignedSharedCopy ? (source.byteOffset + sourceOffsets[0] - heap.byteOffset - buffers.source) & 7 : 0
+    );
     let outputOffset = 0;
     for (let i = 0; i < sourceOffsets.length;) {
         const runOffset = sourceOffsets[i];
@@ -347,14 +412,8 @@ export function prepareSpanCompression(
             ++runSpanCount;
             ++i;
         } while (i < sourceOffsets.length);
-        const heap = module.HEAPU8;
-        const destinationOffset = buffers.source + outputOffset;
-        const prefix = (
-            runLength >= 1024 &&
-            typeof SharedArrayBuffer !== 'undefined' &&
-            source.buffer instanceof SharedArrayBuffer &&
-            !(heap.buffer instanceof SharedArrayBuffer)
-        ) ?
+        const destinationOffset = sourcePointer + outputOffset;
+        const prefix = useAlignedSharedCopy && runLength >= 1024 ?
             (heap.byteOffset + destinationOffset - source.byteOffset - runOffset) & 7 :
             0;
         if (prefix === 0) {
@@ -375,18 +434,18 @@ export function prepareSpanCompression(
     if (prefixBytes > 0) {
         module.HEAPU8.fill(0, buffers.destination, buffers.destination + prefixBytes);
     }
-    const prepared = {context, buffers, contentBytes, dictionaryBytes: dictionary.byteLength, prefixBytes, level, writeBlockEnvelope};
+    const prepared = {context, buffers, sourcePointer, contentBytes, dictionaryBytes: dictionary.byteLength, prefixBytes, level, writeBlockEnvelope};
     buffers.prepared = prepared;
     return prepared;
 }
 
 /**
- * @param {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, contentBytes: number, dictionaryBytes: number, prefixBytes: number, level: number, writeBlockEnvelope: boolean}} prepared
+ * @param {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, contentBytes: number, dictionaryBytes: number, prefixBytes: number, level: number, writeBlockEnvelope: boolean}} prepared
  * @returns {Uint8Array}
  * @throws {Error} If the prepared buffers are stale or compression fails.
  */
 export function finishPreparedSpanCompression(prepared) {
-    const {context, buffers, contentBytes, dictionaryBytes, prefixBytes, level, writeBlockEnvelope} = prepared;
+    const {context, buffers, sourcePointer, contentBytes, dictionaryBytes, prefixBytes, level, writeBlockEnvelope} = prepared;
     const module = getModule();
     if (contextBuffers.get(context) !== buffers || buffers.prepared !== prepared) {
         throw new Error('Prepared Zstd span buffers are no longer active');
@@ -397,7 +456,7 @@ export function finishPreparedSpanCompression(prepared) {
         context,
         buffers.destination + prefixBytes,
         buffers.destinationCapacity - prefixBytes,
-        buffers.source,
+        sourcePointer,
         contentBytes,
         buffers.dictionary,
         dictionaryBytes,
@@ -431,7 +490,7 @@ export function decompress(content, options = {}) {
 /**
  * @param {number} context
  * @param {Uint8Array} content
- * @param {Uint8Array} dictionary
+ * @param {Uint8Array|null} dictionary A null dictionary reuses the context for ordinary frames.
  * @param {{defaultHeapSize?: number, maxOutputSize?: number}} [options]
  * @returns {Uint8Array}
  */
@@ -489,7 +548,7 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
                 throw new Error('Failed to allocate Zstd dictionary buffer');
             }
             if (dictionary !== null) { module.HEAPU8.set(dictionary, dictionaryPointer); }
-            const size = dictionary === null ?
+            const size = dictionary === null && context === 0 ?
                 module._ZSTD_decompress(destination, outputSize, source, content.byteLength) :
                 module._ZSTD_decompress_usingDict(
                     context,
@@ -498,7 +557,7 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
                     source,
                     content.byteLength,
                     dictionaryPointer,
-                    dictionary.byteLength,
+                    dictionary === null ? 0 : dictionary.byteLength,
                 );
             checkResult(size);
             return module.HEAPU8.slice(destination, destination + size);

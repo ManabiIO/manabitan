@@ -42,7 +42,9 @@ class OffscreenControlTransportError extends Error {
 
 /** A local failure proven to precede transfer of an import to its runtime. */
 export class DictionaryImportNotAdmittedError extends Error {
-    /** @param {unknown} cause */
+    /**
+     * @param {unknown} cause
+     */
     constructor(cause) {
         super(cause instanceof Error ? cause.message : 'Dictionary import was not admitted', {cause});
         /** @type {string} */
@@ -104,7 +106,22 @@ export class OffscreenProxy {
         this._offscreenControlRequestId = 0;
         /** @type {Map<number, {port: MessagePort, accept: (() => void)|null, resolve: (value: unknown) => void, reject: (reason?: unknown) => void}>} */
         this._offscreenControlResponseHandlers = new Map();
+        /** @type {import('offscreen').TermContentOptimizationState|undefined} */
+        this._termContentOptimizationState = void 0;
         this._resetOffscreenPortReadyPromise();
+    }
+
+    /**
+     * @param {import('offscreen').TermContentOptimizationState} state
+     */
+    setTermContentOptimizationState(state) {
+        this._termContentOptimizationState = state;
+        // The ordinary startup/foreground paths own offscreen creation.
+        try {
+            this._webExtension.sendMessageIgnoreResponse({action: 'setTermContentOptimizationHoldOffscreen', optimizationState: state});
+        } catch (error) {
+            reportDiagnostics('term-content-optimization-control-deferred', {error: error instanceof Error ? error.message : String(error)});
+        }
     }
 
     /**
@@ -254,8 +271,14 @@ export class OffscreenProxy {
                 if (operation) { operation.cancelled = true; }
             }
         }
+        if (message.action === 'getDictionaryMaintenanceStatusOffscreen') {
+            // A missing document is unavailable to this observer. Only normal
+            // runtime traffic owns document creation and control-state replay.
+            const response = await this._webExtension.sendMessagePromise(message);
+            return this._getMessageResponseResult(/** @type {import('core').Response<import('offscreen').ApiReturn<TMessageType>>} */ (response));
+        }
         await this._ensureOffscreenDocument();
-        const response = await this._webExtension.sendMessagePromise(message);
+        const response = await this._webExtension.sendMessagePromise({...message, ...(this._termContentOptimizationState ? {optimizationState: this._termContentOptimizationState} : {})});
         return this._getMessageResponseResult(/** @type {import('core').Response<import('offscreen').ApiReturn<TMessageType>>} */ (response));
     }
 
@@ -340,7 +363,7 @@ export class OffscreenProxy {
                     if (operation.cancelled) { throw new Error('Dictionary import cancelled before runtime admission'); }
                     dispatchAttempted = true;
                     return /** @type {import('offscreen').McApiReturn<TMessageType>} */ (
-                        await this._sendOffscreenControlMessage(port, /** @type {import('offscreen').McApiMessageAny} */ (message), transfers)
+                        await this._sendOffscreenControlMessage(port, /** @type {import('offscreen').McApiMessageAny} */ ({...message, ...(this._termContentOptimizationState ? {optimizationState: this._termContentOptimizationState} : {})}), transfers)
                     );
                 } catch (error) {
                     const transportCause = error instanceof DictionaryImportNotAdmittedError ? error.cause : error;
@@ -500,6 +523,16 @@ export class DictionaryRuntimeWorkerProxy {
     constructor(workerPath) {
         /** @type {DictionaryWorkerClient} */
         this._client = new DictionaryWorkerClient(workerPath, {context: 'Dictionary runtime worker'});
+        /** @type {import('offscreen').TermContentOptimizationState|undefined} */
+        this._termContentOptimizationState = void 0;
+    }
+
+    /**
+     * @param {import('offscreen').TermContentOptimizationState} state
+     */
+    setTermContentOptimizationState(state) {
+        this._termContentOptimizationState = state;
+        this._client.notifyTermContentOptimizationState(state);
     }
 
     /**
@@ -512,9 +545,12 @@ export class DictionaryRuntimeWorkerProxy {
             typeof message === 'object' && message !== null && !Array.isArray(message) ? message : {}
         );
         const action = payload.action ?? '';
+        if (action === 'getDictionaryMaintenanceStatusOffscreen') {
+            return await this._client.invoke(action, /** @type {import('core').SerializableObject} */ (payload.params));
+        }
         return await this._client.invoke(
             action,
-            /** @type {import('core').SerializableObject} */ (payload.params ?? {}),
+            /** @type {import('core').SerializableObject} */ ({...(/** @type {import('core').SerializableObject} */ (payload.params)), ...(this._termContentOptimizationState && {optimizationState: this._termContentOptimizationState})}),
         );
     }
 
@@ -529,7 +565,7 @@ export class DictionaryRuntimeWorkerProxy {
             typeof message === 'object' && message !== null && !Array.isArray(message) ? message : {}
         );
         const action = payload.action ?? '';
-        const params = /** @type {import('core').SerializableObject} */ (payload.params ?? {});
+        const params = /** @type {import('core').SerializableObject} */ ({...(/** @type {import('core').SerializableObject} */ (payload.params)), ...(this._termContentOptimizationState && {optimizationState: this._termContentOptimizationState})});
         if (getDictionaryRuntimeActionPolicy(action).concurrency === 'streamed-import') {
             try {
                 this._client.post(action, params, transfers);
@@ -710,6 +746,7 @@ export class DictionaryDatabaseProxy {
      * @returns {Promise<boolean>}
      */
     async purge() {
+        this._isPrepared = false;
         const result = await this._offscreen.sendMessagePromise({action: 'databasePurgeOffscreen'});
         // Purge reopens the database before resolving, even when no files were
         // deleted. Do not let a later state RPC hide a completed destructive
@@ -745,11 +782,6 @@ export class TranslatorProxy {
         this._offscreen = offscreen;
     }
 
-    /** */
-    async prepare() {
-        await this._offscreen.sendMessagePromise({action: 'translatorPrepareOffscreen'});
-    }
-
     /**
      * @param {string} text
      * @param {import('translation').FindKanjiOptions} options
@@ -769,11 +801,12 @@ export class TranslatorProxy {
      * @param {import('translator').FindTermsMode} mode
      * @param {string} text
      * @param {import('translation').FindTermsOptions} options
+     * @param {number} [responseLimit]
      * @returns {Promise<import('translator').FindTermsResult>}
      */
-    async findTerms(mode, text, options) {
+    async findTerms(mode, text, options, responseLimit = void 0) {
         return /** @type {Promise<import('translator').FindTermsResult>} */ (
-            this._offscreen.sendMessageViaPort({action: 'findTermsStructuredOffscreen', params: {mode, text, options}}, [])
+            this._offscreen.sendMessageViaPort({action: 'findTermsStructuredOffscreen', params: {mode, text, options, ...(typeof responseLimit === 'number' ? {responseLimit} : {})}}, [])
         );
     }
 

@@ -98,7 +98,7 @@ test.each(['mode', 'source', 'worker'])('real import runner reports a %s failure
         _statusFooter: null,
         _settingsController: {
             application: {api: {setDictionaryImportMode: mode}},
-            getOptionsFull: async () => ({global: {database: {prefixWildcardsSupported: true}}}),
+            getGlobalSettings: async () => [{result: true}],
         },
         _preventPageExit: () => ({end: vi.fn()}),
         _getUseImportSession: () => false,

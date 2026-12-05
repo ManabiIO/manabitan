@@ -19,6 +19,7 @@
 import {safePerformance} from '../core/safe-performance.js';
 import {reportDiagnosticsLazy} from '../core/diagnostics-reporter.js';
 import {applyTextReplacement} from '../general/regex-util.js';
+import {limitFindTermsResponse} from './find-terms-response.js';
 import {isCodePointJapanese, isCodePointKanji} from './ja/japanese.js';
 import {isCodePointKorean} from './ko/korean.js';
 import {LanguageTransformer} from './language-transformer.js';
@@ -109,15 +110,22 @@ export class Translator {
      * @param {import('translator').FindTermsMode} mode The mode to use for finding terms, which determines the format of the resulting array.
      * @param {string} text The text to find terms for.
      * @param {import('translation').FindTermsOptions} options A object describing settings about the lookup.
+     * @param {number} [responseLimit] Optional limit applied after ranking and before the result leaves the worker.
      * @returns {Promise<import('translator').FindTermsResult>} Entries, source span, and any degraded dictionaries for this lookup.
      */
-    async findTerms(mode, text, options) {
+    async findTerms(mode, text, options, responseLimit = void 0) {
         safePerformance.mark('translator:findTerms:start');
         const tagAggregator = new TranslatorTagAggregator();
         /** @type {import('translator').DictionaryAvailability[]} */
         const observedAvailability = [];
         const {dictionaryEntries, originalTextLength} = await this._findTermsInternal(text, options, tagAggregator, options.primaryReading, observedAvailability);
         const result = await this._finalizeTermDictionaryEntries(mode, dictionaryEntries, options, tagAggregator, observedAvailability);
+        const hasExactHeadwordMatchBeforeResponseLimit = (
+            typeof responseLimit === 'number' &&
+            text.length > 0 &&
+            result.some((entry) => entry.type === 'term' && entry.headwords.some(({term, reading}) => term === text || reading === text))
+        );
+        limitFindTermsResponse(result, responseLimit);
         safePerformance.mark('translator:findTerms:end');
         safePerformance.measure('translator:findTerms', 'translator:findTerms:start', 'translator:findTerms:end');
         const currentAvailability = typeof this._database.getDictionaryAvailability === 'function' ?
@@ -132,6 +140,7 @@ export class Translator {
         return {
             dictionaryEntries: result,
             originalTextLength,
+            ...(typeof responseLimit === 'number' ? {hasExactHeadwordMatchBeforeResponseLimit} : {}),
             ...(dictionaryAvailability.length > 0 ? {dictionaryAvailability} : {}),
         };
     }
@@ -584,6 +593,8 @@ export class Translator {
      * @param {import('translator').DictionaryAvailability[]} [observedAvailability]
      */
     async _addEntriesToDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability = []) {
+        if (deinflections.length === 0) { return; }
+
         const uniqueDeinflectionsMap = this._groupDeinflectionsByTerm(deinflections);
         const uniqueDeinflectionArrays = [...uniqueDeinflectionsMap.values()];
         const uniqueDeinflectionTerms = [...uniqueDeinflectionsMap.keys()];
@@ -776,10 +787,14 @@ export class Translator {
      * @returns {string}
      */
     _getNextSubstring(searchResolution, currentString) {
-        const nextSubstringLength = searchResolution === 'word' ?
-            currentString.search(/[^\p{Letter}\p{Mark}][\p{Letter}\p{Mark}\p{Number}]*$/u) :
-            currentString.length - 1;
-        return currentString.substring(0, nextSubstringLength);
+        if (searchResolution === 'word') {
+            const boundary = currentString.search(/[^\p{Letter}\p{Mark}][\p{Letter}\p{Mark}\p{Number}]*$/u);
+            return currentString.substring(0, boundary);
+        }
+        // A supplementary code point occupies the last two code units.
+        const possiblePair = currentString.codePointAt(currentString.length - 2);
+        const unitsToRemove = typeof possiblePair === 'number' && possiblePair > 0xffff ? 2 : 1;
+        return currentString.substring(0, currentString.length - unitsToRemove);
     }
 
     /**
@@ -1384,7 +1399,9 @@ export class Translator {
      * @param {TranslatorTagAggregator} tagAggregator
      */
     async _addTermMeta(dictionaryEntries, enabledDictionaryMap, tagAggregator) {
-        const dictionaryFrequencyModeMap = await this._getDictionaryFrequencyModeMap();
+        if (dictionaryEntries.length === 0 || enabledDictionaryMap.size === 0) { return; }
+        /** @type {Map<string, (import('dictionary-importer').Summary['frequencyMode'])>|null} */
+        let dictionaryFrequencyModeMap = null;
 
         /** @type {Map<string, Map<string, {headwordIndex: number, pronunciations: import('dictionary').TermPronunciation[], frequencies: import('dictionary').TermFrequency[]}[]>>} */
         const headwordMap = new Map();
@@ -1424,6 +1441,7 @@ export class Translator {
                             const hasReading = (data !== null && typeof data === 'object' && typeof data.reading === 'string');
                             if (hasReading && data.reading !== reading) { continue; }
                             const frequency = hasReading ? data.frequency : /** @type {import('dictionary-data').GenericFrequencyData} */ (data);
+                            dictionaryFrequencyModeMap ??= this._dictionaryFrequencyModeMap ?? await this._getDictionaryFrequencyModeMap();
                             const frequencyMode = dictionaryFrequencyModeMap.get(dictionary);
                             for (const {frequencies, headwordIndex} of targets) {
                                 const {frequency: frequencyValue, displayValue, displayValueParsed} = this._getFrequencyInfo(frequency);

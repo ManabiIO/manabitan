@@ -37,6 +37,8 @@ export class SettingsController extends EventDispatcher {
         super();
         /** @type {import('../../application.js').Application} */
         this._application = application;
+        /** @type {WeakMap<import('application').EventArgument<'databaseUpdated'>, Promise<import('dictionary-importer').Summary[]>>} */
+        this._catalogReadsByDatabaseUpdate = new WeakMap();
         /** @type {number} */
         this._profileIndex = 0;
         /** @type {string|null} */
@@ -246,10 +248,21 @@ export class SettingsController extends EventDispatcher {
     }
 
     /**
+     * @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate]
      * @returns {Promise<import('dictionary-importer').Summary[]>}
      */
-    async getDictionaryInfo() {
-        return await this._application.api.getDictionaryInfo();
+    async getDictionaryInfo(databaseUpdate) {
+        if (typeof databaseUpdate === 'undefined') {
+            return await this._application.api.getDictionaryInfo();
+        }
+        // All Settings listeners for one publication can use the same snapshot.
+        // A later publication and reads outside the event fetch fresh metadata.
+        let pending = this._catalogReadsByDatabaseUpdate.get(databaseUpdate);
+        if (typeof pending === 'undefined') {
+            pending = this._application.api.getDictionaryInfo();
+            this._catalogReadsByDatabaseUpdate.set(databaseUpdate, pending);
+        }
+        return structuredClone(await pending);
     }
 
     /**

@@ -17,6 +17,12 @@
 
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
+import {SyncImportIndexWriter} from './term-record-import-index-writer.js';
+import {toError} from '../core/to-error.js';
+import {createDictionaryImportSessionId} from './dictionary-import-journal.js';
+
+const ARENA_DIRECTORY = 'manabitan-term-content-arenas-v1';
+const ARENA_IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 const FILE_NAME = 'manabitan-term-content.bin';
 const FILE_NAME_SEGMENT_SEPARATOR = '^';
@@ -64,7 +70,9 @@ function addSafeByteLength(offset, length) {
 
 /** Confirmed structural loss of a previously observed content byte range. */
 export class TermContentIntegrityError extends Error {
-    /** @param {string} message */
+    /**
+     * @param {string} message
+     */
     constructor(message) {
         super(message);
         /**
@@ -74,12 +82,16 @@ export class TermContentIntegrityError extends Error {
     }
 }
 
+/** @typedef {{access: FileSystemSyncAccessHandle, writer: SyncImportIndexWriter|null, fileHandle: FileSystemFileHandle, active: boolean, released: boolean, releaseError: Error|null}} FirstLegacySyncWriter */
+
 export class TermContentOpfsStore {
     constructor() {
         /** @type {FileSystemFileHandle|null} */
         this._fileHandle = null;
         /** @type {FileSystemWritableFileStream|null} */
         this._writable = null;
+        /** @type {FirstLegacySyncWriter|null} */
+        this._firstLegacySyncWriter = null;
         /** @type {Array<{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}>} */
         this._segmentStates = [];
         /** @type {Uint8Array[]} */
@@ -154,6 +166,278 @@ export class TermContentOpfsStore {
         this._lastReadErrorDetails = null;
         /** @type {Promise<void>} */
         this._mutationQueue = Promise.resolve();
+        /** @type {{storageEpoch: number, logicalHighWater: number}|null} */
+        this._committedRoot = null;
+        /** @type {FileSystemDirectoryHandle|null} */
+        this._arenaDirectory = null;
+        /** @type {import('dictionary-import-journal').TermContentArenaCheckpoint|null} */
+        this._arenaCheckpoint = null;
+        /** @type {boolean} */
+        this._arenaSealed = false;
+        /** @type {number} */
+        this._logicalBase = 0;
+        /** @type {Set<string>} */
+        this._publishedArenas = new Set();
+    }
+
+    /**
+     * Uses only the prepared legacy segment table and private File snapshots.
+     * Optional probing never flushes writers or mutates lookup caches.
+     * @param {() => void} assertOwner
+     * @returns {import('./term-content-legacy-eligibility.js').LegacyEligibilitySource}
+     */
+    createLegacyEligibilitySource(assertOwner) {
+        const logicalHighWater = this._length;
+        const segments = this._segmentStates;
+        /** @type {Map<FileSystemFileHandle, File>} */
+        const files = new Map();
+        const assertCurrent = () => {
+            assertOwner();
+            if (this._committedRoot !== null || this._importSessionActive || this._writable !== null ||
+            this._pendingWriteBytes !== 0 || this._queuedWriteBytes !== 0 ||
+            this._segmentStates !== segments || this._length !== logicalHighWater) {
+                throw new Error('Legacy content eligibility source is no longer stable');
+            }
+        };
+        assertCurrent();
+        return {logicalHighWater,
+            assertCurrent,
+            readSlice: async (offset, length) => {
+                if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 ||
+                length < 1 || length > 64 || offset > logicalHighWater - length) {
+                    throw new RangeError('Legacy content eligibility read exceeds its bounded range');
+                }
+                const bytes = new Uint8Array(length);
+                for (let written = 0; written < length;) {
+                    assertCurrent();
+                    const state = this._findSegmentStateForOffset(offset + written);
+                    if (state === null) { throw new Error('Legacy content eligibility segment is unavailable'); }
+                    const local = offset + written - state.startOffset;
+                    const count = Math.min(length - written, state.fileLength - local);
+                    let file = files.get(state.fileHandle);
+                    if (typeof file === 'undefined') {
+                        file = await state.fileHandle.getFile();
+                        assertCurrent();
+                        if (file.size !== state.fileLength) { throw new Error('Legacy content eligibility snapshot changed'); }
+                        files.set(state.fileHandle, file);
+                    }
+                    const part = new Uint8Array(await file.slice(local, local + count).arrayBuffer());
+                    assertCurrent();
+                    if (part.byteLength !== count) { throw new Error('Legacy content eligibility read was short'); }
+                    bytes.set(part, written);
+                    written += count;
+                }
+                return bytes;
+            }};
+    }
+
+    /**
+     * Inventory once before immutable-root activation. The SQL owner persists
+     * these exact cumulative intervals; no filename arithmetic defines addresses.
+     * @returns {Promise<import('dictionary-import-journal').TermContentArenaFile[]>}
+     */
+    async inventoryLegacyFiles() {
+        return await this._runMutationExclusive(async () => {
+            if (this._committedRoot !== null) { throw new Error('Legacy inventory is unavailable after immutable activation'); }
+            if (this._importSessionActive) { throw new Error('Cannot activate immutable storage during import'); }
+            await this._flushPendingWrites();
+            await this._awaitQueuedWrites();
+            await this._closeWritable();
+            const states = await this._loadSegmentStates(await navigator.storage.getDirectory());
+            return states.map((state) => ({fileId: 'legacy-' + state.index,
+                path: state.fileName,
+                byteLength: state.fileLength,
+                logicalStart: state.startOffset,
+                logicalEnd: addSafeByteLength(state.startOffset, state.fileLength)}));
+        });
+    }
+
+    /**
+     * @param {{storageEpoch: number, logicalHighWater: number}} root
+     * @returns {Promise<void>}
+     */
+    async activateCommittedRoot(root) {
+        this._validateCommittedRoot(root);
+        const admitted = {...root};
+        await this._runMutationExclusive(async () => {
+            if (this._arenaCheckpoint !== null || this._importSessionActive) { throw new Error('Cannot replace root during content import'); }
+            await this._flushPendingWrites();
+            await this._awaitQueuedWrites();
+            await this._closeWritable();
+            this._setCommittedRoot(admitted);
+        });
+    }
+
+    /**
+     * Repacking changes the physical root without moving the import append position.
+     * The database owns mutation admission for this synchronous transition.
+     * @param {number} storageEpoch
+     * @param {number} logicalHighWater
+     * @throws {Error} If the committed append root is not idle and current.
+     */
+    assertRepackableRoot(storageEpoch, logicalHighWater) {
+        if (this._committedRoot?.storageEpoch !== storageEpoch ||
+        this._committedRoot.logicalHighWater !== logicalHighWater ||
+        this._arenaCheckpoint !== null || this._importSessionActive) {
+            throw new Error('Content repacking requires the current idle append root');
+        }
+    }
+
+    /**
+     * @param {number} previousEpoch
+     * @param {number} logicalHighWater
+     */
+    adoptRepackedRoot(previousEpoch, logicalHighWater) {
+        this.assertRepackableRoot(previousEpoch, logicalHighWater);
+        this._committedRoot = Object.freeze({storageEpoch: previousEpoch + 1, logicalHighWater});
+    }
+
+    /**
+     * @param {{storageEpoch: number, logicalHighWater: number}} root
+     * @throws {TypeError} If the immutable root identity is invalid.
+     */
+    _validateCommittedRoot(root) {
+        if (!root || !Number.isSafeInteger(root.storageEpoch) || root.storageEpoch < 0 ||
+        !Number.isSafeInteger(root.logicalHighWater) || root.logicalHighWater < 0) {
+            throw new TypeError('Invalid immutable content root');
+        }
+    }
+
+    /**
+     * @param {{storageEpoch: number, logicalHighWater: number}} root
+     */
+    _setCommittedRoot(root) {
+        this._committedRoot = Object.freeze({...root});
+        this._logicalBase = root.logicalHighWater;
+        this._length = root.logicalHighWater;
+        this._arenaCheckpoint = null;
+        this._arenaDirectory = null;
+        this._arenaSealed = false;
+        this._segmentStates = [];
+        this._syncActiveSegmentState();
+        this._chunks = [];
+        this._chunkOffsets = [];
+        this._clearImportReadOverlay();
+        this._invalidateReadState();
+    }
+
+    /**
+     * @param {unknown} value
+     * @returns {asserts value is import('dictionary-import-journal').TermContentArenaCheckpoint}
+     * @throws {TypeError} If the import arena checkpoint is invalid.
+     */
+    _validateArenaCheckpoint(value) {
+        const checkpoint = /** @type {import('dictionary-import-journal').TermContentArenaCheckpoint} */ (value);
+        if (!checkpoint || checkpoint.version !== 2 || !Number.isSafeInteger(checkpoint.storageEpoch) || checkpoint.storageEpoch < 0 ||
+        !Number.isSafeInteger(checkpoint.logicalHighWater) || checkpoint.logicalHighWater < 0 ||
+        typeof checkpoint.arenaNamespace !== 'string' || checkpoint.arenaNamespace.length > 96 || !ARENA_IDENTIFIER.test(checkpoint.arenaNamespace) ||
+        !Array.isArray(checkpoint.segments) || checkpoint.segments.length > 0) {
+            throw new TypeError('Invalid immutable content arena checkpoint');
+        }
+    }
+
+    /**
+     * @returns {Promise<FileSystemDirectoryHandle>}
+     */
+    async _getStorageDirectory() {
+        return this._arenaDirectory ?? await navigator.storage.getDirectory();
+    }
+
+    /**
+     * Joins every started write and seals even the final partial file. The SQL
+     * owner inserts this observation in its existing import transaction.
+     * @returns {Promise<import('dictionary-import-journal').SealedTermContentArena>}
+     */
+    async sealImportArena() {
+        if (this._arenaCheckpoint === null) { throw new Error('No immutable content import arena'); }
+        this._arenaSealed = true;
+        await this.endImportSession();
+        return await this._runMutationExclusive(async () => {
+            const checkpoint = this._arenaCheckpoint;
+            if (checkpoint === null) { throw new Error('No immutable content import arena'); }
+            if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
+            this._arenaSealed = true;
+            const files = [];
+            for (const state of this._segmentStates) {
+                const file = await state.fileHandle.getFile();
+                if (file.size !== state.fileLength) { throw new TermContentIntegrityError('Sealed content arena length changed'); }
+                if (file.size === 0) {
+                    await this._arenaDirectory?.removeEntry(state.fileName);
+                    continue;
+                }
+                files.push({fileId: checkpoint.arenaNamespace + '-' + state.index,
+                    path: ARENA_DIRECTORY + '/' + checkpoint.arenaNamespace + '/' + state.fileName,
+                    byteLength: file.size,
+                    logicalStart: state.startOffset,
+                    logicalEnd: addSafeByteLength(state.startOffset, file.size)});
+            }
+            this._segmentStates = this._segmentStates.filter((state) => state.fileLength > 0);
+            this._syncActiveSegmentState();
+            const logicalHighWater = this._computeSegmentedLength();
+            if (logicalHighWater !== this._length) { throw new TermContentIntegrityError('Sealed content arena has incomplete writes'); }
+            return {checkpoint: {...checkpoint, segments: []},
+                arenaNamespace: checkpoint.arenaNamespace,
+                storageEpoch: checkpoint.storageEpoch,
+                logicalStart: checkpoint.logicalHighWater,
+                logicalEnd: logicalHighWater,
+                logicalHighWater,
+                files};
+        });
+    }
+
+    /**
+     * Called only after the SQL commit or its durable publication receipt proves
+     * success. Adoption never changes any published physical bytes.
+     * @param {import('dictionary-import-journal').TermContentArenaCheckpoint} checkpoint
+     * @param {{storageEpoch: number, logicalHighWater: number}} committedRoot
+     * @returns {Promise<void>}
+     */
+    async adoptImportArena(checkpoint, committedRoot) {
+        this._validateArenaCheckpoint(checkpoint);
+        this._validateCommittedRoot(committedRoot);
+        await this._runMutationExclusive(async () => {
+            if (this._arenaCheckpoint !== null && (!this._arenaSealed || this._arenaCheckpoint.arenaNamespace !== checkpoint.arenaNamespace ||
+            committedRoot.logicalHighWater < this._length)) { throw new Error('Cannot adopt an unsealed or unrelated content arena'); }
+            if (committedRoot.storageEpoch < checkpoint.storageEpoch || committedRoot.logicalHighWater < checkpoint.logicalHighWater) {
+                throw new Error('Committed content root precedes import checkpoint');
+            }
+            await this._awaitQueuedWrites();
+            await this._closeWritable();
+            this._publishedArenas.add(checkpoint.arenaNamespace);
+            this._setCommittedRoot(committedRoot);
+        });
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array|null>}
+     */
+    async readImportSlice(offset, length) {
+        const checkpoint = this._arenaCheckpoint;
+        if (checkpoint === null || !Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || length <= 0 ||
+        offset < checkpoint.logicalHighWater || !Number.isSafeInteger(offset + length) || offset + length > this._length) { return null; }
+        return await this._readSlice(offset, length);
+    }
+
+    /**
+     * @param {Array<{offset: number, length: number}>} spans
+     * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'unavailable'}|{status: 'error', error: unknown}>>}
+     */
+    async readImportSlicesDetailed(spans) {
+        return await Promise.all(spans.map(async ({offset, length}) => {
+            try {
+                const bytes = await this.readImportSlice(offset, length);
+                return bytes === null ? {status: /** @type {const} */ ('unavailable')} : {status: /** @type {const} */ ('ok'), bytes};
+            } catch (error) { return {status: /** @type {const} */ ('error'), error}; }
+        }));
+    }
+
+    /**
+     * @returns {number} Logical high-water mark after prepare or import publication.
+     */
+    getLogicalLength() {
+        return this._length;
     }
 
     /**
@@ -181,12 +465,15 @@ export class TermContentOpfsStore {
      */
     async prepare() {
         await this._runMutationExclusive(async () => {
+            this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
+            this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
+            if (this._committedRoot !== null) { return; }
             await this._awaitQueuedWrites();
             await this._closeWritable();
             if (!this._hasStorageDirectoryApi()) {
                 return;
             }
-            const root = await navigator.storage.getDirectory();
+            const root = await this._getStorageDirectory();
             this._segmentStates = await this._loadSegmentStates(root);
             if (this._segmentStates.length === 0) {
                 const fileHandle = await root.getFileHandle(FILE_NAME, {create: true});
@@ -213,11 +500,173 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Reserve without writing. The database must have proved a truly empty
+     * legacy generation and will durably write its journal before activation.
+     * @param {import('dictionary-import-journal').TermContentCheckpoint} checkpoint
+     * @returns {Promise<boolean>}
+     */
+    async reserveFirstLegacySyncWriter(checkpoint) {
+        return await this._runMutationExclusive(async () => {
+            const state = this._getActiveSegmentState();
+            if (
+                checkpoint.version === 2 || checkpoint.segments.length !== 1 ||
+                checkpoint.segments[0].fileName !== FILE_NAME || checkpoint.segments[0].fileLength !== 0 ||
+                this._committedRoot !== null || this._logicalBase !== 0 || this._length !== 0 ||
+                this._segmentStates.length !== 1 || state === null || state.index !== 0 ||
+                state.fileName !== FILE_NAME || state.startOffset !== 0 || state.fileLength !== 0 ||
+                this._writable !== null || this._firstLegacySyncWriter !== null || this._importSessionActive ||
+                typeof state.fileHandle.createSyncAccessHandle !== 'function'
+            ) { return false; }
+
+            // Do the ordinary pre-import snapshot setup before holding the
+            // exclusive handle. The read path closes any active writer.
+            if (!this._loadedForRead) { await this._ensureLoadedForRead(); }
+            if (state !== this._getActiveSegmentState() || state.fileLength !== 0 || this._length !== 0) {
+                throw new Error('Fresh term-content segment changed during admission');
+            }
+
+            let access;
+            try { access = await state.fileHandle.createSyncAccessHandle(); } catch (error) {
+                if (error instanceof Error && error.name === 'NotSupportedError') { return false; }
+                throw error;
+            }
+            /** @type {FirstLegacySyncWriter} */
+            const reservation = {
+                access,
+                writer: null,
+                fileHandle: state.fileHandle,
+                active: false,
+                released: false,
+                releaseError: null,
+            };
+            this._firstLegacySyncWriter = reservation;
+            try {
+                if (access.getSize() !== 0) { throw new Error('Fresh term-content segment is not empty under the lock'); }
+                /** @type {SyncImportIndexWriter} */
+                const writer = new SyncImportIndexWriter({
+                    write: (bytes, options) => access.write(bytes, options),
+                    truncate: () => { throw new Error('First content sync writer may not truncate'); },
+                    flush: () => {
+                        if (access.getSize() !== writer.position) {
+                            throw new Error('First content sync writer did not persist the expected extent');
+                        }
+                        access.flush();
+                    },
+                    close: () => this._releaseFirstLegacySyncHandle(reservation),
+                });
+                reservation.writer = writer;
+            } catch (error) {
+                try {
+                    await this._finishFirstLegacySyncWriter(true);
+                } catch (releaseError) {
+                    throw new AggregateError([error, releaseError], 'Could not safely abandon first content sync writer reservation');
+                }
+                throw error;
+            }
+            return true;
+        });
+    }
+
+    /**
+     * @param {FirstLegacySyncWriter} reservation
+     * @throws {Error} If closing the reserved synchronous access handle fails.
+     */
+    _releaseFirstLegacySyncHandle(reservation) {
+        if (reservation.releaseError !== null) { throw reservation.releaseError; }
+        try {
+            reservation.access.close();
+            reservation.released = true;
+        } catch (error) {
+            reservation.releaseError = error instanceof Error ? error : new Error(String(error));
+            throw reservation.releaseError;
+        }
+    }
+
+    /**
+     * @param {boolean} abort
+     */
+    async _finishFirstLegacySyncWriter(abort) {
+        const reservation = this._firstLegacySyncWriter;
+        if (reservation === null) { return; }
+        if (reservation.releaseError !== null) { throw reservation.releaseError; }
+        try {
+            if (reservation.writer === null) {
+                this._releaseFirstLegacySyncHandle(reservation);
+            } else if (abort) {
+                await reservation.writer.abort();
+            } else {
+                await reservation.writer.close();
+            }
+        } catch (error) {
+            // The writer also reports the original write failure after a
+            // successful release. Rollback may restore the owned zero target.
+            if (!abort || !reservation.released) { throw error; }
+        } finally {
+            if (reservation.released) { this._firstLegacySyncWriter = null; }
+        }
+    }
+
+    /**
+     * @param {Uint8Array[]} chunks
+     * @param {number} size
+     * @returns {Promise<boolean>}
+     */
+    async _tryWriteFirstLegacySyncChunks(chunks, size) {
+        const reservation = this._firstLegacySyncWriter;
+        if (reservation === null) { return false; }
+        const segment = this._getActiveSegmentState();
+        const writer = reservation.writer;
+        if (!reservation.active || writer === null || segment === null ||
+        segment.fileHandle !== reservation.fileHandle || segment.fileLength !== writer.position) {
+            throw new Error('First content sync writer lost its append position');
+        }
+        if (size > MAX_FILE_SEGMENT_BYTES - segment.fileLength) {
+            await this._closeWritable();
+            return false;
+        }
+        await writer.writeChunks(chunks);
+        if (this._firstLegacySyncWriter !== reservation || this._getActiveSegmentState() !== segment ||
+        writer.position !== segment.fileLength + size) {
+            throw new Error('First content sync writer did not append the expected span');
+        }
+        this._advancePersistedContent(segment, size);
+        return true;
+    }
+
+    /**
+     * @param {import('dictionary-import-journal').TermContentCheckpoint} [checkpoint]
      * @returns {Promise<void>}
      */
-    async beginImportSession() {
+    async beginImportSession(checkpoint) {
         await this._runMutationExclusive(async () => {
             if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
+            if (checkpoint?.version === 2 && this._committedRoot === null) { throw new Error('Immutable content root must be activated before import'); }
+            if (this._committedRoot !== null) {
+                this._validateArenaCheckpoint(checkpoint);
+                if (this._arenaCheckpoint !== null) { throw new Error('Content arena already reserved'); }
+                if (checkpoint.storageEpoch !== this._committedRoot.storageEpoch || checkpoint.logicalHighWater !== this._committedRoot.logicalHighWater) {
+                    throw new Error('Content arena checkpoint does not match committed root');
+                }
+                const root = await navigator.storage.getDirectory();
+                const arenas = await root.getDirectoryHandle(ARENA_DIRECTORY, {create: true});
+                try {
+                    await arenas.getDirectoryHandle(checkpoint.arenaNamespace, {create: false});
+                    throw new Error('Content arena namespace already exists');
+                } catch (error) {
+                    if (!(error instanceof Error) || error.name !== 'NotFoundError') { throw error; }
+                }
+                this._arenaCheckpoint = Object.freeze({...checkpoint, segments: /** @type {[]} */ ([])});
+                this._arenaDirectory = await arenas.getDirectoryHandle(checkpoint.arenaNamespace, {create: true});
+                this._logicalBase = checkpoint.logicalHighWater;
+                this._length = checkpoint.logicalHighWater;
+                const handle = await this._arenaDirectory.getFileHandle(FILE_NAME, {create: true});
+                if ((await handle.getFile()).size > 0) { throw new Error('Fresh content arena is not empty'); }
+                this._segmentStates = [this._createSegmentState(0, FILE_NAME, handle, 0, this._logicalBase)];
+                this._syncActiveSegmentState();
+                this._loadedForRead = true;
+                this._arenaSealed = false;
+            }
+            if (this._queuedWriteError !== null) { throw toError(this._queuedWriteError); }
             if (this._importSessionActive) {
                 return;
             }
@@ -245,8 +694,20 @@ export class TermContentOpfsStore {
                 return;
             }
             try {
+                if (this._firstLegacySyncWriter !== null) {
+                    const reservation = this._firstLegacySyncWriter;
+                    if (reservation.writer === null || reservation.fileHandle !== this._fileHandle ||
+                    !this._loadedForRead || this._length !== 0) {
+                        throw new Error('First content sync writer reservation changed before import activation');
+                    }
+                    reservation.active = true;
+                    return;
+                }
                 this._writable = await this._fileHandle.createWritable({keepExistingData: true});
-                await this._writable.seek(this._getActiveSegmentState()?.fileLength ?? 0);
+                const seekOffset = this._getActiveSegmentState()?.fileLength ?? 0;
+                if (seekOffset !== 0) {
+                    await this._writable.seek(seekOffset);
+                }
             } catch (error) {
                 this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
                 throw this._queuedWriteError;
@@ -260,11 +721,16 @@ export class TermContentOpfsStore {
      */
     async createImportCheckpoint() {
         return await this._runMutationExclusive(async () => {
+            if (this._committedRoot !== null) {
+                if (this._arenaCheckpoint !== null) { throw new Error('Cannot checkpoint an active content arena'); }
+                if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
+                return /** @type {import('dictionary-import-journal').TermContentArenaCheckpoint} */ ({version: 2, ...this._committedRoot, arenaNamespace: createDictionaryImportSessionId(), segments: []});
+            }
             await this._flushPendingWrites();
             await this._awaitQueuedWrites();
             await this._closeWritable();
             if (!this._hasStorageDirectoryApi()) { return {segments: []}; }
-            const root = await navigator.storage.getDirectory();
+            const root = await this._getStorageDirectory();
             const states = await this._loadSegmentStates(root);
             return {segments: states.map(({fileName, fileLength}) => ({fileName, fileLength}))};
         });
@@ -275,6 +741,11 @@ export class TermContentOpfsStore {
      * @returns {Promise<void>}
      */
     async rollbackImportSession(checkpoint) {
+        if (checkpoint?.version === 2) {
+            await this._rollbackImportArena(checkpoint);
+            return;
+        }
+        if (this._committedRoot !== null) { throw new Error('Legacy rollback is forbidden after immutable activation'); }
         const rollback = async () => {
             if (
                 typeof checkpoint !== 'object' ||
@@ -304,7 +775,7 @@ export class TermContentOpfsStore {
             // A corrupt journal must not mutate a live import before rejection.
             await this._abandonImportWritesForRollback();
             if (!this._hasStorageDirectoryApi()) { return; }
-            const root = await navigator.storage.getDirectory();
+            const root = await this._getStorageDirectory();
             /** @type {Error[]} */
             const errors = [];
             /** @type {Array<{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}>} */
@@ -380,6 +851,57 @@ export class TermContentOpfsStore {
                 await rollback();
             } catch (error) {
                 // Failed restoration cannot reopen admission over unverified bytes.
+                const rollbackError = error instanceof Error ? error : new Error(String(error));
+                this._queuedWriteError ??= rollbackError;
+                if (this._firstLegacySyncWriter?.releaseError) { throw rollbackError; }
+                throw this._queuedWriteError;
+            }
+        });
+    }
+
+    /**
+     * The database must prove that this exact arena has no publication receipt
+     * before calling recovery. Never infer publication from dictionary titles.
+     * @param {import('dictionary-import-journal').TermContentArenaCheckpoint} checkpoint
+     * @returns {Promise<void>}
+     */
+    async _rollbackImportArena(checkpoint) {
+        this._validateArenaCheckpoint(checkpoint);
+        const admitted = {...checkpoint};
+        await this._runMutationExclusive(async () => {
+            if (this._publishedArenas.has(admitted.arenaNamespace) ||
+            (this._arenaCheckpoint !== null && this._arenaCheckpoint.arenaNamespace !== admitted.arenaNamespace)) {
+                throw new Error('Cannot remove a published or unrelated content arena');
+            }
+            try {
+                await this._abandonImportWritesForRollback();
+                const root = await navigator.storage.getDirectory();
+                let arenas;
+                let arena;
+                try {
+                    arenas = await root.getDirectoryHandle(ARENA_DIRECTORY, {create: false});
+                    arena = await arenas.getDirectoryHandle(admitted.arenaNamespace, {create: false});
+                } catch (error) {
+                    if (!(error instanceof Error) || error.name !== 'NotFoundError') { throw error; }
+                }
+                if (arena && arenas) {
+                    // A malformed or unrelated namespace must never become a
+                    // recursive cleanup target, even with a damaged journal.
+                    const entriesMethod = /** @type {unknown} */ (Reflect.get(arena, 'entries'));
+                    if (typeof entriesMethod !== 'function') { throw new Error('Cannot verify unpublished content arena inventory'); }
+                    const entries = /** @type {() => AsyncIterable<[string, FileSystemHandle]>} */ (entriesMethod).call(arena);
+                    for await (const [name, handle] of entries) {
+                        const index = this._parseSegmentIndexFromFileName(name);
+                        if (handle.kind !== 'file' || index === null || this._getSegmentFileName(index) !== name) {
+                            throw new Error('Unrecognized file in unpublished content arena');
+                        }
+                    }
+                    await arenas.removeEntry(admitted.arenaNamespace, {recursive: true});
+                }
+                const committed = this._committedRoot ?? {storageEpoch: admitted.storageEpoch, logicalHighWater: admitted.logicalHighWater};
+                this._setCommittedRoot(committed);
+                this._queuedWriteError = null;
+            } catch (error) {
                 this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
                 throw this._queuedWriteError;
             }
@@ -394,6 +916,8 @@ export class TermContentOpfsStore {
      */
     async _abandonImportWritesForRollback() {
         this._importSessionActive = false;
+        this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
+        this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
         this._clearImportReadOverlay();
         this._pendingWriteBytes = 0;
         this._pendingWriteChunks = [];
@@ -409,6 +933,9 @@ export class TermContentOpfsStore {
                 });
             }
         }
+        // A direct handle must be released before rollback attempts any
+        // physical restore. An uncertain close deliberately retains the journal.
+        await this._finishFirstLegacySyncWriter(true);
         this._queuedWritePromise = null;
         this._queuedWriteError = null;
         this._inFlightWriteBytes = 0;
@@ -421,7 +948,11 @@ export class TermContentOpfsStore {
                     /** @type {() => Promise<void>} */ (abort).call(writable) :
                     writable.close();
                 await closePromise;
-            } catch (_) {
+            } catch (error) {
+                if (this._arenaCheckpoint !== null) {
+                    this._writable = writable;
+                    throw error;
+                }
                 // Rollback or reset below verifies its durable result independently.
             }
         }
@@ -432,42 +963,61 @@ export class TermContentOpfsStore {
      */
     async endImportSession() {
         await this._runMutationExclusive(async () => {
-            if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
-            if (!this._importSessionActive && this._writable === null) {
-                return;
-            }
-            const tStart = safePerformance.now();
-            this._importSessionActive = false;
-            const tFlushPendingWritesStart = safePerformance.now();
-            await this._flushPendingWrites();
-            const flushPendingWritesMs = safePerformance.now() - tFlushPendingWritesStart;
-            const tAwaitQueuedWritesStart = safePerformance.now();
-            await this._awaitQueuedWrites();
-            const awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
-            const tCloseWritableStart = safePerformance.now();
-            await this._closeWritable();
-            const closeWritableMs = safePerformance.now() - tCloseWritableStart;
-            let persistedLengthAfterClose = -1;
-            const logicalLengthAfterClose = this._length;
-            if (this._fileHandle !== null) {
-                try {
-                    const persistedFile = await this._fileHandle.getFile();
-                    persistedLengthAfterClose = persistedFile.size;
-                } catch (_) {
-                    persistedLengthAfterClose = -1;
+            try {
+                if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
+                if (!this._importSessionActive && this._writable === null && this._firstLegacySyncWriter === null) {
+                    return;
                 }
+                const tStart = safePerformance.now();
+                this._importSessionActive = false;
+                const tFlushPendingWritesStart = safePerformance.now();
+                await this._flushPendingWrites();
+                const flushPendingWritesMs = safePerformance.now() - tFlushPendingWritesStart;
+                const tAwaitQueuedWritesStart = safePerformance.now();
+                await this._awaitQueuedWrites();
+                const awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
+                const tCloseWritableStart = safePerformance.now();
+                await this._closeWritable();
+                const closeWritableMs = safePerformance.now() - tCloseWritableStart;
+                /** @type {File|null} */
+                let persistedFile = null;
+                let persistedLengthAfterClose = -1;
+                const logicalLengthAfterClose = this._length;
+                if (this._fileHandle !== null) {
+                    try {
+                        const file = await this._fileHandle.getFile();
+                        persistedLengthAfterClose = file.size;
+                        persistedFile = file;
+                    } catch (_) {
+                        // The normal reader can retry opening the snapshot.
+                    }
+                }
+                this._lastEndImportSessionMetrics = {
+                    flushPendingWritesMs,
+                    awaitQueuedWritesMs,
+                    closeWritableMs,
+                    totalMs: safePerformance.now() - tStart,
+                    persistedLengthAfterClose,
+                    logicalLengthAfterClose,
+                    ...this._writeDrainMetrics,
+                };
+                this._clearImportReadOverlay();
+                this._invalidateReadState();
+                // Reuse the finalized physical snapshot when the logical map is
+                // still exactly one legacy segment. Mutations invalidate it normally.
+                const segment = this._segmentStates.length === 1 ? this._segmentStates[0] : null;
+                if (
+                    this._committedRoot === null && segment !== null && segment.fileHandle === this._fileHandle &&
+                    typeof File !== 'undefined' && persistedFile instanceof File &&
+                    segment.startOffset === this._logicalBase && segment.fileLength === persistedLengthAfterClose &&
+                    segment.startOffset + persistedLengthAfterClose === logicalLengthAfterClose && persistedLengthAfterClose > 0
+                ) {
+                    segment.readFile = persistedFile;
+                    this._loadedForRead = true;
+                }
+            } finally {
+                this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
             }
-            this._lastEndImportSessionMetrics = {
-                flushPendingWritesMs,
-                awaitQueuedWritesMs,
-                closeWritableMs,
-                totalMs: safePerformance.now() - tStart,
-                persistedLengthAfterClose,
-                logicalLengthAfterClose,
-                ...this._writeDrainMetrics,
-            };
-            this._clearImportReadOverlay();
-            this._invalidateReadState();
         });
     }
 
@@ -536,6 +1086,19 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Sets an import-session-only flush threshold. The normal threshold is
+     * restored when the session ends and recalculated when the next begins.
+     * @param {boolean} value
+     */
+    setSparseImportFlushEnabled(value) {
+        if (!this._importSessionActive) { return; }
+        this._flushThresholdBytes = value === true ?
+            Math.min(this._computeWriteFlushThresholdBytes(), EAGER_IMPORT_WRITE_START_BYTES) :
+            this._computeWriteFlushThresholdBytes();
+        this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
+    }
+
+    /**
      * @param {boolean} value
      */
     setQueueImportWritesEnabled(value) {
@@ -556,7 +1119,37 @@ export class TermContentOpfsStore {
     /**
      * @returns {Promise<void>}
      */
-    async reset() {
+    async resetForPurge() {
+        await this._runMutationExclusive(async () => {
+            await this._abandonImportWritesForRollback();
+            if (this._hasStorageDirectoryApi()) {
+                const root = await navigator.storage.getDirectory();
+                for (const name of [ARENA_DIRECTORY, 'manabitan-online-content-v1']) {
+                    try { await root.removeEntry(name, {recursive: true}); } catch (error) {
+                        if (!(error instanceof Error) || error.name !== 'NotFoundError') { throw error; }
+                    }
+                }
+            }
+            this._committedRoot = null;
+            this._logicalBase = 0;
+            this._arenaCheckpoint = null;
+            this._arenaDirectory = null;
+            this._arenaSealed = false;
+            this._publishedArenas.clear();
+        });
+        await this.reset();
+    }
+
+    /**
+     * @param {{purgeImmutable?: boolean}} [options]
+     * @returns {Promise<void>}
+     */
+    async reset({purgeImmutable = false} = {}) {
+        if (purgeImmutable) {
+            await this.resetForPurge();
+            return;
+        }
+        if (this._committedRoot !== null) { throw new Error('Immutable content reset requires SQL-owned file reclamation'); }
         await this._runMutationExclusive(async () => {
             await this._abandonImportWritesForRollback();
             if (!this._hasStorageDirectoryApi()) {
@@ -576,7 +1169,7 @@ export class TermContentOpfsStore {
                 this._invalidateReadState();
                 return;
             }
-            const root = await navigator.storage.getDirectory();
+            const root = await this._getStorageDirectory();
             /** @type {Error[]} */
             const resetErrors = [];
             const states = await this._loadSegmentStates(root, true);
@@ -898,6 +1491,9 @@ export class TermContentOpfsStore {
      * @throws {Error} If an earlier storage write failed.
      */
     _getBufferedLength() {
+        if (this._committedRoot !== null && (this._arenaCheckpoint === null || this._arenaSealed)) {
+            throw new Error('Immutable content appends require an unsealed import arena');
+        }
         // Every append reserves its cursor here. Do not admit more work after
         // a background write has failed, even when its promise has settled.
         if (this._queuedWriteError !== null) { throw this._queuedWriteError; }
@@ -957,8 +1553,14 @@ export class TermContentOpfsStore {
         await this._runMutationExclusive(() => this._ensureLoadedForRead());
     }
 
-    /** @returns {Promise<void>} */
+    /**
+     * @returns {Promise<void>}
+     */
     async _ensureLoadedForRead() {
+        if (this._committedRoot !== null && this._arenaCheckpoint === null) {
+            this._loadedForRead = true;
+            return;
+        }
         while (!this._loadedForRead) {
             const generation = this._readStateGeneration;
             let operation = this._ensureLoadedForReadOperation;
@@ -1010,7 +1612,7 @@ export class TermContentOpfsStore {
             const states = this._segmentStates;
             /** @type {Array<{state: {index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}, file: File, startOffset: number}>} */
             const snapshots = [];
-            let startOffset = 0;
+            let startOffset = this._logicalBase;
             for (const state of states) {
                 const file = await state.fileHandle.getFile();
                 snapshots.push({state, file, startOffset});
@@ -1200,7 +1802,9 @@ export class TermContentOpfsStore {
             this._writeDrainMetrics.mergedWriteBytes += groupBytes;
             // Blob construction lets the browser assemble the write payload
             // without allocating and filling another large JavaScript buffer.
-            await this._writeDataToActiveSegments(new Blob(group));
+            if (this._firstLegacySyncWriter === null || !await this._tryWriteFirstLegacySyncChunks(group, groupBytes)) {
+                await this._writeDataToActiveSegments(new Blob(group));
+            }
             group = [];
             groupBytes = 0;
         };
@@ -1219,10 +1823,16 @@ export class TermContentOpfsStore {
         await flushGroup();
     }
 
-    /**
-     * @returns {Promise<void>}
-     */
+    /** @returns {Promise<void>} */
     async _closeWritable() {
+        if (this._firstLegacySyncWriter !== null) {
+            try {
+                await this._finishFirstLegacySyncWriter(false);
+            } catch (error) {
+                this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
+                throw this._queuedWriteError;
+            }
+        }
         if (this._writable === null) {
             return;
         }
@@ -1266,9 +1876,21 @@ export class TermContentOpfsStore {
     /**
      * @param {number} offset
      * @param {number} length
+     * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
      * @returns {Promise<Uint8Array|null>}
      */
-    async readSlice(offset, length) {
+    async readSlice(offset, length, preferExactFrame = false) {
+        if (this._committedRoot !== null) { return null; }
+        return await this._readSlice(offset, length, preferExactFrame);
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
+     * @returns {Promise<Uint8Array|null>}
+     */
+    async _readSlice(offset, length, preferExactFrame = false) {
         if (
             !Number.isSafeInteger(offset) || offset < 0 ||
             !Number.isSafeInteger(length) || length <= 0 ||
@@ -1311,7 +1933,7 @@ export class TermContentOpfsStore {
                 await this.ensureLoadedForRead();
             }
             try {
-                result = await this._readSliceFromFile(offset, length);
+                result = await this._readSliceFromFile(offset, length, preferExactFrame);
             } catch (error) {
                 const state = this._findSegmentStateForOffset(offset);
                 this._lastReadErrorDetails = {
@@ -1371,6 +1993,7 @@ export class TermContentOpfsStore {
      * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'unavailable'}|{status: 'error', error: unknown}>>}
      */
     async readSlicesDetailed(spans) {
+        if (this._committedRoot !== null) { return spans.map(() => ({status: /** @type {const} */ ('unavailable')})); }
         const results = new Array(spans.length);
         const pending = [];
         for (let index = 0; index < spans.length; ++index) {
@@ -1475,10 +2098,47 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Gets page identities for compact references without starting reads.
+     * @param {number[]} offsets
+     * @param {number} length
+     * @returns {number[]|null}
+     */
+    getColdReferencePageKeys(offsets, length) {
+        if (this._committedRoot !== null || this._importSessionActive || !this._loadedForRead ||
+        this._fileHandle === null || this._segmentStates.length !== 1 || this._importReadOverlayChunks.length > 0 ||
+        typeof File === 'undefined' ||
+        !Number.isSafeInteger(length) || length <= 0 || length > READ_PAGE_SIZE_BYTES) { return null; }
+        const [state] = this._segmentStates;
+        if (!(state.readFile instanceof File) || state.readFile.size !== state.fileLength) { return null; }
+        const endOffset = state.startOffset + state.fileLength;
+        if (!Number.isSafeInteger(endOffset) || endOffset < state.startOffset) { return null; }
+        const pages = [];
+        const seen = new Set();
+        for (const offset of offsets) {
+            const end = offset + length;
+            if (!Number.isSafeInteger(offset) || offset < state.startOffset || !Number.isSafeInteger(end) || end > endOffset) { return null; }
+            const first = Math.floor((offset - state.startOffset) / READ_PAGE_SIZE_BYTES);
+            const last = Math.floor((end - 1 - state.startOffset) / READ_PAGE_SIZE_BYTES);
+            if (first !== last) { return null; }
+            if (!seen.has(first)) {
+                const cacheKey = `${state.index}:${first}`;
+                if (this._readPageCache.has(cacheKey) || this._readPageOperations.get(cacheKey)?.generation === this._readStateGeneration) {
+                    return null;
+                }
+                seen.add(first);
+                if (seen.size > 4) { return null; }
+            }
+            pages.push(first);
+        }
+        return seen.size >= 2 ? pages : null;
+    }
+
+    /**
      * @param {Iterable<{offset: number, length: number}>} spans
      * @returns {Promise<void>}
      */
     async warmSlices(spans) {
+        if (this._committedRoot !== null) { return; }
         if (this._fileHandle === null) {
             return;
         }
@@ -1602,17 +2262,19 @@ export class TermContentOpfsStore {
     /**
      * @param {number} offset
      * @param {number} length
+     * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
      * @returns {Promise<Uint8Array|null>}
      */
-    async _readSliceFromFile(offset, length) {
+    async _readSliceFromFile(offset, length, preferExactFrame = false) {
         if (this._segmentStates.length === 0) {
             return null;
         }
         for (let attempt = 0; attempt < 2; ++attempt) {
             const generation = this._readStateGeneration;
             try {
-                const output = new Uint8Array(length);
-                let outputOffset = 0;
+                const exactFrame = preferExactFrame ? this._tryReadColdFrameFromFile(offset, length) : null;
+                const output = exactFrame === null ? new Uint8Array(length) : await exactFrame;
+                let outputOffset = exactFrame === null ? 0 : length;
                 let cursor = offset;
                 let unavailable = false;
                 while (outputOffset < length) {
@@ -1656,6 +2318,36 @@ export class TermContentOpfsStore {
             }
         }
         return null;
+    }
+
+    /**
+     * Reads one entirely cold compressed frame without copying through the page
+     * cache. The block store owns single-flight loads and the decoded cache.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array>|null}
+     */
+    _tryReadColdFrameFromFile(offset, length) {
+        if (this._importSessionActive || typeof File === 'undefined') { return null; }
+        const state = this._findSegmentStateForOffset(offset);
+        if (state === null || !(state.readFile instanceof File)) { return null; }
+        const file = state.readFile;
+        const start = offset - state.startOffset;
+        const end = start + length;
+        if (start < 0 || end > state.fileLength || end > file.size) { return null; }
+        const firstPage = Math.floor(start / READ_PAGE_SIZE_BYTES);
+        const lastPage = Math.floor((end - 1) / READ_PAGE_SIZE_BYTES);
+        const pages = lastPage - firstPage + 1;
+        if (pages < 2 || length > 4 * READ_PAGE_SIZE_BYTES) { return null; }
+        const generation = this._readStateGeneration;
+        for (let page = firstPage; page <= lastPage; ++page) {
+            const key = state.index + ':' + page;
+            if (this._readPageCache.has(key) || this._readPageOperations.get(key)?.generation === generation) { return null; }
+        }
+        return file.slice(start, end).arrayBuffer().then((buffer) => {
+            if (buffer.byteLength !== length) { throw new TermContentIntegrityError('Truncated term-content frame'); }
+            return new Uint8Array(buffer);
+        });
     }
 
     /**
@@ -1886,7 +2578,7 @@ export class TermContentOpfsStore {
                     'storage' in navigator &&
                     'getDirectory' in navigator.storage
                 ) {
-                    const root = await navigator.storage.getDirectory();
+                    const root = await this._getStorageDirectory();
                     const states = await this._loadSegmentStates(root);
                     this._assertReadableSegmentGrowth(states);
                     this._segmentStates = states;
@@ -1899,7 +2591,7 @@ export class TermContentOpfsStore {
         }
         try {
             const snapshots = [];
-            let startOffset = 0;
+            let startOffset = this._logicalBase;
             for (const state of this._segmentStates) {
                 const file = await state.fileHandle.getFile();
                 snapshots.push({state, file, startOffset});
@@ -1939,7 +2631,7 @@ export class TermContentOpfsStore {
         if (!this._hasStorageDirectoryApi()) {
             return false;
         }
-        const root = await navigator.storage.getDirectory();
+        const root = await this._getStorageDirectory();
         const states = await this._loadSegmentStates(root);
         this._assertReadableSegmentGrowth(states);
         if (states.length === 0) {
@@ -2019,7 +2711,7 @@ export class TermContentOpfsStore {
             states.push(this._createSegmentState(index, fileName, fileHandle, fileLength, 0));
         }
         states.sort((a, b) => a.index - b.index);
-        let startOffset = 0;
+        let startOffset = this._logicalBase;
         for (let index = 0; index < states.length; ++index) {
             const state = states[index];
             if (!allowIncomplete && state.index !== index) {
@@ -2047,11 +2739,11 @@ export class TermContentOpfsStore {
      * @returns {number}
      */
     _computeSegmentedLength() {
-        let total = 0;
+        let total = this._logicalBase;
         for (const state of this._segmentStates) {
             total = addSafeByteLength(total, state.fileLength);
         }
-        let startOffset = 0;
+        let startOffset = this._logicalBase;
         for (const state of this._segmentStates) {
             state.startOffset = startOffset;
             startOffset += state.fileLength;
@@ -2151,8 +2843,10 @@ export class TermContentOpfsStore {
         const pageSize = READ_PAGE_SIZE_BYTES;
         const startPage = Math.floor(localOffset / pageSize);
         const endPage = Math.floor((localOffset + length - 1) / pageSize);
+        const coldRead = this._importSessionActive ? null : this._readColdPageSpan(state, startPage, endPage);
+        const coldPages = coldRead === null ? null : await coldRead;
         for (let pageIndex = startPage; pageIndex <= endPage; ++pageIndex) {
-            const page = await this._getReadPage(state, pageIndex);
+            const page = coldPages === null ? await this._getReadPage(state, pageIndex) : coldPages[pageIndex - startPage];
             if (page === null) {
                 throw new Error('Missing term-content page');
             }
@@ -2168,6 +2862,68 @@ export class TermContentOpfsStore {
             output.set(page.subarray(pageStart, pageStart + copyLength), outputOffset);
             outputOffset += copyLength;
         }
+    }
+
+    /**
+     * Read a short contiguous span of entirely cold pages from the same snapshot.
+     * Publish an in-flight promise for each page using the existing generation
+     * fence. Cached or pending pages stay on the ordinary per-page path.
+     * @param {{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}} state
+     * @param {number} startPage
+     * @param {number} endPage
+     * @returns {Promise<Uint8Array[]>|null}
+     */
+    _readColdPageSpan(state, startPage, endPage) {
+        const count = endPage - startPage + 1;
+        const file = state.readFile;
+        if (
+            count < 2 || count > 4 || count > this._readPageCacheMaxPages ||
+            endPage * READ_PAGE_SIZE_BYTES >= state.fileLength ||
+            typeof File === 'undefined' || !(file instanceof File)
+        ) { return null; }
+        const generation = this._readStateGeneration;
+        /** @type {string[]} */
+        const keys = [];
+        for (let index = startPage; index <= endPage; ++index) {
+            const key = state.index + ':' + index;
+            if (this._readPageCache.has(key) || this._readPageOperations.get(key)?.generation === generation) {
+                return null;
+            }
+            keys.push(key);
+        }
+        /** @type {Array<{generation: number, promise: Promise<Uint8Array>}>} */
+        const operations = [];
+        const group = (async () => {
+            const start = startPage * READ_PAGE_SIZE_BYTES;
+            const end = Math.min(state.fileLength, (endPage + 1) * READ_PAGE_SIZE_BYTES);
+            const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+            // Separate page allocations keep LRU accounting independent of the
+            // lifetime of the temporary aggregate read.
+            const pages = keys.map((_, i) => bytes.slice(i * READ_PAGE_SIZE_BYTES, (i + 1) * READ_PAGE_SIZE_BYTES));
+            if (
+                generation === this._readStateGeneration && state.readFile === file &&
+                this._segmentStates.includes(state)
+            ) {
+                for (let i = 0; i < keys.length; ++i) { this._setReadPage(keys[i], pages[i]); }
+            }
+            return pages;
+        })().finally(() => {
+            for (let i = 0; i < keys.length; ++i) {
+                if (this._readPageOperations.get(keys[i]) === operations[i]) {
+                    this._readPageOperations.delete(keys[i]);
+                }
+            }
+        });
+        for (let i = 0; i < keys.length; ++i) {
+            const promise = group.then((pages) => pages[i]);
+            // A page can be cached without another caller awaiting its promise.
+            // The group retains the original rejection for the owning read.
+            void promise.catch(() => {});
+            const operation = {generation, promise};
+            operations.push(operation);
+            this._readPageOperations.set(keys[i], operation);
+        }
+        return group;
     }
 
     /**
@@ -2188,7 +2944,7 @@ export class TermContentOpfsStore {
         const nextIndex = activeSegment.index + 1;
         const nextFileName = this._getSegmentFileName(nextIndex);
         await this._closeWritable();
-        const root = await navigator.storage.getDirectory();
+        const root = await this._getStorageDirectory();
         const nextFileHandle = await root.getFileHandle(nextFileName, {create: true});
         const nextFile = await nextFileHandle.getFile();
         const nextState = this._createSegmentState(nextIndex, nextFileName, nextFileHandle, nextFile.size, activeSegment.startOffset + activeSegment.fileLength);
@@ -2234,6 +2990,15 @@ export class TermContentOpfsStore {
      */
     async _writeDataToActiveSegmentsInternal(data, recordMetrics) {
         const size = data instanceof Blob ? data.size : data.byteLength;
+        if (this._firstLegacySyncWriter !== null && size > 0) {
+            if (data instanceof Blob) {
+                // Prefetched Blob writes keep their stock streaming behavior.
+                // Do not materialize the Blob or reacquire a direct handle.
+                await this._closeWritable();
+            } else if (await this._tryWriteFirstLegacySyncChunks([data], size)) {
+                return;
+            }
+        }
         let blobOffset = 0;
         while (blobOffset < size) {
             const activeSegment = this._getActiveSegmentState();
@@ -2283,17 +3048,21 @@ export class TermContentOpfsStore {
             }
             const currentActiveSegment = this._getActiveSegmentState();
             if (currentActiveSegment !== null) {
-                currentActiveSegment.fileLength += chunkSize;
-                // The append cursor adds persisted and still-in-flight bytes.
-                // Once a queued write advances the persisted length, subtract
-                // exactly that progress before another append can observe it.
-                // Keeping the entire drain batch counted until completion would
-                // double-count completed groups and publish offsets past EOF.
-                this._inFlightWriteBytes = Math.max(0, this._inFlightWriteBytes - chunkSize);
-                this._length = Math.max(this._length, currentActiveSegment.startOffset + currentActiveSegment.fileLength);
+                this._advancePersistedContent(currentActiveSegment, chunkSize);
             }
             blobOffset += chunkSize;
         }
+    }
+
+    /**
+     * @param {NonNullable<ReturnType<TermContentOpfsStore['_getActiveSegmentState']>>} segment
+     * @param {number} length
+     */
+    _advancePersistedContent(segment, length) {
+        segment.fileLength += length;
+        // Move bytes from the pending cursor to the persisted cursor together.
+        this._inFlightWriteBytes = Math.max(0, this._inFlightWriteBytes - length);
+        this._length = Math.max(this._length, segment.startOffset + segment.fileLength);
     }
 
     /**

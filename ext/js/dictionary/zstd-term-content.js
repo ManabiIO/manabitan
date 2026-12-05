@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {getLegacyTermContentZstdCodecId} from './term-content-zstd-codec.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {
     compress,
@@ -22,7 +23,6 @@ import {
     createDCtx,
     compressUsingDict,
     compressUsingDictWithPrefix,
-    decompress,
     decompressUsingDict,
     finishPreparedSpanCompression,
     freeCCtx,
@@ -39,6 +39,11 @@ let isInitialized = false;
 let initializePromise = null;
 /** @type {Uint8Array|null} */
 let jmdictDict = null;
+/** @type {Map<string, Uint8Array>} Persisted dictionary identities loaded by the sole storage owner. */
+const trainedDictionaryByName = new Map();
+/** @type {WebAssembly.Module|null} */
+// eslint-disable-next-line @stylistic/semi
+let compiledModule = null
 /** @type {number|null} */
 let cctx = null;
 /** @type {number|null} */
@@ -51,8 +56,57 @@ let compressionPoolPromise = null;
 const COMPRESSION_WORKER_COUNT = 4;
 const COMPRESSION_WORKER_READY_TIMEOUT_MS = 30_000;
 const COMPRESSION_JOB_TIMEOUT_MS = 60_000;
-const JMDICT_COMPRESSION_LEVEL = -1;
+const JMDICT_COMPRESSION_LEVEL = -2;
 const EMPTY_COMPRESSION_DICTIONARY = new Uint8Array(0);
+
+export class ZstdDictionaryUnavailableError extends Error {
+    /**
+     * @param {string} message
+     */
+    constructor(message) {
+        super(message);
+        /**
+         *
+         */
+        this.name = 'ZstdDictionaryUnavailableError';
+    }
+}
+
+/**
+ * Registers a privately owned, SHA-verified dictionary supplied by the
+ * database codec loader. Registration is intentionally separate from lookup
+ * module initialization and never fetches or prewarms import workers.
+ * @param {string} name
+ * @param {Uint8Array} dictionary
+ * @throws {TypeError} If the verified dictionary identity or size is invalid.
+ */
+export function registerTermContentZstdDictionary(name, dictionary) {
+    if (!/^manabitan-zstd-[a-f0-9]{64}$/.test(name) || !(dictionary instanceof Uint8Array) ||
+    dictionary.byteLength < 8 || dictionary.byteLength > 112640) {
+        throw new TypeError('Invalid trained Zstd dictionary identity or size');
+    }
+    trainedDictionaryByName.set(name, new Uint8Array(dictionary));
+}
+
+/**
+ * @param {string} name
+ */
+export function unregisterTermContentZstdDictionary(name) {
+    trainedDictionaryByName.delete(name);
+}
+
+/**
+ * @param {string} name
+ * @returns {Uint8Array}
+ * @throws {ZstdDictionaryUnavailableError} If the codec loader has not registered its bytes.
+ */
+function getTrainedDictionary(name) {
+    const dictionary = trainedDictionaryByName.get(name);
+    if (typeof dictionary === 'undefined') {
+        throw new ZstdDictionaryUnavailableError(`Trained Zstd dictionary is not ready: ${name}`);
+    }
+    return dictionary;
+}
 
 /**
  * @param {unknown} value
@@ -94,7 +148,9 @@ function validateTermContentCompressionBlockPlan(sourceOffsets, sourceLengths, b
 }
 
 export class TermContentCompressionPool {
-    /** @param {Worker[]} workers */
+    /**
+     * @param {Worker[]} workers
+     */
     constructor(workers) {
         if (workers.length === 0) { throw new RangeError('Term content compression pool requires a worker'); }
         /** @type {Worker[]} */
@@ -116,7 +172,9 @@ export class TermContentCompressionPool {
         }
     }
 
-    /** @returns {boolean} */
+    /**
+     * @returns {boolean}
+     */
     get failed() { return this._failed; }
 
     /**
@@ -141,6 +199,58 @@ export class TermContentCompressionPool {
             envelopeMs,
             wrapped: true,
         };
+    }
+
+    /**
+     * Creates each owned packing buffer immediately before dispatch, so the
+     * workers can compress earlier blocks while later blocks are being packed.
+     * The factory must produce a fresh complete ArrayBuffer for every block.
+     * @param {Uint32Array} blockLengths
+     * @param {(index: number) => Uint8Array} createBlock
+     * @param {string|null} dictName
+     * @param {import('dictionary-importer').ImportExperiments} [options]
+     * @returns {Promise<{chunks: Uint8Array[], envelopeMs: number, wrapped: true}>}
+     */
+    async compressWrappedBlocks(blockLengths, createBlock, dictName, options = {}) {
+        if (this._failed) { throw new Error('Term content compression pool is unavailable'); }
+        const compressionExperiments = snapshotTermBankExperiments(options);
+        const workerCount = this._workers.length;
+        const envelopeMsByWorker = new Float64Array(workerCount);
+        /** @type {Array<Promise<{bytes: Uint8Array, envelopeMs: number}>>} */
+        const jobs = [];
+        const noFailure = Symbol();
+        /** @type {unknown} */
+        let packingFailure = noFailure;
+        try {
+            for (let index = 0; index < blockLengths.length; ++index) {
+                const content = createOwnedCompressionBlock(createBlock, index, blockLengths[index]);
+                const job = this._dispatch(
+                    index % workerCount,
+                    {content, dictName, wrap: true, compressionExperiments},
+                    [content.buffer],
+                );
+                // A later factory call can throw before the aggregate is made.
+                // Observe every already-dispatched rejection immediately.
+                void job.catch(() => {});
+                jobs.push(job);
+            }
+        } catch (error) {
+            packingFailure = error;
+        }
+        // A partial factory failure must not leave live jobs behind when the
+        // caller repacks. Keep all dispatched buffers owned by their workers
+        // until completion (or pool failure) settles every job.
+        const settled = await Promise.allSettled(jobs);
+        if (packingFailure !== noFailure) { throw packingFailure; }
+        /** @type {Uint8Array[]} */
+        const chunks = new Array(settled.length);
+        for (let index = 0; index < settled.length; ++index) {
+            const result = settled[index];
+            if (result.status === 'rejected') { throw result.reason; }
+            chunks[index] = result.value.bytes;
+            envelopeMsByWorker[index % workerCount] += result.value.envelopeMs;
+        }
+        return {chunks, envelopeMs: Math.max(0, ...envelopeMsByWorker), wrapped: true};
     }
 
     /**
@@ -174,31 +284,40 @@ export class TermContentCompressionPool {
      * @param {string|null} dictName
      * @param {import('dictionary-importer').ImportExperiments} [options]
      * @returns {{sourceConsumed: Promise<void>, completion: Promise<{chunks: Uint8Array[], envelopeMs: number, wrapped: true}>}}
-     * @throws {Error} If the pool or block plan is invalid.
+     * @throws {Error} If the pool, shared source, or block plan is invalid.
      */
     beginCompressWrappedSpans(source, sourceOffsets, sourceLengths, blockStartIndexes, blockLengths, dictName, options = {}) {
         if (this._failed) { throw new Error('Term content compression pool is unavailable'); }
+        if (typeof SharedArrayBuffer !== 'function' || !(source.buffer instanceof SharedArrayBuffer)) {
+            throw new TypeError('Parallel span compression requires shared source bytes');
+        }
         validateTermContentCompressionBlockPlan(sourceOffsets, sourceLengths, blockStartIndexes, blockLengths);
         const compressionExperiments = snapshotTermBankExperiments(options);
         const envelopeMsByWorker = new Float64Array(this._workers.length);
+        // Snapshot both columns before dispatch. The caller owns its scratch
+        // arrays and each worker receives views of this batch's immutable copy.
+        const metadata = new SharedArrayBuffer(sourceOffsets.byteLength + sourceLengths.byteLength);
+        const offsets = new Uint32Array(metadata, 0, sourceOffsets.length);
+        const lengths = new Uint32Array(metadata, sourceOffsets.byteLength, sourceLengths.length);
+        offsets.set(sourceOffsets);
+        lengths.set(sourceLengths);
         const jobs = Array.from(blockLengths, (contentBytes, blockIndex) => {
             const workerIndex = blockIndex % this._workers.length;
             const start = blockStartIndexes[blockIndex];
             const end = blockStartIndexes[blockIndex + 1];
-            const blockOffsets = sourceOffsets.slice(start, end);
-            const blockSourceLengths = sourceLengths.slice(start, end);
             return this._dispatchWithSourceConsumed(
                 workerIndex,
                 {
                     source,
-                    sourceOffsets: blockOffsets,
-                    sourceLengths: blockSourceLengths,
+                    sourceOffsets: offsets.subarray(start, end),
+                    sourceLengths: lengths.subarray(start, end),
                     contentBytes,
                     dictName,
                     wrap: true,
+                    // Completion covers a non-tail input before the next job on this worker.
+                    notifySourceConsumed: blockIndex + this._workers.length >= blockLengths.length,
                     compressionExperiments,
                 },
-                [blockOffsets.buffer, blockSourceLengths.buffer],
             );
         });
         // A failed job does not stop other workers from reading the borrowed
@@ -292,11 +411,10 @@ export class TermContentCompressionPool {
     /**
      * @param {number} workerIndex
      * @param {Record<string, unknown>} message
-     * @param {Transferable[]} transfer
      * @returns {{sourceConsumed: Promise<void>, completion: Promise<{bytes: Uint8Array, envelopeMs: number}>}}
      */
-    _dispatchWithSourceConsumed(workerIndex, message, transfer) {
-        const {sourceConsumed, completion} = this._startDispatch(workerIndex, message, transfer, true);
+    _dispatchWithSourceConsumed(workerIndex, message) {
+        const {sourceConsumed, completion} = this._startDispatch(workerIndex, message, [], true);
         return {sourceConsumed: /** @type {Promise<void>} */ (sourceConsumed), completion};
     }
 
@@ -343,10 +461,12 @@ export class TermContentCompressionPool {
         this._fail(new Error('Term content compression pool closed'));
     }
 
-    /** @param {MessageEvent} event */
+    /**
+     * @param {MessageEvent} event
+     */
     _onMessage(event) {
         const rawData = /** @type {unknown} */ (event.data);
-        const data = /** @type {{type?: unknown, id?: unknown, compressed?: unknown, envelopeMs?: unknown, error?: unknown}} */ (rawData);
+        const data = /** @type {{type?: unknown, id?: unknown, compressed?: unknown, envelopeMs?: unknown, error?: unknown, sourceConsumed?: unknown}} */ (rawData);
         const id = typeof data?.id === 'number' ? data.id : -1;
         const pending = this._pending.get(id);
         if (typeof pending === 'undefined') { return; }
@@ -361,7 +481,14 @@ export class TermContentCompressionPool {
         clearTimeout(pending.timeoutId);
         if (typeof data.error === 'string') {
             const error = new Error(data.error);
-            if (!pending.sourceConsumedSettled) { pending.rejectSourceConsumed?.(error); }
+            if (!pending.sourceConsumedSettled) {
+                if (data.sourceConsumed === true) {
+                    pending.sourceConsumedSettled = true;
+                    pending.resolveSourceConsumed?.();
+                } else {
+                    pending.rejectSourceConsumed?.(error);
+                }
+            }
             pending.reject(error);
             return;
         }
@@ -381,7 +508,9 @@ export class TermContentCompressionPool {
         });
     }
 
-    /** @param {Error} error */
+    /**
+     * @param {Error} error
+     */
     _fail(error) {
         if (this._failed) { return; }
         this._failed = true;
@@ -396,46 +525,91 @@ export class TermContentCompressionPool {
     }
 }
 
+/* eslint-disable @stylistic/semi */
 /**
+ * @returns {Promise<Uint8Array>}
+ * @throws {Error} If the dictionary cannot be loaded or is empty.
+ */
+async function loadTermContentZstdDictionary() {
+    const response = await fetch(new URL('../../lib/zstd-dicts/jmdict.zdict', import.meta.url))
+    if (!response.ok) {
+        throw new Error(`Failed to load zstd dictionary: ${response.status}`)
+    }
+    const dictionary = new Uint8Array(await response.arrayBuffer())
+    if (dictionary.byteLength === 0) {
+        throw new Error('Loaded zstd dictionary is empty')
+    }
+    return dictionary
+}
+/* eslint-enable @stylistic/semi */
+
+/**
+ * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
+ * @param {{prewarmWorkers?: boolean}} [options]
  * @returns {Promise<void>}
  */
-export async function initializeTermContentZstd() {
+export async function initializeTermContentZstd(assets, {prewarmWorkers = true} = {}) {
+    await initializeCodec(assets);
+    if (prewarmWorkers) { prewarmTermContentCompression(); }
+}
+
+/** Prepare the shared pool only after its codec assets are ready. */
+export function prewarmTermContentCompression() {
+    if (isInitialized) { void initializeCompressionPool(); }
+}
+
+/**
+ * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
+ * @returns {Promise<void>}
+ */
+async function initializeCodec(assets) {
     if (isInitialized) { return; }
     if (initializePromise !== null) {
         await initializePromise;
         return;
     }
     initializePromise = (async () => {
-        await init(new URL('../../lib/zstd.wasm', import.meta.url).href);
-        const response = await fetch(new URL('../../lib/zstd-dicts/jmdict.zdict', import.meta.url));
-        if (!response.ok) {
-            throw new Error(`Failed to load zstd dictionary: ${response.status}`);
-        }
-        const loadedJmdictDict = new Uint8Array(await response.arrayBuffer());
-        if (loadedJmdictDict.byteLength === 0) {
-            throw new Error('Loaded zstd dictionary is empty');
-        }
+        /* eslint-disable @stylistic/semi */
+        // The immutable assets are independent. Join both loads before publishing
+        // contexts or allowing a retry, including when either load fails first.
+        const [moduleResult, dictionaryResult] = await Promise.allSettled([
+            init(new URL('../../lib/zstd.wasm', import.meta.url).href, assets?.module),
+            typeof assets === 'undefined' ? loadTermContentZstdDictionary() : assets.dictionary,
+        ])
+        if (moduleResult.status === 'rejected') { throw moduleResult.reason }
+        if (dictionaryResult.status === 'rejected') { throw dictionaryResult.reason }
+        const loadedJmdictDict = dictionaryResult.value
+        /* eslint-enable @stylistic/semi */
         const nextCctx = Number(createCCtx());
         if (nextCctx === 0) {
             throw new Error('Failed to create zstd compression context');
         }
         let nextDctx = 0;
         try {
-            nextDctx = Number(createDCtx());
-            if (nextDctx === 0) {
-                throw new Error('Failed to create zstd decompression context');
+            // Compression workers never decode import blocks. Keep their native
+            // decoder allocation lazy, while preserving ordinary initialization.
+            /* eslint-disable @stylistic/semi */
+            if (Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') !== true) {
+                nextDctx = Number(createDCtx())
+                if (nextDctx === 0) {
+                    throw new Error('Failed to create zstd decompression context')
+                }
             }
+            /* eslint-enable @stylistic/semi */
         } catch (error) {
             if (nextDctx !== 0) { freeDCtx(nextDctx); }
             freeCCtx(nextCctx);
             throw error;
         }
         cctx = nextCctx;
-        dctx = nextDctx;
+        // eslint-disable-next-line @stylistic/semi
+        dctx = nextDctx === 0 ? null : nextDctx
         jmdictDict = loadedJmdictDict;
+        /* eslint-disable @stylistic/semi */
+        const initializedModule = /** @type {unknown} */ (moduleResult.value)
+        compiledModule = /** @type {WebAssembly.Module|null} */ (initializedModule)
+        /* eslint-enable @stylistic/semi */
         isInitialized = true;
-        // Prewarm workers while archive/index preparation continues.
-        void initializeCompressionPool();
     })();
 
     try {
@@ -523,6 +697,60 @@ export async function compressWrappedTermContentZstdBatch(contents, dictName, op
         return result.bytes;
     });
     return {chunks, envelopeMs, wrapped: true};
+}
+
+/**
+ * Compresses a validated block plan while packing later blocks. Every factory
+ * call happens before the first await, preserving the caller's source snapshot
+ * boundary. A pool that is still starting uses the existing eager batch path.
+ * @param {Uint32Array} blockLengths
+ * @param {(index: number) => Uint8Array} createBlock
+ * @param {string|null} dictName
+ * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @returns {Promise<{chunks: Uint8Array[], envelopeMs: number, wrapped: boolean}>}
+ */
+export async function compressWrappedTermContentZstdBlocks(blockLengths, createBlock, dictName, options = {}) {
+    options = snapshotTermBankExperiments(options);
+    if (blockLengths.length >= 2) {
+        const pool = compressionPool;
+        if (pool !== null && !pool.failed) {
+            try {
+                return await pool.compressWrappedBlocks(blockLengths, createBlock, dictName, options);
+            } catch (error) {
+                log.warn(new Error(`Parallel packed term content compression failed; caller repack required: ${error}`));
+                discardCompressionPool(pool);
+                throw error;
+            }
+        }
+        const contents = Array.from(blockLengths, (length, index) => createOwnedCompressionBlock(createBlock, index, length));
+        return await compressWrappedTermContentZstdBatch(contents, dictName, options);
+    }
+    let envelopeMs = 0;
+    const chunks = Array.from(blockLengths, (length, index) => {
+        const content = createOwnedCompressionBlock(createBlock, index, length);
+        const result = compressWrappedTermContentZstd(content, dictName, options);
+        envelopeMs += result.envelopeMs;
+        return result.bytes;
+    });
+    return {chunks, envelopeMs, wrapped: true};
+}
+
+/**
+ * @param {(index: number) => Uint8Array} createBlock
+ * @param {number} index
+ * @param {number} length
+ * @returns {Uint8Array<ArrayBuffer>}
+ * @throws {TypeError|RangeError} If the factory did not create an owned block.
+ */
+function createOwnedCompressionBlock(createBlock, index, length) {
+    const content = createBlock(index);
+    if (!(content instanceof Uint8Array) || !(content.buffer instanceof ArrayBuffer)) {
+        throw new TypeError('Packed compression block must own an ArrayBuffer');
+    }
+    if (content.byteOffset !== 0 || content.byteLength !== content.buffer.byteLength || content.byteLength !== length) {
+        throw new RangeError(`Packed compression block ${index} has an invalid length or backing range`);
+    }
+    return /** @type {Uint8Array<ArrayBuffer>} */ (content);
 }
 
 /**
@@ -633,7 +861,9 @@ function discardCompressionPool(pool) {
     if (compressionPool === pool) { compressionPool = null; }
 }
 
-/** @returns {Promise<TermContentCompressionPool|null>} */
+/**
+ * @returns {Promise<TermContentCompressionPool|null>}
+ */
 async function initializeCompressionPool() {
     if (compressionPool !== null && !compressionPool.failed) { return compressionPool; }
     if (compressionPoolPromise !== null) { return await compressionPoolPromise; }
@@ -650,13 +880,18 @@ async function initializeCompressionPool() {
         /** @type {Promise<void>[]} */
         const readyPromises = [];
         try {
-            for (let i = 0; i < COMPRESSION_WORKER_COUNT; ++i) {
+            const workerCount = globalThis.navigator?.hardwareConcurrency === 2 ? 2 : COMPRESSION_WORKER_COUNT;
+            for (let i = 0; i < workerCount; ++i) {
                 const worker = new Worker(
                     new URL('zstd-term-content-compression-worker.js', import.meta.url),
                     {type: 'module'},
                 );
                 workers.push(worker);
                 readyPromises.push(waitForCompressionWorkerReady(worker, abortController.signal));
+                // Clone only immutable compiled code and the small dictionary.
+                // Each worker still owns a separate native instance and heap.
+                // eslint-disable-next-line @stylistic/semi
+                worker.postMessage({type: 'initialize', module: compiledModule, dictionary: jmdictDict})
             }
             await Promise.all(readyPromises);
             compressionPool = new TermContentCompressionPool(workers);
@@ -689,7 +924,9 @@ function waitForCompressionWorkerReady(worker, signal) {
             cleanup();
             reject(new Error(`Compression worker initialization timed out after ${COMPRESSION_WORKER_READY_TIMEOUT_MS}ms`));
         }, COMPRESSION_WORKER_READY_TIMEOUT_MS);
-        /** @param {MessageEvent<unknown>} event */
+        /**
+         * @param {MessageEvent<unknown>} event
+         */
         const onMessage = (event) => {
             const rawData = /** @type {unknown} */ (event.data);
             const data = /** @type {{type?: unknown, error?: unknown}} */ (rawData);
@@ -701,7 +938,9 @@ function waitForCompressionWorkerReady(worker, signal) {
                 reject(new Error(typeof data.error === 'string' ? data.error : 'Compression worker initialization failed'));
             }
         };
-        /** @param {ErrorEvent} event */
+        /**
+         * @param {ErrorEvent} event
+         */
         const onError = (event) => {
             cleanup();
             reject(new Error(event.message || 'Compression worker initialization failed'));
@@ -853,18 +1092,31 @@ export function finishWrappedTermContentZstdSpans(prepared) {
 /**
  * @param {Uint8Array} content
  * @param {string|null} dictName
- * @param {{defaultHeapSize?: number, maxOutputSize?: number}} [options]
+ * @param {{defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout'}} [options]
  * @returns {Uint8Array}
  * @throws {Error}
  */
 export function decompressTermContentZstd(content, dictName, options = {}) {
-    if (!isInitialized || dctx === null) {
+    if (!isInitialized) {
         throw new Error('Term content zstd not initialized');
     }
-    if (dictName === 'jmdict' && jmdictDict !== null) {
-        return decompressUsingDict(dctx, content, jmdictDict, options);
+    /* eslint-disable @stylistic/semi */
+    if (dctx === null) {
+        const context = Number(createDCtx())
+        if (context === 0) {
+            throw new Error('Failed to create zstd decompression context')
+        }
+        dctx = context
     }
-    return decompress(content, options);
+    // A record selector remains opaque even if its text equals a registered
+    // codec ID. Only the resolved immutable layout may choose that dictionary.
+    const codecId = options.codecSource === 'immutable-layout' ? dictName : getLegacyTermContentZstdCodecId(dictName)
+    const dictionary = codecId === 'jmdict' ?
+jmdictDict :
+        (codecId === null ? null : getTrainedDictionary(codecId))
+    // A null dictionary clears any preceding dictionary in the shared context.
+    return decompressUsingDict(dctx, content, dictionary, options)
+    /* eslint-enable @stylistic/semi */
 }
 
 /**

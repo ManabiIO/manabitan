@@ -29,6 +29,66 @@ vi.mock('../ext/js/core/log.js', () => ({
 const test = createDomTest();
 
 describe('PopupPreviewFrame', () => {
+    test('looks up only the example text and respects the scan length', async ({window}) => {
+        const [{Frontend}, {ThemeController}, {PopupPreviewFrame}] = await Promise.all([
+            import('../ext/js/app/frontend.js'),
+            import('../ext/js/app/theme-controller.js'),
+            import('../ext/js/pages/settings/popup-preview-frame.js'),
+        ]);
+        window.document.body.innerHTML = `
+            <div class="example-text-container">
+                <input id="example-text-input" hidden>
+                <span id="example-text"></span>
+            </div>
+            <div class="placeholder-info">This page uses installed dictionaries.</div>
+        `;
+        vi.stubGlobal('chrome', {runtime: {getURL: () => 'chrome-extension://test/'}});
+        const prepareFrontend = vi.spyOn(Frontend.prototype, 'prepare').mockResolvedValue(void 0);
+        const prepareTheme = vi.spyOn(ThemeController.prototype, 'prepare').mockImplementation(() => {});
+        try {
+            /** @type {string[]} */
+            const observedTerms = [];
+            const termsFind = vi.fn(async (/** @type {string} */ text) => {
+                observedTerms.push(text);
+                return {dictionaryEntries: [], originalTextLength: 0};
+            });
+            const api = {
+                getLanguageSummaries: async () => [{iso: 'ja', exampleText: '読め'}],
+                optionsGet: async () => ({general: {language: 'ja', popupTheme: 'light', popupThemePreset: 'default'}, scanning: {}}),
+                termsFind,
+                kanjiFind: async () => [],
+            };
+            const frame = new PopupPreviewFrame(/** @type {any} */ ({api}), /** @type {any} */ ({}), /** @type {any} */ ({}));
+            const updateSearch = vi.spyOn(frame, '_updateSearch');
+            await frame.prepare();
+            await updateSearch.mock.results[0].value;
+
+            const frontend = frame._frontend;
+            if (frontend === null) { throw new Error('Preview frontend is unavailable'); }
+            frontend._textScanner.setOptions({scanLength: 8, layoutAwareScan: true});
+            termsFind.mockClear();
+            observedTerms.length = 0;
+            await frame._updateSearch();
+            expect(observedTerms).toEqual(['読め']);
+
+            frame._exampleText.textContent = '𠮷';
+            termsFind.mockClear();
+            observedTerms.length = 0;
+            await frame._updateSearch();
+            expect(observedTerms).toEqual(['𠮷']);
+
+            frame._exampleText.textContent = 'あいうえおかきくけこ';
+            termsFind.mockClear();
+            observedTerms.length = 0;
+            await frame._updateSearch();
+            expect(observedTerms).toEqual(['あいうえおかきく']);
+        } finally {
+            prepareFrontend.mockRestore();
+            prepareTheme.mockRestore();
+            vi.unstubAllGlobals();
+        }
+    });
+
     test('setCustomCss logs popup CSS update failures instead of rejecting', async () => {
         vi.resetModules();
         vi.clearAllMocks();

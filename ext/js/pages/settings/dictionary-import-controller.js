@@ -559,7 +559,9 @@ export class DictionaryImportController {
         );
     }
 
-    /** @param {PageTransitionEvent} event */
+    /**
+     * @param {PageTransitionEvent} event
+     */
     _onPageHide(event) {
         // beforeunload only requests a confirmation: choosing Stay must not
         // cancel an import or consume its eventual page-departure cleanup.
@@ -1042,7 +1044,6 @@ export class DictionaryImportController {
     }
 
     /**
-     *
      * @param {import('dictionary-recommended.js').RecommendedDictionary[]} recommendedDictionaries
      * @param {HTMLElement} dictionariesList
      * @param {Set<string>} installedDictionaryNames
@@ -1805,7 +1806,9 @@ export class DictionaryImportController {
                 request.onprogress = null;
                 abortSignal.removeEventListener('abort', onAbortSignal);
             };
-            /** @param {unknown} error */
+            /**
+             * @param {unknown} error
+             */
             const fail = (error) => {
                 cleanup();
                 reject(toError(error));
@@ -2247,8 +2250,17 @@ export class DictionaryImportController {
 
             for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = false; }
 
-            const optionsFull = await this._settingsController.getOptionsFull();
+            const [wildcardSetting] = await this._settingsController.getGlobalSettings([
+                {path: 'global.database.prefixWildcardsSupported'},
+            ]);
             assertCurrentRun();
+            if (typeof wildcardSetting?.error !== 'undefined') {
+                throw ExtensionError.deserialize(wildcardSetting.error);
+            }
+            const prefixWildcardsSupported = wildcardSetting?.result;
+            if (typeof prefixWildcardsSupported !== 'boolean') {
+                throw new Error('Dictionary prefix wildcard setting is unavailable');
+            }
             const {
                 skipImageMetadata,
                 skipMediaImport,
@@ -2265,7 +2277,7 @@ export class DictionaryImportController {
                 termBankExperiments,
             } = this._getImportPerformanceFlags();
             const importDetails = {
-                prefixWildcardsSupported: optionsFull.global.database.prefixWildcardsSupported,
+                prefixWildcardsSupported,
                 yomitanVersion: chrome.runtime.getManifest().version,
                 skipImageMetadata,
                 skipMediaImport,
@@ -2452,7 +2464,7 @@ export class DictionaryImportController {
             // recheck ownership before touching a possibly newer import UI.
             if (importModeEnabled) {
                 try {
-                    await this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId);
+                    await this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true);
                 } catch (error) {
                     const importModeExitError = toError(error);
                     errors.push(importModeExitError);
@@ -2463,43 +2475,54 @@ export class DictionaryImportController {
                     });
                 }
             }
-            if (this._activeImportOwnerId === importOwnerId) { this._activeImportOwnerId = void 0; }
-            if (this._isImportRunCurrent(importRunGeneration)) {
-                for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = true; }
-                if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, false); }
-                this._setModifying(false);
-                this._showErrors(errors);
-                this._triggerStorageChanged();
-                if (onImportDone) {
-                    try {
-                        onImportDone({
-                            ok: errors.length === 0,
-                            errors,
-                            importedTitles: [...new Set(importedTitles)],
-                        });
-                    } catch (error) {
-                        const callbackError = toError(error);
-                        reportDiagnostics('dictionary-import-session-callback-failed', {
-                            message: callbackError.message,
-                            importRunGeneration,
-                        });
-                        log.error(callbackError);
+            try {
+                if (this._activeImportOwnerId === importOwnerId) { this._activeImportOwnerId = void 0; }
+                if (this._isImportRunCurrent(importRunGeneration)) {
+                    for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = true; }
+                    if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, false); }
+                    this._setModifying(false);
+                    this._showErrors(errors);
+                    this._triggerStorageChanged();
+                    if (onImportDone) {
+                        try {
+                            await onImportDone({
+                                ok: errors.length === 0,
+                                errors,
+                                importedTitles: [...new Set(importedTitles)],
+                            });
+                        } catch (error) {
+                            const callbackError = toError(error);
+                            reportDiagnostics('dictionary-import-session-callback-failed', {
+                                message: callbackError.message,
+                                importRunGeneration,
+                            });
+                            log.error(callbackError);
+                        }
                     }
+                } else {
+                    reportDiagnostics('dictionary-import-session-complete-stale', {
+                        dictionaryCount: importProgressTracker.dictionaryCount,
+                        errorCount: errors.length,
+                        importRunGeneration,
+                        activeImportRunGeneration: this._activeImportRunGeneration,
+                    });
                 }
-            } else {
-                reportDiagnostics('dictionary-import-session-complete-stale', {
-                    dictionaryCount: importProgressTracker.dictionaryCount,
-                    errorCount: errors.length,
+                this._signalImportSessionCompletion({
                     importRunGeneration,
-                    activeImportRunGeneration: this._activeImportRunGeneration,
+                    importRunCurrent: this._isImportRunCurrent(importRunGeneration),
+                    errorCount: errors.length,
+                    importedTitles: [...new Set(importedTitles)],
                 });
+            } finally {
+                // This notification follows backend refresh, progress dismissal,
+                // error presentation and the complete import callback. It is
+                // optional and cannot delay/fail the published import result.
+                if (importModeEnabled) {
+                    void this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId).catch((error) => {
+                        reportDiagnostics('dictionary-import-optimization-release-deferred', {message: toError(error).message});
+                    });
+                }
             }
-            this._signalImportSessionCompletion({
-                importRunGeneration,
-                importRunCurrent: this._isImportRunCurrent(importRunGeneration),
-                errorCount: errors.length,
-                importedTitles: [...new Set(importedTitles)],
-            });
         }
     }
 
@@ -2586,25 +2609,48 @@ export class DictionaryImportController {
     /**
      * @param {string} dictionaryTitle
      * @param {boolean} requireEnabledForActiveProfile
+     * @param {import('settings').Options|null} [optionsFullOverride]
+     * @param {string|null} [activeProfileIdOverride]
      * @returns {Promise<void>}
      */
-    async _verifyImportedDictionaryVisible(dictionaryTitle, requireEnabledForActiveProfile) {
+    async _verifyImportedDictionaryVisible(dictionaryTitle, requireEnabledForActiveProfile, optionsFullOverride = null, activeProfileIdOverride = null) {
         const normalizedTitle = typeof dictionaryTitle === 'string' ? dictionaryTitle : '';
         if (normalizedTitle.length === 0) {
             throw new Error('Cannot verify imported dictionary visibility without a title');
         }
-        const activeProfileIndex = this._settingsController.profileIndex;
-        const optionsFull = await this._settingsController.getOptionsFull();
-        const activeProfile = Array.isArray(optionsFull.profiles) ? optionsFull.profiles[activeProfileIndex] : void 0;
+        const activeProfileId = activeProfileIdOverride ?? this._settingsController.getOptionsContext?.()?.profileId;
+        if (typeof activeProfileId !== 'string' || activeProfileId.length === 0) {
+            throw new Error('Cannot verify imported dictionary visibility without an active profile ID');
+        }
+        let optionsFull = optionsFullOverride;
+        if (optionsFull === null) {
+            try {
+                optionsFull = await this._settingsController.getOptionsFull();
+            } catch (error) {
+                reportDiagnostics('dictionary-import-visibility-options-fetch-failed', {
+                    dictionaryTitle: normalizedTitle,
+                    activeProfileId,
+                    message: toError(error).message,
+                });
+                throw error;
+            }
+        }
+        const profiles = Array.isArray(optionsFull?.profiles) ? optionsFull.profiles : [];
+        const activeProfileIndex = profiles.findIndex((profile) => profile?.id === activeProfileId);
+        if (activeProfileIndex < 0) {
+            throw new Error(`Active profile ${activeProfileId} was not found while verifying imported dictionary ${normalizedTitle}`);
+        }
+        const activeProfile = profiles[activeProfileIndex];
         const activeProfileDictionaries = Array.isArray(activeProfile?.options?.dictionaries) ? activeProfile.options.dictionaries : [];
         const activeProfileEnabled = !requireEnabledForActiveProfile || activeProfileDictionaries.some((dictionary) => (
             dictionary.name === normalizedTitle &&
             dictionary.enabled === true
         ));
-        this._emitImportedDictionaryProfileEnablementDiagnostics(normalizedTitle, optionsFull.profiles, activeProfileIndex);
+        this._emitImportedDictionaryProfileEnablementDiagnostics(normalizedTitle, profiles, activeProfileIndex);
         if (!activeProfileEnabled) {
             reportDiagnostics('dictionary-import-active-profile-disabled', {
                 dictionaryTitle: normalizedTitle,
+                activeProfileId,
                 activeProfileIndex,
             });
             throw new Error(`Imported dictionary ${normalizedTitle} was not enabled for the active profile`);
@@ -2612,6 +2658,7 @@ export class DictionaryImportController {
         reportDiagnostics('dictionary-import-visibility-verified', {
             dictionaryTitle: normalizedTitle,
             requireEnabledForActiveProfile,
+            activeProfileId,
             activeProfileEnabled,
             backendLookupVerificationSkipped: true,
         });
@@ -3323,10 +3370,44 @@ export class DictionaryImportController {
                 });
             }
         }
+        let verificationOptionsFull = null;
+        let verificationActiveProfileId = null;
+        let verificationOptionsReadStartTime = null;
+        let verificationOptionsReadEndTime = null;
+        if (successfulFinalizations.length > 0) {
+            const activeProfileContext = this._settingsController.getOptionsContext?.();
+            verificationActiveProfileId = typeof activeProfileContext?.profileId === 'string' ? activeProfileContext.profileId : '';
+            verificationOptionsReadStartTime = safePerformance.now();
+            try {
+                verificationOptionsFull = await this._settingsController.getOptionsFull();
+            } catch (error) {
+                reportDiagnostics('dictionary-import-batch-visibility-options-fetch-failed', {
+                    message: toError(error).message,
+                    importRunGeneration,
+                });
+            } finally {
+                verificationOptionsReadEndTime = safePerformance.now();
+            }
+        }
         for (const {context, importedTitle} of successfulFinalizations) {
             const verifyStartTime = safePerformance.now();
+            if (verificationOptionsReadStartTime !== null && verificationOptionsReadEndTime !== null) {
+                this._recordImportLocalPhase(
+                    context.dictionaryTitle,
+                    context.localPhaseTimings,
+                    'verify-imported-dictionary-options-batch-read',
+                    verificationOptionsReadStartTime,
+                    verificationOptionsReadEndTime,
+                    {dictionaryCount: successfulFinalizations.length, batchFinalization: true},
+                );
+            }
             try {
-                await this._verifyImportedDictionaryVisible(importedTitle, context.profilesDictionarySettings === null);
+                await this._verifyImportedDictionaryVisible(
+                    importedTitle,
+                    context.profilesDictionarySettings === null,
+                    verificationOptionsFull,
+                    verificationActiveProfileId,
+                );
                 const verifyEndTime = safePerformance.now();
                 this._recordImportLocalPhase(
                     context.dictionaryTitle,
@@ -3764,7 +3845,9 @@ export class ImportProgressTracker {
         return this._stepTimingHistory.map((item) => ({...item}));
     }
 
-    /** @param {() => boolean} check */
+    /**
+     * @param {() => boolean} check
+     */
     setImportRunCheck(check) {
         this._isImportRunCurrent = check;
     }

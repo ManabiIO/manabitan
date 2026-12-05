@@ -74,10 +74,10 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
             failedExactAppendRows: 0,
             snapshotBytes: 0,
             adoptedColumnBytes: 0,
-            adoptedPlanBytes: 0,
             synchronousRollbacks: 0,
         };
     function collect(controller) {
+        assert.equal(controller.stats.snapshotBytes, 0);
         for (const key of Object.keys(totals)) {
             totals[key] += controller.stats[key];
         }
@@ -304,7 +304,7 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         collect(controller);
         checks.push(`${candidates} candidate await ordering, mixed misses, arena growth`);
     }
-    for (const fault of ['late-source', 'late-identity', 'late-row', 'trap', 'output-copy', 'exact-read']) {
+    for (const fault of ['late-source', 'late-identity', 'late-row', 'trap', 'output-view', 'exact-read']) {
         const a = fixture(40, {existing: true}),
             b = fixture(40, {existing: true});
         const priorA = metadata(a),
@@ -314,8 +314,8 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
             get trapAfter() {
                 return fault === 'trap' && fail ? 2 : 0;
             },
-            beforeOutputCopy() {
-                if (fault === 'output-copy' && fail) {
+            beforeOutputView() {
+                if (fault === 'output-view' && fail) {
                     throw new Error('copy fault');
                 }
             },
@@ -457,14 +457,14 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
                 before = metadata(f);
                 counts = [f.db._termEntryContentMetaDenseCount, f.db._termEntryContentMetaHashPairPendingCount];
             },
-            beforeOutputCopy() {
+            beforeOutputView() {
                 if (fault === 'copy') {
                     throw new Error('copy fault');
                 }
             },
-            afterPlanWrite() {
+            afterPendingCopy() {
                 if (fault === 'scatter') {
-                    throw new Error('post-plan fault');
+                    throw new Error('pending copy fault');
                 }
             },
         });
@@ -482,7 +482,13 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
     {
         function owner(native) {
             const f = fixture(40);
-            f.chunk.dictionary = 'synthetic';
+            // The mocked reservation follows production shared-JMdict admission.
+            /* eslint-disable @stylistic/semi */
+            f.chunk.dictionary = 'JMdict synthetic'
+            const sharedContent = new Uint8Array(new SharedArrayBuffer(f.chunk.contentBytesBuffer.byteLength))
+            sharedContent.set(f.chunk.contentBytesBuffer)
+            f.chunk.contentBytesBuffer = sharedContent
+            /* eslint-enable @stylistic/semi */
             f.chunk.dictionaryTotalRows = 80;
             f.chunk.contentBytesBuffer[8] = 55;
             f.chunk.contentMetaList[10] = f.chunk.contentMetaList[2];
@@ -715,7 +721,14 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
     // descriptor, or failed-exact append. Maximum rows prove the exact prefix bound.
     {
         const f = fixture(layout.MAX);
-        const c = useProductionScanner(f.db, wasm);
+        const c = useProductionScanner(f.db, wasm, {
+            afterPendingCopy() {
+                // Simulate immediate reuse of the scanner scratch. The pending
+                // owner must have copied every column before this point.
+                const {buffer} = f.db._termContentMetadataArena.memory;
+                new Uint32Array(buffer, layout.OUT, layout.MAX * 6).fill(0xffffffff);
+            },
+        });
         const r = await f.db._resolveArtifactTermContentDedup(f.chunk, true);
         assert.ok(r.pendingPlanUniqueIndexes instanceof Uint32Array);
         assert.equal(r.pendingContentCount, layout.MAX);
@@ -726,11 +739,15 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         assert.equal(c.stats.inserted, layout.MAX);
         assert.equal(c.stats.copiedTableBytes, 0);
         assert.equal(c.stats.copiedGlossaryBytes, 0);
+        assert.equal(c.stats.copiedOutputBytes, 0);
         for (let i = 0; i < layout.MAX; ++i) {
             assert.equal(r.pendingPlanUniqueIndexes[i], i);
             assert.equal(f.plan.pendingIndexes[i], 91);
             assert.equal(f.plan.pendingEpochs[i], 87);
             assert.equal(r.pendingContentSpans.offsets[i], i * 4);
+            assert.equal(r.pendingContentSpans.lengths[i], 4);
+            assert.equal(r.pendingContentHash1s[i], i + 1);
+            assert.equal(r.pendingContentHash2s[i], (i ^ 0x9e3779b9) >>> 0);
             assert.equal(r.stagedContentMetadata.indexes[i], i);
         }
         collect(c);
@@ -741,13 +758,13 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
     // Actual partial typed-set failures: a prefix has already been modified when
     // the throw occurs. Test pending offsets/hashes, staged IDs and descriptor publication.
     for (const fault of [
-        'copy-first',
-        'copy-second',
+        'view-first',
+        'view-second',
         'column-partial',
         'staged-partial',
         'hash1-partial',
         'hash2-partial',
-        'after-plan',
+        'after-pending-copy',
         'exact-descriptor',
     ]) {
         const f = fixture(40, {existing: true});
@@ -755,21 +772,17 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         const epochs = f.plan.pendingEpochs.slice(),
             indexes = f.plan.pendingIndexes.slice();
         const uSet = Uint32Array.prototype.set,
-            iSet = Int32Array.prototype.set,
-            uSlice = Uint32Array.prototype.slice;
+            iSet = Int32Array.prototype.set;
         let fired = false;
         const c = useProductionScanner(f.db, wasm, {
             beforeNative() {
                 before = metadata(f);
                 counts = [f.db._termEntryContentMetaDenseCount, f.db._termEntryContentMetaHashPairPendingCount];
             },
-            beforeOutputCopy({column}) {
-                if ((fault === 'copy-first' && column === 0) || (fault === 'copy-second' && column === 1)) {
-                    Uint32Array.prototype.slice = function injectedSlice() {
-                        Uint32Array.prototype.slice = uSlice;
-                        fired = true;
-                        throw new Error(fault);
-                    };
+            beforeOutputView({column}) {
+                if ((fault === 'view-first' && column === 0) || (fault === 'view-second' && column === 1)) {
+                    fired = true;
+                    throw new Error(fault);
                 }
             },
             beforeAdopt({columns}) {
@@ -795,8 +808,8 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
                     };
                 }
             },
-            afterPlanWrite() {
-                if (fault === 'after-plan') {
+            afterPendingCopy() {
+                if (fault === 'after-pending-copy') {
                     fired = true;
                     throw new Error(fault);
                 }
@@ -813,7 +826,6 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         } finally {
             Uint32Array.prototype.set = uSet;
             Int32Array.prototype.set = iSet;
-            Uint32Array.prototype.slice = uSlice;
         }
         assert.ok(fired, fault);
         assert.deepEqual(metadata(f), before, fault);
@@ -842,8 +854,8 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         'late-identity',
         'late-row',
         'trap',
-        'copy-second',
-        'after-plan',
+        'view-second',
+        'after-pending-copy',
         'exact-descriptor',
     ]) {
         const f = fixture(4101);
@@ -886,14 +898,14 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
             get trapAfter() {
                 return fault === 'trap' && wave === 1 ? 1 : 0;
             },
-            beforeOutputCopy({column}) {
-                if (fault === 'copy-second' && wave === 1 && column === 1) {
+            beforeOutputView({column}) {
+                if (fault === 'view-second' && wave === 1 && column === 1) {
                     fired = true;
                     throw new Error(fault);
                 }
             },
-            afterPlanWrite() {
-                if (fault === 'after-plan' && wave === 1) {
+            afterPendingCopy() {
+                if (fault === 'after-pending-copy' && wave === 1) {
                     fired = true;
                     throw new Error(fault);
                 }
@@ -917,7 +929,7 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         assert.equal(f.db._termEntryContentMetaHashPairPendingCount, 0);
         assert.equal(f.db._termEntryContentMetaFreeIndexes.length, 1);
         assert.equal(f.db._getTermEntryContentMetaByHashPair(2, f.chunk.contentMetaList[7]).offset, 104);
-        if (['copy-second', 'after-plan', 'exact-descriptor'].includes(fault)) {
+        if (['view-second', 'after-pending-copy', 'exact-descriptor'].includes(fault)) {
             assert.ok(fired);
         }
         collect(c);
@@ -964,6 +976,42 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
         }
         collect(c);
         checks.push(`${shape} pre-mutation fallback or no-reservation native initialization`);
+    }
+
+    // The native scanner reads signature words only when it reserves new
+    // metadata. Keep shape validation in both modes, but avoid copying the
+    // unused signature column for lookup-only scans.
+    for (const reserveMetadata of [false, true]) {
+        const a = fixture(10),
+            b = fixture(10);
+        a.plan.uniqueSignatures.set(Array.from({length: 30}, (_, i) => i + 101));
+        b.plan.uniqueSignatures.set(Array.from({length: 30}, (_, i) => i + 101));
+        let copiedSignatures = null;
+        const controller = useProductionScanner(b.db, wasm, {
+            beforeNative({a: arena}) {
+                copiedSignatures = [...new Uint32Array(arena.memory.buffer, layout.SIGS, 30)];
+            },
+        });
+        const ar = await a.db._resolveArtifactTermContentDedup(a.chunk, reserveMetadata),
+            br = await b.db._resolveArtifactTermContentDedup(b.chunk, reserveMetadata);
+        same(a, b, ar, br);
+        assert.deepEqual(copiedSignatures, reserveMetadata ? Array.from({length: 30}, (_, i) => i + 101) : new Array(30).fill(0));
+        assert.equal(controller.stats.copiedInputBytes, 10 * 20 + 10 * (reserveMetadata ? 16 : 4) + 10);
+        assert.equal(controller.stats.calls, 1);
+        collect(controller);
+        controller.restore();
+        checks.push(`signature copy is ${reserveMetadata ? 'retained for reservation' : 'omitted without reservation'}`);
+    }
+    {
+        const f = fixture(10),
+            controller = useProductionScanner(f.db, wasm);
+        f.plan.uniqueSignatures = new Uint32Array(29);
+        const result = await f.db._resolveArtifactTermContentDedup(f.chunk, false);
+        assert.ok(result);
+        assert.equal(controller.stats.calls, 0);
+        assert.equal(controller.stats.fallbackEligibility, 1);
+        collect(controller);
+        checks.push('short signatures still reject native scan without reservation');
     }
 
     // Failed exact rows append after their wave, before direct misses in the next
@@ -1049,7 +1097,7 @@ test('production canonical kernel: 63 differential, boundary, rollback and full 
     }
     assert.ok(layout.usedBytes <= layout.PREFIX);
     assert.equal(layout.usedBytes, 8263840);
-    assert.equal(checks.length, 63);
+    assert.equal(checks.length, 66);
 });
 
 test('production typed pending IDs: storage and record failure, old-entry preservation, free-ID retry (4 controls)', async () => {
@@ -1060,9 +1108,12 @@ test('production typed pending IDs: storage and record failure, old-entry preser
             db._bulkImportTransactionOpen = true;
             db._deferTermsVirtualTableSync = true;
             db._termContentZstdInitialized = true;
-            const bytes = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            // Faults below exercise the admitted shared-content reservation.
+            const bytes = new Uint8Array(new SharedArrayBuffer(12)),
                 meta = new Uint32Array(24),
                 ids = Uint32Array.from([0, 1, 2, 0, 1, 2]);
+            // eslint-disable-next-line @stylistic/semi
+            bytes.set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
             for (let r = 0; r < 6; r++) {
                 const u = r % 3;
                 meta.set([u * 4, 4, u + 11, u + 31], r * 4);
@@ -1086,7 +1137,7 @@ test('production typed pending IDs: storage and record failure, old-entry preser
                 plan.uniqueSignatures.set([word, word, word], u * 3);
             }
             const chunk = {
-                dictionary: 'outer-fault',
+                dictionary: 'JMdict outer-fault',
                 dictionaryTotalRows: 6,
                 rowCount: 6,
                 contentRowStart: 0,

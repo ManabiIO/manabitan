@@ -1213,7 +1213,8 @@ export class DictionaryController {
      * @param {import('settings-controller').EventArgument<'optionsChanged'>} details
      */
     _onOptionsChanged({options}) {
-        this._updateDictionariesEnabledWarnings(options);
+        // The preview listens to optionsChanged directly.
+        this._updateDictionariesEnabledWarnings(options, false);
         if (this._dictionaries !== null) {
             void this._refreshEntriesAfterOptionsChanged();
         }
@@ -1245,9 +1246,9 @@ export class DictionaryController {
     }
 
     /**
-     * @param {import('application').EventArgument<'databaseUpdated'>|undefined} [_details]
+     * @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate]
      */
-    async _onDatabaseUpdated(_details = void 0) {
+    async _onDatabaseUpdated(databaseUpdate) {
         /** @type {?import('core').TokenObject} */
         const token = {};
         this._databaseStateToken = token;
@@ -1255,7 +1256,7 @@ export class DictionaryController {
         try {
             let dictionaries;
             try {
-                dictionaries = await this._settingsController.getDictionaryInfo();
+                dictionaries = await this._settingsController.getDictionaryInfo(databaseUpdate);
             } catch (error) {
                 // Keep the last usable list until mutation publishes metadata.
                 if (isDictionaryImportBusyError(error)) { return; }
@@ -1328,7 +1329,8 @@ export class DictionaryController {
             this._settingsController.getOptionsContext().index !== optionsContext.index ||
             this._settingsController.getOptionsContext().profileId !== optionsContext.profileId
         ) { return; }
-        this._updateDictionariesEnabledWarnings(options);
+        // The preview already handles optionsChanged for a render-only refresh.
+        this._updateDictionariesEnabledWarnings(options, reconcileSettings);
 
         /** @type {Map<string, import('dictionary-importer').Summary>} */
         const dictionaryInfoMap = new Map();
@@ -1387,8 +1389,9 @@ export class DictionaryController {
 
     /**
      * @param {import('settings').ProfileOptions} options
+     * @param {boolean} [notifyPreview]
      */
-    _updateDictionariesEnabledWarnings(options) {
+    _updateDictionariesEnabledWarnings(options, notifyPreview = true) {
         const {dictionaries} = options;
         let enabledDictionaryCountValid = 0;
         let enabledDictionaryCount = 0;
@@ -1410,7 +1413,7 @@ export class DictionaryController {
         }
 
         const hasEnabledDictionary = (enabledDictionaryCountValid > 0);
-        if (hasEnabledDictionary) {
+        if (hasEnabledDictionary && notifyPreview) {
             this._settingsController.trigger('dictionaryEnabled', {});
         }
         for (const node of /** @type {NodeListOf<HTMLElement>} */ (this._noDictionariesEnabledWarnings)) {

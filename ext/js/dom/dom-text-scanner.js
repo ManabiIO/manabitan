@@ -117,9 +117,10 @@ export class DOMTextScanner {
      *   should be added to content. Content is only added to the accumulation string,
      *   never removed, so mixing seek calls with differently signed length values
      *   may give unexpected results.
+     * @param {?Node} [scanRoot] The DOM subtree to scan.
      * @returns {DOMTextScanner} this
      */
-    seek(length) {
+    seek(length, scanRoot = null) {
         const forward = (length >= 0);
         this._remainder = (forward ? length : -length);
         if (length === 0) { return this; }
@@ -133,7 +134,7 @@ export class DOMTextScanner {
         let resetOffset = this._resetOffset;
         let newlines = 0;
         seekLoop:
-        while (node !== null) {
+        while (node !== null && (scanRoot === null || scanRoot.contains(node))) {
             let enterable = false;
             /** @type {?Node} */
             let initialChild = null;

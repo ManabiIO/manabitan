@@ -15,20 +15,25 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {buildTermLookupFilter} from './term-lookup-route.js';
 import {
     consumeLastTermBankWasmParseProfile,
-    copyWasmBackedColumnChunk,
+    copyWasmBackedColumnChunkForWorker,
     inflateCompressedTermBankSourcesWasm,
     initializeTermBankWasmParser,
     parseTermBankWithWasmColumnChunks,
+    estimateDenseFormBankRows,
     setTermBankWasmModule,
+    TermBankWasmResourceError,
 } from './term-bank-wasm-parser.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {prepareTermLookupIndexesFromPreinternedPlan} from './term-lookup-index-preparation.js';
+import {shouldBorrowProjectedTermContent, shouldOwnTermContentBytes} from './term-content-ownership.js';
 
 /** @typedef {import('./term-bank-wasm-parser.js').TermBankColumnParserOptions} ParserOptions */
 /** @typedef {{compressionMethod: unknown, compressedSize: unknown, uncompressedSize: unknown, signature: unknown, filename?: unknown}} CompressedSourceMetadata */
+/** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {{type: 'initialize', module: unknown}} InitializeRequest */
 /** @typedef {{type: 'parse', id: unknown, sourceBuffers: unknown, sourceMetadata?: unknown, sourceSentEpochMs?: unknown, version: unknown, chunkSize?: unknown, options?: unknown}} ParseRequest */
 
@@ -90,20 +95,35 @@ async function parse(data) {
         if (data.version !== 1 && data.version !== 3) {
             throw new TypeError('Term-bank parser worker dictionary version is invalid');
         }
+        const version = data.version;
         const chunkSize = typeof data.chunkSize === 'number' && Number.isFinite(data.chunkSize) ? data.chunkSize : void 0;
         const rawOptions = data.options;
         const options = /** @type {ParserOptions} */ (
             typeof rawOptions === 'object' && rawOptions !== null ? rawOptions : {}
         );
         const experiments = snapshotTermBankExperiments(options);
+        const allowDenseFusedRetry = (
+            version === 3 &&
+            experiments.experimentalSkipFusedParse !== true &&
+            options.computeContentHashes !== false &&
+            options.emitTokenBinaryContent === true &&
+            options.emitContentSlab === true
+        );
         const sourceBytes = sourceBuffers.map((buffer) => new Uint8Array(buffer));
+        sourceBuffers.length = 0;
+        data.sourceBuffers = [];
+        /** @type {Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>|undefined} */
         let preloadedSource;
+        /** @type {CompressedTermBankSource[]|undefined} */
+        let compressedSources;
+        let denseFormMetaCapacity = 0;
+        let compressedRetryInputBytes = 0;
         if (typeof data.sourceMetadata !== 'undefined') {
             if (!Array.isArray(data.sourceMetadata) || data.sourceMetadata.length !== sourceBytes.length) {
                 throw new TypeError('Term-bank parser worker compressed source metadata is invalid');
             }
             const sourceMetadata = /** @type {CompressedSourceMetadata[]} */ (data.sourceMetadata);
-            preloadedSource = await inflateCompressedTermBankSourcesWasm(sourceBytes.map((bytes, index) => {
+            compressedSources = sourceBytes.map((bytes, index) => {
                 const metadata = sourceMetadata[index];
                 return {
                     bytes,
@@ -113,26 +133,82 @@ async function parse(data) {
                     signature: /** @type {number} */ (metadata.signature),
                     filename: typeof metadata.filename === 'string' ? metadata.filename : void 0,
                 };
-            }), experiments);
+            });
+            preloadedSource = await inflateCompressedTermBankSourcesWasm(
+                compressedSources,
+                experiments,
+                version === 3 && options.validateGlossaryTypes === true,
+            );
+            denseFormMetaCapacity = allowDenseFusedRetry ? estimateDenseFormBankRows(preloadedSource) : 0;
+            if (denseFormMetaCapacity > 0) {
+                preloadedSource.denseFormMetaCapacity = denseFormMetaCapacity;
+                compressedRetryInputBytes = compressedSources.reduce((total, source) => total + source.bytes.byteLength, 0);
+            } else {
+                compressedSources = void 0;
+            }
+            // The preloaded WASM source owns the inflated bytes. Drop the ZIP
+            // input views unless this shape can use the stock retry below.
+            sourceBytes.length = 0;
         }
-        /** @type {ReturnType<typeof copyWasmBackedColumnChunk>|null} */
+        /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */
         let resultChunk = null;
         let resultRowCount = 0;
         let resultCopyMs = 0;
         let borrowsWorkerMemory = false;
-        await parseTermBankWithWasmColumnChunks(
-            typeof preloadedSource === 'undefined' ? sourceBytes : new Uint8Array(0),
-            data.version,
+        let ownsContentBytes = false;
+        /**
+         * @param {Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>|undefined} source
+         * @returns {Promise<void>}
+         */
+        const parseSource = async (source) => await parseTermBankWithWasmColumnChunks(
+            typeof source === 'undefined' ? sourceBytes : new Uint8Array(0),
+            /** @type {1|3} */ (version),
             (chunk) => {
                 if (resultChunk !== null) {
                     throw new Error('Parallel term-bank parser emitted multiple chunks');
                 }
                 resultRowCount = chunk.rowCount;
                 const tResultCopyStart = safePerformance.now();
-                // Only the content slab has an explicit release contract. Record
-                // fields and lookup metadata can outlive content persistence
-                // while record/index writes are still running.
-                resultChunk = copyWasmBackedColumnChunk(chunk, true);
+                // Compact cacheable slabs and small projected slabs transfer
+                // ownership so the next parse can overlap the ordered sink.
+                const ownCacheableContent = options.ownContentBytes !== true && typeof SharedArrayBuffer === 'function' && shouldOwnTermContentBytes(
+                    chunk.contentBytesLength,
+                    chunk.contentDedupPlan?.uniqueCount,
+                    chunk.contentDedupPlan?.sourceRowCount,
+                    chunk.rowCount,
+                );
+                /* eslint-disable @stylistic/semi */
+                // Reuse the existing borrowed-result lease for byte-heavy
+                // projected groups. Never create a shared buffer for this path;
+                // nonshared sources retain the original private transfer.
+                const borrowProjectedContent = (
+                    options.ownContentBytes === true &&
+                    options.projectImagePaths === true &&
+                    typeof SharedArrayBuffer === 'function' &&
+                    chunk.contentBytesBuffer?.buffer instanceof SharedArrayBuffer &&
+                    shouldBorrowProjectedTermContent(
+                        chunk.contentBytesLength,
+                        chunk.contentDedupPlan?.uniqueCount,
+                        chunk.contentDedupPlan?.sourceRowCount,
+                        chunk.rowCount,
+                    )
+                )
+                const shareContentBytes = options.ownContentBytes !== true || borrowProjectedContent
+                /* eslint-enable @stylistic/semi */
+                // eslint-disable-next-line @stylistic/semi
+                resultChunk = copyWasmBackedColumnChunkForWorker(chunk, shareContentBytes, options.projectImagePaths === true, options.prepareLookupRoute === true, source, true)
+                if (
+                    ownCacheableContent && resultChunk.contentBytesBuffer instanceof Uint8Array &&
+                    resultChunk.contentBytesBuffer.buffer === chunk.contentBytesBuffer?.buffer
+                ) {
+                    // Compression workers retain the shared-span path. This slab
+                    // is independent of the reusable parser heap and is never
+                    // written again after the result is posted.
+                    const owned = new Uint8Array(new SharedArrayBuffer(resultChunk.contentBytesBuffer.byteLength));
+                    owned.set(resultChunk.contentBytesBuffer);
+                    resultChunk.contentBytesBuffer = owned;
+                }
+                ownsContentBytes = ownCacheableContent || resultChunk.contentBytesBuffer?.buffer instanceof ArrayBuffer;
                 borrowsWorkerMemory = (
                     typeof SharedArrayBuffer === 'function' &&
                     chunk.contentBytesBuffer?.buffer instanceof SharedArrayBuffer &&
@@ -141,8 +217,32 @@ async function parse(data) {
                 resultCopyMs = Math.max(0, safePerformance.now() - tResultCopyStart);
             },
             chunkSize,
-            {...options, ...experiments, maxPendingChunks: 1, singleChunk: true, preloadedSource},
+            {...options, ...experiments, maxPendingChunks: 1, singleChunk: true, compactContentMetadata: true, preloadedSource: source},
         );
+        try {
+            await parseSource(preloadedSource);
+        } catch (error) {
+            if (
+                !(error instanceof TermBankWasmResourceError) ||
+                (preloadedSource?.denseFormMetaCapacity ?? 0) <= 0 || typeof compressedSources === 'undefined'
+            ) { throw error; }
+            // Re-inflate from the original compressed buffers before retrying.
+            // This resets speculative WASM allocations while preserving source
+            // CRC, JSON and bank-boundary validation order.
+            preloadedSource = await inflateCompressedTermBankSourcesWasm(
+                compressedSources,
+                experiments,
+                version === 3 && options.validateGlossaryTypes === true,
+            );
+            const staleChunk = /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */ (resultChunk);
+            if (staleChunk !== null) { staleChunk.releaseBorrowedContent?.(); }
+            resultChunk = null;
+            resultRowCount = 0;
+            resultCopyMs = 0;
+            borrowsWorkerMemory = false;
+            ownsContentBytes = false;
+            await parseSource(preloadedSource);
+        }
         const profile = consumeLastTermBankWasmParseProfile();
         // A validated empty group emits no storage chunk. Keep that distinct
         // from a missing result for a nonempty group; parsing and CRC checks
@@ -150,14 +250,20 @@ async function parse(data) {
         if (resultChunk === null && profile?.rowCount !== 0) {
             throw new Error('Parallel term-bank parser did not emit a chunk');
         }
-        const stableResultChunk = /** @type {ReturnType<typeof copyWasmBackedColumnChunk>|null} */ (resultChunk);
+        const stableResultChunk = /** @type {ReturnType<typeof copyWasmBackedColumnChunkForWorker>|null} */ (resultChunk);
         if (profile !== null) {
             profile.resultCopyMs = resultCopyMs;
             profile.sourceDeliveryMs = sourceDeliveryMs ?? 0;
             profile.borrowedContentResultCount = borrowsWorkerMemory ? 1 : 0;
+            profile.maxDenseFormMetaCapacity = denseFormMetaCapacity;
+            profile.maxCompressedRetryInputBytes = compressedRetryInputBytes;
             if (typeof preloadedSource !== 'undefined') {
                 Object.assign(profile, {
                     sourceInflateMs: preloadedSource.inflateMs,
+                    sourceCrcMs: preloadedSource.crcMs ?? 0,
+                    sourceCrcScannedBytes: preloadedSource.crcScannedBytes ?? 0,
+                    sourceCrcReusedBytes: preloadedSource.crcReusedBytes ?? 0,
+                    sourceCrcReusedGlossaryCount: preloadedSource.crcReusedGlossaryCount ?? 0,
                     sourceCompressedBytes: preloadedSource.compressedBytes,
                     sourceUncompressedBytes: preloadedSource.uncompressedBytes,
                 });
@@ -178,6 +284,11 @@ async function parse(data) {
                 }
             }
         }
+        if (options.prepareLookupRoute === true && stableResultChunk?.preparedLookupIndexes instanceof Map) {
+            for (const index of stableResultChunk.preparedLookupIndexes.values()) {
+                index.routeFilter ??= buildTermLookupFilter(index.preinternedPlan.stringHashes);
+            }
+        }
         const transfer = stableResultChunk === null ? [] : collectChunkTransferables(stableResultChunk);
         self.postMessage({
             type: 'result',
@@ -185,6 +296,7 @@ async function parse(data) {
             rowCount: resultRowCount,
             resultSentEpochMs: Date.now(),
             borrowsWorkerMemory,
+            ownsContentBytes,
             chunk: stableResultChunk,
             profile,
         }, transfer);
@@ -194,7 +306,7 @@ async function parse(data) {
 }
 
 /**
- * @param {ReturnType<typeof copyWasmBackedColumnChunk>} chunk
+ * @param {ReturnType<typeof copyWasmBackedColumnChunkForWorker>} chunk
  * @returns {Transferable[]}
  */
 function collectChunkTransferables(chunk) {
@@ -223,6 +335,13 @@ function collectChunkTransferables(chunk) {
         addView(row.glossaryJsonBytes);
         addView(row.termEntryContentBytes);
     }
+    if (typeof chunk.projectedMedia !== 'undefined') {
+        const {rowIndexes, pathEnds, diagnosticKeys} = chunk.projectedMedia;
+        addView(rowIndexes);
+        addView(pathEnds);
+        addView(diagnosticKeys.bytes);
+        addView(diagnosticKeys.spans);
+    }
     const plan = chunk.termRecordPreinternedPlan;
     addView(plan.stringLengths);
     addView(plan.stringOffsets);
@@ -235,6 +354,7 @@ function collectChunkTransferables(chunk) {
         for (const prepared of preparedLookupIndexes.values()) {
             if (typeof prepared !== 'object' || prepared === null) { continue; }
             addView(Reflect.get(prepared, 'bytes'));
+            addView(Reflect.get(prepared, 'routeFilter'));
             const preparedPlan = /** @type {unknown} */ (Reflect.get(prepared, 'preinternedPlan'));
             if (typeof preparedPlan !== 'object' || preparedPlan === null) { continue; }
             addView(Reflect.get(preparedPlan, 'stringLengths'));

@@ -20,35 +20,19 @@
 /* eslint-disable unicorn/prefer-spread -- TypedArray.slice must return owned typed columns, never number arrays. */
 
 import {CANONICAL_SCAN_ABI_VERSION, CANONICAL_SCAN_LAYOUT as layout} from './term-content-canonical-layout.js';
+import {compileCanonicalScanModule as loadCanonicalScanModule} from './term-content-canonical-scan-module.js';
 
-const {MAX, PREFIX, META, IDENT, ROWS, SIGS, FLAGS, OUT, JOURNAL, EXACT, EPOCHS, INDEXES} = layout;
-/** @type {Promise<WebAssembly.Module>|null} */
-let modulePromise = null;
-/** @type {WeakMap<WebAssembly.Memory, {module: WebAssembly.Module, scan: () => number}>} */
+export {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
+
+const {MAX, PREFIX, META, IDENT, ROWS, SIGS, FLAGS, OUT, JOURNAL, EXACT} = layout;
+/** @type {WeakMap<WebAssembly.Memory, {module: WebAssembly.Module, scan: (slotIndexMask: number) => number}>} */
 const instances = new WeakMap();
-
-/** @returns {Promise<WebAssembly.Module>} */
-export function compileCanonicalScanModule() {
-    if (modulePromise === null) {
-        modulePromise = (async () => {
-            const response = await fetch(new URL('../../lib/term-content-canonical-scan-v1.wasm', import.meta.url));
-            if (!response.ok) {
-                throw new Error(`Failed to load canonical scan WASM: ${response.status}`);
-            }
-            return await WebAssembly.compile(await response.arrayBuffer());
-        })().catch((error) => {
-            modulePromise = null;
-            throw error;
-        });
-    }
-    return modulePromise;
-}
 
 /**
  * @typedef {import('./term-content-metadata-arena.js').TermContentMetadataArena} Arena
  * @typedef {import('./dictionary-database.js').TermContentMeta} TermContentMeta
  * @typedef {import('./dictionary-database.js').ArtifactTermContentDedupPlan} DedupPlan
- * @typedef {{columns: Uint32Array[], epochs: Uint32Array, indexes: Uint32Array, planStart: number}} PendingBatch
+ * @typedef {{columns: Uint32Array[], planStart: number}} PendingBatch
  * @typedef {object} ScanOwner
  * @property {number[]} _termEntryContentMetaFreeIndexes
  * @property {Arena|null} _termContentMetadataArena
@@ -67,16 +51,16 @@ export function compileCanonicalScanModule() {
  * @property {number} lastUniqueIndex
  * @property {boolean} persistedLookupRequired
  * @property {boolean} reserveMetadata
- * @property {(batch: PendingBatch, complete: () => void) => void} adoptPendingColumns
- * @property {() => {pendingBase: number, pendingEpoch: number}} getPendingState
+ * @property {(batch: PendingBatch, complete: () => undefined) => undefined} adoptPendingColumns Copies borrowed columns synchronously before the next scan.
+ * @property {() => number} getPendingCount
  * @property {(import('./dictionary-database.js').PendingContentDescriptor & {existingMeta: TermContentMeta})[]} exactCandidates
  * @property {() => Promise<void>} resolveExactCandidates
  * @typedef {object} ScanHooks Internal test-only fault dependencies; never user settings.
  * @property {number} [trapAfter]
  * @property {(state: {a: Arena, beforeDense: number, beforePending: number}) => void} [beforeNative]
- * @property {(state: {header: Uint32Array, a: Arena, column: number}) => void} [beforeOutputCopy]
+ * @property {(state: {header: Uint32Array, a: Arena, column: number}) => void} [beforeOutputView]
  * @property {(state: PendingBatch & {plan: DedupPlan}) => void} [beforeAdopt]
- * @property {(state: {plan: DedupPlan, planStart: number}) => void} [afterPlanWrite]
+ * @property {(state: {plan: DedupPlan, planStart: number}) => void} [afterPendingCopy]
  * @property {(state: {unique: number}) => void} [afterExactDescriptor]
  */
 
@@ -96,12 +80,12 @@ export const CANONICAL_SCAN_METRICS = Object.freeze({
 
 /**
  * Stateless with respect to database/arena lifetime. Compiled immutable code is
- * single-flight; instances are weakly keyed by fixed memory. Segment outputs
- * and original plan slices are owned before exact-byte matching can await.
+ * single-flight; instances are weakly keyed by fixed memory. Segment views
+ * are copied into the pending owner before exact-byte matching can await.
  */
 export class NativeCanonicalScanner {
     /** @param {{loadModule?: () => Promise<WebAssembly.Module>, hooks?: ScanHooks}} [dependencies] */
-    constructor({loadModule = compileCanonicalScanModule, hooks = {}} = {}) {
+    constructor({loadModule = loadCanonicalScanModule, hooks = {}} = {}) {
         /** @type {() => Promise<WebAssembly.Module>} */
         this._loadModule = loadModule;
         /** @type {ScanHooks} */
@@ -124,7 +108,6 @@ export class NativeCanonicalScanner {
             failedExactAppendRows: 0,
             snapshotBytes: 0,
             adoptedColumnBytes: 0,
-            adoptedPlanBytes: 0,
             synchronousRollbacks: 0,
             fallbackEligibility: 0,
             fallbackAsset: 0,
@@ -170,12 +153,15 @@ export class NativeCanonicalScanner {
             persistedLookupRequired,
             reserveMetadata,
             adoptPendingColumns,
-            getPendingState,
+            getPendingCount,
             exactCandidates,
             resolveExactCandidates,
         } = ctx;
         const n = last - first,
             count = chunk.rowCount;
+        const uniqueMetadata = chunk.contentMetaByUniqueIndex === true;
+        const inputRowCount = uniqueMetadata ? n : count;
+        const inputRowStart = uniqueMetadata ? first : chunk.contentRowStart;
         /**
          * @param {number} x
          * @returns {boolean}
@@ -194,8 +180,13 @@ export class NativeCanonicalScanner {
             Array.isArray(chunk.contentDictNameList) ||
             typeof chunk.uniformContentDictName !== 'string' ||
             chunk.uniformContentDictName.length === 0 ||
-            plan.pendingEpochs.length < last ||
-            plan.pendingIndexes.length < last ||
+            (
+                !(plan.pendingEpochs === null && plan.pendingIndexes === null) &&
+                (
+                    !(plan.pendingEpochs instanceof Uint32Array) || plan.pendingEpochs.length < last ||
+                    !(plan.pendingIndexes instanceof Uint32Array) || plan.pendingIndexes.length < last
+                )
+            ) ||
             uniqueSignatures.length < last * 3 ||
             db._termEntryContentMetaFreeIndexes.length > 0 ||
             (db._termContentMetadataArena !== null && db._termContentMetadataArena.slots.byteOffset < PREFIX)
@@ -244,11 +235,13 @@ export class NativeCanonicalScanner {
                         typeof exports.canonical_max_rows !== 'function' ||
                         exports.canonical_max_rows() !== MAX ||
                         typeof exports.canonical_prefix_bytes !== 'function' ||
-                        exports.canonical_prefix_bytes() !== PREFIX
+                        exports.canonical_prefix_bytes() !== PREFIX ||
+                        typeof exports.canonical_slot_tag_version !== 'function' ||
+                        exports.canonical_slot_tag_version() !== 1
                     ) {
                         throw new Error('Canonical scan WASM ABI/layout mismatch');
                     }
-                    cached = {module, scan: /** @type {() => number} */ (exports.scan_canonical)};
+                    cached = {module, scan: /** @type {(slotIndexMask: number) => number} */ (exports.scan_canonical)};
                     instances.set(a.memory, cached);
                     ++stats.instances;
                 }
@@ -264,28 +257,38 @@ export class NativeCanonicalScanner {
             }
             const buffer = a.memory.buffer;
             if (inputArena !== a) {
-                new Uint32Array(buffer, META, count * 4).set(chunk.contentMetaList.subarray(0, count * 4));
-                new Uint32Array(buffer, IDENT, count).set(uniqueIndexList.subarray(0, count));
-                new Uint32Array(buffer, ROWS, n).set(uniqueRowIndexes.subarray(first, last));
-                new Uint32Array(buffer, SIGS, n * 3).set(uniqueSignatures.subarray(first * 3, last * 3));
-                stats.copiedInputBytes += count * 20 + n * 16;
+                if (uniqueMetadata) {
+                    new Uint32Array(buffer, META, n * 4).set(chunk.contentMetaList.subarray(first * 4, last * 4));
+                    const identities = new Uint32Array(buffer, IDENT, n);
+                    const rows = new Uint32Array(buffer, ROWS, n);
+                    for (let i = 0; i < n; ++i) {
+                        const unique = first + i;
+                        const row = uniqueRowIndexes[unique] - chunk.contentRowStart;
+                        const validRow = row >= 0 && row < count;
+                        rows[i] = validRow ? unique : last;
+                        // Preserve native validation order, including the exact
+                        // comparison await boundary. Invalid source identities
+                        // fail when the scanner reaches that representative.
+                        identities[i] = validRow && uniqueIndexList[row] === unique ? unique : unique ^ 1;
+                    }
+                } else {
+                    new Uint32Array(buffer, META, count * 4).set(chunk.contentMetaList.subarray(0, count * 4));
+                    new Uint32Array(buffer, IDENT, count).set(uniqueIndexList.subarray(0, count));
+                    new Uint32Array(buffer, ROWS, n).set(uniqueRowIndexes.subarray(first, last));
+                }
+                if (reserveMetadata) {
+                    new Uint32Array(buffer, SIGS, n * 3).set(uniqueSignatures.subarray(first * 3, last * 3));
+                }
+                stats.copiedInputBytes += inputRowCount * 20 + n * (reserveMetadata ? 16 : 4);
                 inputArena = a;
             }
             new Uint8Array(buffer, FLAGS + cursor, n - cursor).set(plan.resolvedFlags.subarray(first + cursor, last));
-            // Bounded, segment-owned original JS slices: precise restoration even if a
-            // trap, output copy, partial typed set, or exact descriptor construction fails.
             const planStart = first + cursor;
-            const previousEpochs = plan.pendingEpochs.slice(planStart, last);
-            const previousIndexes = plan.pendingIndexes.slice(planStart, last);
-            stats.snapshotBytes += previousEpochs.byteLength + previousIndexes.byteLength;
-            new Uint32Array(buffer, EPOCHS + cursor * 4, n - cursor).set(previousEpochs);
-            new Uint32Array(buffer, INDEXES + cursor * 4, n - cursor).set(previousIndexes);
-            stats.copiedInputBytes += (n - cursor) * 9;
-            const {pendingBase, pendingEpoch} = getPendingState();
+            stats.copiedInputBytes += n - cursor;
             const beforeDense = db._termEntryContentMetaDenseCount,
                 beforePending = db._termEntryContentMetaHashPairPendingCount;
             const header = new Uint32Array(buffer, 1024, 7);
-            new Uint32Array(buffer, 1088, 24).set([
+            new Uint32Array(buffer, 1088, 22).set([
                 a.slots.byteOffset,
                 a.slots.length,
                 a.hash1.byteOffset,
@@ -298,54 +301,52 @@ export class NativeCanonicalScanner {
                 a.signature3.byteOffset,
                 a.state.length,
                 beforeDense,
-                count,
+                inputRowCount,
                 first,
                 last,
                 cursor,
-                chunk.contentRowStart,
+                inputRowStart,
                 chunk.contentBytesBaseOffset,
                 chunk.contentBytesBuffer.byteLength,
                 persistedLookupRequired && db._termEntryContentMetaHashPairCount > 0 ? 1 : 0,
                 reserveMetadata ? 1 : 0,
                 this._hooks.trapAfter ?? 0,
-                pendingBase,
-                pendingEpoch,
             ]);
             const exactBase = exactCandidates.length;
             this._hooks.beforeNative?.({a, beforeDense, beforePending});
             try {
                 ++stats.calls;
-                const stop = native();
+                // Capability was checked before any authoritative mutation;
+                // an older module must use the packed-aware JavaScript path.
+                /* eslint-disable-next-line @stylistic/semi */
+                const stop = native(a.slotIndexMask)
                 if (stop < 0) {
                     throw new Error(`Native canonical scan error ${stop}`);
                 }
-                // Six constant-count copies, never a JS per-pending loop/scatter. Own all
-                // outputs, including plan projections, before entering the exact await.
+                // The pending owner copies these views before we await exact matching
+                // or let another scan reuse the native scratch.
                 /** @type {Uint32Array[]} */
                 const columns = [];
                 for (let column = 0; column < 6; ++column) {
-                    this._hooks.beforeOutputCopy?.({header, a, column});
-                    columns.push(new Uint32Array(buffer, OUT + column * MAX * 4, header[2]).slice());
-                    stats.copiedOutputBytes += columns[column].byteLength;
+                    this._hooks.beforeOutputView?.({header, a, column});
+                    columns.push(new Uint32Array(buffer, OUT + column * MAX * 4, header[2]));
                 }
                 const exact = new Uint32Array(buffer, EXACT, header[3] * 2).slice();
                 const next = header[1],
                     segmentResolved = header[4],
                     nextDense = header[5],
                     inserted = header[0];
-                const epochs = new Uint32Array(buffer, EPOCHS + cursor * 4, next - cursor).slice();
-                const indexes = new Uint32Array(buffer, INDEXES + cursor * 4, next - cursor).slice();
-                stats.copiedOutputBytes += exact.byteLength + epochs.byteLength + indexes.byteLength;
+                stats.copiedOutputBytes += exact.byteLength;
                 db._termEntryContentMetaDenseCount = nextDense;
                 db._termEntryContentMetaHashPairPendingCount = beforePending + inserted;
-                this._hooks.beforeAdopt?.({columns, epochs, indexes, planStart, plan});
-                adoptPendingColumns({columns, epochs, indexes, planStart}, () => {
-                    this._hooks.afterPlanWrite?.({plan, planStart});
+                this._hooks.beforeAdopt?.({columns, planStart, plan});
+                adoptPendingColumns({columns, planStart}, () => {
+                    this._hooks.afterPendingCopy?.({plan, planStart});
                     // Bounded published candidates still use the original exact byte matcher.
                     for (let i = 0; i < exact.length; i += 2) {
                         const unique = first + exact[i],
                             row = uniqueRowIndexes[unique] - chunk.contentRowStart,
-                            m = row * 4;
+                            m = (uniqueMetadata ? unique : row) * 4;
                         const existingMeta = db._readTermEntryContentMetaHashPairIndex(exact[i + 1]);
                         if (typeof existingMeta === 'undefined') {
                             throw new Error('Invalid canonical exact descriptor');
@@ -365,7 +366,6 @@ export class NativeCanonicalScanner {
                 stats.exactDescriptorRows += exact.length / 2;
                 stats.nativePendingRows += header[2];
                 stats.adoptedColumnBytes += header[2] * (reserveMetadata ? 24 : 20);
-                stats.adoptedPlanBytes += (next - cursor) * 8;
                 stats.rows += next - cursor;
                 stats.inserted += inserted;
                 resolved += segmentResolved;
@@ -382,17 +382,15 @@ export class NativeCanonicalScanner {
                     a.hash1[index] = a.hash2[index] = a.length[index] = 0;
                     a.signaturePresent[index] = a.signature1[index] = a.signature2[index] = a.signature3[index] = 0;
                 }
-                plan.pendingEpochs.set(previousEpochs, planStart);
-                plan.pendingIndexes.set(previousIndexes, planStart);
                 exactCandidates.length = exactBase;
                 db._termEntryContentMetaDenseCount = beforeDense;
                 db._termEntryContentMetaHashPairPendingCount = beforePending;
                 ++stats.synchronousRollbacks;
                 throw error;
             }
-            const beforeExact = getPendingState().pendingBase;
+            const beforeExact = getPendingCount();
             await resolveExactCandidates(); // Accepted IDs belong to ordinary outer rollback.
-            stats.failedExactAppendRows += getPendingState().pendingBase - beforeExact;
+            stats.failedExactAppendRows += getPendingCount() - beforeExact;
         }
         return resolved;
     }

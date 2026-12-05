@@ -9,6 +9,7 @@ vi.mock('../ext/js/app/frontend.js', () => ({Frontend: class {
     popup = null;
     canClearSelection = true;
     prepare = vi.fn(async () => {});
+    updateOptions = vi.fn(async () => {});
     setOptionsContextOverride = vi.fn();
     setDisabledOverride = vi.fn();
 }}));
@@ -89,6 +90,40 @@ test('preview startup loads language from the selected Settings profile', async 
     expect(optionsGet).toHaveBeenCalledWith(context);
     expect(input.lang).toBe('en');
     expect(example.textContent).toBe('cat');
+});
+
+test('a profile refresh searches the current preview example once', async ({window}) => {
+    const {frame, lookedUp} = setup(window);
+    await frame.prepare();
+    const frontend = frame._frontend;
+    if (frontend === null) { throw new Error('Preview frontend is unavailable'); }
+    const updateOptions = vi.spyOn(frontend, 'updateOptions');
+    frame._onSetText({text: 'custom example'});
+    lookedUp.length = 0;
+
+    await frame._updateOptionsContext({optionsContext: {index: 1, profileId: 'profile-b'}});
+
+    expect(updateOptions.mock.calls).toEqual([[true]]);
+    expect(lookedUp).toEqual(['custom example']);
+});
+
+test('a superseded profile refresh does not search the preview again', async ({window}) => {
+    const {frame, lookedUp} = setup(window);
+    await frame.prepare();
+    const frontend = frame._frontend;
+    if (frontend === null) { throw new Error('Preview frontend is unavailable'); }
+    const gate = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
+    vi.spyOn(frontend, 'updateOptions').mockReturnValueOnce(gate.promise);
+    lookedUp.length = 0;
+
+    const older = frame._updateOptionsContext({optionsContext: {index: 1, profileId: 'profile-b'}});
+    const latest = {index: 2, profileId: 'profile-c'};
+    await frame._updateOptionsContext({optionsContext: latest});
+    gate.resolve();
+    await older;
+
+    expect(frontend.setOptionsContextOverride).toHaveBeenLastCalledWith(latest);
+    expect(lookedUp).toEqual(['猫']);
 });
 
 test('a language request received before summaries load survives startup', async ({window}) => {

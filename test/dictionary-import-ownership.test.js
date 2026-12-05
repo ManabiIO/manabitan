@@ -80,6 +80,21 @@ describe('DictionaryImportSession', () => {
         expect(session.state).toBe('published');
     });
 
+    test('reserves the first content writer only when the importer opts in', async () => {
+        const selectedDatabase = createDatabase();
+        const selected = createSession(selectedDatabase, [], {close: vi.fn(async () => {})}, vi.fn(async () => {}));
+        await selected.startBulkImport(false, true);
+        expect(selectedDatabase.startBulkImport).toHaveBeenCalledWith(false, {
+            primaryKey: 42,
+            title: 'Test dictionary',
+        });
+
+        const ordinaryDatabase = createDatabase();
+        const ordinary = createSession(ordinaryDatabase, [], {close: vi.fn(async () => {})}, vi.fn(async () => {}));
+        await ordinary.startBulkImport();
+        expect(ordinaryDatabase.startBulkImport).toHaveBeenCalledWith(false, null);
+    });
+
     test('does not commit until owned resources have been disposed', async () => {
         /** @type {string[]} */
         const order = [];

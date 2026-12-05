@@ -25,6 +25,7 @@ import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {sanitizeCSS} from '../core/utilities.js';
 import {getSqlite3} from '../dictionary/sqlite-wasm.js';
 import {WebExtension} from '../extension/web-extension.js';
+import {TermContentOptimizationControl} from './term-content-optimization-control.js';
 import {DictionaryWorkerClient} from './dictionary-worker-client.js';
 
 const structuredLookupAcceptanceDelayMs = 250;
@@ -52,10 +53,12 @@ export class Offscreen {
             ['clipboardGetImageOffscreen',     this._getImageHandler.bind(this)],
             ['clipboardSetBrowserOffscreen',   this._setClipboardBrowser.bind(this)],
             ['databasePrepareOffscreen',       this._prepareDatabaseHandler.bind(this)],
+            ['setTermContentOptimizationHoldOffscreen', this._setTermContentOptimizationHoldHandler.bind(this)],
             ['databaseRefreshOffscreen',       this._refreshDatabaseHandler.bind(this)],
             ['getDatabaseRuntimeStateOffscreen', this._getDatabaseRuntimeStateHandler.bind(this)],
             ['databaseSetSuspendedOffscreen',  this._setDatabaseSuspendedHandler.bind(this)],
             ['getDictionaryInfoOffscreen',     this._getDictionaryInfoHandler.bind(this)],
+            ['getDictionaryMaintenanceStatusOffscreen', this._getDictionaryMaintenanceStatusHandler.bind(this)],
             ['deleteDictionaryOffscreen',      this._deleteDictionaryHandler.bind(this)],
             ['replaceDictionaryTitleOffscreen', this._replaceDictionaryTitleHandler.bind(this)],
             ['getDictionaryCountsOffscreen',   this._getDictionaryCountsHandler.bind(this)],
@@ -66,7 +69,6 @@ export class Offscreen {
             ['debugDictionaryLookupStateOffscreen', this._debugDictionaryLookupStateHandler.bind(this)],
             ['databasePurgeOffscreen',         this._purgeDatabaseHandler.bind(this)],
             ['databaseGetMediaOffscreen',      this._getMediaHandler.bind(this)],
-            ['translatorPrepareOffscreen',     this._prepareTranslatorHandler.bind(this)],
             ['findKanjiOffscreen',             this._findKanjiHandler.bind(this)],
             ['findTermsOffscreen',             this._findTermsHandler.bind(this)],
             ['getTermFrequenciesOffscreen',    this._getTermFrequenciesHandler.bind(this)],
@@ -86,9 +88,12 @@ export class Offscreen {
 
         /** @type {?Promise<void>} */
         this._prepareDatabasePromise = null;
+        /** @type {TermContentOptimizationControl} */
+        this._termContentOptimizationControl = new TermContentOptimizationControl();
         /** @type {DictionaryWorkerClient} */
         this._dictionaryWorkerClient = new DictionaryWorkerClient(
-            '/js/background/offscreen-dictionary-worker.js',
+            // Persistence uses the SAH-pool VFS without SQLite's async OPFS proxy.
+            '/js/background/offscreen-dictionary-worker.js?opfs-disable',
             {
                 context: 'Offscreen dictionary worker',
                 onFatalError: (error) => { log.error(error); },
@@ -229,6 +234,12 @@ export class Offscreen {
         return this._prepareDatabasePromise;
     }
 
+    /** @type {import('offscreen').ApiHandler<'setTermContentOptimizationHoldOffscreen'>} */
+    _setTermContentOptimizationHoldHandler() {
+        const state = this._termContentOptimizationControl.state;
+        if (state !== null) { this._dictionaryWorkerClient.notifyTermContentOptimizationState(state); }
+    }
+
     /**
      * @returns {Promise<void>}
      */
@@ -239,6 +250,11 @@ export class Offscreen {
     /** @type {import('offscreen').ApiHandler<'getDictionaryInfoOffscreen'>} */
     async _getDictionaryInfoHandler() {
         return await this._invokeDictionaryWorker('getDictionaryInfoOffscreen', {});
+    }
+
+    /** @type {import('offscreen').ApiHandler<'getDictionaryMaintenanceStatusOffscreen'>} */
+    async _getDictionaryMaintenanceStatusHandler(params) {
+        return await this._dictionaryWorkerClient.invoke('getDictionaryMaintenanceStatusOffscreen', params);
     }
 
     /** @type {import('offscreen').ApiHandler<'databaseRefreshOffscreen'>} */
@@ -314,11 +330,6 @@ export class Offscreen {
         return await this._invokeDictionaryWorker('databaseGetMediaOffscreen', {targets});
     }
 
-    /** @type {import('offscreen').ApiHandler<'translatorPrepareOffscreen'>} */
-    async _prepareTranslatorHandler() {
-        await this._invokeDictionaryWorker('translatorPrepareOffscreen', {});
-    }
-
     /** @type {import('offscreen').ApiHandler<'findKanjiOffscreen'>} */
     async _findKanjiHandler({text, options}) {
         return await this._invokeDictionaryWorker('findKanjiOffscreen', {text, options});
@@ -330,8 +341,8 @@ export class Offscreen {
     }
 
     /** @type {import('offscreen').McApiHandler<'findTermsStructuredOffscreen'>} */
-    async _findTermsStructuredHandler({mode, text, options}) {
-        return await this._invokeDictionaryWorker('findTermsStructuredOffscreen', {mode, text, options});
+    async _findTermsStructuredHandler({mode, text, options, responseLimit}) {
+        return await this._invokeDictionaryWorker('findTermsStructuredOffscreen', {mode, text, options, ...(typeof responseLimit === 'number' ? {responseLimit} : {})});
     }
 
     /** @type {import('offscreen').ApiHandler<'getTermFrequenciesOffscreen'>} */
@@ -345,7 +356,12 @@ export class Offscreen {
     }
 
     /** @type {import('extension').ChromeRuntimeOnMessageCallback<import('offscreen').ApiMessageAny>} */
-    _onMessage({action, params}, _sender, callback) {
+    _onMessage({action, params, optimizationState}, sender, callback) {
+        if (action === 'getDictionaryMaintenanceStatusOffscreen') {
+            if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('sw.js')) { return false; }
+        } else {
+            (this._termContentOptimizationControl ??= new TermContentOptimizationControl()).accept(optimizationState);
+        }
         return invokeApiMapHandler(this._apiMap, action, params, [], callback);
     }
 
@@ -475,14 +491,17 @@ export class Offscreen {
      * @returns {Promise<any>}
      */
     _invokeDictionaryWorker(action, params, transferables = []) {
-        return this._dictionaryWorkerClient.invoke(action, params, transferables);
+        return this._dictionaryWorkerClient.invoke(action, {
+            ...params, ...(this._termContentOptimizationControl?.state ? {optimizationState: this._termContentOptimizationControl.state} : {}),
+        }, transferables);
     }
 
     /**
      * @param {MessageEvent<import('offscreen').McApiMessageAny>} event
      */
     _onMcMessage(event) {
-        const {id, action, params} = /** @type {import('offscreen').McApiRequest} */ (event.data);
+        const {id, action, params, optimizationState} = /** @type {import('offscreen').McApiRequest} */ (event.data);
+        (this._termContentOptimizationControl ??= new TermContentOptimizationControl()).accept(optimizationState);
         const responsePortValue = event.currentTarget;
         if (responsePortValue === null || typeof Reflect.get(responsePortValue, 'postMessage') !== 'function' || typeof id !== 'number') { return; }
         const responsePort = /** @type {MessagePort} */ (responsePortValue);
@@ -495,7 +514,9 @@ export class Offscreen {
                 }
             }, structuredLookupAcceptanceDelayMs) :
             null;
-        /** @param {import('core').Response<unknown>} response */
+        /**
+         * @param {import('core').Response<unknown>} response
+         */
         const callback = (response) => {
             if (acceptanceTimeoutId !== null) {
                 globalThis.clearTimeout(acceptanceTimeoutId);

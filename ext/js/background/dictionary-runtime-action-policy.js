@@ -16,7 +16,7 @@
  */
 
 /**
- * @typedef {'lookup'|'exclusive'|'cancellation'|'streamed-import'} DictionaryRuntimeConcurrency
+ * @typedef {'lookup'|'exclusive'|'cancellation'|'streamed-import'|'observation'} DictionaryRuntimeConcurrency
  * @typedef {'interactive'|'standard'|'maintenance'|'streamed-import'} DictionaryRuntimeTimeoutClass
  * @typedef {{
  *   concurrency: DictionaryRuntimeConcurrency,
@@ -24,6 +24,7 @@
  *   retryable: boolean,
  *   requiresDatabase: boolean,
  *   rejectDuringImport?: boolean,
+ *   preemptsMaintenance?: boolean,
  * }} DictionaryRuntimeActionPolicy
  */
 
@@ -36,6 +37,14 @@ const interactiveLookupPolicy = Object.freeze({
 
 const standardReadPolicy = Object.freeze({
     concurrency: /** @type {const} */ ('exclusive'),
+    timeoutClass: /** @type {const} */ ('standard'),
+    retryable: false,
+    requiresDatabase: true,
+    rejectDuringImport: true,
+});
+
+const concurrentStandardReadPolicy = Object.freeze({
+    concurrency: /** @type {const} */ ('lookup'),
     timeoutClass: /** @type {const} */ ('standard'),
     retryable: false,
     requiresDatabase: true,
@@ -63,7 +72,12 @@ export const dictionaryRuntimeActionPolicies = Object.freeze({
         concurrency: 'exclusive', timeoutClass: 'standard', retryable: false, requiresDatabase: false, rejectDuringImport: true,
     }),
     getDatabaseRuntimeStateOffscreen: Object.freeze({
-        concurrency: 'exclusive', timeoutClass: 'standard', retryable: false, requiresDatabase: false, rejectDuringImport: true,
+        preemptsMaintenance: false,
+        concurrency: 'exclusive',
+        timeoutClass: 'standard',
+        retryable: false,
+        requiresDatabase: false,
+        rejectDuringImport: true,
     }),
     databaseSetSuspendedOffscreen: Object.freeze({
         concurrency: 'exclusive', timeoutClass: 'maintenance', retryable: false, requiresDatabase: false, rejectDuringImport: true,
@@ -72,8 +86,10 @@ export const dictionaryRuntimeActionPolicies = Object.freeze({
     // state. An exclusive metadata read would wait for active cache warming,
     // then make later foreground lookups wait behind that best-effort warm.
     // Keep mutation ordering and import rejection through the read scheduler.
-    getDictionaryInfoOffscreen: Object.freeze({
-        concurrency: 'lookup', timeoutClass: 'standard', retryable: false, requiresDatabase: true, rejectDuringImport: true,
+    getDictionaryInfoOffscreen: Object.freeze({...concurrentStandardReadPolicy, preemptsMaintenance: false}),
+    // Status probes never enter the foreground or mutation queues.
+    getDictionaryMaintenanceStatusOffscreen: Object.freeze({
+        concurrency: 'observation', timeoutClass: 'standard', retryable: false, requiresDatabase: false, preemptsMaintenance: false,
     }),
     deleteDictionaryOffscreen: maintenancePolicy,
     replaceDictionaryTitleOffscreen: maintenancePolicy,
@@ -85,19 +101,23 @@ export const dictionaryRuntimeActionPolicies = Object.freeze({
     // Cache warming only reads persistent state and uses the same coalesced
     // cache loaders as visible lookups. Let interactive reads run alongside it
     // so a best-effort post-import warm cannot become a first-hover barrier.
-    warmTermLookupCachesOffscreen: cooperativeMaintenanceReadPolicy,
-    debugDictionaryStorageStateOffscreen: maintenancePolicy,
-    debugDictionaryLookupStateOffscreen: maintenancePolicy,
+    warmTermLookupCachesOffscreen: Object.freeze({...cooperativeMaintenanceReadPolicy, preemptsMaintenance: false}),
+    debugDictionaryStorageStateOffscreen: Object.freeze({...maintenancePolicy, preemptsMaintenance: false}),
+    debugDictionaryLookupStateOffscreen: Object.freeze({...maintenancePolicy, preemptsMaintenance: false}),
     databasePurgeOffscreen: maintenancePolicy,
     databaseRefreshOffscreen: maintenancePolicy,
-    databaseGetMediaOffscreen: standardReadPolicy,
-    translatorPrepareOffscreen: standardReadPolicy,
+    // Media reads release their SQLite cursor before awaiting OPFS. Allow them
+    // alongside warmup so a popup's stylesheet or image lookup can proceed.
+    databaseGetMediaOffscreen: concurrentStandardReadPolicy,
     findKanjiOffscreen: interactiveLookupPolicy,
     findTermsOffscreen: interactiveLookupPolicy,
     findTermsStructuredOffscreen: interactiveLookupPolicy,
     getTermFrequenciesOffscreen: interactiveLookupPolicy,
+    // Pending tag loads only hold detached cache maps, and frequency cache
+    // fills check the identity of their pending promise before publishing.
+    // A cache clear need not block lookups while background warming finishes.
     clearDatabaseCachesOffscreen: Object.freeze({
-        concurrency: 'exclusive', timeoutClass: 'standard', retryable: false, requiresDatabase: false, rejectDuringImport: true,
+        concurrency: 'lookup', timeoutClass: 'standard', retryable: false, requiresDatabase: false, rejectDuringImport: true,
     }),
     cancelDictionaryImportOffscreen: Object.freeze({
         concurrency: 'cancellation', timeoutClass: 'standard', retryable: false, requiresDatabase: false,

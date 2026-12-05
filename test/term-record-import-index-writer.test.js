@@ -58,7 +58,50 @@ async function writerFor(file) {
     return writer;
 }
 
-afterEach(() => { vi.restoreAllMocks(); });
+/** @returns {{messages: number, channelCount: number, closeCount: number}} */
+function trackMessageChannels() {
+    let messages = 0;
+    let channelCount = 0;
+    let closeCount = 0;
+    const NativeMessageChannel = MessageChannel;
+    vi.stubGlobal('MessageChannel', class {
+        /** @type {MessageChannel['port1']} */
+        port1;
+        /** @type {MessageChannel['port2']} */
+        port2;
+
+        constructor() {
+            ++channelCount;
+            const channel = new NativeMessageChannel();
+            this.port1 = channel.port1;
+            this.port2 = /** @type {MessageChannel['port2']} */ ({
+                postMessage(message) {
+                    ++messages;
+                    channel.port2.postMessage(message);
+                },
+                close() {
+                    ++closeCount;
+                    channel.port2.close();
+                },
+            });
+            const closePort = this.port1.close.bind(this.port1);
+            this.port1.close = () => {
+                ++closeCount;
+                closePort();
+            };
+        }
+    });
+    return {
+        get messages() { return messages; },
+        get channelCount() { return channelCount; },
+        get closeCount() { return closeCount; },
+    };
+}
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
 
 describe('fresh import index writer', () => {
     test('honors partial positional writes, queued seek, header rewrite and truncate', async () => {
@@ -66,6 +109,7 @@ describe('fresh import index writer', () => {
         const writer = await writerFor(file);
         const body = new Uint8Array([1, 2, 3, 4, 5, 6]);
         await Promise.all([writer.write(body), writer.seek(0), writer.write(new Uint8Array([9, 8])), writer.truncate(5)]);
+        expect(writer.position).toBe(2);
         await writer.close();
         expect([...file.bytes]).toEqual([9, 8, 3, 4, 5]);
         expect(file.calls.writes.map((x) => x.at)).toEqual([0, 2, 4, 0]);
@@ -104,7 +148,7 @@ describe('fresh import index writer', () => {
             clock += 7;
             return clock;
         });
-        const timer = vi.spyOn(globalThis, 'setTimeout');
+        const yields = trackMessageChannels();
         const file = memoryFile();
         const writer = await writerFor(file);
         const expected = Uint8Array.from({length: 9 * 1024 * 1024 + 31}, (_, i) => (i ^ (i >>> 9)) & 255);
@@ -115,7 +159,93 @@ describe('fresh import index writer', () => {
         await writer.close();
         expect(Buffer.compare(file.bytes, expected)).toBe(0);
         expect(file.calls.writes.every((x) => x.bytes.length <= 512 * 1024)).toBe(true);
-        expect(timer).toHaveBeenCalled();
+        expect(yields.messages).toBeGreaterThan(0);
+        expect(yields.channelCount).toBe(1);
+        expect(yields.closeCount).toBe(2);
+    });
+
+    test('does not charge idle time to the bounded writer work budget', async () => {
+        let clock = 0;
+        vi.spyOn(safePerformance, 'now').mockImplementation(() => clock);
+        const yields = trackMessageChannels();
+        const file = memoryFile();
+        const write = file.access.write;
+        file.access.write = (bytes, position) => {
+            clock += 1;
+            return write(bytes, position);
+        };
+        const writer = await writerFor(file);
+        clock += 1000;
+        await writer.write(new Uint8Array([1, 2]));
+        clock += 1000;
+        await writer.seek(0);
+        clock += 1000;
+        await writer.write(new Uint8Array([3]));
+        await writer.close();
+        expect(yields.messages).toBe(0);
+        expect(yields.channelCount).toBe(0);
+        expect([...file.bytes]).toEqual([3, 2]);
+        expect(file.calls.flushes).toBe(1);
+        expect(file.calls.closes).toBe(1);
+    });
+
+    test('accumulates short writes across queue drains without starving other tasks', async () => {
+        let clock = 0;
+        vi.spyOn(safePerformance, 'now').mockImplementation(() => clock);
+        const yields = trackMessageChannels();
+        const file = memoryFile();
+        const write = file.access.write;
+        file.access.write = (bytes, position) => {
+            clock += 2;
+            return write(bytes, position);
+        };
+        const writer = await writerFor(file);
+        for (let i = 0; i < 7; ++i) {
+            clock += 100;
+            await writer.write(new Uint8Array([i]));
+            expect(yields.messages).toBe(Math.floor((i + 1) / 3));
+        }
+        await writer.close();
+        expect([...file.bytes]).toEqual([0, 1, 2, 3, 4, 5, 6]);
+        expect(yields.channelCount).toBe(1);
+        expect(yields.closeCount).toBe(2);
+    });
+
+    test('falls back to a timer task when MessageChannel is unavailable', async () => {
+        let clock = 0;
+        vi.spyOn(safePerformance, 'now').mockImplementation(() => {
+            clock += 7;
+            return clock;
+        });
+        vi.stubGlobal('MessageChannel', null);
+        const timer = vi.spyOn(globalThis, 'setTimeout');
+        const file = memoryFile();
+        const writer = await writerFor(file);
+        await writer.write(Uint8Array.of(4, 2));
+        await writer.close();
+        expect(timer).toHaveBeenCalledTimes(1);
+        expect([...file.bytes]).toEqual([4, 2]);
+        expect(file.calls.closes).toBe(1);
+    });
+
+    test('uses owned views for complete blocks and coalesces only crossing blocks', async () => {
+        const blockBytes = 512 * 1024;
+        const first = new Uint8Array(blockBytes + 3).fill(17);
+        const second = new Uint8Array(blockBytes + 7).fill(31);
+        const file = memoryFile({shortWrite: blockBytes / 2});
+        const write = file.access.write;
+        /** @type {boolean[]} */
+        const direct = [];
+        file.access.write = (view, position) => {
+            direct.push(view.buffer === first.buffer || view.buffer === second.buffer);
+            return write(view, position);
+        };
+        const writer = await writerFor(file);
+        await writer.writeChunks([new Uint8Array(0), first, new Uint8Array(0), second]);
+        await writer.close();
+        expect(direct).toEqual([true, true, false, false, true]);
+        expect(file.calls.writes.map(({at}) => at)).toEqual([0, blockBytes / 2, blockBytes, blockBytes * 1.5, blockBytes * 2]);
+        expect(Buffer.compare(file.bytes, Buffer.concat([first, second]))).toBe(0);
     });
 
     test('bounds a single large view and preserves its bytes', async () => {
@@ -167,7 +297,14 @@ describe('fresh import index writer', () => {
     test('selects synchronous access only for a fresh active-import sidecar', async () => {
         const file = memoryFile();
         const createSyncAccessHandle = vi.fn(async () => file.access);
-        const createWritable = vi.fn(async () => ({}));
+        const truncate = vi.fn(async () => {});
+        const createWritable = vi.fn(async () => ({
+            truncate,
+            async abort() {},
+            async close() {},
+            async seek() {},
+            async write() {},
+        }));
         const fileHandle = {createSyncAccessHandle, createWritable};
         const store = new TermRecordOpfsStore();
         const state = /** @type {Parameters<TermRecordOpfsStore['_createLookupIndexWritable']>[0]} */ (/** @type {unknown} */ ({lookupIndexFileHandle: fileHandle, initialFileLength: 0}));
@@ -182,6 +319,7 @@ describe('fresh import index writer', () => {
         await store._createLookupIndexWritable(state);
         expect(createSyncAccessHandle).toHaveBeenCalledTimes(1);
         expect(createWritable).toHaveBeenCalledTimes(2);
+        expect(truncate).toHaveBeenCalledTimes(2);
     });
 
     test('a synchronous flush failure closes the owned sidecar and fails finalization', async () => {

@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {createHash} from 'node:crypto';
 import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
@@ -26,7 +27,8 @@ import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
 import {DictionarySourceIntegrityError} from '../ext/js/dictionary/dictionary-source-integrity-error.js';
 import {hashTermEntryContentBytesPair} from '../ext/js/dictionary/term-entry-content-hash.js';
 import {hashTermKeyBytes} from '../ext/js/dictionary/term-key-hash.js';
-import {encodePersistedTermLookupIndexFromPreinternedPlan, findExactRows, parsePersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
+import {prepareTermLookupIndexesFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index-preparation.js';
+import {encodePersistedTermLookupIndexFromPreinternedPlan, findExactRows, getNativeTermLookupEncoding, parsePersistedTermLookupIndex, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
 import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js';
 import {
     consumeLastTermBankWasmParseProfile,
@@ -124,9 +126,10 @@ async function parseRows(rows, options = {}) {
 
 /**
  * @param {string} json
+ * @param {boolean} [validateGlossaryTypes]
  * @returns {Promise<ParsedRow[]>}
  */
-async function parseRowsJson(json) {
+async function parseRowsJson(json, validateGlossaryTypes = false) {
     /** @type {ParsedRow[]} */
     const parsedRows = [];
     await parseTermBankWithWasmChunks(
@@ -134,7 +137,7 @@ async function parseRowsJson(json) {
         3,
         (chunk) => { parsedRows.push(...chunk); },
         2,
-        {copyContentBytes: true, mediaHintFastScan: true},
+        {copyContentBytes: true, mediaHintFastScan: true, validateGlossaryTypes},
     );
     return parsedRows;
 }
@@ -237,6 +240,25 @@ afterAll(() => {
 });
 
 describe('term-bank WASM parser', () => {
+    maybeTest('preserves compact singleton source bytes and normalizes other wrappers identically', async () => {
+        const row = ['食べる', 'たべる', 'v1', 'v1', 5, ['to eat'], 101, 'common'];
+        const compactJson = JSON.stringify([row]);
+        const compactSource = createCompressedTermBankSource(compactJson, 8);
+        const compact = await inflateCompressedTermBankSourcesWasm([compactSource]);
+        const compactBytes = Uint8Array.from(new Uint8Array(compact.wasm.memory.buffer, compact.jsonPtr, compact.jsonLength));
+        expect(textDecoder.decode(compactBytes)).toBe(compactJson);
+        expect(await parseColumnSnapshot([], compact)).toEqual(await parseColumnSnapshot([textEncoder.encode(compactJson)]));
+
+        for (const json of [` ${compactJson}`, `${compactJson} `, '[]']) {
+            const source = createCompressedTermBankSource(json, 8);
+            const result = await inflateCompressedTermBankSourcesWasm([source]);
+            const actual = new Uint8Array(result.wasm.memory.buffer, result.jsonPtr, result.jsonLength);
+            expect(actual[0]).toBe('['.charCodeAt(0));
+            expect(textDecoder.decode(actual)).toBe(json.trim());
+            expect(await parseColumnSnapshot([], result)).toEqual(await parseColumnSnapshot([textEncoder.encode(json)]));
+        }
+    });
+
     maybeTest('preserves canonical source rows across duplicate distributions and chunk boundaries', async () => {
         for (const uniqueCount of [1, 7, 101]) {
             const rows = Array.from({length: 101}, (_, i) => [
@@ -297,6 +319,38 @@ describe('term-bank WASM parser', () => {
         ]);
     });
 
+    maybeTest.each([[2000, 0, 10000], [2600, 1, 40000]])(
+        'sizes structured banks with %i rows and reports %i fused fallbacks',
+        async (rowsPerBank, expectedFallbacks, expectedCapacity) => {
+            const glossary = '[{"type": "structured-content", "content": {"tag": "div", "content": "' + 'x'.repeat(600) + '"}}]';
+            const sources = Array.from({length: 4}, (_, bank) => {
+                const rows = Array.from({length: rowsPerBank}, (_, row) => {
+                    const sequence = bank * rowsPerBank + row + 1;
+                    return `["term-${sequence}", "", "", "", -3, ${glossary}, ${sequence}, ""]`;
+                });
+                return createCompressedTermBankSource(`[${rows.join(', ')}]`, 8);
+            });
+            const preloadedSource = await inflateCompressedTermBankSourcesWasm(sources);
+            let seen = 0;
+            let scoreSum = 0;
+            let sequenceSum = 0;
+            await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
+                seen += chunk.rowCount;
+                for (const score of chunk.scoreList) { scoreSum += score; }
+                for (const sequence of chunk.sequenceList) { sequenceSum += sequence; }
+            }, 8192, {emitContentSlab: true, emitTokenBinaryContent: true, validateGlossaryTypes: true, preloadedSource});
+
+            const rows = 4 * rowsPerBank;
+            expect(seen).toBe(rows);
+            expect(scoreSum).toBe(-3 * rows);
+            expect(sequenceSum).toBe(rows * (rows + 1) / 2);
+            const profile = consumeLastTermBankWasmParseProfile();
+            expect(profile?.fusedParseAttempts).toBe(1);
+            expect(profile?.fusedParseFallbacks ?? 0).toBe(expectedFallbacks);
+            expect(profile?.metaCapacity).toBe(expectedCapacity);
+        },
+    );
+
     maybeTest('inflates binary ZIP media with exact lengths and CRCs', async () => {
         const media = [
             createCompressedTermBankSource('PNG\u0000image bytes', 8),
@@ -334,7 +388,9 @@ describe('term-bank WASM parser', () => {
 
     maybeTest('bounds metadata allocation even when every media entry is empty', async () => {
         const empty = createCompressedTermBankSource('', 0);
-        await expect(inflateCompressedZipMediaBatchWasm(Array.from({length: 257}, () => empty))).rejects.toThrow('source count budget');
+        const result = await inflateCompressedZipMediaBatchWasm(Array.from({length: 1024}, () => empty));
+        expect(result.sources).toHaveLength(1024);
+        await expect(inflateCompressedZipMediaBatchWasm(Array.from({length: 1025}, () => empty))).rejects.toThrow('source count budget');
     });
 
     maybeTest.each([
@@ -594,6 +650,39 @@ describe('term-bank WASM parser', () => {
         if (!(result.contentBytesBuffer instanceof Uint8Array)) { throw new Error('Expected borrowed content buffer'); }
         expect([...result.contentBytesBuffer]).toStrictEqual([1, 2, 3, 4]);
         expect(result.contentMetaList?.buffer).not.toBe(heap.buffer);
+    });
+
+    maybeTest('uses the native slab extent for a complete group and row extents for partial chunks', async () => {
+        const bank = (/** @type {string} */ glossary) => textEncoder.encode(JSON.stringify([
+            ['語', 'ご', '', '', 0, [glossary], 1, ''],
+        ]));
+        // The final row repeats the first definition; the last new payload
+        // belongs to an earlier row.
+        const sources = [bank('short'), bank('longer definition'), bank('short')];
+        const options = {emitContentSlab: true, emitTokenBinaryContent: true};
+        /** @type {number[]} */
+        const chunkLengths = [];
+        await parseTermBankWithWasmColumnChunks(sources, 3, (chunk) => {
+            if (chunk.contentMetaList === undefined) { throw new Error('Missing slab metadata'); }
+            let extent = 0;
+            for (let i = 0; i < chunk.contentMetaList.length; i += 4) {
+                extent = Math.max(extent, chunk.contentMetaList[i] + chunk.contentMetaList[i + 1]);
+            }
+            expect(chunk.contentBytesLength).toBe(extent);
+            const useRowExtents = {...chunk, contentBytesLength: undefined};
+            expect(copyWasmBackedColumnChunk(chunk).contentBytesBuffer).toEqual(
+                copyWasmBackedColumnChunk(useRowExtents).contentBytesBuffer,
+            );
+        }, 16, options);
+        await parseTermBankWithWasmColumnChunks(sources, 3, (chunk) => {
+            expect(chunk.contentBytesLength).toBeUndefined();
+            const copied = copyWasmBackedColumnChunk(chunk).contentBytesBuffer;
+            if (copied === undefined) { throw new Error('Missing copied slab'); }
+            chunkLengths.push(copied.byteLength);
+        }, 1, options);
+        expect(chunkLengths).toHaveLength(3);
+        expect(chunkLengths[0]).toBe(chunkLengths[2]);
+        expect(chunkLengths[0]).toBeLessThan(chunkLengths[1]);
     });
 
     test('owns record metadata while borrowing only the explicitly fenced content slab', () => {
@@ -1532,9 +1621,17 @@ describe('term-bank WASM parser', () => {
         }
     });
 
-    maybeTest('does not reuse borrowed worker memory before the ordered sink consumes it', async () => {
+    maybeTest.each([
+        {ownership: 'borrowed', media: false, cancel: false},
+        {ownership: 'owned', media: false, cancel: false},
+        {ownership: 'owned', media: true, cancel: false},
+        {ownership: 'owned', media: true, cancel: true},
+        {ownership: 'conflicting', media: false, cancel: false},
+        {ownership: 'partial', media: false, cancel: false},
+    ])('bounds parser lead with $ownership ownership, media=$media, cancel=$cancel', async ({ownership, media, cancel}) => {
         const workerCount = getParallelTermBankParserWorkerCount();
         let parseCount = 0;
+        let cancelled = false;
         const sharedContent = new Uint8Array(new SharedArrayBuffer(1));
         /** @implements {WorkerMock} */
         class BorrowingWorker {
@@ -1558,13 +1655,18 @@ describe('term-bank WASM parser', () => {
                         return;
                     }
                     ++parseCount;
+                    const content = ownership === 'owned' ?
+                        new Uint8Array(new SharedArrayBuffer(1)) :
+                        (ownership === 'partial' ? new Uint8Array(new SharedArrayBuffer(2)).subarray(1) : sharedContent);
+                    content[0] = parseCount;
                     emitWorkerMessage(this.listeners, {
                         type: 'result',
                         id: message.id,
                         rowCount: 1,
                         resultSentEpochMs: Date.now(),
-                        borrowsWorkerMemory: false,
-                        chunk: {rowCount: 1, contentBytesBuffer: sharedContent},
+                        borrowsWorkerMemory: ownership === 'conflicting',
+                        ownsContentBytes: ownership !== 'borrowed',
+                        chunk: {rowCount: 1, contentBytesBuffer: content},
                         profile: {chunkDispatchMs: 0},
                     });
                 };
@@ -1582,23 +1684,34 @@ describe('term-bank WASM parser', () => {
         let firstSinkStarted = () => {};
         const firstSinkStart = new Promise((resolve) => { firstSinkStarted = resolve; });
         try {
-            const sourceBanks = Array.from({length: workerCount * 4}, () => textEncoder.encode('[]'));
-            const parsing = parseTermBankWithWasmColumnChunksParallel(
-                sourceBanks,
+            const sourceBanks = Array.from({length: workerCount * 6}, () => textEncoder.encode('[]'));
+            const parsing = parseTermBankWithWasmColumnChunksParallelLazy(
+                sourceBanks.map((source) => async () => source),
+                sourceBanks.map(() => 24 * 1024 * 1024),
                 3,
                 async (_chunk, progress) => {
                     if (progress.chunkIndex !== 1) { return; }
                     firstSinkStarted();
                     await firstSinkGate;
                 },
-                {emitContentSlab: true},
+                {emitContentSlab: true, mediaHintFastScan: media},
+                () => cancelled,
             );
             await firstSinkStart;
-            await new Promise((resolve) => { setTimeout(resolve, 10); });
-            expect(parseCount).toBe(workerCount);
+            const leadGroups = workerCount * (media ? 3 : 4);
+            await vi.waitFor(() => { expect(parseCount).toBe(ownership === 'owned' ? leadGroups : workerCount); });
+            cancelled = cancel;
             releaseFirstSink();
-            await expect(parsing).resolves.toBe(true);
-            expect(parseCount).toBe(workerCount * 4);
+            if (cancel) {
+                await expect(parsing).rejects.toThrow(/cancel/i);
+                expect(parseCount).toBe(leadGroups);
+            } else {
+                await expect(parsing).resolves.toBe(true);
+                expect(parseCount).toBe(workerCount * 6);
+                const profile = consumeLastTermBankWasmParseProfile();
+                expect(profile?.parallelOwnedContentBytes).toBe(ownership === 'owned' ? workerCount * 6 : 0);
+                expect(profile?.parallelPeakQueuedOwnedContentBytes).toBe(ownership === 'owned' ? leadGroups : 0);
+            }
         } finally {
             releaseFirstSink();
             await disposeParallelTermBankParser();
@@ -1606,7 +1719,12 @@ describe('term-bank WASM parser', () => {
         }
     });
 
-    maybeTest('bounds lazy source loading while the ordered sink is blocked', async () => {
+    maybeTest.each([
+        {sourceCount: 31, outcome: 'complete'},
+        {sourceCount: 32, outcome: 'complete'},
+        {sourceCount: 33, outcome: 'cancel'},
+        {sourceCount: 33, outcome: 'read-error'},
+    ])('keeps lazy source activation bounded across $sourceCount groups on $outcome', async ({sourceCount, outcome}) => {
         /** @implements {WorkerMock} */
         class SuccessfulWorker {
             constructor() {
@@ -1644,36 +1762,66 @@ describe('term-bank WASM parser', () => {
             terminate() {}
         }
 
+        const originalNavigator = globalThis.navigator;
+        vi.stubGlobal('navigator', {hardwareConcurrency: 2, deviceMemory: 8});
         vi.stubGlobal('Worker', SuccessfulWorker);
-        /** @type {(value?: void|PromiseLike<void>) => void} */
-        let releaseSink = () => {};
-        const sinkGate = new Promise((resolve) => { releaseSink = resolve; });
-        let loadCount = 0;
+        /** @type {PromiseWithResolvers<void>} */
+        const firstSink = Promise.withResolvers();
+        /** @type {PromiseWithResolvers<void>} */
+        const secondSink = Promise.withResolvers();
+        const initialLead = 8;
+        const sourceOrder = Array.from({length: sourceCount}, (_, index) => index);
+        const readError = new DictionarySourceIntegrityError('Newly admitted ZIP read failed');
+        const emptyBank = textEncoder.encode('[]');
+        /** @type {number[]} */
+        const loadedSources = [];
+        let sinkIndex = 0;
+        let cancelled = false;
+        const parsing = parseTermBankWithWasmColumnChunksParallelLazy(
+            sourceOrder.map((index) => async () => {
+                loadedSources.push(index);
+                if (outcome === 'read-error' && index === initialLead) { throw readError; }
+                return new Uint8Array(emptyBank);
+            }),
+            Array.from({length: sourceCount}, () => 24 * 1024 * 1024),
+            3,
+            async (_chunk, progress) => {
+                sinkIndex = progress.chunkIndex;
+                if (sinkIndex === 1) { await firstSink.promise; }
+                if (sinkIndex === 2) { await secondSink.promise; }
+            },
+            {emitContentSlab: true},
+            () => cancelled,
+        );
+        void parsing.catch(() => {});
         try {
-            const sourceCount = 24;
-            const emptyBank = textEncoder.encode('[]');
-            const parsing = parseTermBankWithWasmColumnChunksParallelLazy(
-                Array.from({length: sourceCount}, () => async () => {
-                    ++loadCount;
-                    return new Uint8Array(emptyBank);
-                }),
-                Array.from({length: sourceCount}, () => 24 * 1024 * 1024),
-                3,
-                async (_chunk, progress) => {
-                    if (progress.chunkIndex === 1) { await sinkGate; }
-                },
-                {emitContentSlab: true},
-            );
-            await vi.waitFor(() => { expect(loadCount).toBeGreaterThan(0); });
-            await new Promise((resolve) => { setTimeout(resolve, 25); });
-            expect(loadCount).toBeLessThan(sourceCount);
-            expect(loadCount).toBeLessThanOrEqual(getParallelTermBankParserWorkerCount() * 4);
-            releaseSink();
-            await expect(parsing).resolves.toBe(true);
-            expect(loadCount).toBe(sourceCount);
+            await vi.waitFor(() => { expect(sinkIndex).toBe(1); });
+            expect(loadedSources).toEqual(sourceOrder.slice(0, initialLead));
+
+            firstSink.resolve();
+            await vi.waitFor(() => { expect(sinkIndex).toBe(2); });
+            expect(loadedSources).toEqual(sourceOrder.slice(0, initialLead + 1));
+
+            cancelled = outcome === 'cancel';
+            secondSink.resolve();
+            if (outcome === 'cancel') {
+                await expect(parsing).rejects.toThrow(/cancel/i);
+                expect(loadedSources).toEqual(sourceOrder.slice(0, initialLead + 1));
+            } else if (outcome === 'read-error') {
+                await expect(parsing).rejects.toMatchObject({name: readError.name, message: readError.message});
+                expect(sinkIndex).toBeLessThanOrEqual(initialLead);
+            } else {
+                await expect(parsing).resolves.toBe(true);
+                expect(loadedSources).toEqual(sourceOrder);
+                expect(consumeLastTermBankWasmParseProfile()?.parallelGroupCount).toBe(sourceCount);
+            }
         } finally {
-            releaseSink();
+            cancelled = true;
+            firstSink.resolve();
+            secondSink.resolve();
+            await parsing.catch(() => {});
             await disposeParallelTermBankParser();
+            vi.stubGlobal('navigator', originalNavigator);
             vi.stubGlobal('Worker', void 0);
         }
     });
@@ -1901,14 +2049,15 @@ describe('term-bank WASM parser', () => {
         }
     });
 
-    maybeTest.each(['cancel', 'shared-prewarm', 'callback-error', 'ready-race'])(
-        'settles cancellation during parser worker startup: %s',
+    maybeTest.each(['cancel', 'shared-prewarm', 'callback-error', 'ready-race', 'source-error', 'startup-error', 'oversize'])(
+        'settles compressed startup overlap and cleanup: %s',
         async (mode) => {
             /** @type {StartupWorker[]} */
             const instances = [];
             let initialized = () => {};
             const initializationStarted = new Promise((resolve) => { initialized = () => resolve(void 0); });
             let ready = false;
+            let startupFailureOnce = true;
             let cancelled = false;
             let sourceLoads = 0;
             let sinkCalls = 0;
@@ -1936,7 +2085,14 @@ describe('term-bank WASM parser', () => {
                 postMessage(/** @type {WorkerMessage} */ message) {
                     if (message.type !== 'initialize') { throw new Error('Dispatched parse before startup finished'); }
                     initialized();
-                    if (ready || mode === 'ready-race') {
+                    if (mode === 'startup-error' && startupFailureOnce) {
+                        queueMicrotask(() => {
+                            startupFailureOnce = false;
+                            emitWorkerMessage(this.listeners, {type: 'initialization-error', error: {message: 'Injected startup failure'}});
+                        });
+                        return;
+                    }
+                    if (ready || mode === 'ready-race' || mode === 'source-error') {
                         queueMicrotask(() => {
                             emitWorkerMessage(this.listeners, {type: 'ready'});
                             if (mode === 'ready-race') { cancelled = true; }
@@ -1950,9 +2106,20 @@ describe('term-bank WASM parser', () => {
             vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']});
             vi.stubGlobal('Worker', StartupWorker);
             const prewarm = mode === 'shared-prewarm' ? prewarmParallelTermBankParser() : null;
-            const parse = parseTermBankWithWasmColumnChunksParallelLazy(
-                Array.from({length: 4}, () => async () => { ++sourceLoads; return textEncoder.encode('[]'); }),
-                [2, 2, 2, 2],
+            const parse = parseTermBankWithWasmColumnChunksParallelCompressedLazy(
+                Array.from({length: 4}, () => async () => {
+                    ++sourceLoads;
+                    if (mode === 'source-error') { throw new Error('Prefetched source failed'); }
+                    return {
+                        bytes: textEncoder.encode('[]'),
+                        compressionMethod: 0,
+                        compressedSize: 2,
+                        uncompressedSize: 2,
+                        signature: 0,
+                        filename: 'term_bank_1.json',
+                    };
+                }),
+                [mode === 'oversize' ? 25 * 1024 * 1024 : 2, 2, 2, 2],
                 3,
                 () => { ++sinkCalls; },
                 {emitContentSlab: true},
@@ -1966,13 +2133,38 @@ describe('term-bank WASM parser', () => {
             });
             try {
                 await initializationStarted;
-                cancelled = true;
-                await vi.advanceTimersByTimeAsync(250);
+                if (mode === 'oversize') {
+                    expect(sourceLoads).toBe(0);
+                } else {
+                    expect(sourceLoads).toBeGreaterThan(0);
+                    expect(sourceLoads).toBeLessThan(4);
+                }
+                if (mode === 'source-error') {
+                    await parse;
+                } else {
+                    cancelled = true;
+                    await vi.advanceTimersByTimeAsync(250);
+                }
                 expect(settled).toBe(true);
-                expect(failure).toMatchObject(mode === 'callback-error' ? {message: callbackError.message} : {name: 'AbortError'});
+                switch (mode) {
+                    case 'source-error':
+                        expect(failure).toMatchObject({message: 'Prefetched source failed'});
+                        break;
+                    case 'startup-error':
+                        expect(failure).toBeInstanceOf(Error);
+                        break;
+                    case 'callback-error':
+                        expect(failure).toMatchObject({message: callbackError.message});
+                        break;
+                    default:
+                        expect(failure).toMatchObject({name: 'AbortError'});
+                        break;
+                }
                 await parse;
                 if (prewarm !== null) { await expect(prewarm).resolves.toBe(false); }
-                expect(sourceLoads).toBe(0);
+                // Cancellation prevents parse dispatch and sink calls. An
+                // oversized group has not started reading during startup.
+                if (mode === 'oversize') { expect(sourceLoads).toBe(0); }
                 expect(sinkCalls).toBe(0);
                 expect(instances.length).toBeGreaterThanOrEqual(2);
                 expect(instances.every((worker) => worker.terminated)).toBe(true);
@@ -2715,6 +2907,284 @@ describe('term-bank WASM parser', () => {
         expect(content).not.toBe('{"rules":"","definitionTags":"","termTags":"","glossary":["structured definition"]}');
     });
 
+    maybeTest('preserves the first compact glossary list and later structured siblings', async () => {
+        const structuredGlossary = [{
+            type: 'structured-content',
+            content: [
+                {
+                    content: [
+                        {content: 'plain glossary', tag: 'li'},
+                        {content: 'escaped "quote" and あ', tag: 'li'},
+                    ],
+                    data: {content: 'glossary'},
+                    lang: 'en',
+                    style: {listStyleType: 'circle'},
+                    tag: 'ul',
+                },
+                {content: 'later sibling', tag: 'span'},
+            ],
+        }];
+        const [row] = await parseRows([
+            ['structured', 'structured', '', '', 0, structuredGlossary, 1, ''],
+        ], {validateGlossaryTypes: true});
+
+        expect(JSON.parse(getContentString(row)).glossary).toEqual(structuredGlossary);
+        expect(row.glossaryMayContainMedia).toBe(false);
+    });
+
+    maybeTest('resumes generic validation after a long compact-list prefix with a changed late style', async () => {
+        const glossary = [{
+            type: 'structured-content',
+            content: [
+                {
+                    content: Array.from({length: 1024}, (_, index) => ({content: `near miss ${index}`, tag: 'li'})),
+                    data: {content: 'glossary'},
+                    lang: 'en',
+                    style: {listStyleType: 'disc'},
+                    tag: 'ul',
+                },
+                {content: 'later sibling', tag: 'span'},
+            ],
+        }];
+        const [row] = await parseRows([
+            ['late-style', 'late-style', '', '', 0, glossary, 1, ''],
+        ], {validateGlossaryTypes: true});
+
+        expect(JSON.parse(getContentString(row)).glossary).toEqual(glossary);
+        expect(row.glossaryMayContainMedia).toBe(false);
+    });
+
+    maybeTest('keeps media markers and whitespace on the general structured-content path', async () => {
+        const mediaGlossary = [{
+            type: 'structured-content',
+            content: [{
+                content: [{content: 'image', tag: 'li'}],
+                data: {content: 'glossary'},
+                lang: 'en',
+                style: {listStyleType: 'circle'},
+                tag: 'ul',
+            }],
+        }];
+        const mediaRow = (await parseRows([
+            ['media', 'media', '', '', 0, mediaGlossary, 1, ''],
+        ], {validateGlossaryTypes: true}))[0];
+        expect(mediaRow.glossaryMayContainMedia).toBe(true);
+
+        const spaced = '[ ["space","space","","",0,[{"type":"structured-content","content":[ {"content":[{"content":"plain","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":"sibling","tag":"span"}]}],1,""] ]';
+        const [spacedRow] = await parseRowsJson(spaced, true);
+        expect(JSON.parse(getContentString(spacedRow)).glossary).toEqual([{
+            type: 'structured-content',
+            content: [
+                {
+                    content: [{content: 'plain', tag: 'li'}],
+                    data: {content: 'glossary'},
+                    lang: 'en',
+                    style: {listStyleType: 'circle'},
+                    tag: 'ul',
+                },
+                {content: 'sibling', tag: 'span'},
+            ],
+        }]);
+
+        const changedStyle = [{
+            type: 'structured-content',
+            content: [{
+                content: [{content: 'changed style', tag: 'li'}],
+                data: {content: 'glossary'},
+                lang: 'en',
+                style: {listStyleType: 'disc'},
+                tag: 'ul',
+            }],
+        }];
+        const [changedStyleRow] = await parseRows([
+            ['changed-style', 'changed-style', '', '', 0, changedStyle, 1, ''],
+        ], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(changedStyleRow)).glossary).toEqual(changedStyle);
+    });
+
+    maybeTest('rejects malformed compact-list leaves and later siblings before dispatching a chunk', async () => {
+        const malformed = '[ ["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf" "tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":"sibling","tag":"span"}]}],1,""] ]';
+        await expect(parseRowsJson(malformed, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const malformedSibling = '[ ["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":"sibling" "tag":"span"}]}],1,""] ]';
+        await expect(parseRowsJson(malformedSibling, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const invalidLaterType = String.raw`[["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}],"type":"text"}],1,""]]`;
+        await expect(parseRowsJson(invalidLaterType, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const invalidLaterContent = String.raw`[["term","term","","",0,[{"type":"structured-content","content":[{"content":[{"content":"leaf","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}],"content":null}],1,""]]`;
+        await expect(parseRowsJson(invalidLaterContent, true)).rejects.toThrow(/term-bank parser failed/);
+
+        const escapedImageMarker = String.raw`[["image","image","","",0,[{"type":"structured-content","content":[{"content":[{"content":"\u0069mage","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}]}],1,""]]`;
+        const [escapedImageRow] = await parseRowsJson(escapedImageMarker, true);
+        expect(escapedImageRow.glossaryMayContainMedia).toBe(true);
+    });
+
+    maybeTest('preserves strict compact table-cell glossary shapes and near misses', async () => {
+        /**
+         * @param {string} textAlign
+         * @param {string} tag
+         * @param {unknown} content
+         * @returns {Array<unknown>}
+         */
+        const makeCellGlossary = (textAlign, tag, content) => [{
+            type: 'structured-content',
+            content: [{
+                tag: 'table',
+                content: [{
+                    tag: 'tr',
+                    content: [{style: {textAlign}, tag, content}],
+                }],
+            }],
+        }];
+        const leftCell = makeCellGlossary('left', 'td', [{tag: 'div', content: ['literal "quote" and あ']}]);
+        const centerHeader = makeCellGlossary('center', 'th', ['header']);
+        const rows = await parseRows([
+            ['left-cell', 'left-cell', '', '', 0, leftCell, 1, ''],
+            ['center-header', 'center-header', '', '', 0, centerHeader, 2, ''],
+        ], {validateGlossaryTypes: true});
+
+        expect(rows).toHaveLength(2);
+        expect(JSON.parse(getContentString(rows[0])).glossary).toEqual(leftCell);
+        expect(JSON.parse(getContentString(rows[1])).glossary).toEqual(centerHeader);
+        expect(rows.every((row) => row.glossaryMayContainMedia === false)).toBe(true);
+
+        const nearMisses = await parseRows([
+            ['right-alignment', 'right-alignment', '', '', 0, makeCellGlossary('right', 'td', ['near miss']), 3, ''],
+            ['other-tag', 'other-tag', '', '', 0, makeCellGlossary('left', 'span', ['near miss']), 4, ''],
+        ], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(nearMisses[0])).glossary).toEqual(makeCellGlossary('right', 'td', ['near miss']));
+        expect(JSON.parse(getContentString(nearMisses[1])).glossary).toEqual(makeCellGlossary('left', 'span', ['near miss']));
+
+        const whitespace = String.raw`[["space","space","","",0,[{"type":"structured-content","content":[{"style": {"textAlign":"left"},"tag":"td","content":["whitespace"]}]}],5,""]]`;
+        const [whitespaceRow] = await parseRowsJson(whitespace, true);
+        expect(JSON.parse(getContentString(whitespaceRow)).glossary[0].content[0].style.textAlign).toBe('left');
+
+        const duplicateTag = String.raw`[["duplicate-tag","duplicate-tag","","",0,[{"type":"structured-content","content":[{"style":{"textAlign":"left"},"tag":"td","content":["first"],"tag":"span"}]}],6,""]]`;
+        const [duplicateTagRow] = await parseRowsJson(duplicateTag, true);
+        expect(JSON.parse(getContentString(duplicateTagRow)).glossary[0].content[0].tag).toBe('span');
+
+        const duplicateType = String.raw`[["duplicate-type","duplicate-type","","",0,[{"type":"structured-content","content":[{"style":{"textAlign":"left"},"tag":"td","content":["text"]}],"type":"structured-content"}],7,""]]`;
+        const [duplicateTypeRow] = await parseRowsJson(duplicateType, true);
+        expect(JSON.parse(getContentString(duplicateTypeRow)).glossary[0].type).toBe('structured-content');
+
+        const mediaAfterCell = [{
+            type: 'structured-content',
+            content: [
+                {style: {textAlign: 'left'}, tag: 'td', content: ['before image']},
+                {tag: 'img', path: 'img/table-cell.png'},
+            ],
+        }];
+        const [mediaRow] = await parseRows([
+            ['media-after-cell', 'media-after-cell', '', '', 0, mediaAfterCell, 8, ''],
+        ], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(mediaRow)).glossary).toEqual(mediaAfterCell);
+        expect(mediaRow.glossaryMayContainMedia).toBe(true);
+
+        const malformedAfterCell = String.raw`[["malformed","malformed","","",0,[{"type":"structured-content","content":[{"style":{"textAlign":"left"},"tag":"td","content":["text"],}]}],9,""]]`;
+        await expect(parseRowsJson(malformedAfterCell, true)).rejects.toThrow(/term-bank parser failed/);
+    });
+
+    maybeTest('respects maximum nesting around compact table-cell recognition', async () => {
+        /**
+         * @param {number} depth
+         * @returns {unknown[]}
+         */
+        const makeRowAtNestedDepth = (depth) => {
+            /** @type {unknown} */
+            let cell = {style: {textAlign: 'left'}, tag: 'td', content: 'nested'};
+            for (let i = 0; i < depth; ++i) { cell = [cell]; }
+            return ['nested-cell', 'nested-cell', '', '', 0, [{
+                type: 'structured-content',
+                content: [cell],
+            }], 1, ''];
+        };
+
+        const [atLimit] = await parseRows([makeRowAtNestedDepth(251)], {validateGlossaryTypes: true});
+        expect(JSON.parse(getContentString(atLimit)).glossary[0].type).toBe('structured-content');
+        await expect(parseRows([makeRowAtNestedDepth(252)], {validateGlossaryTypes: true})).rejects.toThrow(/term-bank parser failed/);
+    });
+
+    maybeTest('preserves structured string, data and ruby fields, image hints and following keys', /** @returns {Promise<void>} */ async () => {
+        const cases = [
+            {node: '{"content": "left"},{"content": "right"}', media: false},
+            {node: '{"content": "\\u0069mg", "content": "next"}', media: true},
+            {node: '{"content": {"content": "child"},"tag":"span"}', media: false},
+            {node: '{"content":"unchanged","tag":"span"}', media: false},
+            {node: '{"data": {"content": "sense-group"}, "tag": "span", "content": "語"}', media: false},
+            {node: '{"tag": "span", "data": {"content": "sense-group"}}', media: false},
+            {node: '{"data": {"content": "sense-group"}, "data": {"content": "second"}}', media: false},
+            {node: '{"data": {"content": "\\u0069mg"}, "tag": "span"}', media: true},
+            {node: '{"data": {"content": "' + 'a'.repeat(32) + '"}, "tag": "span"}', media: false},
+            {node: '{"data": {"content": "' + 'a'.repeat(33) + '"}, "tag": "span"}', media: false},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}]}', media: false},
+            {node: '{"tag": "ruby", "content": ["img", {"tag": "rt", "content": "ご"}]}', media: true},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "\\u0069mage"}]}', media: true},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}], "tag": "span", "content": "last"}', media: false},
+            {node: '{"tag": "ruby", "content": ["' + 'a'.repeat(94) + '", {"tag": "rt", "content": "x"}]}', media: false},
+            {node: '{"tag": "ruby", "content": ["' + 'a'.repeat(95) + '", {"tag": "rt", "content": "x"}]}', media: false},
+        ];
+        for (const {node, media} of cases) {
+            const glossary = '[{"type":"structured-content","content":[' + node + ']}]';
+            const [row] = await parseRowsJson('[["term","","","",0,' + glossary + ',1,""]]', true);
+            expect(JSON.parse(getContentString(row)).glossary).toEqual(JSON.parse(glossary));
+            expect(row.glossaryMayContainMedia).toBe(media);
+        }
+    });
+
+    maybeTest('validates delimiters and nesting around structured string, data and ruby fields', /** @returns {Promise<void>} */ async () => {
+        /**
+         * @param {string} node
+         * @returns {string}
+         */
+        const bank = (node) => '[["term","","","",0,[{"type":"structured-content","content":[' + node + ']}],1,""]]';
+        for (const node of [
+            '{"content": "bad\\u00xy"}',
+            '{"content": "a",}',
+            '{"content": "a"} ,',
+            '{"content": "a"} {"content": "b"}',
+            '{"data": {"content": "sense-group"},}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}],}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"},]}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "\\u00zz"}]}',
+        ]) {
+            await expect(parseRowsJson(bank(node), true)).rejects.toThrow(/term-bank parser failed/);
+        }
+        for (const {node, depth} of [
+            {node: '{"content": "leaf"}', depth: 252},
+            {node: '{"data": {"content": "sense-group"}, "tag": "span"}', depth: 251},
+            {node: '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"}]}', depth: 250},
+        ]) {
+            const atLimit = '['.repeat(depth) + node + ']'.repeat(depth);
+            expect(await parseRowsJson(bank(atLimit), true)).toHaveLength(1);
+            await expect(parseRowsJson(bank('[' + atLimit + ']'), true)).rejects.toThrow(/term-bank parser failed/);
+        }
+    });
+
+    maybeTest('does not dispatch a buffered valid row before malformed data and ruby fast paths reject', async () => {
+        const malformedNodes = [
+            '{"data": {"content": "sense-group",}, "tag": "span"}',
+            '{"data": {"content": "bad\\u00xy"}, "tag": "span"}',
+            '{"data": {"content": "sense-group" "extra": 1}, "tag": "span"}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "ご"},]}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt", "content": "bad\\u00zz"}]}',
+            '{"tag": "ruby", "content": ["語", {"tag": "rt" "content": "ご"}]}',
+        ];
+        const validRow = '["buffered-valid","","","",0,[{"type":"structured-content","content":[{"data":{"content":"sense-group"},"tag":"span"}]}],1,""]';
+        for (const [index, node] of malformedNodes.entries()) {
+            const malformedRow = '["malformed-' + index + '","","","",0,[{"type":"structured-content","content":[' + node + ']}],2,""]';
+            let chunkCount = 0;
+            await expect(parseTermBankWithWasmColumnChunks(
+                textEncoder.encode('[' + validRow + ',' + malformedRow + ']'),
+                3,
+                () => { ++chunkCount; },
+                1,
+                {validateGlossaryTypes: true},
+            )).rejects.toThrow(/term-bank parser failed/);
+            expect(chunkCount).toBe(0);
+        }
+    });
+
     maybeTest('reports exact image media markers without matching ordinary words', async () => {
         const rows = await parseRows([
             ['image-row', 'image-row', '', '', 0, [{type: 'image', path: 'image-row.png'}], 1, ''],
@@ -2727,6 +3197,17 @@ describe('term-bank WASM parser', () => {
         expect(rows[1].glossaryMayContainMedia).toBe(true);
         expect(rows[2].glossaryMayContainMedia).toBe(false);
         expect(rows[3].glossaryMayContainMedia).toBe(false);
+    });
+
+    maybeTest('recognizes escaped glossary markers after checking their first byte', async () => {
+        const rows = await parseRowsJson(String.raw`[
+            ["escaped-first","", "", "", 0, [{"type":"\u0069mage","path":"one.png"}], 1, ""],
+            ["escaped-later","", "", "", 0, [{"tag":"i\u006dg","path":"two.png"}], 2, ""],
+            ["plain","", "", "", 0, ["", "other", "im\u0061gery"], 3, ""],
+            ["text","", "", "", 0, [{"\u0074ype":"t\u0065xt","text":"wrapped"}], 4, ""]
+        ]`);
+        expect(rows.map(({glossaryMayContainMedia}) => glossaryMayContainMedia)).toStrictEqual([true, true, false, false]);
+        expect(JSON.parse(getContentString(rows[3])).glossary).toStrictEqual(['wrapped']);
     });
 
     maybeTest('does not dispatch partial chunks when parsing malformed term-bank JSON', async () => {
@@ -2971,6 +3452,93 @@ describe('term-bank WASM parser', () => {
         expect(version1Chunks[0].sequenceList).toStrictEqual(new Int32Array([-1, -1, -1]));
     });
 
+    maybeTest.each([false, true])('compacts whole-group content metadata without changing row references (fallback=%s)', async (fallback) => {
+        const rows = Array.from({length: 18}, (_, i) => [
+            `word-${i}`,
+i % 2 === 0 ? '' : `reading-${i}`,
+'',
+'',
+fallback ? i + 0.5 : i,
+            i % 3 === 0 ? [{type: 'image', path: 'image.png', width: 10, height: 20}] : [`meaning-${i % 3}`],
+            i + 100,
+            '',
+        ]);
+        const sources = [textEncoder.encode(JSON.stringify(rows.slice(0, 9))), textEncoder.encode(JSON.stringify(rows.slice(9)))];
+        /**
+         * @param {boolean} compactContentMetadata
+         * @param {boolean} [singleChunk]
+         * @returns {Promise<TermBankColumnChunk[]>}
+         */
+        const parse = async (compactContentMetadata, singleChunk = true) => {
+            /** @type {TermBankColumnChunk[]} */
+            const chunks = [];
+            await parseTermBankWithWasmColumnChunks(sources, 3, (chunk) => {
+                chunks.push(copyWasmBackedColumnChunk(chunk));
+            }, 6, {
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                emitTermByteLists: false,
+                mediaHintFastScan: true,
+                singleChunk,
+                compactContentMetadata,
+                prepareLookupIndexes: true,
+            });
+            return chunks;
+        };
+        const [baseline] = await parse(false);
+        const [compact] = await parse(true);
+        const profile = consumeLastTermBankWasmParseProfile();
+        expect(compact.contentMetaByUniqueIndex).toBe(true);
+        expect(compact.contentMetaList).toHaveLength(3 * 4);
+        expect(compact.contentDedupPlan.pendingEpochs).toBeNull();
+        expect(compact.contentDedupPlan.pendingIndexes).toBeNull();
+        expect(compact.contentDedupPlan.pendingSpanOffsetsScratch).toBeUndefined();
+        expect(compact.contentDedupPlan.pendingSpanLengthsScratch).toBeUndefined();
+        expect(profile?.compactContentMetadataGroups).toBe(1);
+        expect(profile?.compactContentMetadataBytesAvoided).toBe((18 - 3) * 16);
+        expect(profile?.fusedParseFallbacks).toBe(fallback ? 1 : 0);
+        for (const field of ['rowCount', 'scoreList', 'sequenceList', 'readingEqualsExpressionList', 'contentUniqueIndexList', 'contentBytesBuffer', 'mediaRows', 'termRecordPreinternedPlan', 'preparedLookupIndexes']) {
+            expect(Reflect.get(compact, field), field).toStrictEqual(Reflect.get(baseline, field));
+        }
+        const compactMetas = compact.contentMetaList;
+        const baselineMetas = baseline.contentMetaList;
+        const ids = compact.contentUniqueIndexList;
+        if (!(compactMetas instanceof Uint32Array) || !(baselineMetas instanceof Uint32Array) || ids === null) {
+            throw new Error('Missing content metadata');
+        }
+        for (let row = 0; row < rows.length; ++row) {
+            expect(compactMetas.subarray(ids[row] * 4, ids[row] * 4 + 4)).toStrictEqual(baselineMetas.subarray(row * 4, row * 4 + 4));
+        }
+        const expected = new Uint32Array(compactMetas);
+        // Worker transfer and the next parse must not retain the reusable heap.
+        const transferred = structuredClone(compact, {transfer: [(compactMetas.buffer)]});
+        expect(compactMetas.byteLength).toBe(0);
+        expect(transferred.contentMetaByUniqueIndex).toBe(true);
+        const split = await parse(true, false);
+        expect(split).toHaveLength(3);
+        for (const chunk of split) {
+            expect(chunk.contentMetaByUniqueIndex).not.toBe(true);
+            expect(chunk.contentMetaList).toHaveLength(chunk.rowCount * 4);
+        }
+        expect(transferred.contentMetaList).toStrictEqual(expected);
+    });
+
+    maybeTest('keeps dense content metadata row-indexed when compacting would save less than half', async () => {
+        const source = textEncoder.encode(JSON.stringify([
+            ['first', '', '', '', 0, ['one'], 1, ''],
+            ['second', '', '', '', 0, ['two'], 2, ''],
+            ['third', '', '', '', 0, ['one'], 3, ''],
+        ]));
+        await parseTermBankWithWasmColumnChunks([source, source], 3, (chunk) => {
+            expect(chunk.contentMetaByUniqueIndex).toBe(true);
+        }, 10, {emitContentSlab: true, emitTokenBinaryContent: true, compactContentMetadata: true, singleChunk: true});
+        await parseTermBankWithWasmColumnChunks(source, 3, (chunk) => {
+            expect(chunk.contentMetaByUniqueIndex).not.toBe(true);
+            expect(chunk.contentMetaList).toHaveLength(12);
+        }, 10, {emitContentSlab: true, emitTokenBinaryContent: true, compactContentMetadata: true, singleChunk: true});
+        expect(consumeLastTermBankWasmParseProfile()?.compactContentMetadataGroups).toBe(0);
+    });
+
     maybeTest('encodes parser-owned lookup sidecars byte-identically in WASM', async () => {
         const sources = [
             textEncoder.encode(JSON.stringify([
@@ -3006,6 +3574,14 @@ describe('term-bank WASM parser', () => {
         );
 
         expect(nativeBytes).toStrictEqual(javascriptBytes);
+        if (typeof nativeBytes === 'undefined') { throw new Error('Expected native lookup bytes'); }
+        const {base, derived} = splitPersistedTermLookupIndex(nativeBytes);
+        expect(getNativeTermLookupEncoding(nativeBytes)).toStrictEqual({
+            baseLength: base.byteLength,
+            derivedLength: derived.byteLength,
+            baseHash: hashTermKeyBytes(base),
+            derivedHash: hashTermKeyBytes(derived),
+        });
         expect(chunk.preparedLookupIndexes?.get(`0:${chunk.rowCount}`)?.preinternedPlan).toBe(
             chunk.termRecordPreinternedPlan,
         );
@@ -3735,6 +4311,66 @@ describe('term-bank WASM parser', () => {
         expect(formattedChunk.contentMetaList[3]).toBe(formattedChunk.contentMetaList[7]);
         expect(formattedChunk.contentMetaList[1]).toBe(formattedChunk.contentMetaList[5]);
     });
+
+    maybeTest('preserves MBR6 header bytes across fast rows, fallbacks, and content growth', async () => {
+        const longText = 'x'.repeat(4096);
+        const source = textEncoder.encode(JSON.stringify([
+            ['quoted-empty', '', 'n', '', 0, ['meaning'], 1, ''],
+            ['escaped-tag', '', 'ta"g', '', 0, ['escaped'], 2, ''],
+            ['null-definition-tags', '', null, 'n', 0, ['null fallback'], 3, ''],
+            ['normalized-text', '', 'n', '', 0, ['same', {type: 'text', text: 'wrapped'}], 4, ''],
+            ['large', '', 'n', '', 0, [longText], 5, ''],
+        ]));
+        /**
+         * @param {number} initialContentBytesPerRow
+         * @returns {Promise<{contents: Uint8Array[], offsets: number[], profile: ReturnType<typeof consumeLastTermBankWasmParseProfile>}>}
+         */
+        async function parse(initialContentBytesPerRow) {
+            /** @type {Uint8Array[]} */
+            const contents = [];
+            /** @type {number[]} */
+            const offsets = [];
+            await parseTermBankWithWasmColumnChunks(
+                source,
+                3,
+                (chunk) => {
+                    if (
+                        typeof chunk.contentBytesBaseOffset !== 'number' ||
+                        !(chunk.contentMetaList instanceof Uint32Array) ||
+                        !(chunk.contentBytesBuffer instanceof Uint8Array)
+                    ) { throw new Error('Expected token-binary content metadata'); }
+                    for (let index = 0; index < chunk.rowCount; ++index) {
+                        const metaOffset = index * 4;
+                        const start = chunk.contentBytesBaseOffset + chunk.contentMetaList[metaOffset];
+                        const length = chunk.contentMetaList[metaOffset + 1];
+                        offsets.push(chunk.contentMetaList[metaOffset]);
+                        contents.push(Uint8Array.from(chunk.contentBytesBuffer.subarray(start, start + length)));
+                    }
+                },
+                8,
+                {emitContentSlab: true, emitTokenBinaryContent: true, initialContentBytesPerRow},
+            );
+            return {contents, offsets, profile: consumeLastTermBankWasmParseProfile()};
+        }
+
+        const ample = await parse(512);
+        const limited = await parse(16);
+        expect(ample.contents).toHaveLength(5);
+        expect(limited.contents).toEqual(ample.contents);
+        expect(limited.offsets).toEqual(ample.offsets);
+        const decoded = ample.contents.map((bytes) => decodeRawTermContentTokenBinary(bytes, textDecoder));
+        expect(decoded).toEqual([
+            {rules: '', definitionTags: 'n', termTags: '', glossaryJson: '["meaning"]'},
+            {rules: '', definitionTags: 'ta"g', termTags: '', glossaryJson: '["escaped"]'},
+            {rules: 'n', definitionTags: '', termTags: '', glossaryJson: '["null fallback"]'},
+            {rules: '', definitionTags: 'n', termTags: '', glossaryJson: '["same","wrapped"]'},
+            {rules: '', definitionTags: 'n', termTags: '', glossaryJson: `[${JSON.stringify(longText)}]`},
+        ]);
+        expect(ample.profile?.encodedContentBytes).toBeGreaterThan(0);
+        expect(limited.profile?.encodedContentBytes).toBe(ample.profile?.encodedContentBytes);
+        expect(limited.profile?.contentCapacity).toBeGreaterThan(5 * 16);
+        expect(limited.profile?.contentCapacity).toBeGreaterThanOrEqual(limited.profile?.encodedContentBytes ?? Infinity);
+    });
 });
 
 
@@ -3842,6 +4478,70 @@ describe('term bank wide sequence parity', () => {
         `["sequence-${String(index)}","","","",1,["g"],${String(sequence)},""]`
     ));
     const sequenceBank = () => textEncoder.encode(`[${sequenceRows.join(',')}]`);
+
+    maybeTest.each([
+        {
+            name: 'monotone repeats with missing rows',
+            sequences: [10, 10, -1, 10, 11, 11, 13, -1, 13, 17],
+            digest: '9c52c1f58e4c2e86944f7e6317d4b36db2b7b0bc6238479262e45e23e87ea05f',
+            byteLength: 624,
+        },
+        {
+            name: 'first decrease after a monotone prefix',
+            sequences: [10, 10, 11, 14, -1, 14, 20, 20, 4, 4, -1, 14, 7, 20],
+            digest: 'e71591382e385e65c71e4954a43f3e466d8530feb3ba5594b928ea3b65f51c2a',
+            byteLength: 848,
+        },
+        {
+            name: 'shuffled sequence IDs',
+            sequences: [7, 2, 9, 7, -1, 2, 4, 9, 7, 1, 8, 1],
+            digest: '75a76894a54a7a23a5b0ea16a27a96f378073c2a26d374654626b28c614aef43',
+            byteLength: 744,
+        },
+    ])('preserves exact lookup index bytes for $name', async ({sequences, digest, byteLength}) => {
+        const rows = sequences.map((sequence, index) => [
+            `expression-${index}`,
+            `reading-${index}`,
+            '',
+            '',
+            1,
+            [`glossary-${index % 3}`],
+            sequence,
+            '',
+        ]);
+        const splitIndex = Math.ceil(rows.length / 2);
+        /** @type {Array<Map<string, import('../ext/js/dictionary/term-lookup-index-preparation.js').PreparedTermLookupIndex>>} */
+        const preparedIndexesList = [];
+        await parseTermBankWithWasmColumnChunks([
+            textEncoder.encode(JSON.stringify(rows.slice(0, splitIndex))),
+            textEncoder.encode(JSON.stringify(rows.slice(splitIndex))),
+        ], 3, (chunk) => {
+            expect(chunk.sequenceList).toStrictEqual(new Int32Array(sequences));
+            const prepared = chunk.preparedLookupIndexes ??
+            prepareTermLookupIndexesFromPreinternedPlan(chunk, null, {});
+            if (prepared === null) { throw new Error('Expected prepared lookup indexes'); }
+            preparedIndexesList.push(prepared instanceof Map ? prepared : prepared.indexes);
+        }, 64, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            computeContentHashes: true,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            mediaHintFastScan: true,
+            prepareLookupIndexes: true,
+        });
+        const preparedIndexes = preparedIndexesList[0];
+        if (!preparedIndexes) { throw new Error('Expected prepared lookup indexes'); }
+        const hash = createHash('sha256');
+        let actualByteLength = 0;
+        for (const [key, entry] of preparedIndexes) {
+            hash.update(key);
+            hash.update(entry.bytes);
+            actualByteLength += entry.bytes.byteLength;
+        }
+        expect(actualByteLength).toBe(byteLength);
+        expect(hash.digest('hex')).toBe(digest);
+    });
 
     maybeTest('preserves safe sequences beyond int32 in row parsing', async () => {
         /** @type {(number|null)[]} */

@@ -54,11 +54,35 @@ function createReadableFile(bytes) {
 }
 
 /**
+ * @param {Uint8Array} bytes
+ * @param {() => Promise<void>} [beforeArrayBuffer]
+ * @returns {{file: File, sliceSpy: import('vitest').MockInstance, getArrayBufferReadCount: () => number}}
+ */
+function createNativeReadableFile(bytes, beforeArrayBuffer = async () => {}) {
+    const file = new File([bytes], 'manabitan-term-content.bin');
+    const nativeSlice = file.slice.bind(file);
+    let arrayBufferReadCount = 0;
+    const sliceSpy = vi.spyOn(file, 'slice').mockImplementation((start, end) => {
+        const blob = nativeSlice(start, end);
+        const nativeArrayBuffer = blob.arrayBuffer.bind(blob);
+        Object.defineProperty(blob, 'arrayBuffer', {
+            value: async () => {
+                ++arrayBufferReadCount;
+                await beforeArrayBuffer();
+                return await nativeArrayBuffer();
+            },
+        });
+        return blob;
+    });
+    return {file, sliceSpy, getArrayBufferReadCount: () => arrayBufferReadCount};
+}
+
+/**
  * @param {Map<string, Uint8Array>} fileBytesByName
- * @param {{removeEntryFailures?: Map<string, number>}} [options]
+ * @param {{removeEntryFailures?: Map<string, number>, acquireSyncHandle?: (name: string) => FileSystemSyncAccessHandle, onWritableOpen?: (name: string) => void}} [options]
  * @returns {MutableDirectory}
  */
-function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map()} = {}) {
+function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map(), acquireSyncHandle, onWritableOpen} = {}) {
     const getFileHandle = async (
         /** @type {string} */ name,
         /** @type {{create?: boolean}} */ options = {},
@@ -79,7 +103,9 @@ function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map(
                 const bytes = fileBytesByName.get(name) ?? new Uint8Array();
                 return createReadableFile(bytes);
             },
+            ...(acquireSyncHandle ? {async createSyncAccessHandle() { return acquireSyncHandle(name); }} : {}),
             async createWritable() {
+                onWritableOpen?.(name);
                 let nextBytes = new Uint8Array(fileBytesByName.get(name) ?? new Uint8Array());
                 return {
                     async truncate(/** @type {number} */ length) {
@@ -110,15 +136,212 @@ function createMutableDirectory(fileBytesByName, {removeEntryFailures = new Map(
     }));
 }
 
+/**
+ * @param {{extentMismatch?: boolean, closeError?: Error, writeError?: Error, acquisitionError?: Error}} [options]
+ * @returns {Promise<{store: TermContentOpfsStore, checkpoint: import('dictionary-import-journal').TermContentCheckpoint, native: FileSystemSyncAccessHandle, events: string[], offsets: number[], readBytes: () => Uint8Array, files: Map<string, Uint8Array>, fileName: string}>}
+ */
+async function createFirstSyncContentFixture(options = {}) {
+    const fileName = 'manabitan-term-content.bin';
+    const files = new Map([[fileName, new Uint8Array()]]);
+    /** @type {string[]} */
+    const events = [];
+    /** @type {number[]} */
+    const offsets = [];
+    const readBytes = () => files.get(fileName) ?? new Uint8Array();
+    let locked = false;
+    const native = /** @type {FileSystemSyncAccessHandle} */ (/** @type {unknown} */ ({
+        getSize() {
+            const size = readBytes().byteLength;
+            return options.extentMismatch && size > 0 ? size + 1 : size;
+        },
+        write(/** @type {Uint8Array} */ bytes, /** @type {{at: number}} */ {at}) {
+            if (!locked) { throw new Error('Expected native lock'); }
+            if (options.writeError && at !== 0) { throw options.writeError; }
+            offsets.push(at);
+            const length = Math.min(bytes.byteLength, 2);
+            const prior = readBytes();
+            const next = new Uint8Array(Math.max(prior.byteLength, at + length));
+            next.set(prior);
+            next.set(bytes.subarray(0, length), at);
+            files.set(fileName, next);
+            return length;
+        },
+        truncate: vi.fn(() => { throw new Error('Native rollback must not truncate'); }),
+        flush: vi.fn(() => { events.push('flush'); }),
+        close: vi.fn(() => {
+            events.push('close');
+            if (options.closeError) { throw options.closeError; }
+            locked = false;
+        }),
+    }));
+    const root = createMutableDirectory(files, {
+        acquireSyncHandle: () => {
+            if (options.acquisitionError) { throw options.acquisitionError; }
+            if (locked) { throw new Error('Native handle already acquired'); }
+            locked = true;
+            events.push('acquire');
+            return native;
+        },
+        onWritableOpen: () => {
+            if (locked) { throw new Error('Cannot restore through an uncertain native lock'); }
+            events.push('stream-open');
+        },
+    });
+    vi.stubGlobal('navigator', {storage: {getDirectory: vi.fn(async () => root)}});
+    const store = new TermContentOpfsStore();
+    await store.prepare();
+    const checkpoint = await store.createImportCheckpoint();
+    return {store, checkpoint, native, events, offsets, readBytes, files, fileName};
+}
+
 afterEach(() => {
     vi.unstubAllGlobals();
 });
 
 describe('TermContentOpfsStore', () => {
+    test('reserves without writing, appends short native writes at the writer cursor and reopens exact bytes', async () => {
+        const {store, checkpoint, native, events, offsets, readBytes} = await createFirstSyncContentFixture();
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        expect(events).toEqual(['acquire']);
+        expect(readBytes()).toStrictEqual(new Uint8Array());
+        store.setQueueImportWritesEnabled(false);
+        await store.beginImportSession(checkpoint);
+        const first = await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        const second = await store.appendBatch([Uint8Array.of(4, 5, 6, 7)]);
+        expect(first).toEqual([{offset: 0, length: 3}]);
+        expect(second).toEqual([{offset: 3, length: 4}]);
+        await store.endImportSession();
+        expect(offsets).toEqual([0, 2, 3, 5]);
+        expect(events).toEqual(['acquire', 'flush', 'close']);
+        expect(native.truncate).not.toHaveBeenCalled();
+
+        const reopened = new TermContentOpfsStore();
+        await reopened.prepare();
+        expect(await reopened.readSlice(0, 7)).toStrictEqual(Uint8Array.of(1, 2, 3, 4, 5, 6, 7));
+    });
+
+    test('rejects extent drift before flush and only restores after definite close', async () => {
+        const {store, checkpoint, native, events, readBytes} = await createFirstSyncContentFixture({extentMismatch: true});
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        await store.beginImportSession(checkpoint);
+        await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        await expect(store.endImportSession()).rejects.toThrow(/did not persist the expected extent/);
+        expect(events).toEqual(['acquire', 'close']);
+        expect(readBytes()).toStrictEqual(Uint8Array.of(1, 2, 3));
+        await store.rollbackImportSession(checkpoint);
+        expect(events).toEqual(['acquire', 'close', 'stream-open']);
+        expect(readBytes()).toStrictEqual(new Uint8Array());
+        expect(native.truncate).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        {name: 'confirmed close', closeError: undefined, restores: true},
+        {name: 'uncertain close', closeError: new Error('Uncertain native close'), restores: false},
+    ])('handles a queued native write failure with $name', async ({closeError, restores}) => {
+        const writeError = new DOMException('Native write quota exhausted', 'QuotaExceededError');
+        const {store, checkpoint, events, readBytes} = await createFirstSyncContentFixture({writeError, closeError});
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        store.setQueueImportWritesEnabled(true);
+        await store.beginImportSession(checkpoint);
+        await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        await store.queuePendingImportWrites();
+        await expect(store.endImportSession()).rejects.toBe(writeError);
+        const rollback = store.rollbackImportSession(checkpoint);
+        if (restores) {
+            await rollback;
+            expect(events).toEqual(['acquire', 'close', 'stream-open']);
+            expect(readBytes()).toStrictEqual(new Uint8Array());
+        } else {
+            const failure = await rollback.catch((error) => error);
+            expect(failure).toBeInstanceOf(AggregateError);
+            expect(failure.errors).toEqual([writeError, closeError]);
+            await expect(store.rollbackImportSession(checkpoint)).rejects.toBe(closeError);
+            expect(events).toEqual(['acquire', 'close']);
+            expect(readBytes()).toStrictEqual(Uint8Array.of(1, 2));
+        }
+    });
+
+    test('retains unknown contents when an empty checkpoint no longer matches the locked file', async () => {
+        const {store, checkpoint, files, fileName, native, events, readBytes} = await createFirstSyncContentFixture();
+        files.set(fileName, Uint8Array.of(42));
+        await expect(store.reserveFirstLegacySyncWriter(checkpoint)).rejects.toThrow(/is not empty under the lock/);
+        expect(events).toEqual(['acquire', 'close']);
+        expect(native.truncate).not.toHaveBeenCalled();
+        expect(readBytes()).toStrictEqual(Uint8Array.of(42));
+    });
+
+    test.each(['NoModificationAllowedError', 'InvalidStateError'])('does not open a stream after %s', async (name) => {
+        const acquisitionError = new DOMException('Native acquisition failed', name);
+        const {store, checkpoint, events, readBytes} = await createFirstSyncContentFixture({acquisitionError});
+        await expect(store.reserveFirstLegacySyncWriter(checkpoint)).rejects.toBe(acquisitionError);
+        expect(events).toEqual([]);
+        expect(readBytes()).toStrictEqual(new Uint8Array());
+    });
+
+    test.each([
+        {fileLength: 0, expectedSeekOffsets: []},
+        {fileLength: 4, expectedSeekOffsets: [4]},
+    ])('skips only a zero seek when beginning a content import ($fileLength bytes)', async ({fileLength, expectedSeekOffsets}) => {
+        const seek = /** @type {import('vitest').Mock<(position: number) => Promise<void>>} */ (
+            vi.fn(async (/** @type {number} */ _position) => {})
+        );
+        const writable = {seek, abort: vi.fn(async () => {}), close: vi.fn(async () => {})};
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({
+            createWritable: vi.fn(async () => writable),
+        }));
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', fileLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength,
+            startOffset: 0,
+            readFile: null,
+        }]);
+
+        await store.beginImportSession();
+
+        expect(seek.mock.calls.map(([position]) => position)).toEqual(expectedSeekOffsets);
+        await store._abandonImportWritesForRollback();
+        expect(writable.abort).toHaveBeenCalledOnce();
+    });
+
     test('uses the lower raw-content flush threshold selected by source-import profiling', () => {
         const store = new TermContentOpfsStore();
         store.setImportStorageMode('raw-bytes');
         expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+    });
+
+    test('limits the flush threshold to an active sparse import and restores it at session end', async () => {
+        const store = new TermContentOpfsStore();
+        store.setImportStorageMode('raw-bytes');
+        Reflect.set(store, '_importSessionActive', true);
+        store.setSparseImportFlushEnabled(true);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(4 * 1024 * 1024);
+        expect(Reflect.get(store, '_writeDrainMetrics').writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
+        await store.endImportSession();
+        expect(Reflect.get(store, '_lastEndImportSessionMetrics')?.writeFlushThresholdBytes).toBe(4 * 1024 * 1024);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        store.setSparseImportFlushEnabled(true);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        await store.beginImportSession();
+        expect(Reflect.get(store, '_importSessionActive')).toBe(true);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        await store.endImportSession();
+    });
+
+    test('restores the stock threshold when abandoning an import for rollback', async () => {
+        const store = new TermContentOpfsStore();
+        store.setImportStorageMode('raw-bytes');
+        Reflect.set(store, '_importSessionActive', true);
+        store.setSparseImportFlushEnabled(true);
+        await store._abandonImportWritesForRollback();
+        expect(Reflect.get(store, '_importSessionActive')).toBe(false);
+        expect(Reflect.get(store, '_flushThresholdBytes')).toBe(8 * 1024 * 1024);
+        expect(Reflect.get(store, '_writeDrainMetrics').writeFlushThresholdBytes).toBe(8 * 1024 * 1024);
     });
 
     test('starts queued import writes before the sustained flush threshold', async () => {
@@ -162,6 +385,35 @@ describe('TermContentOpfsStore', () => {
 
         expect(getFile).toHaveBeenCalledOnce();
         expect(Reflect.get(store, '_loadedForRead')).toBe(true);
+    });
+
+    test.each([false, true])('reuses the finalized native snapshot when available (open fails: %s)', async (firstOpenFails) => {
+        const bytes = new Uint8Array([12, 34, 56]);
+        const {file} = createNativeReadableFile(bytes);
+        const close = vi.fn(async () => {});
+        const getFile = vi.fn(async () => {
+            expect(close).toHaveBeenCalledOnce();
+            return file;
+        });
+        if (firstOpenFails) { getFile.mockRejectedValueOnce(createNotReadableError()); }
+        const fileHandle = {getFile};
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_length', bytes.byteLength);
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_writable', {close});
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: null,
+        }]);
+
+        await store.endImportSession();
+        await expect(store.readSlice(0, bytes.byteLength)).resolves.toStrictEqual(bytes);
+        expect(getFile).toHaveBeenCalledTimes(firstOpenFails ? 2 : 1);
     });
 
     test('discards an in-flight snapshot invalidated by a newer generation', async () => {
@@ -281,6 +533,283 @@ describe('TermContentOpfsStore', () => {
         await expect(second).resolves.toStrictEqual(new Uint8Array([3, 4]));
         expect(arrayBuffer).toHaveBeenCalledOnce();
         expect(Reflect.get(store, '_readPageOperations')).toHaveLength(0);
+    });
+
+    test('coalesces native cold File spans, joins overlaps, and reuses warm pages', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 5);
+        for (let page = 0; page < 5; ++page) {
+            bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+        }
+        const readStarted = deferPromise();
+        const releaseRead = deferPromise();
+        const nativeFile = createNativeReadableFile(bytes, async () => {
+            readStarted.resolve(void 0);
+            await releaseRead.promise;
+        });
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({}));
+        const state = {
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        };
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_segmentStates', [state]);
+        const firstOutput = new Uint8Array(pageSize * 3);
+        const secondOutput = new Uint8Array(pageSize * 3);
+        const copyRange = Reflect.get(store, '_copyFileRangeIntoOutput');
+
+        try {
+            const first = copyRange.call(store, state, pageSize, pageSize * 3, firstOutput, 0);
+            await readStarted.promise;
+            const second = copyRange.call(store, state, pageSize, pageSize * 3, secondOutput, 0);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledOnce();
+            expect(nativeFile.getArrayBufferReadCount()).toBe(1);
+            releaseRead.resolve(void 0);
+            await Promise.all([first, second]);
+
+            const expected = bytes.slice(pageSize, pageSize * 4);
+            expect(firstOutput).toStrictEqual(expected);
+            expect(secondOutput).toStrictEqual(expected);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledOnce();
+            expect(nativeFile.getArrayBufferReadCount()).toBe(1);
+            expect(Reflect.get(store, '_readPageOperations').size).toBe(0);
+
+            const warmOutput = new Uint8Array(pageSize * 3);
+            await copyRange.call(store, state, pageSize, pageSize * 3, warmOutput, 0);
+            expect(warmOutput).toStrictEqual(expected);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledOnce();
+            expect(nativeFile.getArrayBufferReadCount()).toBe(1);
+        } finally {
+            releaseRead.resolve(void 0);
+            nativeFile.sliceSpy.mockRestore();
+        }
+    });
+
+    test('reads cold compressed frames exactly and keeps the warm page path', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 4);
+        bytes.fill(17, 0, pageSize * 2);
+        bytes.fill(23, pageSize * 2);
+        const nativeFile = createNativeReadableFile(bytes);
+        const store = new TermContentOpfsStore();
+        const fileHandle = {};
+        store.setExactSliceCacheEnabled(false);
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', bytes.byteLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        }]);
+        const offset = 1511;
+        const length = pageSize * 2;
+        const expected = bytes.slice(offset, offset + length);
+        try {
+            await expect(store.readSlice(offset, length, true)).resolves.toStrictEqual(expected);
+            expect(nativeFile.sliceSpy.mock.calls[0]?.slice(0, 2)).toEqual([offset, offset + length]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(0);
+            await expect(store.readSlice(offset, length)).resolves.toStrictEqual(expected);
+            const calls = nativeFile.sliceSpy.mock.calls.length;
+            await expect(store.readSlice(offset, length, true)).resolves.toStrictEqual(expected);
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(calls);
+        } finally {
+            nativeFile.sliceSpy.mockRestore();
+        }
+    });
+
+    describe('byte-bounded cold frames', () => {
+        const pageSize = 64 * 1024;
+        const maxFrameBytes = pageSize * 4;
+
+        /**
+         * @param {File[]} files
+         * @returns {TermContentOpfsStore}
+         */
+        function createStore(files) {
+            const store = new TermContentOpfsStore();
+            let startOffset = 0;
+            const states = files.map((readFile, index) => {
+                const state = {index, fileName: readFile.name, fileHandle: {getFile: async () => readFile}, fileLength: readFile.size, startOffset, readFile};
+                startOffset += readFile.size;
+                return state;
+            });
+            store.setExactSliceCacheEnabled(false);
+            Reflect.set(store, '_fileHandle', states[states.length - 1].fileHandle);
+            Reflect.set(store, '_loadedForRead', true);
+            Reflect.set(store, '_length', startOffset);
+            Reflect.set(store, '_segmentStates', states);
+            return store;
+        }
+
+        test.each([
+            {offset: 43006, length: 225019, reads: 1, exact: true},
+            {offset: 1, length: maxFrameBytes, reads: 1, exact: true},
+            {offset: 1, length: maxFrameBytes + 1, reads: 5, exact: false},
+            {offset: 1, length: pageSize - 1, reads: 1, exact: false},
+        ])('uses the byte limit for a frame at $offset with $length bytes', async ({offset, length, reads, exact}) => {
+            const bytes = new Uint8Array(pageSize * 5);
+            for (let page = 0; page < 5; ++page) {
+                bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+            }
+            const nativeFile = createNativeReadableFile(bytes);
+            const store = createStore([nativeFile.file]);
+
+            await expect(store.readSlice(offset, length, true)).resolves.toStrictEqual(bytes.slice(offset, offset + length));
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(reads);
+            expect(nativeFile.sliceSpy.mock.calls[0]).toEqual(exact ? [offset, offset + length] : [0, pageSize]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(exact ? 0 : reads);
+        });
+
+        test('joins a pending fifth page and leaves it reusable', async () => {
+            const bytes = new Uint8Array(pageSize * 5).fill(7);
+            const readStarted = deferPromise();
+            const releaseRead = deferPromise();
+            const nativeFile = createNativeReadableFile(bytes, async () => {
+                readStarted.resolve(void 0);
+                await releaseRead.promise;
+            });
+            const store = createStore([nativeFile.file]);
+            try {
+                const pageRead = store.readSlice(maxFrameBytes, 1);
+                await readStarted.promise;
+                const frameRead = store.readSlice(1, maxFrameBytes, true);
+                releaseRead.resolve(void 0);
+                await expect(pageRead).resolves.toStrictEqual(new Uint8Array([7]));
+                await expect(frameRead).resolves.toStrictEqual(bytes.slice(1, 1 + maxFrameBytes));
+                expect(nativeFile.sliceSpy.mock.calls.filter(([start]) => start === maxFrameBytes)).toEqual([[maxFrameBytes, pageSize * 5]]);
+                expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(5);
+                await expect(store.readSlice(1, maxFrameBytes, true)).resolves.toStrictEqual(bytes.slice(1, 1 + maxFrameBytes));
+                expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(5);
+            } finally {
+                releaseRead.resolve(void 0);
+            }
+        });
+
+        test('keeps cross-segment frames on the page path', async () => {
+            const first = createNativeReadableFile(new Uint8Array(maxFrameBytes).fill(3));
+            const second = createNativeReadableFile(new Uint8Array(pageSize).fill(9));
+            const store = createStore([first.file, second.file]);
+            const expected = new Uint8Array(maxFrameBytes).fill(3);
+            expected[maxFrameBytes - 1] = 9;
+
+            await expect(store.readSlice(1, maxFrameBytes, true)).resolves.toStrictEqual(expected);
+            expect(first.sliceSpy.mock.calls).toEqual([[0, maxFrameBytes]]);
+            expect(second.sliceSpy.mock.calls).toEqual([[0, pageSize]]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(5);
+        });
+
+        test('retries an exact five-page frame after its file generation changes', async () => {
+            const started = deferPromise();
+            const release = deferPromise();
+            const first = createNativeReadableFile(new Uint8Array(pageSize * 5).fill(3), async () => {
+                started.resolve(void 0);
+                await release.promise;
+            });
+            const second = createNativeReadableFile(new Uint8Array(pageSize * 5).fill(9));
+            const store = createStore([first.file]);
+            try {
+                const pending = store.readSlice(1, maxFrameBytes, true);
+                await started.promise;
+                Reflect.get(store, '_invalidateReadState').call(store);
+                const handle = Reflect.get(store, '_fileHandle');
+                if (handle === null) { throw new Error('Expected a file handle for the test segment'); }
+                handle.getFile = async () => second.file;
+                release.resolve(void 0);
+
+                await expect(pending).resolves.toStrictEqual(new Uint8Array(maxFrameBytes).fill(9));
+                expect(first.sliceSpy.mock.calls).toEqual([[1, 1 + maxFrameBytes]]);
+                expect(second.sliceSpy.mock.calls).toEqual([[1, 1 + maxFrameBytes]]);
+            } finally {
+                release.resolve(void 0);
+            }
+        });
+    });
+
+    test('adjacent cold frames preserve shared-page reuse for later reference reads', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 4);
+        for (let page = 0; page < 4; ++page) {
+            bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+        }
+        const nativeFile = createNativeReadableFile(bytes);
+        const store = new TermContentOpfsStore();
+        const fileHandle = {};
+        store.setExactSliceCacheEnabled(false);
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', bytes.byteLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        }]);
+        const firstOffset = pageSize - 4096;
+        const frameLength = pageSize + 8192;
+        const secondOffset = firstOffset + frameLength;
+        const sharedPageOffset = pageSize * 2;
+        const pageThreeOffset = pageSize * 3;
+        try {
+            await expect(store.readSlice(firstOffset, frameLength, true)).resolves.toStrictEqual(bytes.slice(firstOffset, firstOffset + frameLength));
+            await expect(store.readSlice(secondOffset, frameLength, true)).resolves.toStrictEqual(bytes.slice(secondOffset, secondOffset + frameLength));
+            expect(nativeFile.sliceSpy.mock.calls.slice(0, 2).map((call) => call.slice(0, 2))).toEqual([
+                [firstOffset, firstOffset + frameLength],
+                [secondOffset, secondOffset + frameLength],
+            ]);
+            expect(Reflect.get(store, '_readPageCache').size).toBe(0);
+
+            await expect(store.readSlice(sharedPageOffset + 16, 32)).resolves.toStrictEqual(bytes.slice(sharedPageOffset + 16, sharedPageOffset + 48));
+            expect(nativeFile.sliceSpy.mock.calls[2]?.slice(0, 2)).toEqual([sharedPageOffset, pageThreeOffset]);
+
+            // A later exact-frame request must reuse the shared page and load only its uncached neighbor.
+            await expect(store.readSlice(secondOffset, frameLength, true)).resolves.toStrictEqual(bytes.slice(secondOffset, secondOffset + frameLength));
+            expect(nativeFile.sliceSpy.mock.calls[3]?.slice(0, 2)).toEqual([pageThreeOffset, pageSize * 4]);
+            await expect(store.readSlice(pageThreeOffset + 128, 32)).resolves.toStrictEqual(bytes.slice(pageThreeOffset + 128, pageThreeOffset + 160));
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(4);
+        } finally {
+            nativeFile.sliceSpy.mockRestore();
+        }
+    });
+
+    test('keeps native File reads scalar while an import session is active', async () => {
+        const pageSize = 64 * 1024;
+        const bytes = new Uint8Array(pageSize * 5);
+        for (let page = 0; page < 5; ++page) {
+            bytes.fill(page + 1, page * pageSize, (page + 1) * pageSize);
+        }
+        const nativeFile = createNativeReadableFile(bytes);
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({}));
+        const state = {
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: bytes.byteLength,
+            startOffset: 0,
+            readFile: nativeFile.file,
+        };
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_segmentStates', [state]);
+        Reflect.set(store, '_importSessionActive', true);
+        const output = new Uint8Array(pageSize * 3);
+
+        try {
+            await Reflect.get(store, '_copyFileRangeIntoOutput').call(store, state, pageSize, pageSize * 3, output, 0);
+            expect(output).toStrictEqual(bytes.slice(pageSize, pageSize * 4));
+            expect(nativeFile.sliceSpy).toHaveBeenCalledTimes(3);
+            expect(nativeFile.getArrayBufferReadCount()).toBe(3);
+        } finally {
+            nativeFile.sliceSpy.mockRestore();
+        }
     });
 
     test('reads an import-overlay batch without entering the scalar async reader', async () => {

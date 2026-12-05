@@ -31,19 +31,22 @@ import {log} from '../core/log.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
 import {WeightedLruMap} from '../core/weighted-lru-map.js';
-import {stringReverse} from '../core/utilities.js';
+import {arrayBufferDigest, stringReverse} from '../core/utilities.js';
 import {deleteOpfsDatabaseFiles, didLastOpenUseFallbackStorage, getLastOpenStorageDiagnostics, getSqlite3, openOpfsDatabase} from './sqlite-wasm.js';
 import {
     compressTermContentZstd,
-    decompressTermContentZstd,
     initializeTermContentZstd,
     logTermContentZstdError,
+    prewarmTermContentCompression,
+    registerTermContentZstdDictionary,
     resolveTermContentZstdDictName,
 } from './zstd-term-content.js';
 import {
     decodeRawTermContentHeader,
     decodeRawTermContentTokenHeader,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
+    getRawTermContentBlockReferenceBytes,
+    createRawTermContentCompactBlockDictName,
     decodeRawTermContentSharedGlossaryHeader,
     encodeRawTermContentBinary,
     getRawTermContentGlossaryJsonBytes,
@@ -52,19 +55,33 @@ import {
     isRawTermContentSharedGlossaryBinary,
     isRawTermContentTokenBinary,
     isValidRawTermContentSharedGlossaryBinary,
-    getRawTermContentBlockCompressionDictName,
     RAW_TERM_CONTENT_DICT_NAME,
+    RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
     RAW_TERM_CONTENT_TOKEN_DICT_NAME,
 } from './raw-term-content.js';
-import {decompress as zstdDecompress} from '../../lib/zstd-wasm.js';
-import {isZstdResourceError} from './zstd-resource-error.js';
 import {TermContentIntegrityError, TermContentOpfsStore} from './term-content-opfs-store.js';
+import {TermContentImmutableFileStore} from './term-content-immutable-file-store.js';
+import {skipLegacyEligibilitySelector} from './term-content-legacy-eligibility.js';
+import {assertTermContentOptimizationHeadroom} from './term-content-optimization-headroom.js';
+import {ContentPhysicalFileIntegrityError, parseContentPhysicalFile, TermContentPhysicalFileStore} from './term-content-physical-file-store.js';
+import {createContentLayoutResolver} from './term-content-layout.js';
+import {planContentIdentityLayouts} from './term-content-identity-layout.js';
+import {TermContentOptimizationArtifacts} from './term-content-optimization-artifacts.js';
+import {TermContentOptimizationBatchStore} from './term-content-optimization-batch-store.js';
+import {MAX_BLOCK_DISCOVERY_REFERENCES, TermContentOptimizationController, TermContentOptimizationIntegrityError} from './term-content-optimization-controller.js';
+import {TermContentOptimizationFrameReader} from './term-content-optimization-frame-reader.js';
+import {TermContentOptimizationReclaimer} from './term-content-optimization-reclaimer.js';
+import {TermContentOptimizationReplacement} from './term-content-optimization-replacement.js';
+import {decodeOnlineContentFrameCheckpoint, encodeOnlineContentFrameCheckpoint, ONLINE_CONTENT_FRAME_PAGE_BYTES, ONLINE_CONTENT_FRAME_PAGE_ROWS, ONLINE_CONTENT_FRAME_ROW_BYTES} from './term-content-optimization-checkpoint.js';
+import {ContentStorageSnapshots} from './term-content-storage-snapshots.js';
 import {TermContentBlockStore} from './term-content-block-store.js';
 import {createTermImportMetrics} from './term-import-metrics.js';
 import {createDictionaryImportSessionId, DictionaryImportJournal} from './dictionary-import-journal.js';
+import {computeGenerationMediaCrc, DictionaryGenerationMediaStore, encodeGenerationMediaDescriptor, isGenerationMediaDescriptor} from './dictionary-generation-media-store.js';
+import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {hashPairToHex, hashTermEntryContentBytes, hashTermEntryContentBytesPair} from './term-entry-content-hash.js';
-import {TermRecordOpfsStore} from './term-record-opfs-store.js';
+import {copyContentReferenceCursor, createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from './term-record-opfs-store.js';
 import {hasCompletePreparedTermLookupIndexes} from './term-lookup-index-preparation.js';
 import {
     createGlossarySearchQuery,
@@ -73,8 +90,17 @@ import {
     scoreGlossarySearchMatch,
 } from '../search/glossary-search.js';
 import {getTermRecordPreinternedPlan, sliceTermRecordPreinternedPlan} from './term-record-preinterned-plan.js';
+import {takeOwnedTermContent, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES} from './term-content-ownership.js';
+import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
+import {GroupLocalContentDedupPolicy} from './group-local-content-dedup-policy.js';
 
 const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
+const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
+const ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION = 12;
+const ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
+const REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION = 13;
+const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION;
+const DICTIONARY_PURGE_MARKER = 'manabitan-dictionary-purge-pending';
 const DICTIONARY_STORAGE_UPGRADE_REASON = 'Dictionary storage was upgraded. Download or import this dictionary again.';
 const TERM_ENTRY_CONTENT_CACHE_MAX_ENTRIES = 4096;
 const TERM_ENTRY_CONTENT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
@@ -88,6 +114,8 @@ const TERM_EXACT_MATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const TERM_EXACT_MATCH_CACHE_MAX_IDS_PER_TERM = 256;
 const GLOSSARY_SEARCH_INDEX_VERSION = 2;
 const GLOSSARY_SEARCH_BUILD_BATCH_SIZE = 192;
+// SQLite 3.51.2 in ext/lib/sqlite is built with MAX_VARIABLE_NUMBER=32766.
+const SQLITE_MAX_VARIABLE_NUMBER = 32766;
 const GLOSSARY_SEARCH_CANDIDATE_LIMIT = 400;
 const GLOSSARY_SEARCH_RESULT_LIMIT = 100;
 const TERM_BULK_ADD_STAGING_MAX_ROWS = 3000;
@@ -99,6 +127,8 @@ const DEFAULT_RAW_TERM_CONTENT_PACK_TARGET_BYTES = 4 * 1024 * 1024;
 const TERM_CONTENT_BLOCK_TARGET_BYTES = 1024 * 1024;
 const DEFAULT_ARTIFACT_FIXED_PACK_MIN_TOTAL_ROWS = 0;
 const EXTERNAL_MEDIA_BULK_INSERT_BATCH_SIZE = 512;
+const MEDIA_BULK_INSERT_BATCH_SIZE = 64;
+const MEDIA_BULK_INSERT_BATCH_MAX_BYTES = 4 * 1024 * 1024;
 const ZIP_COMPRESSION_METHOD_STORE = 0;
 const ZIP_COMPRESSION_METHOD_DEFLATE = 8;
 const TERM_CONTENT_META_U32_NULL = 0xffffffff;
@@ -107,13 +137,13 @@ const TERM_CONTENT_META_SLOT_PUBLISHED = 1;
 const TERM_CONTENT_META_SLOT_PENDING = 2;
 const TERM_CONTENT_META_PREALLOC_MAX_ENTRIES = 1024 * 1024;
 const TERM_CONTENT_EXACT_DEDUP_BATCH_SIZE = 4096;
-const TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES = 48 * 1024 * 1024;
-const TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES = 512;
+const HIGH_MEMORY_TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const TERM_CONTENT_RECENT_SOURCE_CACHE_AVERAGE_SAMPLE_COUNT = 64;
 const BULK_IMPORT_STATE_IDLE = 'idle';
 const BULK_IMPORT_STATE_ACTIVE = 'active';
 const BULK_IMPORT_STATE_FINALIZING = 'finalizing';
 const VALIDATED_TERM_CONTENT_METADATA = Symbol('validatedTermContentMetadata');
+const IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS = Symbol('inFlightTermContentSourceWitness');
 
 /**
  * @typedef {object} InFlightTermContentSourceBatch
@@ -132,10 +162,11 @@ const VALIDATED_TERM_CONTENT_METADATA = Symbol('validatedTermContentMetadata');
  * @property {Uint8Array} resolvedFlags
  * @property {Float64Array} resolvedOffsets
  * @property {Uint32Array} resolvedLengths
+ * @property {boolean} [resolutionDeferred] Empty resolution columns await first storage admission.
  * @property {string[]|null} resolvedDictNames
  * @property {string} [resolvedUniformDictName]
- * @property {Uint32Array} pendingEpochs
- * @property {Uint32Array} pendingIndexes
+ * @property {Uint32Array|null} pendingEpochs Null together with pendingIndexes until generic deduplication needs scratch.
+ * @property {Uint32Array|null} pendingIndexes
  * @property {Uint32Array} [uniqueRowIndexes]
  * @property {Uint32Array} [uniqueSignatures]
  * @property {number} nextEpoch
@@ -151,6 +182,7 @@ const VALIDATED_TERM_CONTENT_METADATA = Symbol('validatedTermContentMetadata');
  * @typedef {object} ArtifactTermContentChunk
  * @property {number} rowCount
  * @property {number} [contentRowStart]
+ * @property {boolean} [isCompleteCompressedSourceGroup]
  * @property {Uint8Array[]} contentBytesList
  * @property {Uint32Array|number[]} contentHash1List
  * @property {Uint32Array|number[]} contentHash2List
@@ -158,6 +190,7 @@ const VALIDATED_TERM_CONTENT_METADATA = Symbol('validatedTermContentMetadata');
  * @property {number} [contentBytesBaseOffset]
  * @property {() => void} [releaseBorrowedContent]
  * @property {Uint32Array} [contentMetaList]
+ * @property {boolean} [contentMetaByUniqueIndex]
  * @property {Uint32Array|null} [contentUniqueIndexList]
  * @property {ArtifactTermContentDedupPlan|null} [contentDedupPlan]
  * @property {boolean} [useResolvedContentReferences]
@@ -170,6 +203,20 @@ const VALIDATED_TERM_CONTENT_METADATA = Symbol('validatedTermContentMetadata');
 /**
  * @typedef {ArtifactTermContentChunk & Parameters<TermRecordOpfsStore['appendBatchFromArtifactChunkResolvedContent']>[0]} ArtifactTermRecordChunk
  */
+
+/**
+ * @typedef {{hash1s: number[]|Uint32Array, hash2s: number[]|Uint32Array, offsets: number[]|Float64Array,
+ * lengths: number[]|Uint32Array, codecs: string|string[]}} UnindexedTermContentGroup
+ */
+
+/**
+ * @typedef {{filter: Uint32Array, sampledGroups: number, sampledCandidates: number, sampledHits: number,
+ * possibleRepeatBytes: number, stockCapacityHint: number, groups: UnindexedTermContentGroup[]}} SparseTermContentSample
+ */
+
+const SPARSE_TERM_CONTENT_SAMPLE_GROUPS = 3;
+const SPARSE_TERM_CONTENT_FILTER_BITS = 1 << 22;
+const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
 
 /**
  * @typedef {object} PendingContentDescriptor
@@ -220,6 +267,15 @@ function expandUniformContentDictNames(names, count, fillUntil) {
     const values = new Array(count);
     if (fillUntil > 0) { values.fill(names, 0, fillUntil); }
     return values;
+}
+
+class OnlineContentRepackNoGainError extends Error {
+    /** */
+    constructor() {
+        super('Dictionary database allocation consumes content repack savings');
+        /** @type {string} */
+        this.name = 'OnlineContentRepackNoGainError';
+    }
 }
 
 class TermContentLookupReadError extends Error {
@@ -520,6 +576,56 @@ function packFixedSizeContentChunksIntoSlabs(chunks, targetBytes, fixedChunkByte
     return {packedChunks, packedRowStarts, packedRowCounts};
 }
 
+/** @typedef {{version: 1, legacy?: true, regions: import('./term-content-storage-snapshots.js').ContentRootRegion[]}} OnlineContentRootManifest */
+/** @typedef {OnlineContentRootSnapshot & {manifest: OnlineContentRootManifest}} OnlineContentStorageState */
+/** @typedef {Omit<ReturnType<typeof planContentIdentityLayouts>, 'layouts'> & {layouts: Array<ReturnType<typeof planContentIdentityLayouts>['layouts'][number] & {manifestSha256: string}>}} OnlineContentIdentityPlan */
+
+/**
+ * Validates compact root metadata once, preserving safe large logical offsets.
+ * @param {unknown} value
+ * @param {number} epoch
+ * @param {number} highWater
+ * @returns {OnlineContentRootManifest}
+ * @throws {TermContentIntegrityError} If the persisted directory is inconsistent.
+ */
+function parseOnlineContentRootManifest(value, epoch, highWater) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Reflect.get(value, 'version') !== 1 ||
+    !Number.isSafeInteger(epoch) || epoch < 0 || !Number.isSafeInteger(highWater) || highWater < 0) {
+        throw new TermContentIntegrityError('Online content root metadata has an unsupported or invalid manifest version');
+    }
+    if (epoch === 0 && Reflect.get(value, 'legacy') === true) { return {version: 1, legacy: true, regions: []}; }
+    const directory = /** @type {unknown} */ (Reflect.get(value, 'regions'));
+    if (epoch === 0 || Reflect.get(value, 'legacy') === true || !Array.isArray(directory) || directory.length > 32768) {
+        throw new TermContentIntegrityError('Online content root directory is missing or unsupported');
+    }
+    const regionIds = new Set();
+    const layoutIds = new Set();
+    let end = 0;
+    const regions = directory.map((/** @type {unknown} */ entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { throw new TermContentIntegrityError('Online content region is invalid'); }
+        const regionId = /** @type {unknown} */ (Reflect.get(entry, 'regionId'));
+        const layoutId = /** @type {unknown} */ (Reflect.get(entry, 'layoutId'));
+        const logicalStart = /** @type {unknown} */ (Reflect.get(entry, 'logicalStart'));
+        const logicalLength = /** @type {unknown} */ (Reflect.get(entry, 'logicalLength'));
+        if (typeof regionId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(regionId) ||
+        typeof layoutId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(layoutId) || regionIds.has(regionId) || layoutIds.has(layoutId) ||
+        typeof logicalStart !== 'number' || logicalStart !== end || typeof logicalLength !== 'number' ||
+        !Number.isSafeInteger(logicalLength) || logicalLength <= 0 || logicalLength > 128 * 1024 * 1024 || end > Number.MAX_SAFE_INTEGER - logicalLength) {
+            throw new TermContentIntegrityError('Online content root intervals are invalid');
+        }
+        regionIds.add(regionId);
+        layoutIds.add(layoutId);
+        end += logicalLength;
+        return {regionId, layoutId, logicalStart, logicalLength};
+    });
+    if (end !== highWater) { throw new TermContentIntegrityError('Online content root does not reach its logical high-water'); }
+    return {version: 1, regions};
+}
+
+/** @typedef {{rootId: string, epoch: number, logicalHighWater: number}} OnlineContentRootSnapshot */
+/** @typedef {{rootId: string, epoch: number, fileLocators: Map<string, import('./term-content-physical-file-store.js').ContentPhysicalLocator>, resolverData: {manifests: import('./term-content-layout.js').Manifest[], externalFrames: import('./term-content-layout.js').Frame[], files: import('./term-content-layout.js').PhysicalFile[], physicalFiles: import('./term-content-layout.js').PhysicalFile[], codecs: import('./term-content-layout.js').Codec[]}}} OnlineContentLayoutWindow */
+/** @typedef {{physicalFiles: TermContentPhysicalFileStore, windows: Map<string, OnlineContentLayoutWindow>, manifests: Map<string, {sha256: string, manifest: import('./term-content-layout.js').Manifest}>}} OnlineContentReadResources */
+
 export class DictionaryDatabase {
     constructor() {
         /** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static|null} */
@@ -552,6 +658,8 @@ export class DictionaryDatabase {
         this._importJournal = new DictionaryImportJournal();
         /** @type {import('dictionary-import-journal').DictionaryImportJournalRecord|null} */
         this._bulkImportJournalRecord = null;
+        /** @type {SparseTermContentSample|null} */
+        this._sparseTermContentSample = null;
         /** @type {boolean} */
         this._importJournalRecoveryPending = false;
         /** @type {boolean} */
@@ -572,7 +680,7 @@ export class DictionaryDatabase {
         this._termEntryContentMetaHash2Table = new Uint32Array(0);
         /** @type {Uint8Array} */
         this._termEntryContentMetaStateTable = new Uint8Array(0);
-        /** @type {Float64Array} */
+        /** @type {Float64Array} Empty until an ID differs from the import default zero. */
         this._termEntryContentMetaIdTable = new Float64Array(0);
         /** @type {Float64Array} */
         this._termEntryContentMetaOffsetTable = new Float64Array(0);
@@ -615,9 +723,26 @@ export class DictionaryDatabase {
         /** @type {number} */
         this._recentTermContentSourceBatchBytes = 0;
         /** @type {number} */
+        // eslint-disable-next-line @stylistic/semi
+        this._recentTermContentBoundaryBatchId = 0
+        /** @type {number} */
+        this._recentTermContentSourceCacheMaxBytes = this._computeRecentTermContentSourceCacheMaxBytes();
+        /** @type {number} */
         this._nextRecentTermContentSourceBatchId = 1;
         /** @type {boolean} */
         this._enableTermEntryContentDedup = true;
+        /** @type {boolean} Bounded group-local dedup defaults on; explicit false retains exact global dedup. */
+        this._experimentalGroupLocalContentDedup = true;
+        /** @type {GroupLocalContentDedupPolicy|null} */
+        this._groupLocalContentDedupPolicy = null;
+        /** @type {string|null} */
+        this._groupLocalContentDedupDictionary = null;
+        /** @type {Promise<void>|null} */
+        this._groupLocalContentDedupTail = null;
+        // Keep admission closed even if a flag/cache reset drops the policy
+        // while a finalizer is still awaiting durable rollback or publication.
+        /** @type {boolean} */
+        this._groupLocalContentDedupClosing = false;
         /** @type {Array<{hash1Table: Uint32Array, hash2Table: Uint32Array, indexTable: Uint32Array}>} */
         this._artifactTermContentDedupScratchPool = [];
         /** @type {Map<string, import('@sqlite.org/sqlite-wasm').PreparedStatement>} */
@@ -650,6 +775,8 @@ export class DictionaryDatabase {
         this._termFieldTextDecoder = new TextDecoder('utf-8', {ignoreBOM: true});
         /** @type {boolean} */
         this._termContentZstdInitialized = false;
+        /** @type {Map<string, {sha256: string, manifest: Record<string, unknown>}>} */
+        this._onlineContentLayoutManifestCache = new Map();
         /** @type {'baseline'|'raw-bytes'} */
         this._termContentStorageMode = TERM_CONTENT_STORAGE_MODE_BASELINE;
         /** @type {Map<string, boolean>} */
@@ -685,6 +812,20 @@ export class DictionaryDatabase {
         this._dictionaryNameByTermRecordStorage = new Map();
         /** @type {Map<string, string>} Publication identity, separate from display/storage names. */
         this._termRecordGenerationByStorage = new Map();
+        /** @type {Map<string, import('./dictionary-generation-media-store.js').GenerationMediaDescriptor>} */
+        this._generationMediaByDictionary = new Map();
+        /**
+         *
+         */
+        this._generationMediaStore = new DictionaryGenerationMediaStore();
+        /** @type {{generationId: string, descriptorKey: string|null, promise: Promise<void>, cancel: (() => void)|null, cleanup: Promise<void>|null}|null} */
+        this._generationMediaWrite = null;
+        /**
+         *
+         */
+        this._generationMediaReadEpoch = 0;
+        /** @type {{checkedCount: number, unavailable: Array<{dictionary: string, reason: string}>}|null} */
+        this._startupGenerationMediaHealth = null;
         /** @type {import('@sqlite.org/sqlite-wasm').sqlite3_module|null} */
         this._termsVtabModule = null;
         /** @type {boolean} */
@@ -727,10 +868,58 @@ export class DictionaryDatabase {
         this._lastBulkAddTermsMetrics = null;
         /** @type {TermContentOpfsStore} */
         this._termContentStore = new TermContentOpfsStore();
+        /**
+         *
+         */
+        this._onlineContentFileStore = new TermContentImmutableFileStore(void 0, assertTermContentOptimizationHeadroom);
+        /**
+         *
+         */
+        this._onlineContentPhysicalFileStore = new TermContentPhysicalFileStore();
+        /** @type {Map<string, OnlineContentLayoutWindow>} */
+        this._onlineContentLayoutWindowCache = new Map();
+        /**
+         *
+         */
+        this._onlineContentDictionaryCache = new Map();
+        /** @type {ContentStorageSnapshots|null} */
+        this._onlineContentSnapshots = null;
+        /** @type {string|null} */
+        this._onlineContentSnapshotsRootId = null;
+        /** @type {boolean} */
+        this._onlineContentPublicationRecoveryRequired = false;
+        /** @type {ReturnType<DictionaryDatabase['createOnlineContentOptimizationRunner']>|null} */
+        this._onlineContentOptimizationRunner = null;
+        /** @type {TermContentOptimizationReclaimer} */
+        this._onlineContentReclaimer = new TermContentOptimizationReclaimer({
+            getDb: () => this._requireDb(),
+            assertReady: () => {
+                this._assertOnlineContentMutationReady();
+                if (this._isOpening || this._onlineContentSnapshots === null) {
+                    throw new Error('Content reclamation requires an activated immutable root');
+                }
+                const durable = this._requireDb().selectObject('SELECT activeRootId, activeEpoch, logicalHighWater FROM termContentStorageState WHERE singleton = 1');
+                const snapshot = this._onlineContentSnapshots.current;
+                if (!durable || durable.activeRootId !== this._onlineContentSnapshotsRootId ||
+                durable.activeEpoch !== snapshot.epoch || durable.logicalHighWater !== snapshot.logicalHighWater) {
+                    throw new Error('Content reclamation requires an adopted runtime root');
+                }
+                this._termContentStore.assertRepackableRoot(snapshot.epoch, snapshot.logicalHighWater);
+            },
+            hasActiveLeases: () => this._onlineContentSnapshots?.hasActiveLeases ?? false,
+            removeFile: (file) => this._onlineContentPhysicalFileStore.remove(file),
+            confirmAutocommit: (db) => this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1,
+            quarantine: (errors) => {
+                this._onlineContentPublicationRecoveryRequired = true;
+                this._quarantineBulkImportConnection(errors);
+            },
+        });
         /** @type {TermContentBlockStore} */
         this._termContentBlockStore = new TermContentBlockStore(this._termContentStore, {
             blockTargetBytes: TERM_CONTENT_BLOCK_TARGET_BYTES,
         });
+        this._termContentBlockStore.setOnlineFrameResolver(this._resolveOnlineContentFrame.bind(this));
+        this._termContentBlockStore.setReadContextProvider(this._acquireTermContentReadContext.bind(this));
         /** @type {import('./term-content-block-store.js').TermContentBlockImportSession|null} */
         this._termContentBlockImportSession = null;
         /** @type {TermRecordOpfsStore} */
@@ -759,6 +948,21 @@ export class DictionaryDatabase {
             return;
         }
         await this._prepareOnce(false);
+        await this._resetEmptyOnlineContentStorage();
+    }
+
+    /**
+     * Reuse the dictionary-only purge once no committed dictionary can retain
+     * content. The same check on startup retries an interrupted final delete.
+     * @returns {Promise<void>}
+     */
+    async _resetEmptyOnlineContentStorage() {
+        if (this._onlineContentSnapshots === null || this._onlineContentSnapshots.hasActiveLeases ||
+        this._isOpening || this._isBulkImportInProgress() || this._hasUnresolvedImportJournal() ||
+        this._closingPromise !== null || this._purgingPromise !== null ||
+        this._onlineContentPublicationRecoveryRequired) { return; }
+        if (this._requireDb().selectValue('SELECT 1 FROM dictionaries LIMIT 1') === 1) { return; }
+        await this.purge();
     }
 
     /**
@@ -783,7 +987,9 @@ export class DictionaryDatabase {
             this._isOpening = true;
             try {
                 await this._openConnection();
-                await initializeTermContentZstd();
+                // Opening the connection restores the committed dictionary mappings.
+                // Keep the eager first import while allowing populated profiles to open for reads.
+                await initializeTermContentZstd(void 0, {prewarmWorkers: this._termRecordStorageNameByDictionary.size === 0});
                 this._termContentZstdInitialized = true;
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();
@@ -799,11 +1005,14 @@ export class DictionaryDatabase {
                     this._refreshTermRecordStorageNameMappings();
                     await this._cleanupMissingTermRecordShards();
                 }
+                await this._checkStartupGenerationMediaHealth();
+
+                this._confirmOnlineContentConnectionRecovery();
 
                 // keep existing draw worker split behaviour.
                 const isWorker = self.constructor.name !== 'Window';
                 if (!isWorker && this._worker === null) {
-                    this._worker = new Worker(new URL('dictionary-database-worker-main.js', import.meta.url), {type: 'module'});
+                    this._worker = new Worker(new URL('dictionary-database-worker-main.js?opfs-disable', import.meta.url), {type: 'module'});
                     this._worker.addEventListener('error', (event) => {
                         log.log('Worker terminated with error:', event);
                     });
@@ -870,6 +1079,7 @@ export class DictionaryDatabase {
         /** @type {Error[]} */
         const errors = [];
         try {
+            if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail.catch(() => {}); }
             const db = this._requireDb();
             if (this._bulkImportJournalRecord !== null) {
                 await this._rollbackBulkImport(db, errors, true, true);
@@ -897,6 +1107,8 @@ export class DictionaryDatabase {
      * @param {Error[]} errors
      */
     _releaseRuntimeConnection(errors) {
+        this._invalidateGenerationMediaReads();
+        this._startupGenerationMediaHealth = null;
         try {
             this._termContentBlockImportSession?.close();
         } catch (error) {
@@ -907,6 +1119,7 @@ export class DictionaryDatabase {
         this._clearSharedGlossaryArtifactCaches();
         this._clearTermsVtabCursorState();
         this._termsVtabModuleRegistered = false;
+        this._onlineContentPhysicalFileStore.invalidate();
         const db = this._db;
         this._db = null;
         this._bulkImportTransactionOpen = false;
@@ -954,6 +1167,8 @@ export class DictionaryDatabase {
         }
         const db = this._requireDb();
         this._transitionBulkImportState(BULK_IMPORT_STATE_ACTIVE, BULK_IMPORT_STATE_FINALIZING);
+        this._groupLocalContentDedupClosing = this._experimentalGroupLocalContentDedup ||
+        this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
         return db;
     }
 
@@ -967,6 +1182,9 @@ export class DictionaryDatabase {
         }
         const expectedState = this._bulkImportState;
         this._transitionBulkImportState(expectedState, BULK_IMPORT_STATE_FINALIZING);
+        this._groupLocalContentDedupClosing = this._experimentalGroupLocalContentDedup ||
+        this._groupLocalContentDedupPolicy !== null || this._groupLocalContentDedupTail !== null;
+        this._invalidateGenerationMediaReads();
     }
 
     /** Waits until active import setup has either completed or cleaned itself up. */
@@ -995,6 +1213,10 @@ export class DictionaryDatabase {
 
     /** Returns the lifecycle to idle after setup or finalization cleanup. */
     _endBulkImportLifecycle() {
+        this._sparseTermContentSample = null;
+        this._resetGroupLocalContentDedupPolicy();
+        this._groupLocalContentDedupClosing = false;
+        this._generationMediaWrite = null;
         if (this._bulkImportState === BULK_IMPORT_STATE_IDLE) { return; }
         if (this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
             this._transitionBulkImportState(BULK_IMPORT_STATE_ACTIVE, BULK_IMPORT_STATE_IDLE);
@@ -1010,7 +1232,9 @@ export class DictionaryDatabase {
         return this._bulkImportState === BULK_IMPORT_STATE_ACTIVE || this._bulkImportState === BULK_IMPORT_STATE_FINALIZING;
     }
 
-    /** @returns {boolean} */
+    /**
+     * @returns {boolean}
+     */
     _hasUnresolvedImportJournal() {
         return this._bulkImportJournalRecord !== null || this._importJournalRecoveryPending;
     }
@@ -1085,8 +1309,20 @@ export class DictionaryDatabase {
             await this._endBulkImportStoreSessions(errors, rollbackTermContent, rollbackTermRecords);
             return sqliteRollbackSucceeded;
         }
+        if (!sqliteRollbackSucceeded) {
+            // Join writers without restoring or deleting potentially published
+            // bytes. Open recovery uses the durable SQLite receipt.
+            const mediaWrite = this._generationMediaWrite;
+            if (mediaWrite !== null) {
+                mediaWrite.cancel?.();
+                await mediaWrite.promise.catch(() => {});
+            }
+            await this._endBulkImportStoreSessions(errors, rollbackTermContent, rollbackTermRecords);
+            this._importJournalRecoveryPending = true;
+            return false;
+        }
 
-        const operations = [];
+        const operations = [this._rollbackGenerationMedia(journalRecord.sessionId)];
         if (rollbackTermContent) {
             operations.push(Promise.resolve().then(() => this._termContentStore.rollbackImportSession(journalRecord.contentCheckpoint)));
         }
@@ -1113,7 +1349,9 @@ export class DictionaryDatabase {
         return rollbackSucceeded;
     }
 
-    /** @param {Error[]} errors */
+    /**
+     * @param {Error[]} errors
+     */
     _closeBulkImportBlockSession(errors) {
         try {
             this._termContentBlockImportSession?.close();
@@ -1156,24 +1394,22 @@ export class DictionaryDatabase {
         }
     }
 
-    /** @param {Error[]} errors */
+    /**
+     * @param {Error[]} errors
+     */
     _quarantineBulkImportConnection(errors) {
         this._releaseRuntimeConnection(errors);
     }
 
     /**
-     * @param {boolean} clearImportJournal
      * @returns {Promise<Error[]>}
      */
-    async _collectPersistentStoreResetErrors(clearImportJournal) {
-        const operations = [
-            this._termContentStore.reset(),
+    async _collectPersistentStoreResetErrors() {
+        const results = await Promise.allSettled([
+            this._termContentStore.reset({purgeImmutable: true}),
             this._termRecordStore.reset(),
-        ];
-        if (clearImportJournal) {
-            operations.push(this._importJournal.clear());
-        }
-        const results = await Promise.allSettled(operations);
+            this._generationMediaStore.reset(),
+        ]);
         return results
             .filter((result) => result.status === 'rejected')
             .map((result) => toError(result.reason));
@@ -1306,8 +1542,12 @@ export class DictionaryDatabase {
         return this._startupCleanupMissingTermRecordShardsSummary;
     }
 
-    /** @returns {Promise<string>} The identity of the import session acquired by this call. */
-    async startBulkImport() {
+    /**
+     * @param {boolean} [sampleSparseTermContent]
+     * @param {{primaryKey: number, title: string}|null} [firstWriterPlaceholder]
+     * @returns {Promise<string>} The identity of the import session acquired by this call.
+     */
+    async startBulkImport(sampleSparseTermContent = false, firstWriterPlaceholder = null) {
         if (this._isOpening || this._closingPromise !== null || this._purgingPromise !== null) {
             throw new Error('Cannot start a dictionary bulk import while the database lifecycle is busy');
         }
@@ -1315,7 +1555,8 @@ export class DictionaryDatabase {
         // Reserve ownership before the first await so two import requests cannot
         // initialize overlapping journals and OPFS sessions.
         this._beginBulkImportLifecycle();
-        const setupPromise = this._startBulkImportSetup(db);
+        prewarmTermContentCompression();
+        const setupPromise = this._startBulkImportSetup(db, sampleSparseTermContent, firstWriterPlaceholder);
         this._bulkImportSetupPromise = setupPromise;
         try {
             return await setupPromise;
@@ -1328,9 +1569,11 @@ export class DictionaryDatabase {
 
     /**
      * @param {import('@sqlite.org/sqlite-wasm').Database} db
+     * @param {boolean} sampleSparseTermContent
+     * @param {{primaryKey: number, title: string}|null} firstWriterPlaceholder
      * @returns {Promise<string>}
      */
-    async _startBulkImportSetup(db) {
+    async _startBulkImportSetup(db, sampleSparseTermContent, firstWriterPlaceholder = null) {
         try {
             if (this._importJournalRecoveryPending) {
                 await this._recoverInterruptedImportSession();
@@ -1356,6 +1599,48 @@ export class DictionaryDatabase {
                     await Promise.allSettled(checkpointReads);
                     throw error;
                 }
+                // Experimental first-import writer. Reserve the exclusive zero-length
+                // handle before creating a rollback target. A stale physical size
+                // must never create a journal that would truncate another owner.
+                if (
+                    firstWriterPlaceholder !== null &&
+                    contentCheckpoint.version !== 2 &&
+                    recordCheckpoint.shards.length === 0 &&
+                    this._onlineContentSnapshots === null &&
+                    !this._onlineContentPublicationRecoveryRequired &&
+                    this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1 &&
+                    (firstWriterPlaceholder === null || (
+                        Number.isSafeInteger(firstWriterPlaceholder.primaryKey) && firstWriterPlaceholder.primaryKey > 0 &&
+                        typeof firstWriterPlaceholder.title === 'string' && firstWriterPlaceholder.title.length > 0
+                    )) &&
+                    db.selectValue(`SELECT 1
+                        FROM termContentStorageState AS s
+                        JOIN termContentStorageRoots AS r ON r.rootId = s.activeRootId
+                        WHERE s.singleton = 1 AND s.activeRootId = 'legacy-root-v0'
+                            AND s.activeEpoch = 0 AND s.logicalHighWater = 0
+                            AND r.state = 'active' AND r.epoch = 0 AND r.logicalHighWater = 0
+                            AND (
+                                ($placeholderId IS NULL AND NOT EXISTS (SELECT 1 FROM dictionaries)) OR
+                                ($placeholderId IS NOT NULL AND EXISTS (
+                                    SELECT 1 FROM dictionaries AS pending
+                                    WHERE pending.id = $placeholderId AND pending.title = $placeholderTitle COLLATE BINARY
+                                        AND CASE WHEN json_valid(pending.summaryJson) THEN
+                                            json_type(pending.summaryJson, '$.importSuccess') = 'false'
+                                            AND json_type(pending.summaryJson, '$.storageGenerationId') IS NULL
+                                            AND json_type(pending.summaryJson, '$.transientUpdateStage') IS NULL
+                                            AND json_type(pending.summaryJson, '$.updateSessionToken') IS NULL
+                                            ELSE 0 END
+                                ) AND NOT EXISTS (SELECT 1 FROM dictionaries WHERE id <> $placeholderId))
+                            )
+                            AND NOT EXISTS (SELECT 1 FROM termEntryContent)
+                            AND NOT EXISTS (SELECT 1 FROM sharedGlossaryArtifacts)
+                            AND NOT EXISTS (SELECT 1 FROM media)`, {
+                        $placeholderId: firstWriterPlaceholder?.primaryKey ?? null,
+                        $placeholderTitle: firstWriterPlaceholder?.title ?? null,
+                    }) === 1
+                ) {
+                    termContentSessionStartAttempted = await this._termContentStore.reserveFirstLegacySyncWriter(contentCheckpoint);
+                }
                 this._bulkImportJournalRecord = {
                     version: 1,
                     sessionId: createDictionaryImportSessionId(),
@@ -1364,15 +1649,36 @@ export class DictionaryDatabase {
                     createdAt: Date.now(),
                 };
                 await this._importJournal.write(this._bulkImportJournalRecord);
+                if (
+                    sampleSparseTermContent && contentCheckpoint.version !== 2 &&
+                    contentCheckpoint.segments.every(({fileLength}) => fileLength === 0) &&
+                    recordCheckpoint.shards.length === 0
+                ) {
+                    this._sparseTermContentSample = {
+                        filter: new Uint32Array(SPARSE_TERM_CONTENT_FILTER_BITS / 32),
+                        sampledGroups: 0,
+                        sampledCandidates: 0,
+                        sampledHits: 0,
+                        possibleRepeatBytes: 0,
+                        stockCapacityHint: 0,
+                        groups: [],
+                    };
+                }
                 termContentSessionStartAttempted = true;
-                await this._termContentStore.beginImportSession();
+                await this._termContentStore.beginImportSession(contentCheckpoint);
                 termRecordSessionStartAttempted = true;
                 await this._termRecordStore.beginImportSession();
                 this._applyImportPragmas();
                 this._deferTermsVirtualTableSync = true;
                 this._termsVirtualTableDirty = false;
-                for (const dropIndexSql of this._createDropIndexesSql()) {
-                    db.exec(dropIndexSql);
+                // Schema initialization already removes disabled secondary
+                // indexes before this connection can accept an import. Only
+                // the enabled policy recreates indexes between imports.
+                if (this._enableSqliteSecondaryIndexes) {
+                    for (const dropIndexSql of this._createDropIndexesSql()) {
+                        // eslint-disable-next-line @stylistic/semi
+                        db.exec(dropIndexSql)
+                    }
                 }
                 this._clearTermEntryContentMetaCaches();
                 this._termContentBlockImportSession?.close();
@@ -1418,6 +1724,7 @@ export class DictionaryDatabase {
         const errors = [];
         let rollbackSucceeded = true;
         try {
+            if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail.catch(() => {}); }
             rollbackSucceeded = await this._rollbackBulkImport(db, errors, true, true);
             this._restoreRuntimeAfterBulkImportFailure(db, errors);
             if (!rollbackSucceeded || errors.length > 0) {
@@ -1482,6 +1789,8 @@ export class DictionaryDatabase {
             let termRecordLookupIndexWriteBytes = 0;
             let termRecordLookupIndexAwaitMs = 0;
             let termRecordLookupIndexMaxQueuedBytes = 0;
+            let termRecordLookupIndexWorkerFileCount = 0;
+            let referenceTableFieldChunkCount = 0;
             let termsVirtualTableSyncMs = 0;
             let createIndexesMs = 0;
             let createIndexesCheckpointCount = 0;
@@ -1496,7 +1805,14 @@ export class DictionaryDatabase {
             let termContentSessionEnded = false;
             let termRecordSessionEnded = false;
             let sqlitePublished = false;
+            /** @type {{checkpoint: import('dictionary-import-journal').TermContentArenaCheckpoint, expected: OnlineContentStorageState, rootId: string, plan: OnlineContentIdentityPlan, committed: OnlineContentRootSnapshot|null}|null} */
+            let arenaPublication = null;
             try {
+                if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail; }
+                const generationMedia = publication?.summary.generationMedia;
+                if (this._generationMediaWrite !== null || typeof generationMedia !== 'undefined') {
+                    await this._awaitGenerationMediaPublication(generationMedia);
+                }
                 const tTermContentEndImportSessionStart = safePerformance.now();
                 const termContentEndImportSessionPromise = this._termContentStore.endImportSession()
                     .then(() => {
@@ -1548,6 +1864,8 @@ export class DictionaryDatabase {
                             termRecordLookupIndexWriteBytes = metrics.lookupIndexWriteBytes ?? 0;
                             termRecordLookupIndexAwaitMs = metrics.lookupIndexAwaitMs ?? 0;
                             termRecordLookupIndexMaxQueuedBytes = metrics.lookupIndexMaxQueuedBytes ?? 0;
+                            termRecordLookupIndexWorkerFileCount = metrics.lookupIndexWorkerFileCount ?? 0;
+                            referenceTableFieldChunkCount = metrics.referenceTableFieldChunkCount ?? 0;
                         }
                     });
                 const endImportSessionResults = await Promise.allSettled([
@@ -1562,6 +1880,17 @@ export class DictionaryDatabase {
                 }
                 if (endImportSessionErrors.length > 1) {
                     throw new AggregateError(endImportSessionErrors, 'Failed to finalize dictionary import storage');
+                }
+                const contentCheckpoint = this._bulkImportJournalRecord?.contentCheckpoint;
+                if (contentCheckpoint?.version === 2) {
+                    const sealed = await this._termContentStore.sealImportArena();
+                    const expected = this.getOnlineContentStorageState();
+                    if (sealed.storageEpoch !== expected.epoch || sealed.logicalStart !== expected.logicalHighWater) {
+                        throw new Error('Sealed import arena does not extend its committed content root');
+                    }
+                    const rootId = `import-${this._bulkImportJournalRecord.sessionId}`;
+                    const plan = await this._prepareOnlineContentIdentityPlan(rootId, sealed.logicalStart, sealed.logicalHighWater, sealed.files);
+                    arenaPublication = {checkpoint: contentCheckpoint, expected, rootId, plan, committed: null};
                 }
                 if (this._termsVirtualTableDirty) {
                     const tTermsVirtualTableSyncStart = safePerformance.now();
@@ -1593,24 +1922,65 @@ export class DictionaryDatabase {
                             1,
                         );
                     }
+                    const requiredSchemaVersion = referenceTableFieldChunkCount > 0 ?
+                        REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION :
+                        (isGenerationMediaDescriptor(publication?.summary.generationMedia) ? PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION : 0);
+                    if (requiredSchemaVersion > 0) {
+                        // Actual new-format bytes and the publication become durable
+                        // together. Online and media imports must preserve this floor.
+                        this._raiseDictionaryStorageVersion(requiredSchemaVersion);
+                    }
                     db.exec({
                         sql: 'INSERT OR REPLACE INTO dictionaryImportPublications (sessionId, publishedAt) VALUES (?, ?)',
                         bind: [sessionId, Date.now()],
                     });
+                    if (arenaPublication !== null) {
+                        arenaPublication.committed = this._insertOnlineContentIdentityRoot(arenaPublication.expected, arenaPublication.rootId, arenaPublication.plan, sessionId);
+                    }
+                    // Before online layout activation, the legacy stream is
+                    // still authoritative. Advance its logical high-water in
+                    // the same import transaction as the dictionary summary.
+                    const importedContentHighWater = this._termContentStore.getLogicalLength();
+                    db.exec({
+                        sql: `UPDATE termContentStorageRoots
+                            SET logicalHighWater = $highWater
+                            WHERE rootId = 'legacy-root-v0' AND state = 'active'
+                                AND EXISTS (SELECT 1 FROM termContentStorageState
+                                    WHERE singleton = 1 AND activeRootId = 'legacy-root-v0')`,
+                        bind: {$highWater: importedContentHighWater},
+                    });
+                    db.exec({
+                        sql: `UPDATE termContentStorageState SET logicalHighWater = $highWater
+                            WHERE singleton = 1 AND activeRootId = 'legacy-root-v0'`,
+                        bind: {$highWater: importedContentHighWater},
+                    });
                     const tCommitStart = safePerformance.now();
                     db.exec('COMMIT');
-                    commitMs = safePerformance.now() - tCommitStart;
-                    this._bulkImportTransactionOpen = false;
                     sqlitePublished = true;
-                    if (publication !== null) {
-                        this._termRecordGenerationByStorage.set(this._getSummaryTermRecordStorageName(publication.summary, publication.summary.title), sessionId);
-                    }
-                    // SQLite now owns the published state. A failed journal
-                    // deletion must not let close() roll the committed OPFS
-                    // data back in this process.
+                    this._bulkImportTransactionOpen = false;
+                    // The durable receipt now owns recovery. Detach the live
+                    // rollback journal before any fallible housekeeping.
                     this._bulkImportJournalRecord = null;
+                    this._importJournalRecoveryPending = true;
+                    commitMs = safePerformance.now() - tCommitStart;
+                    if (arenaPublication !== null) {
+                        if (arenaPublication.committed === null) { throw new Error('Content arena publication receipt is missing'); }
+                        await this._termContentStore.adoptImportArena(arenaPublication.checkpoint, {
+                            storageEpoch: arenaPublication.committed.epoch,
+                            logicalHighWater: arenaPublication.committed.logicalHighWater,
+                        });
+                        this._onlineContentLayoutWindowCache.clear();
+                        this.getOnlineContentStorageState();
+                    }
+                    if (publication !== null) {
+                        const storageName = this._getSummaryTermRecordStorageName(publication.summary, publication.summary.title);
+                        this._termRecordGenerationByStorage.set(storageName, sessionId);
+                        this._setGenerationMediaDescriptor(publication.summary.title, publication.summary.generationMedia);
+                        this._termRecordStore.publishExactLookupRoute?.(storageName);
+                    }
                     try {
                         await this._importJournal.clear();
+                        this._importJournalRecoveryPending = false;
                         this._deleteImportPublicationMarkerBestEffort(sessionId);
                     } catch (error) {
                         this._importJournalRecoveryPending = true;
@@ -1668,6 +2038,7 @@ export class DictionaryDatabase {
                         `termRecordLookupIndexWriteBytes=${termRecordLookupIndexWriteBytes} ` +
                         `termRecordLookupIndexAwait=${termRecordLookupIndexAwaitMs.toFixed(1)}ms ` +
                         `termRecordLookupIndexMaxQueuedBytes=${termRecordLookupIndexMaxQueuedBytes} ` +
+                        `termRecordLookupIndexWorkerFiles=${termRecordLookupIndexWorkerFileCount} ` +
                         `termsVtabSync=${termsVirtualTableSyncMs.toFixed(1)}ms ` +
                         `createIndexes=${createIndexesMs.toFixed(1)}ms ` +
                         `cacheReset=${cacheResetMs.toFixed(1)}ms ` +
@@ -1715,6 +2086,7 @@ export class DictionaryDatabase {
                     compressionExperiments: this._termContentBlockStore.getDiagnostics().compressionExperiments,
                     termRecordLookupIndexAwaitMs,
                     termRecordLookupIndexMaxQueuedBytes,
+                    termRecordLookupIndexWorkerFileCount,
                     termsVirtualTableSyncMs,
                     createIndexesMs,
                     createIndexesCheckpointCount,
@@ -1723,6 +2095,22 @@ export class DictionaryDatabase {
                     totalMs,
                 };
             } catch (e) {
+                const sessionId = this._bulkImportJournalRecord?.sessionId;
+                if (!sqlitePublished && typeof sessionId === 'string' && this._hasDurableImportPublication(sessionId)) {
+                    // COMMIT may succeed while its wrapper/acknowledgement throws.
+                    // Never compensate by deleting files now owned by that commit.
+                    sqlitePublished = true;
+                    this._bulkImportTransactionOpen = false;
+                    if (arenaPublication?.committed) {
+                        try {
+                            await this._termContentStore.adoptImportArena(arenaPublication.checkpoint, {
+                                storageEpoch: arenaPublication.committed.epoch,
+                                logicalHighWater: arenaPublication.committed.logicalHighWater,
+                            });
+                            this.getOnlineContentStorageState();
+                        } catch (adoptionError) { cleanupErrors.push(toError(adoptionError)); }
+                    }
+                }
                 operationError = toError(e);
             } finally {
                 let rollbackSucceeded = true;
@@ -1804,10 +2192,12 @@ export class DictionaryDatabase {
     }
 
     /**
-     * @param {import('dictionary-importer').ImportExperiments & {termContentStorageMode?: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, artifactFixedPackMinTotalRows?: number|null, queueTermContentWrites?: boolean, termContentBlockTargetBytes?: number|null}} [options]
+     * @param {import('dictionary-importer').ImportExperiments & {termContentStorageMode?: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows?: number|null, queueTermContentWrites?: boolean, termContentBlockTargetBytes?: number|null}} [options]
      */
     setImportOptimizationFlags(options = {}) {
         this._termContentBlockStore.setCompressionExperiments(options);
+        this._termRecordStore.setImportExperiments(options);
+        this._experimentalGroupLocalContentDedup = typeof options.experimentalGroupLocalContentDedup === 'undefined' || options.experimentalGroupLocalContentDedup === true;
         this._adaptiveTermBulkAddBatchSize = true;
         this._retryBeginImmediateTransaction = false;
         this._skipIntraBatchContentDedup = false;
@@ -1832,6 +2222,7 @@ export class DictionaryDatabase {
         this._termContentStore.setWriteCoalesceMaxChunksOverride(null);
         this._termContentStore.setQueueImportWritesEnabled(options.queueTermContentWrites === true);
         this._termRecordStore.setExpectedImportBytes(options.expectedTermRecordImportBytes ?? null);
+        this._termRecordStore.setRawTermBankSourceBytes(options.rawTermBankSourceBytes ?? null);
     }
 
     /**
@@ -1869,11 +2260,36 @@ export class DictionaryDatabase {
                 // Setup performs its own rollback; purge still resets all persistence.
             }
         }
+        if (this._onlineContentSnapshots?.hasActiveLeases) {
+            throw new Error('Cannot purge dictionary content while physical read leases are active');
+        }
+        const previousBulkImportState = this._bulkImportState;
         this._beginExclusiveDatabaseCleanup();
+        let root;
+        try {
+            root = await this._getDictionaryPurgeRoot();
+            if (root === null) { throw new Error('Dictionary database purge requires OPFS'); }
+            // The presence of this file is the durable intent. No file contents
+            // are needed, so a crash during creation is safe on either side.
+            await root.getFileHandle(DICTIONARY_PURGE_MARKER, {create: true});
+        } catch (error) {
+            this._transitionBulkImportState(BULK_IMPORT_STATE_FINALIZING, previousBulkImportState);
+            this._groupLocalContentDedupClosing = false;
+            throw error;
+        }
 
         /** @type {Error[]} */
         const errors = [];
         try {
+            if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail.catch(() => {}); }
+            // An early media writer may still be waiting for the index the
+            // abandoned import will never supply. Cancel before joining it.
+            const mediaWrite = this._generationMediaWrite;
+            if (mediaWrite !== null) {
+                mediaWrite.cancel?.();
+                await mediaWrite.promise.catch(() => {});
+                await mediaWrite.cleanup?.catch(() => {});
+            }
             if (this._db !== null) {
                 if (this._bulkImportTransactionOpen) {
                     try {
@@ -1891,8 +2307,13 @@ export class DictionaryDatabase {
                     errors.push(toError(error));
                 }
             }
+            this._onlineContentSnapshots = null;
+            this._onlineContentSnapshotsRootId = null;
+            this._onlineContentLayoutWindowCache.clear();
+            this._onlineContentLayoutManifestCache.clear();
+            this._onlineContentDictionaryCache.clear();
+            this._onlineContentPhysicalFileStore.invalidate();
             this._releaseRuntimeConnection(errors);
-            errors.push(...await this._collectPersistentStoreResetErrors(true));
             this._bulkImportTransactionOpen = false;
             this._bulkImportJournalRecord = null;
             this._importJournalRecoveryPending = false;
@@ -1909,12 +2330,7 @@ export class DictionaryDatabase {
 
             let result = false;
             try {
-                result = await deleteOpfsDatabaseFiles();
-            } catch (error) {
-                errors.push(toError(error));
-            }
-
-            try {
+                result = await this._finishPersistentDictionaryPurge(root);
                 await this._prepareOnce(true);
             } catch (error) {
                 errors.push(toError(error));
@@ -1964,6 +2380,7 @@ export class DictionaryDatabase {
         /** @type {number[]} */
         const counts = [];
         const termRecordStorageName = this._getTermRecordStorageName(dictionaryName);
+        const mediaGeneration = this._generationMediaByDictionary.has(dictionaryName) ? this._termRecordGenerationByStorage.get(termRecordStorageName) : void 0;
         await this._termRecordStore.ensureDictionariesLoaded([termRecordStorageName]);
         const termCount = this._getDirectDictionaryRecordCount(dictionaryName);
         progressData.count += termCount;
@@ -2053,6 +2470,14 @@ export class DictionaryDatabase {
         }
         ++progressData.storesProcesed;
         reportPostCommitProgress('term-record-delete');
+
+        if (typeof mediaGeneration === 'string' && ![...this._termRecordGenerationByStorage.values()].includes(mediaGeneration)) {
+            try {
+                await this._generationMediaStore.remove(mediaGeneration);
+            } catch (error) {
+                reportCleanupFailure('generation-media-delete', error);
+            }
+        }
 
         try {
             await this._cleanupTermContentAfterDictionaryDelete();
@@ -2158,6 +2583,13 @@ null;
                 this._getTermRecordStorageName(sourceTitle);
             nextSummary.termRecordStorageName = fallbackStorageName;
             nextSummary.storageGenerationId = this._getSummaryStorageGenerationId(parsedSummary, fallbackStorageName);
+            // A caller-supplied title override cannot rebind media ownership.
+            const generationMedia = parsedSummary !== null ? /** @type {unknown} */ (Reflect.get(parsedSummary, 'generationMedia')) : null;
+            if (isGenerationMediaDescriptor(generationMedia)) {
+                nextSummary.generationMedia = generationMedia;
+            } else {
+                delete nextSummary.generationMedia;
+            }
             if (parsedSummary !== null && typeof Reflect.get(parsedSummary, 'storageImportOperationId') === 'string') {
                 nextSummary.storageImportOperationId = Reflect.get(parsedSummary, 'storageImportOperationId');
             } else {
@@ -2178,7 +2610,7 @@ null;
             transientUpdateStage: stage,
             updateSessionToken: transientSessionToken,
         });
-        const metadataRenames = /** @type {Array<{sourceTitle: string, targetTitle: string, storageName: string, generationId: string}>} */ ([]);
+        const metadataRenames = /** @type {Array<{sourceTitle: string, targetTitle: string, storageName: string, generationId: string, generationMedia: unknown}>} */ ([]);
         /**
          * @param {string} sourceTitle
          * @param {string} targetTitle
@@ -2234,7 +2666,13 @@ null;
                 db.exec({sql: 'DELETE FROM dictionaryStorageHealth WHERE title = $title', bind: {$title: targetTitle}});
                 db.exec({sql: 'UPDATE dictionaryStorageHealth SET title = $toTitle WHERE title = $fromTitle', bind: {$fromTitle: sourceTitle, $toTitle: targetTitle}});
             }
-            metadataRenames.push({sourceTitle, targetTitle, storageName: termRecordStorageName, generationId: this._getSummaryStorageGenerationId(nextSummary, targetTitle)});
+            metadataRenames.push({
+                sourceTitle,
+                targetTitle,
+                storageName: termRecordStorageName,
+                generationId: this._getSummaryStorageGenerationId(nextSummary, targetTitle),
+                generationMedia: nextSummary.generationMedia,
+            });
             this._lastReplaceDictionaryTitleDebug = {
                 ...this._lastReplaceDictionaryTitleDebug,
                 [debugKey]: snapshotRows(),
@@ -2305,8 +2743,9 @@ null;
         }
         // Publish all mappings only after COMMIT, removing prior owners first.
         for (const {sourceTitle} of metadataRenames) { this._unregisterTermRecordStorageName(sourceTitle); }
-        for (const {targetTitle, storageName, generationId} of metadataRenames) {
+        for (const {targetTitle, storageName, generationId, generationMedia} of metadataRenames) {
             this._registerTermRecordStorageName(targetTitle, storageName, generationId);
+            this._setGenerationMediaDescriptor(targetTitle, generationMedia);
         }
         this._termsVirtualTableDirty = true;
         this._clearBulkImportRuntimeCaches();
@@ -2356,7 +2795,9 @@ null;
             }
             // Commit metadata removal before resetting OPFS. An interruption
             // may leave unreferenced bytes, but never offsets into deleted data.
-            await this._termContentStore.reset();
+            await (this._onlineContentSnapshots === null ?
+                this._termContentStore.reset() :
+                this._resetEmptyOnlineContentStorage());
             return;
         }
         await this._beginImmediateTransaction(db);
@@ -2561,6 +3002,7 @@ null;
     _unregisterTermRecordStorageName(dictionaryName) {
         const storageName = this._termRecordStorageNameByDictionary.get(dictionaryName);
         this._termRecordStorageNameByDictionary.delete(dictionaryName);
+        this._generationMediaByDictionary.delete(dictionaryName);
         if (typeof storageName !== 'undefined' && this._dictionaryNameByTermRecordStorage.get(storageName) === dictionaryName) {
             this._dictionaryNameByTermRecordStorage.delete(storageName);
             this._termRecordGenerationByStorage.delete(storageName);
@@ -2574,6 +3016,7 @@ null;
         this._termRecordStorageNameByDictionary.clear();
         this._dictionaryNameByTermRecordStorage.clear();
         this._termRecordGenerationByStorage.clear();
+        this._generationMediaByDictionary.clear();
         for (const row of rows) {
             const title = this._asString(row.title);
             if (title.length === 0) { continue; }
@@ -2588,6 +3031,19 @@ null;
                 this._getSummaryTermRecordStorageName(summary, title),
                 this._getSummaryStorageGenerationId(summary, title),
             );
+            this._setGenerationMediaDescriptor(title, Reflect.get(summary, 'generationMedia'));
+        }
+    }
+
+    /**
+     * @param {string} title
+     * @param {unknown} descriptor
+     */
+    _setGenerationMediaDescriptor(title, descriptor) {
+        if (isGenerationMediaDescriptor(descriptor)) {
+            this._generationMediaByDictionary.set(title, {...descriptor});
+        } else {
+            this._generationMediaByDictionary.delete(title);
         }
     }
 
@@ -3117,20 +3573,28 @@ null;
                 dictionaryNames: requestedDictionaryNames,
             }));
         }
-        await this._ensureDirectTermIndexesLoaded(requestedDictionaryNames);
+        const routeOwner = matchType === 'exact' ? this._termRecordStore.getExactLookupRouteOwner?.() ?? null : null;
+        const routedName = routeOwner === null ?
+void 0 :
+            requestedDictionaryNames.find((name) => this._getTermRecordStorageName(name) === routeOwner);
+        /** @type {import('./term-record-opfs-store.js').ExactLookupView|null} */
+        let view = null;
+        if (typeof routedName === 'undefined') {
+            await this._ensureDirectTermIndexesLoaded(requestedDictionaryNames);
+        } else {
+            if (requestedDictionaryNames.length > 1) {
+                // Publish the other owners first so the scoped read checks
+                // every active dictionary for overlapping record IDs.
+                await this._ensureDirectTermIndexesLoaded(requestedDictionaryNames.filter((name) => name !== routedName));
+            }
+            view = await this._termRecordStore.prepareExactLookupView(this._getTermRecordStorageName(routedName), termList);
+            if (view === null) { await this._ensureDirectTermIndexesLoaded([routedName]); }
+        }
         this._assertTermLookupGeneration(generation);
         if (typeof observedAvailability !== 'undefined') {
             observedAvailability.push(...this.getDictionaryAvailability(requestedDictionaryNames));
         }
-        const isDictionaryAvailable = Reflect.get(this._termRecordStore, 'isDictionaryAvailable');
-        const dictionaryNames = typeof isDictionaryAvailable === 'function' ?
-            requestedDictionaryNames.filter(
-                (dictionaryName) => isDictionaryAvailable.call(
-                    this._termRecordStore,
-                    this._getTermRecordStorageName(dictionaryName),
-                ),
-            ) :
-            requestedDictionaryNames;
+        const dictionaryNames = this._getLookupAvailableTermDictionaryNames(requestedDictionaryNames);
         if (dictionaryNames.length === 0) {
             return [];
         }
@@ -3171,7 +3635,7 @@ null;
             for (let i = 0; i < termList.length; ++i) {
                 const term = termList[i];
                 const termPresenceKey = this._createTermExactPresenceCacheKey(dictionaryCacheKey, term);
-                const cachedPresence = this._termExactPresenceCache.get(termPresenceKey);
+                const cachedPresence = view === null ? this._termExactPresenceCache.get(termPresenceKey) : void 0;
                 if (cachedPresence === false) {
                     continue;
                 }
@@ -3198,24 +3662,30 @@ null;
                 const cacheableReadingIds = [];
                 const termPresenceKey = this._createTermExactPresenceCacheKey(dictionaryCacheKey, term);
                 const termMatchKey = this._createTermExactMatchCacheKey(dictionaryNames, term);
-                const cachedMatches = shouldReportDiagnostics ? void 0 : this._termExactMatchCache.get(termMatchKey);
+                const cachedMatches = shouldReportDiagnostics || view !== null ? void 0 : this._termExactMatchCache.get(termMatchKey);
                 if (typeof cachedMatches !== 'undefined') {
                     found = cachedMatches.expression.length > 0 || cachedMatches.reading.length > 0;
                     appendExactMatches(cachedMatches.expression, 'term', itemIndexes, visitedExpressionIds, cacheableExpressionIds);
                     appendExactMatches(cachedMatches.reading, 'reading', itemIndexes, visitedReadingIds, cacheableReadingIds);
                 } else {
                     const directFindForDictionaries = Reflect.get(this._termRecordStore, 'findTermIdMatchesForDictionaries');
-                    const dictionaryMatches = typeof directFindForDictionaries === 'function' ?
-                        /** @type {(dictionaryNames: string[], query: string) => Array<{expression: number[], reading: number[]}>} */ (
-                            directFindForDictionaries
-                        ).call(
-                            this._termRecordStore,
+                    const dictionaryMatches = view !== null ?
+                        this._termRecordStore.findTermIdMatchesForDictionaries(
                             dictionaryNames.map((name) => this._getTermRecordStorageName(name)),
                             term,
+                            view,
                         ) :
+                        (typeof directFindForDictionaries === 'function' ?
+                        /** @type {(dictionaryNames: string[], query: string) => Array<{expression: number[], reading: number[]}>} */ (
+                                directFindForDictionaries
+                            ).call(
+                                this._termRecordStore,
+                                dictionaryNames.map((name) => this._getTermRecordStorageName(name)),
+                                term,
+                            ) :
                         dictionaryNames.map(
                             (dictionaryName) => this._findDirectTermIdMatches(dictionaryName, term),
-                        );
+                        ));
                     for (let dictionaryIndex = 0; dictionaryIndex < dictionaryNames.length; ++dictionaryIndex) {
                         const dictionaryName = dictionaryNames[dictionaryIndex];
                         const expressionIds = dictionaryMatches[dictionaryIndex].expression;
@@ -3239,7 +3709,7 @@ null;
                         appendExactMatches(readingIds, 'reading', itemIndexes, visitedReadingIds, cacheableReadingIds);
                     }
                     if (
-                        found &&
+                        view === null && found &&
                         cacheableExpressionIds.length + cacheableReadingIds.length <= TERM_EXACT_MATCH_CACHE_MAX_IDS_PER_TERM
                     ) {
                         this._termExactMatchCache.set(termMatchKey, {
@@ -3248,10 +3718,11 @@ null;
                         });
                     }
                 }
-                this._setTermExactPresenceCached(termPresenceKey, found);
+                if (view === null) { this._setTermExactPresenceCached(termPresenceKey, found); }
             }
 
             if (idMatches.size === 0) {
+                this._assertTermLookupAvailability(generation, dictionaryNames, view);
                 if (shouldReportDiagnostics) {
                     reportDiagnosticsLazy('dictionary-lookup-db-query', () => ({
                         stage: 'findTermsBulk-exact',
@@ -3268,8 +3739,8 @@ null;
                 return [];
             }
 
-            const rowsById = await this._fetchTermRowsByIds(idMatches.keys());
-            this._assertTermLookupGeneration(generation, dictionaryNames);
+            const rowsById = await this._fetchTermRowsByIds(idMatches.keys(), view);
+            this._assertTermLookupAvailability(generation, dictionaryNames, view);
             if (shouldReportDiagnostics) {
                 reportDiagnosticsLazy('dictionary-lookup-db-query', () => ({
                     stage: 'findTermsBulk-exact',
@@ -3365,8 +3836,11 @@ null;
             this._termPrefixNegativeCache.clear();
         }
 
-        const rowsById = await this._fetchTermRowsByIds(idMatches.keys());
-        this._assertTermLookupGeneration(generation, dictionaryNames);
+        /** @type {Map<number, import('dictionary-database').DatabaseTermEntryWithId>} */
+        const rowsById = idMatches.size > 0 ?
+            await this._fetchTermRowsByIds(idMatches.keys()) :
+            new Map();
+        this._assertTermLookupAvailability(generation, dictionaryNames);
         if (shouldReportDiagnostics) {
             reportDiagnosticsLazy('dictionary-lookup-db-query', () => ({
                 stage: 'findTermsBulk-prefix',
@@ -3434,6 +3908,7 @@ null;
             }
             this._assertTermLookupGeneration(generation, dictionaryName);
             if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
+            this._assertTermLookupAvailability(generation, [dictionaryName]);
             return;
         }
         const build = (async () => {
@@ -3441,6 +3916,10 @@ null;
             await this._ensureDirectTermIndexesLoaded([dictionaryName]);
             this._assertTermLookupGeneration(generation, dictionaryName);
             if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
+            // Direct-index loading may finish in the background with an
+            // unavailable owner. Do not treat its incomplete record count as
+            // authoritative or delete a previously complete glossary index.
+            this._assertTermLookupAvailability(generation, [dictionaryName]);
             const storageName = this._getTermRecordStorageName(dictionaryName);
             const count = this._termRecordStore.getDictionaryRecordCount(storageName);
             const db = this._requireDb();
@@ -3467,6 +3946,7 @@ null;
                 const rows = await this._fetchTermRowsByIds(batch);
                 this._assertTermLookupGeneration(generation, dictionaryName);
                 if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
+                this._assertTermLookupAvailability(generation, [dictionaryName]);
                 // Other queries can evict cached statements while hydration or
                 // the previous batch yields. Acquire them only for this
                 // synchronous transaction, after the last asynchronous step.
@@ -3517,10 +3997,13 @@ null;
                 try { onProgress({dictionary: dictionaryName, processed, total: count}); } catch (_) { /* NOP */ }
                 await new Promise((resolve) => { setTimeout(resolve, 0); });
                 this._assertTermLookupGeneration(generation, dictionaryName);
+                if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
+                this._assertTermLookupAvailability(generation, [dictionaryName]);
             }
 
             if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
             this._assertTermLookupGeneration(generation, dictionaryName);
+            this._assertTermLookupAvailability(generation, [dictionaryName]);
             db.exec({
                 sql: `
                     INSERT OR REPLACE INTO dictionaryGlossarySearchIndex(dictionary, version, termCount, completedAt)
@@ -3583,9 +4066,16 @@ null;
         if (query === null || dictionaries.size === 0 || limit <= 0) { return []; }
         const generation = this._directTermIndexGeneration;
         const dictionaryNames = this._getDictionaryNames(dictionaries);
-        await this.ensureGlossarySearchIndex(new Set(dictionaryNames), onProgress, isCancelled);
+        if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
+        let lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
+        // Let index construction perform its bounded direct-index load/repair
+        // first. It can recover transiently unavailable owners before search
+        // needs to decide whether their results are complete.
+        await this.ensureGlossarySearchIndex(new Set(lookupDictionaryNames), onProgress, isCancelled);
         this._assertTermLookupGeneration(generation);
-        const lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
+        if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
+        lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
+        this._assertTermLookupAvailability(generation, lookupDictionaryNames);
         if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
         if (lookupDictionaryNames.length === 0) { return []; }
 
@@ -3643,6 +4133,7 @@ null;
         const rows = await this._fetchTermRowsByIds(ids);
         this._assertTermLookupGeneration(generation, lookupDictionaryNames);
         if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
+        this._assertTermLookupAvailability(generation, lookupDictionaryNames);
 
         const dictionaryOrder = new Map(dictionaryNames.map((name, index) => [name, index]));
         const ranked = [];
@@ -3691,7 +4182,7 @@ null;
         }
         // Existing quarantine is reported in availability; only dictionaries
         // selected for this read must remain usable through its completion.
-        const lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
+        const lookupDictionaryNames = this._getLookupAvailableTermDictionaryNames(dictionaryNames);
         /** @type {Map<string, {reading: string, itemIndex: number}[]>} */
         const requestsByTerm = new Map();
         for (let itemIndex = 0; itemIndex < termList.length; ++itemIndex) {
@@ -3705,19 +4196,27 @@ null;
         }
         /** @type {Map<number, {reading: string, itemIndex: number}[]>} */
         const idMatches = new Map();
+        const findPairs = Reflect.get(this._termRecordStore, 'findTermPairCandidates');
         for (const [term, requests] of requestsByTerm) {
-            for (const dictionaryName of dictionaryNames) {
-                const expressionIds = this._findDirectTermIds(dictionaryName, term, 'expression');
-                if (expressionIds.length === 0) { continue; }
+            const usePairs = typeof findPairs === 'function' && requests.every(({reading}) => reading !== term);
+            for (const dictionaryName of lookupDictionaryNames) {
+                const pairCandidates = usePairs ?
+                    /** @type {Map<string, number[]>} */ (findPairs.call(this._termRecordStore, this._getTermRecordStorageName(dictionaryName), term, requests)) :
+                    null;
+                if (pairCandidates !== null && pairCandidates.size === 0) { continue; }
+                const expressionIds = pairCandidates === null ? this._findDirectTermIds(dictionaryName, term, 'expression') : null;
+                if (expressionIds !== null && expressionIds.length === 0) { continue; }
                 for (const request of requests) {
                     /** @type {Set<number>|null} */
                     let readingIdSet = null;
-                    if (request.reading !== term) {
+                    const candidates = pairCandidates === null ? expressionIds : pairCandidates.get(request.reading);
+                    if (candidates === null || typeof candidates === 'undefined') { continue; }
+                    if (expressionIds !== null && request.reading !== term) {
                         const readingIds = this._findDirectTermIds(dictionaryName, request.reading, 'reading');
                         if (readingIds.length === 0) { continue; }
                         readingIdSet = new Set(readingIds);
                     }
-                    for (const id of expressionIds) {
+                    for (const id of candidates) {
                         if (id <= 0 || (readingIdSet !== null && !readingIdSet.has(id))) { continue; }
                         const existingRequests = idMatches.get(id);
                         if (typeof existingRequests === 'undefined') {
@@ -3730,8 +4229,11 @@ null;
             }
         }
 
-        const rowsById = await this._fetchTermRowsByIds(idMatches.keys());
-        this._assertTermLookupGeneration(generation, lookupDictionaryNames);
+        /** @type {Map<number, import('dictionary-database').DatabaseTermEntryWithId>} */
+        const rowsById = idMatches.size > 0 ?
+            await this._fetchTermRowsByIds(idMatches.keys()) :
+            new Map();
+        this._assertTermLookupAvailability(generation, lookupDictionaryNames);
         for (const [id, requests] of idMatches) {
             const row = rowsById.get(id);
             if (typeof row === 'undefined') { continue; }
@@ -3757,21 +4259,34 @@ null;
         }
         /** @type {import('dictionary-database').TermEntry[]} */
         const results = [];
-        /** @type {Map<string, number[]>} */
-        const dictionarySequenceIndexes = new Map();
+        /** @type {Map<string, Map<number, number[]>>} */
+        const requestIndexesByDictionary = new Map();
+        /** @type {number[]} */
+        const sequenceOrder = [];
+        const seenSequences = new Set();
         for (let itemIndex = 0; itemIndex < items.length; ++itemIndex) {
             const item = items[itemIndex];
             const sequence = this._asNumber(item.query, -1);
             if (sequence < 0) { continue; }
-            const key = `${item.dictionary}\u001f${sequence}`;
-            const itemIndexes = dictionarySequenceIndexes.get(key);
+            let requestsBySequence = requestIndexesByDictionary.get(item.dictionary);
+            if (typeof requestsBySequence === 'undefined') {
+                requestsBySequence = new Map();
+                requestIndexesByDictionary.set(item.dictionary, requestsBySequence);
+            }
+            const itemIndexes = requestsBySequence.get(sequence);
             if (typeof itemIndexes === 'undefined') {
-                dictionarySequenceIndexes.set(key, [itemIndex]);
+                requestsBySequence.set(sequence, [itemIndex]);
             } else {
                 itemIndexes.push(itemIndex);
             }
+            // The previous global sequence list excluded NaN via `>= 0`,
+            // although NaN requests still caused owner loading/availability reporting.
+            if (sequence >= 0 && !seenSequences.has(sequence)) {
+                sequenceOrder.push(sequence);
+                seenSequences.add(sequence);
+            }
         }
-        if (dictionarySequenceIndexes.size === 0) {
+        if (requestIndexesByDictionary.size === 0) {
             return [];
         }
         const dictionaryNames = [...new Set(items.map((item) => item.dictionary))];
@@ -3782,17 +4297,18 @@ null;
         }
         // Existing quarantine is reported in availability; only dictionaries
         // selected for this read must remain usable through its completion.
-        const lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
-        const sequenceValues = [...new Set(items.map((item) => this._asNumber(item.query, -1)).filter((value) => value >= 0))];
+        const lookupDictionaryNames = this._getLookupAvailableTermDictionaryNames(dictionaryNames);
         /** @type {Map<number, number[]>} */
         const idMatches = new Map();
-        for (const dictionaryName of dictionaryNames) {
-            for (const sequence of sequenceValues) {
+        for (const dictionaryName of lookupDictionaryNames) {
+            const requestsBySequence = requestIndexesByDictionary.get(dictionaryName);
+            if (typeof requestsBySequence === 'undefined') { continue; }
+            // Keep the original global sequence order within every dictionary.
+            for (const sequence of sequenceOrder) {
+                const itemIndexes = requestsBySequence.get(sequence);
+                if (typeof itemIndexes === 'undefined') { continue; }
                 const ids = this._findDirectTermIdsBySequence(dictionaryName, sequence);
                 if (ids.length === 0) { continue; }
-                const key = `${dictionaryName}\u001f${sequence}`;
-                const itemIndexes = dictionarySequenceIndexes.get(key);
-                if (typeof itemIndexes === 'undefined') { continue; }
                 for (const id of ids) {
                     if (id <= 0) { continue; }
                     const existingIndexes = idMatches.get(id);
@@ -3807,8 +4323,11 @@ null;
             }
         }
 
-        const rowsById = await this._fetchTermRowsByIds(idMatches.keys());
-        this._assertTermLookupGeneration(generation, lookupDictionaryNames);
+        /** @type {Map<number, import('dictionary-database').DatabaseTermEntryWithId>} */
+        const rowsById = idMatches.size > 0 ?
+            await this._fetchTermRowsByIds(idMatches.keys()) :
+            new Map();
+        this._assertTermLookupAvailability(generation, lookupDictionaryNames);
         for (const [id, itemIndexes] of idMatches) {
             const row = rowsById.get(id);
             if (typeof row === 'undefined') { continue; }
@@ -3833,8 +4352,16 @@ null;
         const results = [];
         const termIndexMap = this._buildTermIndexMap(termList);
         const dictionaryNames = this._getDictionaryNames(dictionaries);
-        const {clause: termInClause, bind: termBind} = this._buildTextInClause(termIndexMap.keys(), 'term');
-        const {clause: dictionaryInClause, bind: dictionaryBind} = this._buildTextInClause(dictionaryNames, 'dict');
+        const useJsonTerms = (termIndexMap.size + dictionaryNames.length) > SQLITE_MAX_VARIABLE_NUMBER;
+        // Keep the common path's existing SQL and bindings. A JSON table keeps
+        // large prefix metadata lookups in one statement, avoiding both the
+        // variable ceiling and any result-order changes from chunked queries.
+        const {clause: termInClause, bind: termBind} = useJsonTerms ?
+            {clause: 'SELECT value FROM json_each($termsJson)', bind: {$termsJson: JSON.stringify([...termIndexMap.keys()])}} :
+            this._buildTextInClause(termIndexMap.keys(), 'term');
+        const {clause: dictionaryInClause, bind: dictionaryBind} = useJsonTerms ?
+            {clause: 'SELECT value FROM json_each($dictionariesJson)', bind: {$dictionariesJson: JSON.stringify(dictionaryNames)}} :
+            this._buildTextInClause(dictionaryNames, 'dict');
         const sql = `SELECT * FROM termMeta WHERE expression IN (${termInClause}) AND dictionary IN (${dictionaryInClause})`;
         const stmt = this._getCachedStatement(sql);
         stmt.reset(true);
@@ -3996,6 +4523,8 @@ null;
             return [];
         }
         const generation = this._directTermIndexGeneration;
+        const mediaEpoch = this._generationMediaReadEpoch;
+        this._assertGenerationMediaReadEpoch(generation, mediaEpoch);
         /** @type {import('dictionary-database').Media[]} */
         const results = [];
         /** @type {Map<string, {dictionary: string, path: string, indexes: number[]}>} */
@@ -4012,7 +4541,25 @@ null;
             }
         }
         const uniqueRequests = [...mediaRequestIndexes.values()];
-        for (const requestChunk of this._chunkValues(uniqueRequests, 128)) {
+        for (const requests of this._chunkValues(uniqueRequests, 128)) {
+            let requestChunk = requests;
+            if (this._generationMediaByDictionary.size > 0) {
+                this._requireDb();
+                requestChunk = [];
+                for (const request of requests) {
+                    const descriptor = this._generationMediaByDictionary.get(request.dictionary);
+                    const media = descriptor === void 0 ? null : await this._readGenerationMedia(request.dictionary, request.path, descriptor);
+                    this._assertGenerationMediaReadEpoch(generation, mediaEpoch);
+                    if (media === null) {
+                        requestChunk.push(request);
+                        continue;
+                    }
+                    for (const itemIndex of request.indexes) {
+                        results.push(this._createMedia(media, {itemIndex, indexIndex: 0, item: items[itemIndex]}));
+                    }
+                }
+                if (requestChunk.length === 0) { continue; }
+            }
             /** @type {Record<string, string>} */
             const bind = {};
             const conditions = [];
@@ -4043,7 +4590,7 @@ null;
                 const converted = await this._deserializeMediaRow(row);
                 // Direct drawing ports can overlap mutations. An old media row
                 // must not label bytes read after its content offsets are reused.
-                this._assertTermLookupGeneration(generation);
+                this._assertGenerationMediaReadEpoch(generation, mediaEpoch);
                 const itemIndexes = mediaRequestIndexes.get(this._createDictionaryQueryKey(converted.dictionary, converted.path));
                 if (typeof itemIndexes === 'undefined') { continue; }
                 for (const itemIndex of itemIndexes.indexes) {
@@ -4053,6 +4600,55 @@ null;
         }
 
         return results;
+    }
+
+    /**
+     *
+     */
+    _invalidateGenerationMediaReads() {
+        ++this._generationMediaReadEpoch;
+        this._generationMediaStore.clearReadSnapshots();
+    }
+
+    /**
+     * @param {number} lookupGeneration
+     * @param {number} mediaEpoch
+     * @throws {TermContentLookupReadError} If media ownership changed during the read.
+     */
+    _assertGenerationMediaReadEpoch(lookupGeneration, mediaEpoch) {
+        this._assertTermLookupGeneration(lookupGeneration);
+        if (
+            mediaEpoch !== this._generationMediaReadEpoch ||
+            this._closingPromise !== null ||
+            this._purgingPromise !== null
+        ) {
+            throw new TermContentLookupReadError('temporarilyUnavailable', 'Dictionary media state changed during lookup');
+        }
+    }
+
+    /**
+     * @param {string} dictionary
+     * @param {string} path
+     * @param {import('./dictionary-generation-media-store.js').GenerationMediaDescriptor} descriptor
+     * @returns {Promise<import('dictionary-database').MediaDataArrayBufferContent|null>}
+     */
+    async _readGenerationMedia(dictionary, path, descriptor) {
+        const generationId = this._termRecordGenerationByStorage.get(this._getTermRecordStorageName(dictionary));
+        if (typeof generationId !== 'string') { return null; }
+        const mediaType = getImageMediaTypeFromFileName(path);
+        if (mediaType === null) { return null; }
+        try {
+            const range = await this._generationMediaStore.read(generationId, descriptor, path);
+            if (range === null) { return null; }
+            const payload = await inflateZipMediaContent(new Uint8Array(range.content), range.method, range.outputLength);
+            if (computeGenerationMediaCrc(payload) !== range.signature) { throw new Error('Generation media CRC32 mismatch'); }
+            return {dictionary, path, mediaType, width: 0, height: 0, content: this._toArrayBuffer(payload)};
+        } catch (error) {
+            // Follow the existing optional-media read path. The dictionary's
+            // text and other source images remain available.
+            logTermContentZstdError(error);
+            return null;
+        }
     }
 
     /**
@@ -4184,6 +4780,2637 @@ null;
     }
 
     /**
+     * Re-enable optional publication only after a reopened connection has an
+     * independently durable root. Keep existing leases; resetting the snapshot
+     * manager here could let GC delete bytes still used by an older reader.
+     * @throws {Error} If the connection is still inside an unconfirmed transaction.
+     */
+    _confirmOnlineContentConnectionRecovery() {
+        if (!this._onlineContentPublicationRecoveryRequired) { return; }
+        const db = this._requireDb();
+        if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) {
+            throw new Error('Online content recovery requires an autocommit connection');
+        }
+        this.getOnlineContentStorageState();
+        this._onlineContentPublicationRecoveryRequired = false;
+    }
+
+    /**
+     * Pins immutable physical resources through reference/frame/decode reads.
+     * @returns {Required<import('./term-content-block-store.js').TermContentReadContext>|null}
+     * @throws {Error} If lifecycle teardown has started.
+     */
+    _acquireTermContentReadContext() {
+        if (this._purgingPromise !== null || this._closingPromise !== null) {
+            throw new Error('Dictionary content lifecycle is closing');
+        }
+        if (this._onlineContentSnapshots === null || this._onlineContentSnapshotsRootId === null) { return null; }
+        return this._createTermContentReadContext(this._onlineContentSnapshots.acquire(), this._onlineContentSnapshotsRootId);
+    }
+
+    /**
+     * @param {import('./term-content-storage-snapshots.js').ContentStorageLease} lease
+     * @param {string} rootId
+     * @returns {Required<import('./term-content-block-store.js').TermContentReadContext>}
+     */
+    _createTermContentReadContext(lease, rootId) {
+        const snapshot = {rootId, epoch: lease.root.epoch, logicalHighWater: lease.root.logicalHighWater};
+        let released = false;
+        const assertOwned = () => {
+            if (released) { throw new Error('Content read context has already been released'); }
+        };
+        /**
+         * @param {number} offset
+         * @param {number} length
+         * @returns {Promise<Uint8Array|null>}
+         */
+        const readSlice = async (offset, length) => {
+            assertOwned();
+            return await this._readOnlineContentLogicalSlice(offset, length, snapshot);
+        };
+        return {
+            rootKey: rootId,
+            logicalHighWater: snapshot.logicalHighWater,
+            findFrameOverride: async (query) => {
+                assertOwned();
+                return await this._findOnlineContentFrameOverride(query, snapshot);
+            },
+            readSlice,
+            readSlicesDetailed: async (requests) => {
+                assertOwned();
+                const settled = await Promise.allSettled(requests.map(({offset, length}) => readSlice(offset, length)));
+                return settled.map((result) => (result.status === 'rejected' ?
+{status: 'error', error: /** @type {unknown} */ (result.reason)} :
+                    (result.value === null ? {status: 'unavailable'} : {status: 'ok', bytes: result.value})));
+            },
+            resolveFrame: async (identity) => {
+                assertOwned();
+                if (identity.logicalOffset >= snapshot.logicalHighWater) { return null; }
+                try {
+                    const frame = await this._resolveOnlineContentFrameUnderSnapshot(identity, snapshot);
+                    return frame === null ? null : {...frame, release: () => {}};
+                } catch (error) {
+                    if (error instanceof TermContentIntegrityError && typeof Reflect.get(error, 'layoutId') !== 'string') {
+                        const region = lease.root.regions.find((entry) => identity.logicalOffset >= entry.logicalStart &&
+                        identity.logicalOffset < entry.logicalStart + entry.logicalLength);
+                        if (region) { Reflect.set(error, 'layoutId', region.layoutId); }
+                    }
+                    throw error;
+                }
+            },
+            isCurrentFrame: async (identity, physicalKey) => {
+                assertOwned();
+                const current = this.getOnlineContentStorageState();
+                if (current.rootId === rootId) { return true; }
+                if (this._onlineContentSnapshots === null) { throw new Error('Current content read root is unavailable'); }
+                const currentLease = this._onlineContentSnapshots.acquire();
+                try {
+                    const resolved = await this._describeOnlineContentFrame(identity, {
+                        rootId: current.rootId, epoch: currentLease.root.epoch, logicalHighWater: currentLease.root.logicalHighWater,
+                    });
+                    if (resolved === null) { throw new Error('Current content frame metadata is unavailable'); }
+                    return resolved.physicalKey.slice(resolved.physicalKey.indexOf(':') + 1) ===
+                    physicalKey.slice(physicalKey.indexOf(':') + 1);
+                } finally { currentLease.release(); }
+            },
+            isCurrentFrameLayout: async (identity, layoutId) => {
+                assertOwned();
+                const current = this.getOnlineContentStorageState();
+                const region = current.manifest.regions.find((entry) => identity.logicalOffset >= entry.logicalStart &&
+                identity.logicalOffset < entry.logicalStart + entry.logicalLength);
+                if (!region) { throw new Error('Current frame manifest owner is unavailable'); }
+                return region.layoutId === layoutId;
+            },
+            isCurrentRange: async (offset, length) => {
+                assertOwned();
+                const current = this.getOnlineContentStorageState();
+                if (current.rootId === rootId) { return true; }
+                if (this._onlineContentSnapshots === null) { throw new Error('Current content read root is unavailable'); }
+                const currentLease = this._onlineContentSnapshots.acquire();
+                try {
+                    const next = {rootId: current.rootId,
+                        epoch: currentLease.root.epoch,
+                        logicalHighWater: currentLease.root.logicalHighWater};
+                    const oldIdentity = await this._getOnlineContentLogicalIdentity(offset, length, snapshot);
+                    const currentIdentity = await this._getOnlineContentLogicalIdentity(offset, length, next);
+                    return oldIdentity === currentIdentity;
+                } finally { currentLease.release(); }
+            },
+            fork: () => {
+                assertOwned();
+                return this._createTermContentReadContext(lease.fork(), rootId);
+            },
+            release: () => {
+                if (released) { return; }
+                released = true;
+                lease.release();
+            },
+        };
+    }
+
+    /**
+     * Compares retained physical spans without reading payloads.
+     * @param {number} offset
+     * @param {number} length
+     * @param {OnlineContentRootSnapshot} snapshot
+     * @returns {Promise<string>}
+     */
+    async _getOnlineContentLogicalIdentity(offset, length, snapshot) {
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 ||
+        offset > snapshot.logicalHighWater - length) {
+            throw new RangeError('Retained content identity lies outside its committed root');
+        }
+        const identity = [];
+        let cursor = offset;
+        while (cursor < offset + length) {
+            const window = await this.getOnlineContentLayoutWindow(cursor, snapshot);
+            if (window === null) { throw new Error('Retained content identity window is unavailable'); }
+            const resolver = createContentLayoutResolver(window.resolverData);
+            const count = Math.min(offset + length - cursor, resolver.logicalEnd - cursor);
+            if (count <= 0) { throw new Error('Retained content identity made no forward progress'); }
+            for (const span of resolver.resolveLogical(cursor, count)) {
+                const file = window.fileLocators.get(span.fileId);
+                if (typeof file === 'undefined') { throw new Error('Retained content physical closure is missing'); }
+                const previous = identity[identity.length - 1];
+                if (previous && previous.fileId === file.fileId && previous.path === file.path &&
+                previous.byteLength === file.byteLength && previous.offset + previous.length === span.physicalOffset) {
+                    previous.length += span.length;
+                } else {
+                    if (identity.length >= 32768) { throw new RangeError('Retained content identity exceeds metadata admission'); }
+                    identity.push({fileId: file.fileId,
+                        path: file.path,
+                        byteLength: file.byteLength,
+                        offset: span.physicalOffset,
+                        length: span.length});
+                }
+                cursor += span.length;
+            }
+        }
+        return JSON.stringify(identity);
+    }
+
+    /**
+     * Reads retained bytes under an immutable root with bounded physical I/O.
+     * @param {number} offset
+     * @param {number} length
+     * @param {OnlineContentRootSnapshot} snapshot
+     * @param {OnlineContentReadResources|null} [readResources]
+     * @returns {Promise<Uint8Array|null>}
+     * @throws {Error} If current immutable metadata or physical bytes are invalid.
+     */
+    async _readOnlineContentLogicalSlice(offset, length, snapshot, readResources = null) {
+        const physicalFiles = readResources?.physicalFiles ?? this._onlineContentPhysicalFileStore;
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 ||
+        offset > Number.MAX_SAFE_INTEGER - length) { return null; }
+        if (offset >= snapshot.logicalHighWater) {
+            // Only the import owner can have unpublished references. The store
+            // keeps these private bytes separate from its committed reader.
+            return this._isBulkImportInProgress() ? await this._termContentStore.readImportSlice(offset, length) : null;
+        }
+        if (length > snapshot.logicalHighWater - offset) { return null; }
+        const bytes = new Uint8Array(length);
+        let cursor = offset;
+        while (cursor < offset + length) {
+            const window = await this.getOnlineContentLayoutWindow(cursor, snapshot, readResources);
+            if (window === null) { throw new TermContentIntegrityError('Committed content logical mapping is missing'); }
+            let resolver;
+            try { resolver = createContentLayoutResolver(window.resolverData); } catch (error) {
+                throw new TermContentIntegrityError(`Committed content logical mapping is invalid: ${toError(error).message}`);
+            }
+            const partLength = Math.min(offset + length - cursor, resolver.logicalEnd - cursor);
+            if (partLength <= 0) { throw new TermContentIntegrityError('Committed content logical mapping made no forward progress'); }
+            const spans = resolver.resolveLogical(cursor, partLength);
+            for (const span of spans) {
+                const locator = window.fileLocators.get(span.fileId);
+                if (typeof locator === 'undefined') { throw new TermContentIntegrityError('Committed content physical file closure is missing'); }
+                let spanCursor = 0;
+                while (spanCursor < span.length) {
+                    const count = Math.min(4 * 1024 * 1024, span.length - spanCursor);
+                    let chunk;
+                    try {
+                        chunk = await physicalFiles.readSlice(locator, span.physicalOffset + spanCursor, count);
+                    } catch (error) {
+                        if (error instanceof ContentPhysicalFileIntegrityError) {
+                            const integrity = new TermContentIntegrityError(error.message);
+                            Reflect.set(integrity, 'physicalFile', error.physicalFile);
+                            throw integrity;
+                        }
+                        throw error;
+                    }
+                    bytes.set(chunk, cursor - offset);
+                    spanCursor += count;
+                    cursor += count;
+                }
+            }
+        }
+        return bytes;
+    }
+
+    /**
+     * Activates immutable addressing without rewriting existing source bytes.
+     * Journal recovery and idle admission finish before this call.
+     * @param {AbortSignal|null} [signal]
+     * @param {() => void} [assertEligibilityOwner]
+     * @returns {Promise<OnlineContentStorageState>}
+     */
+    async activateOnlineContentStorage(signal = null, assertEligibilityOwner) {
+        this._assertOnlineContentStepSignal(signal);
+        this._assertOnlineContentMutationReady();
+        const expected = this.getOnlineContentStorageState();
+        if (expected.epoch !== 0) { return expected; }
+        const inventory = await this._termContentStore.inventoryLegacyFiles();
+        this._assertOnlineContentStepSignal(signal);
+        const files = inventory;
+        const logicalHighWater = files.length === 0 ? 0 : files[files.length - 1].logicalEnd;
+        if (logicalHighWater !== expected.logicalHighWater) {
+            throw new Error('Legacy content inventory differs from its committed logical high-water');
+        }
+        const namespace = `identity-${createDictionaryImportSessionId()}`;
+        const plan = await this._prepareOnlineContentIdentityPlan(namespace, 0, logicalHighWater, files, signal);
+        this._assertOnlineContentStepSignal(signal);
+        this._assertOnlineContentMutationReady();
+        const db = this._requireDb();
+        try {
+            db.exec('BEGIN IMMEDIATE');
+            assertEligibilityOwner?.();
+            this._insertOnlineContentIdentityRoot(expected, namespace, plan, 'legacy-activation');
+            db.exec('COMMIT');
+        } catch (error) {
+            this._requireCommittedOnlineContentRoot(db, namespace, expected.rootId, error);
+        }
+        try {
+            await this._termContentStore.activateCommittedRoot({storageEpoch: expected.epoch + 1, logicalHighWater});
+        } catch (error) {
+            this._onlineContentPublicationRecoveryRequired = true;
+            const errors = [toError(error)];
+            this._quarantineBulkImportConnection(errors);
+            throw new AggregateError(errors, 'Published content activation requires connection recovery');
+        }
+        this._onlineContentLayoutWindowCache.clear();
+        try {
+            return this.getOnlineContentStorageState();
+        } catch (error) {
+            this._onlineContentPublicationRecoveryRequired = true;
+            const errors = [toError(error)];
+            this._quarantineBulkImportConnection(errors);
+            throw new AggregateError(errors, 'Published content activation could not adopt its reader root');
+        }
+    }
+
+    /**
+     * @param {AbortSignal|null} signal
+     * @throws {Error} If foreground work preempted this step.
+     */
+    _assertOnlineContentStepSignal(signal) {
+        if (signal?.aborted) {
+            const error = new Error('Online content maintenance was preempted');
+            error.name = 'AbortError';
+            throw error;
+        }
+    }
+
+    /**
+     * @throws {Error} If lifecycle ownership excludes maintenance.
+     */
+    _assertOnlineContentMutationReady() {
+        if (this._isBulkImportInProgress() || this._bulkImportTransactionOpen || this._hasUnresolvedImportJournal() ||
+        this._onlineContentPublicationRecoveryRequired || this._closingPromise !== null || this._purgingPromise !== null) {
+            throw new Error('Online content storage mutation cannot overlap dictionary lifecycle ownership');
+        }
+    }
+
+    /**
+     * Hashes bounded manifests; data packs remain length observations.
+     * @param {string} namespace
+     * @param {number} logicalStart
+     * @param {number} logicalHighWater
+     * @param {import('dictionary-import-journal').TermContentArenaFile[]} files
+     * @param {AbortSignal|null} [signal]
+     * @returns {Promise<OnlineContentIdentityPlan>}
+     */
+    async _prepareOnlineContentIdentityPlan(namespace, logicalStart, logicalHighWater, files, signal = null) {
+        this._assertOnlineContentStepSignal(signal);
+        const plan = planContentIdentityLayouts(namespace, logicalStart, logicalHighWater, files);
+        const encoder = new TextEncoder();
+        /** @type {OnlineContentIdentityPlan['layouts']} */
+        const layouts = [];
+        for (const layout of plan.layouts) {
+            this._assertOnlineContentStepSignal(signal);
+            const bytes = encoder.encode(JSON.stringify(layout.manifest));
+            const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+            this._assertOnlineContentStepSignal(signal);
+            layouts.push({...layout, manifestSha256: [...digest].map((value) => value.toString(16).padStart(2, '0')).join('')});
+        }
+        return {...plan, layouts};
+    }
+
+    /**
+     * Appends identity metadata inside the established import transaction.
+     * @param {OnlineContentStorageState} expected
+     * @param {string} rootId
+     * @param {OnlineContentIdentityPlan} plan
+     * @param {string} ownerId
+     * @returns {OnlineContentRootSnapshot}
+     * @throws {Error} If root identity or publication closure changed.
+     */
+    _insertOnlineContentIdentityRoot(expected, rootId, plan, ownerId) {
+        const db = this._requireDb();
+        const current = this.getOnlineContentStorageState();
+        if (current.rootId !== expected.rootId || current.epoch !== expected.epoch ||
+        current.logicalHighWater !== expected.logicalHighWater) {
+            throw new Error('Content identity publication source root changed');
+        }
+        const previousRegions = expected.epoch === 0 ? [] : expected.manifest.regions;
+        const regions = [...previousRegions, ...plan.regions];
+        const logicalHighWater = regions.length === 0 ? 0 : regions[regions.length - 1].logicalStart + regions[regions.length - 1].logicalLength;
+        if (regions.length > 32768 || logicalHighWater < expected.logicalHighWater ||
+        (plan.regions.length > 0 && plan.regions[0].logicalStart !== (expected.epoch === 0 ? 0 : expected.logicalHighWater))) {
+            throw new Error('Content identity publication does not extend the committed logical stream');
+        }
+        const epoch = expected.epoch + 1;
+        const manifest = {version: 1, regions};
+        const manifestJson = JSON.stringify(manifest);
+        if (manifestJson.length > 1024 * 1024) { throw new RangeError('Content root directory exceeds its byte bound'); }
+        for (const file of plan.files) {
+            db.exec({sql: `INSERT INTO termContentStorageFiles(fileId, path, byteLength, sha256, state, ownerJobId)
+                VALUES ($fileId, $path, $byteLength, NULL, 'active', $ownerId)`,
+            bind: {$fileId: file.fileId, $path: file.path, $byteLength: file.byteLength, $ownerId: ownerId}});
+        }
+        for (const layout of plan.layouts) {
+            db.exec({sql: `INSERT INTO termContentStorageLayouts(layoutId, version, regionId, manifestJson, manifestSha256)
+                VALUES ($layoutId, 1, $regionId, $manifestJson, $sha256)`,
+            bind: {$layoutId: layout.layoutId,
+                $regionId: layout.regionId,
+                $manifestJson: JSON.stringify(layout.manifest),
+                $sha256: layout.manifestSha256}});
+        }
+        db.exec({sql: `INSERT INTO termContentStorageRoots(rootId, epoch, logicalHighWater, state, manifestJson, createdAt)
+            VALUES ($rootId, $epoch, $highWater, 'staged', $manifestJson, $createdAt)`,
+        bind: {$rootId: rootId, $epoch: epoch, $highWater: logicalHighWater, $manifestJson: manifestJson, $createdAt: Date.now()}});
+        for (const region of regions) {
+            db.exec({sql: `INSERT INTO termContentStorageRootLayouts(rootId, regionId, layoutId, logicalStart, logicalLength)
+                VALUES ($rootId, $regionId, $layoutId, $logicalStart, $logicalLength)`,
+            bind: {$rootId: rootId,
+                $regionId: region.regionId,
+                $layoutId: region.layoutId,
+                $logicalStart: region.logicalStart,
+                $logicalLength: region.logicalLength}});
+        }
+        db.exec({sql: 'UPDATE termContentStorageRoots SET state = \'retired\' WHERE rootId = $rootId AND state = \'active\'',
+            bind: {$rootId: expected.rootId}});
+        if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) { throw new Error('Content identity source root is no longer active'); }
+        db.exec({sql: 'UPDATE termContentStorageRoots SET state = \'active\' WHERE rootId = $rootId', bind: {$rootId: rootId}});
+        db.exec({sql: `UPDATE termContentStorageState SET activeEpoch = $epoch, logicalHighWater = $highWater, activeRootId = $rootId
+            WHERE singleton = 1 AND activeRootId = $expectedRootId AND activeEpoch = $expectedEpoch`,
+        bind: {$epoch: epoch,
+            $highWater: logicalHighWater,
+            $rootId: rootId,
+            $expectedRootId: expected.rootId,
+            $expectedEpoch: expected.epoch}});
+        if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) { throw new Error('Content identity root compare-and-swap failed'); }
+        this._raiseDictionaryStorageVersion(ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION);
+        return {rootId, epoch, logicalHighWater};
+    }
+
+    /**
+     * Resolves an error after a root transaction began. If the exact prior
+     * root cannot be confirmed, forbid additional work until a clean reopen.
+     * @param {import('@sqlite.org/sqlite-wasm').Database} db
+     * @param {string} nextRootId
+     * @param {string} previousRootId
+     * @param {unknown} cause
+     * @throws {Error} If the transaction rolled back or needs recovery.
+     */
+    _requireCommittedOnlineContentRoot(db, nextRootId, previousRootId, cause) {
+        try {
+            if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 0) {
+                db.exec('ROLLBACK');
+            }
+            if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) {
+                throw new Error('SQLite did not return to autocommit');
+            }
+            const durable = db.selectValue('SELECT activeRootId FROM termContentStorageState WHERE singleton = 1');
+            if (durable === nextRootId) { return; }
+            if (durable !== previousRootId) { throw new Error('Unexpected durable root after publication'); }
+        } catch (error) {
+            this._onlineContentPublicationRecoveryRequired = true;
+            const errors = [toError(cause), toError(error)];
+            this._quarantineBulkImportConnection(errors);
+            throw new AggregateError(errors, 'Online content publication requires connection recovery');
+        }
+        throw toError(cause);
+    }
+
+    /**
+     * @param {string} sessionId
+     * @returns {boolean}
+     */
+    _hasDurableImportPublication(sessionId) {
+        try {
+            const db = this._requireDb();
+            return this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1 &&
+            this._asNumber(db.selectValue(
+                'SELECT 1 FROM dictionaryImportPublications WHERE sessionId = $sessionId',
+                {$sessionId: sessionId},
+            ), 0) === 1;
+        } catch (_) { return false; }
+    }
+
+    /**
+     * @param {AbortSignal} signal
+     * @returns {Promise<{pending: boolean, retryAt?: number}>}
+     */
+    async runOnlineContentOptimizationStep(signal) {
+        this._onlineContentOptimizationRunner ??= this.createOnlineContentOptimizationRunner();
+        return await this._onlineContentOptimizationRunner(signal);
+    }
+
+    /**
+     * Composes the database-owned idle controller with a bounded repack store.
+     * Use actual frame selectors during discovery, including preset imports.
+     * @param {Partial<Pick<import('./term-content-optimization-controller.js').OptimizationHost, 'planBatch'|'stageBatch'|'verificationPage'|'measureBatch'|'publishBatch'>>} [batch]
+     * @returns {(signal: AbortSignal) => Promise<{pending: boolean, retryAt?: number}>}
+     */
+    createOnlineContentOptimizationRunner(batch = {}) {
+        /** @typedef {import('./term-content-optimization-controller.js').OptimizationJob} Job */
+        /** @type {import('./term-content-optimization-controller.js').OptimizationHost['getJob']} */
+        const getJob = (jobId) => {
+            this._assertOnlineContentMutationReady();
+            if (typeof jobId === 'string') {
+                return /** @type {Job|undefined} */ (this.getOnlineContentOptimizationJobs().find((job) => job.jobId === jobId)) ?? null;
+            }
+            const jobs = this.getOnlineContentOptimizationJobs(true);
+            const blocking = jobs.filter((job) => job.phase !== 'deferred' || this._hasUnreclaimedOnlineContentFiles(job.jobId));
+            if (blocking.length > 1) { throw new Error('Multiple content optimization storage owners'); }
+            const next = blocking[0] ?? jobs
+                .filter((job) => job.retryAfter === null || job.retryAfter <= Date.now())
+                .sort((a, b) => (a.retryAfter ?? 0) - (b.retryAfter ?? 0))[0];
+            return /** @type {Job|undefined} */ (next) ?? null;
+        };
+        /**
+         * @param {Job} job
+         * @throws {Error} If the controller no longer owns this checkpoint.
+         */
+        const assertOwned = (job) => {
+            this._assertOnlineContentMutationReady();
+            const row = this._requireDb().selectObject(
+                'SELECT dictionaryTitle, dictionaryGeneration, strategyVersion, phase, checkpointVersion FROM termContentOptimizationJobs WHERE jobId = $jobId',
+                {$jobId: job.jobId},
+            );
+            if (row?.dictionaryTitle !== job.dictionaryTitle || row.dictionaryGeneration !== job.dictionaryGeneration ||
+            row.strategyVersion !== job.strategyVersion || row.phase !== job.phase || row.checkpointVersion !== job.checkpointVersion) {
+                throw new Error('Content optimization job owner changed');
+            }
+        };
+        const artifacts = new TermContentOptimizationArtifacts({
+            store: this._onlineContentFileStore,
+            assertOwned,
+            lookup: (job, fileId) => {
+                const row = this._getOwnedOnlineContentOptimizationFile(job, fileId);
+                if (row.state === 'active' && job.checkpoint.dictionary?.fileId !== fileId) {
+                    throw new Error('Only the job dictionary may be used after publication');
+                }
+                return row;
+            },
+        });
+        /** @type {import('./term-content-optimization-controller.js').OptimizationHost['acquireSource']} */
+        const acquireSource = (job, signal) => this.acquireOnlineContentOptimizationSource(job, signal);
+        const reader = new TermContentOptimizationFrameReader({
+            acquire: (job, signal) => this.acquireOnlineContentOptimizationSource(job, signal),
+            assertOwned,
+        });
+        const store = new TermContentOptimizationBatchStore({
+            store: this._onlineContentFileStore,
+            replacement: new TermContentOptimizationReplacement({reader}),
+            assertOwned,
+            frames: (job, offset, limit) => this.getOnlineContentOptimizationFramePage(job.jobId, offset === null ? null : {nextLogicalOffset: offset}, limit).frames,
+            acquire: (job, offset, signal) => this._acquireOnlineContentRepackWindow(job, offset, signal),
+            lookup: (job, fileId) => {
+                const row = this._getOwnedOnlineContentOptimizationFile(job, fileId);
+                if (row.state === 'active') { throw new Error('Batch file is already active'); }
+                return {...row, state: row.state};
+            },
+            seal: (job, files) => this._sealOnlineContentRepackStage(job, files),
+            readDictionary: async (job, signal) => {
+                const dictionary = job.checkpoint.dictionary;
+                if (dictionary === null) { throw new Error('Repack dictionary is missing'); }
+                const bytes = await artifacts.read(job, dictionary.fileId, signal);
+                const hash = await arrayBufferDigest('SHA-256', new Uint8Array(bytes).buffer);
+                signal.throwIfAborted();
+                assertOwned(job);
+                if (bytes.byteLength !== dictionary.byteLength || hash !== dictionary.sha256) {
+                    throw new TermContentOptimizationIntegrityError('Repack dictionary receipt changed');
+                }
+                return bytes;
+            },
+        });
+        const controller = new TermContentOptimizationController({
+            dictionaryCapacity: 16 * 1024,
+            strategy: 2,
+            level: 3,
+            strategyVersion: ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION,
+            compatibleStrategyVersions: ['fastcover-f18-level3-16k-w64k-v2'],
+            host: {
+                getJob,
+                nextRetryAt: () => this._asNullableNumber(this._requireDb().selectValue(
+                    "SELECT MIN(retryAfter) FROM termContentOptimizationJobs WHERE phase = 'deferred'",
+                )),
+                findCandidate: (version) => this._findOnlineContentOptimizationCandidate(version),
+                createJob: (job) => {
+                    this._assertOnlineContentMutationReady();
+                    const checkpointVersion = this.saveOnlineContentOptimizationJob({...job, cursor: null});
+                    return {...job, checkpointVersion};
+                },
+                assertOwned,
+                isTargetCurrent: (job) => this._getOnlineContentOptimizationTarget(job) !== null,
+                save: (job, phase, checkpoint, effects = {}, retryAfter = null) => {
+                    const checkpointVersion = this.checkpointOnlineContentOptimizationJob({
+                        job: {...job, phase, checkpoint, cursor: null, retryAfter, expectedCheckpointVersion: job.checkpointVersion},
+                        frames: effects.frames ?? [],
+                        reserveFileIds: effects.reserveFileIds,
+                        sealedFiles: effects.checkpointFile ? [effects.checkpointFile.file] : [],
+                    });
+                    return {...job, phase, checkpoint, checkpointVersion, retryAfter};
+                },
+                acquireSource,
+                isLegacyRoot: () => this.getOnlineContentStorageState().epoch === 0,
+                acquireLegacyProbe: (job, signal) => {
+                    const source = this._createLegacyOptimizationEligibilitySource(job, signal, () => assertOwned(job));
+                    return {source,
+                        activate: async () => {
+                            await assertTermContentOptimizationHeadroom(128 * 1024, signal);
+                            source.assertCurrent();
+                            await this.activateOnlineContentStorage(signal, source.assertCurrent);
+                        }};
+                },
+                readDiscovery: (job, cursor, signal, legacyProbe) => this.readOnlineContentOptimizationDiscoveryPage(job, cursor, signal, legacyProbe),
+                framePage: (job, cursor) => {
+                    if (cursor !== null && (typeof cursor !== 'number' || !Number.isSafeInteger(cursor) || cursor < 0)) {
+                        throw new TypeError('Invalid content optimization frame cursor');
+                    }
+                    const {frames: [frame]} = this.getOnlineContentOptimizationFramePage(job.jobId, cursor === null ? null : {nextLogicalOffset: cursor}, 1);
+                    return {frame: frame ?? null, cursor: frame?.identity.logicalOffset ?? cursor};
+                },
+                readSample: (job, request, signal) => {
+                    const after = request.frameOffset === 0 ? null : {nextLogicalOffset: request.frameOffset - 1};
+                    const {frames: [frame]} = this.getOnlineContentOptimizationFramePage(job.jobId, after, 1);
+                    if (!frame || frame.physicalKey !== request.key || frame.identity.logicalOffset !== request.frameOffset ||
+                    frame.decodedLength !== request.decodedLength) {
+                        throw new Error('Content optimization sample frame changed');
+                    }
+                    return reader.readWindow(job, frame, request.windowOffset, request.length, signal);
+                },
+                writeFile: (job, fileId, bytes, signal) => artifacts.write(job, fileId, bytes, signal),
+                readFile: (job, file, signal) => artifacts.read(job, file.fileId, signal),
+                reclaimStep: (job, signal) => this._onlineContentReclaimer.runStep(job, signal),
+                planBatch: (job, cursor, signal) => store.planBatch(job, cursor, signal),
+                stageBatch: (job, current, dictionary, signal) => store.stageBatch(job, current, dictionary, signal),
+                verificationPage: async (job, current, cursor, signal) => ({
+                    ...await store.verificationPage(job, current, cursor, signal),
+                    verified: true,
+                }),
+                measureBatch: async (job, current, signal) => {
+                    const prepared = await store.readPreparedBatch(job, current, signal);
+                    signal.throwIfAborted();
+                    assertOwned(job);
+                    return this._matchOnlineContentRepack(job, prepared).sizes;
+                },
+                publishBatch: async (job, current, checkpoint, signal) => {
+                    const prepared = await store.readPreparedBatch(job, current, signal);
+                    signal.throwIfAborted();
+                    assertOwned(job);
+                    const {sizes, publication} = this._matchOnlineContentRepack(job, prepared);
+                    const physicalSavings = sizes.beforeBytes - sizes.afterBytes;
+                    if (physicalSavings <= 0) { return null; }
+                    try {
+                        const frameOffset = current.nextCursor;
+                        if (typeof frameOffset !== 'number' || !Number.isSafeInteger(frameOffset) || frameOffset < 0) {
+                            throw new TermContentOptimizationIntegrityError('Repack has no final verified frame offset');
+                        }
+                        this.publishOnlineContentStorageRoot({...publication,
+                            physicalSavings,
+                            retireFramesThrough: frameOffset,
+                            cursor: null,
+                            checkpoint});
+                    } catch (error) {
+                        if (error instanceof OnlineContentRepackNoGainError) { return null; }
+                        throw error;
+                    }
+                    return {...job, phase: 'reclaim', checkpoint, checkpointVersion: job.checkpointVersion + 1, retryAfter: null};
+                },
+                ...batch,
+            },
+        });
+        return async (signal) => {
+            this._assertOnlineContentStepSignal(signal);
+            this._assertOnlineContentMutationReady();
+            if (this._isOpening) { return {pending: false}; }
+            return await controller.runStep(signal);
+        };
+    }
+
+    /**
+     * New and restored imports are candidates until their actual referenced
+     * codecs have been examined for this immutable generation.
+     * @param {string} strategyVersion
+     * @returns {{jobId: string, dictionaryTitle: string, dictionaryGeneration: string}|null}
+     */
+    _findOnlineContentOptimizationCandidate(strategyVersion) {
+        const db = this._requireDb();
+        let after = 0;
+        for (;;) {
+            const rows = db.selectObjects(
+                'SELECT id, title, summaryJson FROM dictionaries WHERE id > $after ORDER BY id LIMIT 32',
+                {$after: after},
+            );
+            if (rows.length === 0) { return null; }
+            for (const row of rows) {
+                after = this._asNumber(row.id, after);
+                const title = this._asString(row.title);
+                const summary = /** @type {unknown} */ (this._safeParseJson(this._asString(row.summaryJson), null));
+                if (title.length === 0 || title.length > 512 || !summary || typeof summary !== 'object' ||
+                Array.isArray(summary) || Reflect.get(summary, 'importSuccess') !== true) { continue; }
+                const generation = this._getSummaryStorageGenerationId(summary, title);
+                if (generation.length === 0 || generation.length > 256) { continue; }
+                const history = db.selectObjects(
+                    'SELECT strategyVersion, phase, checkpointJson FROM termContentOptimizationJobs WHERE dictionaryGeneration = $generation',
+                    {$generation: generation},
+                );
+                if (history.some((job) => job.strategyVersion === strategyVersion)) { continue; }
+                if (history.length > 0) {
+                    // A completed generation has already been optimized. Only
+                    // reconsider old v2 no-gain jobs that found no trainable
+                    // frames; v2 skipped raw references before discovery.
+                    if (history.some((job) => job.phase === 'completed' || job.phase === 'failed')) { continue; }
+                    const reconsiderable = history.some((job) => {
+                        if (job.strategyVersion !== 'fastcover-f18-level3-16k-w64k-v2' || job.phase !== 'no-gain') { return false; }
+                        const checkpoint = /** @type {unknown} */ (this._safeParseJson(this._asString(job.checkpointJson), null));
+                        if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) { return false; }
+                        const sampler = /** @type {unknown} */ (Reflect.get(checkpoint, 'sampler'));
+                        const samplerSummary = sampler && typeof sampler === 'object' ? /** @type {unknown} */ (Reflect.get(sampler, 'summary')) : null;
+                        const entries = samplerSummary && typeof samplerSummary === 'object' ? /** @type {unknown} */ (Reflect.get(samplerSummary, 'entries')) : null;
+                        const samples = /** @type {unknown} */ (Reflect.get(checkpoint, 'samples'));
+                        // Existing v2 jobs may omit the optional inactive flag.
+                        const legacyProbe = /** @type {unknown} */ (Reflect.get(checkpoint, 'legacyProbe'));
+                        return (typeof legacyProbe === 'undefined' || legacyProbe === false) &&
+                        Reflect.get(checkpoint, 'publishedBatches') === 0 &&
+                        Reflect.get(checkpoint, 'sampleMode') === 'summary' && entries === 0 &&
+                        Array.isArray(samples) && samples.length === 0;
+                    });
+                    if (!reconsiderable) { continue; }
+                }
+                return {jobId: 'zstd-' + crypto.randomUUID(), dictionaryTitle: title, dictionaryGeneration: generation};
+            }
+        }
+    }
+
+    /**
+     * Resolves only the current job's optimizer namespace.
+     * @param {import('./term-content-optimization-controller.js').OptimizationJob} job
+     * @param {string} fileId
+     * @returns {import('./term-content-optimization-artifacts.js').ArtifactObservation}
+     * @throws {Error} If the durable file ownership is missing.
+     */
+    _getOwnedOnlineContentOptimizationFile(job, fileId) {
+        const row = this._requireDb().selectObject(
+            'SELECT fileId, state, byteLength, sha256, ownerJobId, path FROM termContentStorageFiles WHERE fileId = $fileId AND ownerJobId = $jobId',
+            {$fileId: fileId, $jobId: job.jobId},
+        );
+        if (row?.path !== 'manabitan-online-content-v1/' + fileId + '.bin') {
+            throw new Error('Content optimization artifact receipt is missing or invalid');
+        }
+        return /** @type {import('./term-content-optimization-artifacts.js').ArtifactObservation} */ (row);
+    }
+
+    /**
+     * Build the replacement against the current directory. A later import may
+     * have appended regions while this job was asleep. Only retired whole files
+     * count toward a gain, including files still used by a region outside the
+     * bounded copy window.
+     * @param {import('./term-content-optimization-controller.js').OptimizationJob} job
+     * @param {import('./term-content-optimization-batch-store.js').PreparedContentOptimizationBatch} prepared
+     * @returns {{sizes: {beforeBytes: number, afterBytes: number}, publication: Omit<Parameters<DictionaryDatabase['publishOnlineContentStorageRoot']>[0], 'cursor'|'checkpoint'>}}
+     * @throws {Error} If the prepared layout or physical closure changed.
+     */
+    _matchOnlineContentRepack(job, prepared) {
+        const state = this.getOnlineContentStorageState();
+        const db = this._requireDb();
+        const current = new Map(state.manifest.regions.map((region) => [region.regionId, region]));
+        const expected = new Map(prepared.sourceLayouts.map((region) => [region.regionId, region]));
+        for (const source of expected.values()) {
+            const region = current.get(source.regionId);
+            if (!region || region.layoutId !== source.layoutId || region.logicalStart !== source.logicalStart ||
+            region.logicalLength !== source.logicalLength) {
+                throw new TermContentOptimizationIntegrityError('Committed repack source layout changed');
+            }
+        }
+        const replacements = new Map(prepared.layouts.map((layout) => [layout.regionId, layout]));
+        const regions = state.manifest.regions.map((entry) => {
+            const replacement = replacements.get(entry.regionId);
+            if (!replacement) { return entry; }
+            if (!expected.has(entry.regionId)) { throw new TermContentOptimizationIntegrityError('Repack layout is outside its planned window'); }
+            return {...entry, layoutId: replacement.layoutId};
+        });
+        const activatedFileIds = prepared.files.map((file) => file.fileId);
+        const retiredFileIds = [];
+        const codecs = [];
+        const retainedFiles = new Set();
+        let beforeBytes = 0;
+        let afterBytes = prepared.files.reduce((total, file) => total + file.byteLength, 0);
+        const codec = prepared.codec;
+        if (codec !== null) {
+            const training = job.checkpoint.dictionary;
+            if (!training || codec.codecId !== 'manabitan-zstd-' + training.sha256 ||
+            codec.dictionarySha256 !== training.sha256 || codec.dictionaryBytes !== training.byteLength) {
+                throw new TermContentOptimizationIntegrityError('Repack codec disagrees with its training receipt');
+            }
+            const registered = db.selectObject(`
+                SELECT c.fileId, c.dictionaryBytes, c.dictionarySha256, c.formatVersion,
+                    f.byteLength, f.sha256, f.state
+                FROM termContentStorageCodecs c JOIN termContentStorageFiles f USING (fileId)
+                WHERE c.codecId = $codecId
+            `, {$codecId: codec.codecId});
+            if (registered) {
+                if (registered.dictionaryBytes !== training.byteLength || registered.dictionarySha256 !== training.sha256 ||
+                registered.formatVersion !== 1 || registered.byteLength !== training.byteLength ||
+                registered.sha256 !== training.sha256 || registered.state !== 'active') {
+                    throw new TermContentOptimizationIntegrityError('Registered repack codec is inconsistent');
+                }
+                retainedFiles.add(this._asString(registered.fileId));
+            } else {
+                const file = this._getOwnedOnlineContentOptimizationFile(job, training.fileId);
+                if (file.fileId !== codec.fileId || file.state !== 'staged' ||
+                file.byteLength !== training.byteLength || file.sha256 !== training.sha256) {
+                    throw new TermContentOptimizationIntegrityError('Repack has no sealed training dictionary');
+                }
+                codecs.push({...codec, strategy: {version: job.strategyVersion, ...job.checkpoint.parameters}});
+                activatedFileIds.push(file.fileId);
+                retainedFiles.add(file.fileId);
+                afterBytes += file.byteLength;
+            }
+        }
+        for (const {manifest} of prepared.layouts) {
+            for (const extent of manifest.extents) { retainedFiles.add(extent.fileId); }
+            for (const frame of manifest.blocks) { retainedFiles.add(frame.fileId); }
+        }
+        const changedRegions = JSON.stringify([...replacements.keys()]);
+        for (const id of new Set(prepared.retiredCandidates)) {
+            if (retainedFiles.has(id)) { continue; }
+            const protectedFile = db.selectValue(`
+                SELECT 1 FROM termContentOptimizationCheckpoints WHERE fileId = $fileId
+                UNION ALL
+                SELECT 1 FROM termContentStorageRootLayouts r
+                    JOIN termContentStorageRoots root USING (rootId)
+                    JOIN termContentStorageLayouts l USING (layoutId)
+                WHERE (root.state = 'staged' OR (
+                    r.rootId = $rootId AND r.regionId NOT IN (SELECT value FROM json_each($changedRegions))
+                )) AND (
+                    EXISTS (SELECT 1 FROM json_each(l.manifestJson, '$.extents') e
+                        WHERE json_extract(e.value, '$.fileId') = $fileId)
+                    OR EXISTS (SELECT 1 FROM json_each(l.manifestJson, '$.blocks') b
+                        LEFT JOIN termContentStorageCodecs c ON c.codecId = json_extract(b.value, '$.codecId')
+                        WHERE json_extract(b.value, '$.fileId') = $fileId OR c.fileId = $fileId)
+                )
+                LIMIT 1
+            `, {$fileId: id, $rootId: state.rootId, $changedRegions: changedRegions});
+            if (protectedFile === 1) { continue; }
+            const byteLength = this._asNumber(db.selectValue(
+                "SELECT byteLength FROM termContentStorageFiles WHERE fileId = $fileId AND state = 'active'",
+                {$fileId: id},
+            ), -1);
+            if (!Number.isSafeInteger(byteLength) || byteLength <= 0) {
+                throw new TermContentOptimizationIntegrityError('Repack retirement file has no active observation');
+            }
+            retiredFileIds.push(id);
+            beforeBytes += byteLength;
+        }
+        return {
+            sizes: {beforeBytes, afterBytes},
+            publication: {
+                jobId: job.jobId,
+                dictionaryGeneration: job.dictionaryGeneration,
+                strategyVersion: job.strategyVersion,
+                expectedCheckpointVersion: job.checkpointVersion,
+                expectedRootId: state.rootId,
+                rootId: prepared.batchId + '-root',
+                logicalHighWater: state.logicalHighWater,
+                manifest: {version: 1, regions},
+                layouts: prepared.layouts,
+                activatedFileIds,
+                retiredFileIds,
+                codecs,
+            },
+        };
+    }
+
+    /**
+     * Opens the bounded layout and its physical closure under one private lease.
+     * @param {import('./term-content-optimization-controller.js').OptimizationJob} job
+     * @param {number} offset
+     * @param {AbortSignal} signal
+     * @returns {Promise<import('./term-content-optimization-batch-store.js').BatchSource>}
+     */
+    async _acquireOnlineContentRepackWindow(job, offset, signal) {
+        const resources = this.createOnlineContentOptimizationReadResources();
+        const lease = this.acquireOnlineContentOptimizationSource(job, signal, resources);
+        try {
+            const current = this.getOnlineContentStorageState();
+            if (current.rootId !== lease.snapshot.rootId) { throw new Error('Content repack root changed during admission'); }
+            const layout = await this.getOnlineContentLayoutWindow(offset, lease.snapshot, resources);
+            lease.source.assertCurrent();
+            if (layout === null) { throw new Error('Content repack has no source layout'); }
+            const regions = layout.resolverData.manifests.map((manifest) => {
+                const region = current.manifest.regions.find((entry) => entry.regionId === manifest.regionId);
+                if (!region) { throw new Error('Content repack region is outside its source directory'); }
+                return region;
+            });
+            return {
+                regions,
+                window: layout.resolverData,
+                describe: (/** @type {import('./term-content-optimization-checkpoint.js').OnlineContentFrameDescriptor} */ frame) => lease.source.describe(frame.identity),
+                /**
+                 * @param {string} fileId
+                 * @param {number} physicalOffset
+                 * @param {number} length
+                 * @returns {Promise<Uint8Array>}
+                 */
+                read: async (fileId, physicalOffset, length) => {
+                    lease.source.assertCurrent();
+                    const locator = layout.fileLocators.get(fileId);
+                    if (!locator) { throw new Error('Content repack file is outside its source layout'); }
+                    const bytes = await resources.physicalFiles.readSlice(locator, physicalOffset, length);
+                    lease.source.assertCurrent();
+                    return bytes;
+                },
+                close: lease.close,
+            };
+        } catch (error) {
+            await lease.close();
+            throw error;
+        }
+    }
+
+    /**
+     * Seals a previously reserved batch without advancing the controller cursor.
+     * The sealed plan is the receipt for the complete transaction.
+     * @param {import('./term-content-optimization-controller.js').OptimizationJob} job
+     * @param {Array<{fileId: string, byteLength: number, sha256: string|null}>} files
+     * @throws {Error} If the batch changed or the short transaction cannot commit.
+     */
+    _sealOnlineContentRepackStage(job, files) {
+        this._assertOnlineContentMutationReady();
+        const db = this._requireDb();
+        if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1 ||
+        job.phase !== 'recompress' || job.checkpoint.batch?.stage !== 'write' ||
+        files.length === 0 || files.length > job.checkpoint.batch.fileIds.length ||
+        new Set(files.map((file) => file.fileId)).size !== files.length ||
+        files.some((file) => !job.checkpoint.batch?.fileIds.includes(file.fileId))) {
+            throw new Error('Invalid content repack stage admission');
+        }
+        const owner = db.selectObject('SELECT phase, checkpointVersion FROM termContentOptimizationJobs WHERE jobId = $jobId', {$jobId: job.jobId});
+        if (owner?.phase !== job.phase || owner.checkpointVersion !== job.checkpointVersion ||
+        this._getOnlineContentOptimizationTarget(job) === null) {
+            throw new Error('Content repack stage owner changed');
+        }
+        try {
+            db.exec('BEGIN IMMEDIATE');
+            for (const file of files) {
+                this.sealOnlineContentStorageFile(job.jobId, file.fileId, file.byteLength, file.sha256);
+            }
+            db.exec('COMMIT');
+        } catch (error) {
+            if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1) { throw error; }
+            try {
+                db.exec('ROLLBACK');
+            } catch (rollbackError) {
+                this._onlineContentPublicationRecoveryRequired = true;
+                const errors = [toError(error), toError(rollbackError)];
+                this._quarantineBulkImportConnection(errors);
+                throw new AggregateError(errors, 'Content repack stage rollback could not be confirmed');
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * Owns optional I/O caches separately from successful foreground reads.
+     * @returns {OnlineContentReadResources}
+     */
+    createOnlineContentOptimizationReadResources() {
+        return {physicalFiles: new TermContentPhysicalFileStore(), windows: new Map(), manifests: new Map()};
+    }
+
+    /**
+     * Pins one immutable root for bounded background discovery and canonical
+     * input streaming. close() stops admission and joins started private I/O
+     * before releasing the lease; foreground reads never await this source.
+     * @param {{dictionaryTitle: string, dictionaryGeneration: string}} job
+     * @param {AbortSignal} signal
+     * @param {OnlineContentReadResources} [readResources]
+     * @returns {{source: import('./term-content-optimization-candidate-source.js').CandidateFrameSource, snapshot: Readonly<OnlineContentRootSnapshot>, target: {title: string, termRecordStorageName: string, generation: string}, readFrameChunks: (identity: import('./term-content-layout.js').FrameIdentity) => AsyncGenerator<Uint8Array>, close: () => Promise<void>}}
+     * @throws {Error} If lifecycle or target ownership is unavailable.
+     */
+    acquireOnlineContentOptimizationSource(job, signal, readResources = this.createOnlineContentOptimizationReadResources()) {
+        this._assertOnlineContentStepSignal(signal);
+        this._assertOnlineContentMutationReady();
+        if (this._isOpening) { throw new Error('Content optimization must wait for database startup'); }
+        const target = this._getOnlineContentOptimizationTarget(job);
+        if (target === null) { throw new Error('Online content optimization target generation is no longer current'); }
+        const state = this.getOnlineContentStorageState();
+        const snapshots = this._onlineContentSnapshots;
+        if (state.epoch === 0 || snapshots === null) { throw new Error('Immutable content storage must be activated before discovery'); }
+        const lease = snapshots.acquire();
+        const snapshot = Object.freeze({rootId: state.rootId, epoch: lease.root.epoch, logicalHighWater: lease.root.logicalHighWater});
+        let closed = false;
+        /** @type {Promise<void>|null} */
+        let closePromise = null;
+        /** @type {Set<Promise<unknown>>} */
+        const inFlight = new Set();
+        /**
+         * @throws {Error} If optional ownership was preempted or replaced.
+         */
+        const assertCurrent = () => {
+            this._assertOnlineContentStepSignal(signal);
+            if (closed) { throw new Error('Content optimization read source is closed'); }
+            this._assertOnlineContentMutationReady();
+            if (this._getOnlineContentOptimizationTarget(job) === null) {
+                throw new Error('Online content optimization target generation is no longer current');
+            }
+        };
+        /**
+         * @template T
+         * @param {() => Promise<T>} callback
+         * @returns {Promise<T>}
+         */
+        const runOwned = (callback) => {
+            try {
+                assertCurrent();
+            } catch (error) {
+                return Promise.reject(error);
+            }
+            const operation = Promise.resolve().then(async () => {
+                assertCurrent();
+                const result = await callback();
+                assertCurrent();
+                return result;
+            });
+            inFlight.add(operation);
+            void operation.finally(() => { inFlight.delete(operation); }).catch(() => {});
+            return operation;
+        };
+        /** @type {import('./term-content-optimization-candidate-source.js').CandidateFrameSource} */
+        const source = {
+            logicalHighWater: snapshot.logicalHighWater,
+            assertCurrent,
+            readSlice: (offset, length) => runOwned(async () => await this._readOnlineContentLogicalSlice(offset, length, snapshot, readResources)),
+            describe: (identity) => runOwned(async () => {
+                const description = await this._describeOnlineContentFrame(identity, snapshot, readResources);
+                if (description === null) { throw new Error('Immutable content frame metadata is unavailable'); }
+                const {frame} = description;
+                // Dictionary generation is the durable logical owner. Unrelated
+                // appends change the root ID without changing physical bytes.
+                const physicalKey = description.physicalKey.slice(description.physicalKey.indexOf(':') + 1);
+                return {identity: {...identity},
+                    physicalKey,
+                    storedLength: frame.storedLength,
+                    codecId: frame.codecId,
+                    envelope: frame.envelope,
+                    decodedLength: frame.decodedLength,
+                    decodedDigest: frame.decodedDigest};
+            }),
+            findOverride: (query) => runOwned(async () => {
+                return await this._findOnlineContentFrameOverride(query, snapshot, readResources);
+            }),
+        };
+        const physicalFiles = readResources.physicalFiles;
+        const describeFrame = this._describeOnlineContentFrame.bind(this);
+        /**
+         * @param {import('./term-content-layout.js').FrameIdentity} identity
+         * @yields {Uint8Array} Private input chunks for the independent codec worker.
+         */
+        const readFrameChunks = async function *readFrameChunks(identity) {
+            const description = await runOwned(async () => await describeFrame(identity, snapshot, readResources));
+            if (description === null) { throw new Error('Immutable content frame metadata is unavailable'); }
+            for (const span of description.frame.spans) {
+                const file = description.rootWindow.fileLocators.get(span.fileId);
+                if (typeof file === 'undefined') { throw new TermContentIntegrityError('Private content frame file closure is missing'); }
+                for (let cursor = 0; cursor < span.length; cursor += 4 * 1024 * 1024) {
+                    const count = Math.min(4 * 1024 * 1024, span.length - cursor);
+                    yield await runOwned(async () => await physicalFiles.readSlice(file, span.physicalOffset + cursor, count));
+                }
+            }
+        };
+        return {source,
+            snapshot,
+            target: {title: target.title, termRecordStorageName: this._getSummaryTermRecordStorageName(target.summary, target.title), generation: job.dictionaryGeneration},
+            readFrameChunks,
+            close: () => {
+                if (closePromise !== null) { return closePromise; }
+                closed = true;
+                closePromise = Promise.allSettled(inFlight).then(() => { lease.release(); });
+                return closePromise;
+            }};
+    }
+
+    /**
+     * Job identity keeps its original import label. A rename preserves the
+     * storage generation, so resolve the current successful owner by generation
+     * rather than turning valid resumable work into a stale-title verdict.
+     * SQL failures remain transient; an absent or ambiguous generation is not
+     * permission to operate on a replacement imported under the old name.
+     * @param {{dictionaryTitle: string, dictionaryGeneration: string}} job
+     * @returns {{title: string, summary: Record<string, unknown>}|null}
+     * @throws {Error} If generation metadata is ambiguous or cannot be read.
+     */
+    _getOnlineContentOptimizationTarget(job) {
+        const db = this._requireDb();
+        /**
+         * @param {Record<string, unknown>|undefined} row
+         * @returns {{title: string, summary: Record<string, unknown>}|null}
+         */
+        const parseTarget = (row) => {
+            if (typeof row === 'undefined') { return null; }
+            const title = this._asString(row.title);
+            const parsed = /** @type {unknown} */ (this._safeParseJson(this._asString(row.summaryJson), null));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return null; }
+            const summary = /** @type {Record<string, unknown>} */ (parsed);
+            if (summary.importSuccess !== true || this._getSummaryStorageGenerationId(summary, title) !== job.dictionaryGeneration) { return null; }
+            return {title, summary};
+        };
+        const named = parseTarget(db.selectObject('SELECT title, summaryJson FROM dictionaries WHERE title = $title', {$title: job.dictionaryTitle}));
+        if (named !== null) { return named; }
+        const rows = db.selectObjects('SELECT title, summaryJson FROM dictionaries WHERE json_extract(CASE WHEN json_valid(summaryJson) THEN summaryJson ELSE \'{}\' END, \'$.storageGenerationId\') = $generation LIMIT 2', {$generation: job.dictionaryGeneration});
+        const matches = rows.map(parseTarget).filter((target) => target !== null);
+        if (matches.length > 1) { throw new Error('Online content storage generation has multiple installed owners'); }
+        return matches[0] ?? null;
+    }
+
+    /**
+     * Owns legacy proof reads without publishing a reader root or touching
+     * foreground caches. Recheck this same ownership inside root publication.
+     * @param {{dictionaryTitle: string, dictionaryGeneration: string}} job
+     * @param {AbortSignal} signal
+     * @param {() => void} assertOwned
+     * @returns {import('./term-content-legacy-eligibility.js').LegacyEligibilitySource}
+     * @throws {Error} If the original dictionary generation or storage is no longer current.
+     */
+    _createLegacyOptimizationEligibilitySource(job, signal, assertOwned) {
+        const target = this._getOnlineContentOptimizationTarget(job);
+        if (target === null) { throw new Error('Legacy eligibility target generation changed'); }
+        const storageName = this._getSummaryTermRecordStorageName(target.summary, target.title);
+        return this._termContentStore.createLegacyEligibilitySource(() => {
+            this._assertOnlineContentStepSignal(signal);
+            assertOwned();
+            const current = this._getOnlineContentOptimizationTarget(job);
+            if (current === null ||
+            this._getSummaryTermRecordStorageName(current.summary, current.title) !== storageName) {
+                throw new Error('Legacy eligibility target generation or record storage changed');
+            }
+        });
+    }
+
+    /**
+     * Reads one bounded record/artifact discovery page without foreground caches.
+     * The controller persists progress once each read-only page is inspected.
+     * @param {{jobId: string, dictionaryTitle: string, dictionaryGeneration: string, checkpointVersion: number}} job
+     * @param {unknown} cursor
+     * @param {AbortSignal} signal
+     * @param {boolean} [legacyProbe]
+     * @returns {Promise<import('./term-content-optimization-controller.js').DiscoveryPage>}
+     * @throws {Error} If owner, generation, cursor or admitted metadata changes.
+     */
+    async readOnlineContentOptimizationDiscoveryPage(job, cursor, signal, legacyProbe = false) {
+        const db = this._requireDb();
+        const assertCurrent = () => {
+            this._assertOnlineContentStepSignal(signal);
+            this._assertOnlineContentMutationReady();
+            const owner = db.selectObject('SELECT dictionaryTitle, dictionaryGeneration, checkpointVersion, phase FROM termContentOptimizationJobs WHERE jobId = $jobId', {$jobId: job.jobId});
+            if (!owner || owner.dictionaryTitle !== job.dictionaryTitle || owner.dictionaryGeneration !== job.dictionaryGeneration ||
+            owner.checkpointVersion !== job.checkpointVersion || owner.phase !== 'discover') {
+                throw new Error('Online content discovery checkpoint owner is stale');
+            }
+            const target = this._getOnlineContentOptimizationTarget(job);
+            if (target === null) { throw new Error('Online content discovery target generation changed'); }
+            return target;
+        };
+        const target = assertCurrent();
+        if (this._isOpening) { throw new Error('Content discovery must wait for startup reconciliation'); }
+        const storageName = this._getSummaryTermRecordStorageName(target.summary, target.title);
+        /** @type {'records'|'artifact'|'done'} */
+        let stage = 'records';
+        /** @type {import('./term-record-opfs-store.js').ContentReferenceCursor|null} */
+        let referenceCursor = null;
+        let blockRangeRows = MAX_BLOCK_DISCOVERY_REFERENCES;
+        if (cursor !== null) {
+            const cursorJson = JSON.stringify(cursor);
+            const persistedStage = cursor && typeof cursor === 'object' ? /** @type {unknown} */ (Reflect.get(cursor, 'stage')) : null;
+            if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor) || typeof cursorJson !== 'string' || cursorJson.length > 16384 ||
+            Reflect.get(cursor, 'version') !== 1 || typeof persistedStage !== 'string' || !['records', 'artifact', 'done'].includes(persistedStage) ||
+            typeof Reflect.get(cursor, 'storageName') !== 'string') {
+                throw new TypeError('Invalid bounded discovery cursor');
+            }
+            const savedBlockRows = /** @type {unknown} */ (Reflect.get(cursor, 'blockRangeRows'));
+            if (typeof savedBlockRows !== 'undefined') {
+                if (typeof savedBlockRows !== 'number' || !Number.isSafeInteger(savedBlockRows) || savedBlockRows < 64 || savedBlockRows > MAX_BLOCK_DISCOVERY_REFERENCES) {
+                    throw new TypeError('Invalid discovery block-range size');
+                }
+                blockRangeRows = savedBlockRows;
+            }
+            stage = /** @type {'records'|'artifact'|'done'} */ (persistedStage);
+            const previousStorageName = /** @type {unknown} */ (Reflect.get(cursor, 'storageName'));
+            if (previousStorageName === storageName) {
+                const persistedReferenceCursor = /** @type {unknown} */ (Reflect.get(cursor, 'referenceCursor'));
+                referenceCursor = persistedReferenceCursor === null ?
+null :
+                    copyContentReferenceCursor(persistedReferenceCursor, storageName, job.dictionaryGeneration);
+            } else if (stage === 'records') {
+                // A physical shard rename preserves logical generation. Replay
+                // discovery from its start; unique frame checkpoints are exact.
+                referenceCursor = null;
+            }
+        }
+        /**
+         * @param {'records'|'artifact'|'done'} nextStage
+         * @param {import('./term-record-opfs-store.js').ContentReferenceCursor|null} [nextReferenceCursor]
+         * @param {number} [nextBlockRows]
+         * @returns {{version: number, stage: 'records'|'artifact'|'done', storageName: string, referenceCursor: import('./term-record-opfs-store.js').ContentReferenceCursor|null, blockRangeRows?: number}}
+         */
+        const nextCursor = (nextStage, nextReferenceCursor = null, nextBlockRows = MAX_BLOCK_DISCOVERY_REFERENCES) => ({version: 1,
+            stage: nextStage,
+            storageName,
+            referenceCursor: nextReferenceCursor,
+            ...(nextBlockRows < MAX_BLOCK_DISCOVERY_REFERENCES ? {blockRangeRows: nextBlockRows} : {})});
+        if (stage === 'done') { return {items: [], cursor: nextCursor('done'), done: true}; }
+        if (stage === 'artifact') {
+            const row = db.selectObject('SELECT contentOffset, contentLength, contentDictName, uncompressedLength FROM sharedGlossaryArtifacts WHERE dictionary = $dictionary', {$dictionary: target.title});
+            const artifact = typeof row === 'undefined' ?
+null :
+{contentOffset: this._asNumber(row.contentOffset, -1),
+    contentLength: this._asNumber(row.contentLength, -1),
+    contentDictName: this._asString(row.contentDictName),
+    uncompressedLength: this._asNumber(row.uncompressedLength, -1)};
+            return {items: artifact === null ? [] : [{kind: 'artifact', artifact}], cursor: nextCursor('done'), done: true};
+        }
+        const page = await this._termRecordStore.iterateContentReferences(storageName, job.dictionaryGeneration, referenceCursor, {
+            byteBudget: 262144,
+            maxReferences: 64,
+            signal,
+            ...(legacyProbe ?
+{skipSelector: skipLegacyEligibilitySelector} :
+                {maxBlockReferences: blockRangeRows}),
+            isGenerationCurrent: () => this._getOnlineContentOptimizationTarget({dictionaryTitle: target.title,
+                dictionaryGeneration: job.dictionaryGeneration}) !== null,
+        });
+        const currentTarget = assertCurrent();
+        if (this._getSummaryTermRecordStorageName(currentTarget.summary, currentTarget.title) !== storageName) {
+            throw new Error('Online content discovery physical record storage changed');
+        }
+        const resume = page.cursorAfterBlockReference;
+        const pageLimit = resume && !legacyProbe ? blockRangeRows : 64;
+        if (page.references.length > pageLimit || (!page.done && page.cursor === null)) {
+            throw new Error('Content discovery iterator exceeded its bounded page contract');
+        }
+        const items = page.references.filter((reference) => reference.entryContentOffset !== -1 &&
+        reference.entryContentLength !== -1 && reference.entryContentLength !== 0)
+            .map((reference) => ({kind: /** @type {const} */ ('reference'), reference: {...reference}}));
+        const nextBlockRows = resume ? blockRangeRows * 2 : MAX_BLOCK_DISCOVERY_REFERENCES;
+        const complete = {items, cursor: nextCursor(page.done ? 'artifact' : 'records', page.cursor, nextBlockRows), done: false};
+        if (!resume) { return complete; }
+        if (legacyProbe || page.references.length === 0) { throw new Error('Unexpected immutable block range'); }
+        return {...complete,
+            resumeAfterBlockReference: (/** @type {number} */ recordId) => {
+                // Dense frames may hit the checkpoint budget in the first part
+                // of a range. Shrink subsequent reads to about twice that
+                // useful prefix, then expand when the full range is consumed.
+                const consumed = recordId - page.references[0].recordId + 1;
+                return nextCursor('records', resume(recordId), Math.max(64, consumed * 2));
+            }};
+    }
+
+    /**
+     * Records a bounded unique-frame discovery page and advances its job cursor
+     * in one short transaction. Source reads and hashing finish before admission.
+     * @param {{job: {jobId: string, dictionaryTitle: string, dictionaryGeneration: string, strategyVersion: string, phase: string, cursor: unknown, checkpoint: unknown, expectedCheckpointVersion: number}, frames: import('./term-content-optimization-checkpoint.js').OnlineContentFrameDescriptor[]}} page
+     * @returns {number} The committed checkpoint version.
+     * @throws {Error} If ownership, generation, admission or immutable metadata changed.
+     */
+    recordOnlineContentOptimizationFramePage(page) {
+        if (page?.job?.phase !== 'discover') { throw new TypeError('Invalid online content frame checkpoint phase'); }
+        return this.checkpointOnlineContentOptimizationJob(page);
+    }
+
+    /**
+     * Commits a controller transition with bounded file intents, observations
+     * and unique frame rows. No OPFS operation occurs inside this transaction.
+     * @param {{job: {jobId: string, dictionaryTitle: string, dictionaryGeneration: string, strategyVersion: string, phase: string, cursor: unknown, checkpoint: unknown, expectedCheckpointVersion: number, retryAfter?: number|null}, frames: import('./term-content-optimization-checkpoint.js').OnlineContentFrameDescriptor[], reserveFileIds?: string[], sealedFiles?: Array<{fileId: string, byteLength: number, sha256: string}>}} page
+     * @returns {number} The committed checkpoint version.
+     * @throws {Error} If storage metadata, ownership or publication is invalid.
+     */
+    checkpointOnlineContentOptimizationJob(page) {
+        this._assertOnlineContentMutationReady();
+        if (!page || typeof page !== 'object' || !page.job ||
+        !Array.isArray(page.frames) || page.frames.length > ONLINE_CONTENT_FRAME_PAGE_ROWS ||
+        !Number.isSafeInteger(page.job.expectedCheckpointVersion) || page.job.expectedCheckpointVersion < 0) {
+            throw new TypeError('Invalid online content frame checkpoint page');
+        }
+        const {job, reserveFileIds = [], sealedFiles = []} = page;
+        if (!Array.isArray(reserveFileIds) || reserveFileIds.length > 16 || new Set(reserveFileIds).size !== reserveFileIds.length ||
+        reserveFileIds.some((id) => typeof id !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(id)) ||
+        !Array.isArray(sealedFiles) || sealedFiles.length > 16 || new Set(sealedFiles.map((file) => file.fileId)).size !== sealedFiles.length) {
+            throw new TypeError('Invalid online content checkpoint file effects');
+        }
+        /** @type {Map<number, import('./term-content-optimization-checkpoint.js').OnlineContentFrameCheckpoint>} */
+        const unique = new Map();
+        let metadataBytes = 0;
+        for (const frame of page.frames) {
+            const row = encodeOnlineContentFrameCheckpoint(frame);
+            const prior = unique.get(row.sequence);
+            if (prior) {
+                if (prior.metadataJson !== row.metadataJson) { throw new Error('Conflicting references to one logical frame'); }
+                continue;
+            }
+            metadataBytes += this._textEncoder.encode(row.metadataJson).byteLength;
+            if (metadataBytes > ONLINE_CONTENT_FRAME_PAGE_BYTES) { throw new RangeError('Frame page metadata exceeds admission'); }
+            unique.set(row.sequence, row);
+        }
+        const rows = [...unique.values()];
+        const db = this._requireDb();
+        if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) {
+            throw new Error('Online content frame checkpoint requires transaction ownership');
+        }
+        const cursorJson = JSON.stringify(job.cursor);
+        const checkpointJson = JSON.stringify(job.checkpoint);
+        /**
+         * @param {import('./term-content-optimization-checkpoint.js').OnlineContentFrameCheckpoint} expected
+         * @returns {boolean}
+         */
+        const matchesFrame = (expected) => {
+            const stored = db.selectObject(
+                'SELECT kind, fileId, byteOffset, byteLength, sha256, metadataJson FROM termContentOptimizationCheckpoints WHERE jobId = $jobId AND sequence = $sequence',
+                {$jobId: job.jobId, $sequence: expected.sequence},
+            );
+            if (typeof stored === 'undefined' || stored.kind !== 'frame' || stored.fileId !== null ||
+            stored.byteOffset !== expected.byteOffset || stored.byteLength !== expected.byteLength || stored.sha256 !== expected.sha256) { return false; }
+            if (stored.metadataJson === expected.metadataJson) { return true; }
+            // A job may replay the same durable frame after a software upgrade.
+            const frame = decodeOnlineContentFrameCheckpoint({
+                sequence: expected.sequence,
+                byteOffset: stored.byteOffset,
+                byteLength: stored.byteLength,
+                sha256: stored.sha256,
+                metadataJson: stored.metadataJson,
+            });
+            return encodeOnlineContentFrameCheckpoint(frame).metadataJson === expected.metadataJson;
+        };
+        /**
+         * @returns {boolean}
+         */
+        const matchesReceipt = () => {
+            const receipt = db.selectObject('SELECT dictionaryTitle, dictionaryGeneration, strategyVersion, phase, checkpointVersion, cursorJson, checkpointJson, retryAfter FROM termContentOptimizationJobs WHERE jobId = $jobId', {$jobId: job.jobId});
+            return typeof receipt !== 'undefined' && receipt.dictionaryTitle === job.dictionaryTitle &&
+            receipt.dictionaryGeneration === job.dictionaryGeneration && receipt.strategyVersion === job.strategyVersion &&
+            receipt.phase === job.phase && receipt.checkpointVersion === job.expectedCheckpointVersion + 1 &&
+            receipt.cursorJson === cursorJson && receipt.checkpointJson === checkpointJson &&
+            receipt.retryAfter === (job.retryAfter ?? null) && rows.every(matchesFrame) &&
+            reserveFileIds.every((fileId) => {
+                const file = db.selectObject('SELECT path, ownerJobId, state FROM termContentStorageFiles WHERE fileId = $fileId', {$fileId: fileId});
+                return file?.path === 'manabitan-online-content-v1/' + fileId + '.bin' && file.ownerJobId === job.jobId && file.state === 'intent';
+            }) && sealedFiles.every((expected) => {
+                const file = db.selectObject('SELECT ownerJobId, state, byteLength, sha256 FROM termContentStorageFiles WHERE fileId = $fileId', {$fileId: expected.fileId});
+                return file?.ownerJobId === job.jobId && file.state === 'staged' && file.byteLength === expected.byteLength && file.sha256 === expected.sha256;
+            });
+        };
+        let commitAttempted = false;
+        try {
+            db.exec('BEGIN IMMEDIATE');
+            this._assertOnlineContentMutationReady();
+            const owner = db.selectObject('SELECT dictionaryTitle, dictionaryGeneration, strategyVersion, phase, checkpointVersion FROM termContentOptimizationJobs WHERE jobId = $jobId', {$jobId: job.jobId});
+            if (typeof owner === 'undefined' || owner.dictionaryTitle !== job.dictionaryTitle ||
+            owner.dictionaryGeneration !== job.dictionaryGeneration || owner.strategyVersion !== job.strategyVersion ||
+            (rows.length > 0 && owner.phase !== 'discover') || owner.checkpointVersion !== job.expectedCheckpointVersion) {
+                throw new Error('Online content frame checkpoint is stale or has a different owner');
+            }
+            if (['discover', 'sample', 'train', 'recompress'].includes(job.phase) && this._getOnlineContentOptimizationTarget(job) === null) {
+                throw new Error('Online content optimization target generation is no longer current');
+            }
+            for (const row of rows) {
+                const prior = db.selectValue(
+                    'SELECT 1 FROM termContentOptimizationCheckpoints WHERE jobId = $jobId AND sequence = $sequence',
+                    {$jobId: job.jobId, $sequence: row.sequence},
+                );
+                if (this._asNumber(prior, 0) === 1) {
+                    if (!matchesFrame(row)) { throw new Error('Frame descriptor conflicts with its immutable checkpoint'); }
+                    continue;
+                }
+                db.exec({sql: 'INSERT INTO termContentOptimizationCheckpoints(jobId, sequence, kind, fileId, byteOffset, byteLength, sha256, metadataJson) VALUES ($jobId, $sequence, \'frame\', NULL, $byteOffset, $byteLength, $sha256, $metadataJson)',
+                    bind: {$jobId: job.jobId, $sequence: row.sequence, $byteOffset: row.byteOffset, $byteLength: row.byteLength, $sha256: row.sha256, $metadataJson: row.metadataJson}});
+            }
+            for (const fileId of reserveFileIds) { this.reserveOnlineContentStorageFile(job.jobId, fileId); }
+            for (const file of sealedFiles) {
+                this.sealOnlineContentStorageFile(job.jobId, file.fileId, file.byteLength, file.sha256);
+            }
+            const version = this.saveOnlineContentOptimizationJob(job);
+            commitAttempted = true;
+            db.exec('COMMIT');
+            return version;
+        } catch (error) {
+            if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1) {
+                if (commitAttempted) {
+                    try {
+                        if (matchesReceipt()) {
+                            return job.expectedCheckpointVersion + 1;
+                        }
+                    } catch (_) { /* Optional receipt reads can retry from durable job state. */ }
+                }
+                throw error;
+            }
+            try { db.exec('ROLLBACK'); } catch (rollbackError) {
+                this._onlineContentPublicationRecoveryRequired = true;
+                const errors = [toError(error), toError(rollbackError)];
+                this._quarantineBulkImportConnection(errors);
+                throw new AggregateError(errors, 'Online content frame checkpoint rollback could not be confirmed');
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * Keyset pages are bounded by rows and encoded metadata bytes. No full frame
+     * table is loaded, including when repeated references replay at admission.
+     * @param {string} jobId
+     * @param {{nextLogicalOffset: number}|null} [cursor]
+     * @param {number} [limit]
+     * @returns {{frames: import('./term-content-optimization-checkpoint.js').OnlineContentFrameDescriptor[], cursor: {nextLogicalOffset: number}|null, hasMore: boolean}}
+     * @throws {Error} If optional checkpoint metadata or its cursor is invalid.
+     */
+    getOnlineContentOptimizationFramePage(jobId, cursor = null, limit = 128) {
+        if (typeof jobId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(jobId) ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > ONLINE_CONTENT_FRAME_PAGE_ROWS ||
+        (cursor !== null && (!cursor || !Number.isSafeInteger(cursor.nextLogicalOffset) || cursor.nextLogicalOffset < 0))) {
+            throw new TypeError('Invalid online content frame page cursor');
+        }
+        const rows = this._requireDb().selectObjects(
+            'SELECT sequence, byteOffset, byteLength, sha256, length(CAST(metadataJson AS BLOB)) AS metadataBytes, CASE WHEN length(CAST(metadataJson AS BLOB)) <= $rowBytes THEN metadataJson ELSE NULL END AS metadataJson FROM termContentOptimizationCheckpoints WHERE jobId = $jobId AND kind = \'frame\' AND sequence > $after ORDER BY sequence LIMIT $limit',
+            {$rowBytes: ONLINE_CONTENT_FRAME_ROW_BYTES, $jobId: jobId, $after: cursor?.nextLogicalOffset ?? -1, $limit: limit + 1},
+        );
+        /** @type {import('./term-content-optimization-checkpoint.js').OnlineContentFrameDescriptor[]} */
+        const frames = [];
+        let metadataBytes = 0;
+        for (const row of rows) {
+            if (frames.length === limit) { break; }
+            const bytes = this._asNumber(row.metadataBytes, -1);
+            if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > ONLINE_CONTENT_FRAME_ROW_BYTES) { throw new Error('Optional frame checkpoint metadata exceeds admission'); }
+            if (metadataBytes + bytes > ONLINE_CONTENT_FRAME_PAGE_BYTES) { break; }
+            frames.push(decodeOnlineContentFrameCheckpoint({sequence: row.sequence, byteOffset: row.byteOffset, byteLength: row.byteLength, sha256: row.sha256, metadataJson: row.metadataJson}));
+            metadataBytes += bytes;
+        }
+        const hasMore = frames.length < rows.length;
+        const last = frames.at(-1);
+        return {frames, cursor: hasMore && last ? {nextLogicalOffset: last.identity.logicalOffset} : null, hasMore};
+    }
+
+    /**
+     * @param {string} jobId
+     * @returns {boolean} Whether the job still owns files or retired-file receipts.
+     */
+    _hasUnreclaimedOnlineContentFiles(jobId) {
+        return this._requireDb().selectValue(`
+            SELECT 1 FROM termContentStorageFiles
+                WHERE ownerJobId = $jobId AND state IN ('intent', 'staged', 'retired', 'deleting')
+            UNION ALL SELECT 1 FROM termContentOptimizationCheckpoints
+                WHERE jobId = $jobId AND kind = 'retired-file'
+            LIMIT 1
+        `, {$jobId: jobId}) === 1;
+    }
+
+    /**
+     * @param {string} title
+     * @returns {string|null} The generation currently mapped by this database owner.
+     */
+    getLoadedDictionaryGeneration(title) {
+        const name = this._termRecordStorageNameByDictionary.get(title);
+        return typeof name === 'string' ? this._termRecordGenerationByStorage.get(name) ?? null : null;
+    }
+
+    /**
+     * Reads only committed maintenance state and already-loaded index health.
+     * @param {string} dictionaryTitle
+     * @returns {{dictionaryTitle: string, generationId: string|null, strategyVersion: string, phase: import('./term-content-optimization-controller.js').OptimizationPhase|null, indexReady: boolean, checkpointVersion?: number}}
+     */
+    getDictionaryMaintenanceStatus(dictionaryTitle) {
+        const strategyVersion = ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION;
+        const unavailable = {dictionaryTitle, generationId: null, strategyVersion, phase: null, indexReady: false};
+        const db = this._db;
+        if (db === null || this._isOpening || this._closingPromise !== null || this._purgingPromise !== null ||
+        this._isBulkImportInProgress() || this._hasUnresolvedImportJournal() || this._onlineContentPublicationRecoveryRequired ||
+        this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) { return unavailable; }
+
+        const rows = db.selectObjects('SELECT summaryJson FROM dictionaries WHERE title = $title LIMIT 2', {$title: dictionaryTitle});
+        if (rows.length !== 1) { return unavailable; }
+        const summary = /** @type {unknown} */ (this._safeParseJson(this._asString(rows[0].summaryJson), null));
+        if (!summary || typeof summary !== 'object' || Array.isArray(summary) ||
+        Reflect.get(summary, 'title') !== dictionaryTitle || Reflect.get(summary, 'importSuccess') !== true) { return unavailable; }
+
+        const generationId = this._getSummaryStorageGenerationId(summary, dictionaryTitle);
+        const storageName = this._getSummaryTermRecordStorageName(summary, dictionaryTitle);
+        const job = db.selectObject(`
+            SELECT jobId, phase, checkpointVersion FROM termContentOptimizationJobs
+            WHERE dictionaryGeneration = $generationId AND strategyVersion = $strategyVersion
+        `, {$generationId: generationId, $strategyVersion: strategyVersion});
+        // A renamed dictionary keeps its generation and the original job title.
+        let phase = /** @type {import('./term-content-optimization-controller.js').OptimizationPhase|null} */ (job?.phase ?? null);
+        if ((phase === 'completed' || phase === 'no-gain' || phase === 'failed') &&
+        (typeof job?.jobId !== 'string' || this._hasUnreclaimedOnlineContentFiles(job.jobId))) { phase = null; }
+        const indexReady = this._termRecordStorageNameByDictionary.get(dictionaryTitle) === storageName &&
+        this._termRecordGenerationByStorage.get(storageName) === generationId &&
+        this._termRecordStore.isPersistentTermLookupIndexReady(storageName);
+        const checkpointVersion = job?.checkpointVersion;
+        const status = {dictionaryTitle, generationId, strategyVersion, phase, indexReady};
+        if (phase !== null && typeof checkpointVersion === 'number' && Number.isSafeInteger(checkpointVersion) && checkpointVersion >= 0) {
+            return {...status, checkpointVersion};
+        }
+        return status;
+    }
+
+    /**
+     * Returns durable optimizer ownership before vanilla-codec eligibility is
+     * considered. In particular, `reclaim` jobs must survive a successful
+     * codec cutover and resume after restart.
+     * @param {boolean} [unfinishedOnly]
+     * @returns {Array<{jobId: string, dictionaryTitle: string, dictionaryGeneration: string, strategyVersion: string, phase: string, cursor: unknown, checkpoint: unknown, checkpointVersion: number, retryAfter: number|null, updatedAt: number}>}
+     */
+    getOnlineContentOptimizationJobs(unfinishedOnly = false) {
+        const rows = this._requireDb().selectObjects(`
+            SELECT jobId, dictionaryTitle, dictionaryGeneration, strategyVersion,
+                phase, cursorJson, checkpointJson, checkpointVersion, retryAfter, updatedAt
+            FROM termContentOptimizationJobs
+            WHERE $unfinishedOnly = 0 OR phase NOT IN ('completed', 'no-gain', 'failed')
+            ORDER BY CASE phase WHEN 'reclaim' THEN 0 WHEN 'recompress' THEN 1 ELSE 2 END,
+                updatedAt ASC
+        `, {$unfinishedOnly: unfinishedOnly ? 1 : 0});
+        return rows.map((row) => ({
+            jobId: this._asString(row.jobId),
+            dictionaryTitle: this._asString(row.dictionaryTitle),
+            dictionaryGeneration: this._asString(row.dictionaryGeneration),
+            strategyVersion: this._asString(row.strategyVersion),
+            phase: this._asString(row.phase),
+            cursor: this._safeParseJson(this._asString(row.cursorJson), null),
+            checkpoint: this._safeParseJson(this._asString(row.checkpointJson), null),
+            checkpointVersion: this._asNumber(row.checkpointVersion, 0),
+            retryAfter: this._asNullableNumber(row.retryAfter) ?? null,
+            updatedAt: this._asNumber(row.updatedAt, 0),
+        }));
+    }
+
+    /**
+     * @returns {OnlineContentStorageState}
+     * @throws {Error} If durable root identity cannot be established.
+     */
+    getOnlineContentStorageState() {
+        const db = this._requireDb();
+        if (this._onlineContentPublicationRecoveryRequired && this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) {
+            throw new Error('Online content root cannot adopt an unconfirmed SQLite transaction');
+        }
+        const state = db.selectObject(`
+            SELECT activeEpoch, logicalHighWater, activeRootId
+            FROM termContentStorageState WHERE singleton = 1
+        `);
+        if (typeof state === 'undefined') { throw new Error('Online content storage state is missing'); }
+        const root = db.selectObject(`
+            SELECT rootId, epoch, logicalHighWater, state, manifestJson
+            FROM termContentStorageRoots WHERE rootId = $rootId
+        `, {$rootId: this._asString(state.activeRootId)});
+        if (typeof root === 'undefined' || this._asString(root.state) !== 'active' ||
+        this._asNumber(root.epoch, -1) !== this._asNumber(state.activeEpoch, -2) ||
+        this._asNumber(root.logicalHighWater, -1) !== this._asNumber(state.logicalHighWater, -2)) {
+            throw new Error('Online content root publication metadata is inconsistent');
+        }
+        const result = {
+            epoch: this._asNumber(state.activeEpoch, -1),
+            logicalHighWater: this._asNumber(state.logicalHighWater, -1),
+            rootId: this._asString(state.activeRootId),
+            manifest: parseOnlineContentRootManifest(
+                /** @type {unknown} */ (this._safeParseJson(this._asString(root.manifestJson), null)),
+                this._asNumber(state.activeEpoch, -1),
+                this._asNumber(state.logicalHighWater, -1),
+            ),
+        };
+        if (result.epoch === 0) { return result; }
+        const snapshotRoot = {
+            epoch: result.epoch,
+            logicalHighWater: result.logicalHighWater,
+            regions: result.manifest.regions,
+        };
+        if (this._onlineContentSnapshots === null) {
+            this._onlineContentSnapshots = new ContentStorageSnapshots(snapshotRoot);
+            this._onlineContentSnapshotsRootId = result.rootId;
+        } else if (this._onlineContentSnapshotsRootId !== result.rootId) {
+            this._onlineContentSnapshots.publish(this._onlineContentSnapshots.current, snapshotRoot);
+            this._onlineContentSnapshotsRootId = result.rootId;
+        } else if (this._onlineContentSnapshots.current.epoch !== result.epoch ||
+        this._onlineContentSnapshots.current.logicalHighWater !== result.logicalHighWater) {
+            throw new Error('Online content root identity changed without a new root ID');
+        }
+        return result;
+    }
+
+    /**
+     * Loads a bounded region window and the exact external frame-owner closure.
+     * Directory entries are compact; no unrelated frame map or pack is read.
+     * @param {number} logicalOffset
+     * @param {{rootId: string, epoch: number, logicalHighWater: number}|null} [snapshot]
+     * @param {OnlineContentReadResources|null} [readResources]
+     * @returns {Promise<OnlineContentLayoutWindow|null>}
+     */
+    async getOnlineContentLayoutWindow(logicalOffset, snapshot = null, readResources = null) {
+        const windowCache = readResources?.windows ?? this._onlineContentLayoutWindowCache;
+        const manifestCache = readResources?.manifests ?? this._onlineContentLayoutManifestCache;
+        if (!Number.isSafeInteger(logicalOffset) || logicalOffset < 0) { throw new RangeError('Invalid logical content offset'); }
+        const db = this._requireDb();
+        const state = snapshot ?? this.getOnlineContentStorageState();
+        const root = db.selectObject(
+            'SELECT epoch, logicalHighWater, state, manifestJson FROM termContentStorageRoots WHERE rootId = $rootId',
+            {$rootId: state.rootId},
+        );
+        if (typeof root === 'undefined' || this._asNumber(root.epoch, -1) !== state.epoch ||
+        this._asNumber(root.logicalHighWater, -1) !== state.logicalHighWater ||
+        !['active', 'retired'].includes(this._asString(root.state))) {
+            throw new Error('Online content snapshot metadata changed while leased');
+        }
+        const directory = parseOnlineContentRootManifest(/** @type {unknown} */ (this._safeParseJson(this._asString(root.manifestJson), null)), state.epoch, state.logicalHighWater);
+        if (state.epoch === 0) { return null; }
+        const regions = directory.regions;
+        if (regions.length === 0) { throw new Error('Online content region directory is empty'); }
+        let previousEnd = 0;
+        for (const region of regions) {
+            if (!region || !Number.isSafeInteger(region.logicalStart) || region.logicalStart !== previousEnd ||
+            !Number.isSafeInteger(region.logicalLength) || region.logicalLength <= 0 ||
+            region.logicalLength > 128 * 1024 * 1024 || previousEnd > Number.MAX_SAFE_INTEGER - region.logicalLength) {
+                throw new Error('Online content root intervals are invalid');
+            }
+            previousEnd += region.logicalLength;
+        }
+        if (previousEnd !== state.logicalHighWater || logicalOffset >= previousEnd) {
+            throw new Error('Online content root does not cover the logical content address');
+        }
+        /**
+         * @param {number} offset
+         * @returns {number}
+         */
+        const findRegion = (offset) => {
+            let first = 0;
+            let last = regions.length;
+            while (first < last) {
+                const middle = first + Math.floor((last - first) / 2);
+                if (regions[middle].logicalStart <= offset) {
+                    first = middle + 1;
+                } else {
+                    last = middle;
+                }
+            }
+            return first - 1;
+        };
+        const selectedIndex = findRegion(logicalOffset);
+        const cacheKey = state.rootId + ':' + regions[selectedIndex].regionId;
+        const cached = windowCache.get(cacheKey);
+        if (typeof cached !== 'undefined') { return cached; }
+        const selected = regions.slice(selectedIndex, selectedIndex + 2);
+        const manifests = await Promise.all(selected.map((region) => this._loadOnlineContentRegionManifest(state.rootId, region, manifestCache)));
+        const firstOffset = selected[0].logicalStart;
+        const lastRegion = selected[selected.length - 1];
+        const lastOffset = lastRegion.logicalStart + lastRegion.logicalLength;
+        /** @type {Set<number>} */
+        const externalOwners = new Set();
+        for (const manifest of manifests) {
+            for (const removed of manifest.removed) {
+                if (removed.frameLogicalOffset < firstOffset || removed.frameLogicalOffset >= lastOffset) {
+                    externalOwners.add(removed.frameLogicalOffset);
+                }
+            }
+        }
+        // Nonoverlapping source frames permit only one owner crossing the
+        // leading edge of a contiguous window. Do not recursively hydrate roots.
+        if (externalOwners.size > 1) { throw new Error('Online content window has conflicting external frame owners'); }
+        /** @type {import('./term-content-layout.js').Frame[]} */
+        const externalFrames = [];
+        for (const offset of externalOwners) {
+            if (!Number.isSafeInteger(offset) || offset < 0 || offset >= firstOffset) {
+                throw new Error('Online content external frame owner is invalid');
+            }
+            const ownerIndex = findRegion(offset);
+            if (ownerIndex < 0) { throw new Error('Online content external frame owner has no region'); }
+            const ownerRegion = regions[ownerIndex];
+            const owner = await this._loadOnlineContentRegionManifest(state.rootId, ownerRegion, manifestCache);
+            const frame = owner.blocks.find((candidate) => candidate.logicalOffset === offset - ownerRegion.logicalStart);
+            if (typeof frame === 'undefined') { throw new Error('Online content crossing frame owner is missing'); }
+            externalFrames.push({...frame, logicalOffset: offset});
+        }
+        const fileIds = new Set();
+        const codecIds = new Set();
+        for (const manifest of manifests) {
+            for (const extent of manifest.extents) { fileIds.add(extent.fileId); }
+            for (const frame of manifest.blocks) {
+                fileIds.add(frame.fileId);
+                codecIds.add(frame.codecId);
+            }
+        }
+        for (const frame of externalFrames) {
+            fileIds.add(frame.fileId);
+            codecIds.add(frame.codecId);
+        }
+        const codecNames = [...codecIds];
+        const codecRows = codecNames.length === 0 ?
+[] :
+db.selectObjects(
+    'SELECT codecId, fileId, formatVersion, dictionaryBytes, dictionarySha256 FROM termContentStorageCodecs WHERE codecId IN (' + codecNames.map(() => '?').join(',') + ')',
+    codecNames,
+);
+        if (codecRows.length !== codecNames.length) { throw new Error('Online content codec closure is incomplete'); }
+        const codecs = codecRows.map((row) => {
+            if (typeof row.codecId !== 'string' || typeof row.fileId !== 'string' || typeof row.formatVersion !== 'number' ||
+            typeof row.dictionaryBytes !== 'number' || typeof row.dictionarySha256 !== 'string') {
+                throw new TermContentIntegrityError('Active online content codec metadata has invalid field types');
+            }
+            return {codecId: row.codecId,
+                fileId: row.fileId,
+                formatVersion: row.formatVersion,
+                dictionaryBytes: row.dictionaryBytes,
+                dictionarySha256: row.dictionarySha256};
+        });
+        for (const codec of codecs) { fileIds.add(this._asString(codec.fileId)); }
+        const names = [...fileIds];
+        const rows = names.length === 0 ?
+[] :
+db.selectObjects(
+    'SELECT fileId, path, byteLength, sha256 FROM termContentStorageFiles WHERE fileId IN (' + names.map(() => '?').join(',') + ") AND state IN ('active', 'retired')",
+    names,
+);
+        if (rows.length !== names.length) { throw new Error('Online content physical file closure is incomplete'); }
+        /** @type {Map<string, import('./term-content-physical-file-store.js').ContentPhysicalLocator>} */
+        const fileLocators = new Map();
+        const files = rows.map((row) => {
+            const fileId = this._asString(row.fileId);
+            const byteLength = this._asNumber(row.byteLength, -1);
+            const locator = parseContentPhysicalFile({fileId, path: this._asString(row.path), byteLength});
+            fileLocators.set(fileId, locator);
+            return {fileId, byteLength, sha256: row.sha256 === null ? null : this._asString(row.sha256)};
+        });
+        const result = {rootId: state.rootId,
+            epoch: state.epoch,
+            fileLocators,
+            resolverData: {manifests, externalFrames, files, physicalFiles: files.map((file) => ({...file})), codecs}};
+        // Validate all metadata before caching. Data packs are never hashed here.
+        createContentLayoutResolver(result.resolverData);
+        if (windowCache.size >= 64) {
+            const oldest = windowCache.keys().next().value;
+            if (typeof oldest === 'string') { windowCache.delete(oldest); }
+        }
+        windowCache.set(cacheKey, result);
+        return result;
+    }
+
+    /**
+     * @param {string} rootId
+     * @param {import('./term-content-storage-snapshots.js').ContentRootRegion} descriptor
+     * @param {OnlineContentReadResources['manifests']} [cache]
+     * @returns {Promise<import('./term-content-layout.js').Manifest>}
+     * @throws {Error} If storage metadata, ownership or publication is invalid.
+     */
+    async _loadOnlineContentRegionManifest(rootId, descriptor, cache = this._onlineContentLayoutManifestCache) {
+        const db = this._requireDb();
+        const row = db.selectObject(
+            'SELECT r.regionId, r.layoutId, r.logicalStart, r.logicalLength, l.version, l.manifestJson, l.manifestSha256 FROM termContentStorageRootLayouts r JOIN termContentStorageLayouts l ON l.layoutId = r.layoutId WHERE r.rootId = $rootId AND r.regionId = $regionId',
+            {$rootId: rootId, $regionId: descriptor.regionId},
+        );
+        /**
+         * @param {string} message
+         * @returns {never}
+         * @throws {TermContentIntegrityError} If immutable metadata is invalid.
+         */
+        const invalid = (message) => {
+            const error = new TermContentIntegrityError(message);
+            Reflect.set(error, 'layoutId', descriptor.layoutId);
+            throw error;
+        };
+        if (typeof row === 'undefined' || this._asString(row.regionId) !== descriptor.regionId ||
+        this._asString(row.layoutId) !== descriptor.layoutId || this._asNumber(row.logicalStart, -1) !== descriptor.logicalStart ||
+        this._asNumber(row.logicalLength, -1) !== descriptor.logicalLength || this._asNumber(row.version, -1) !== 1) {
+            invalid('Online content immutable region identity does not match its root');
+        }
+        const digest = this._asString(row.manifestSha256);
+        const cached = cache.get(descriptor.layoutId);
+        if (cached?.sha256 === digest) { return cached.manifest; }
+        const json = this._asString(row.manifestJson);
+        if (json.length > 1024 * 1024 || !/^[a-f0-9]{64}$/.test(digest)) {
+            invalid('Online content immutable manifest identity is invalid');
+        }
+        if (!globalThis.crypto?.subtle) { throw new Error('Online content manifest hashing is temporarily unavailable'); }
+        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json)));
+        if (Array.from(hash, (value) => value.toString(16).padStart(2, '0')).join('') !== digest) {
+            invalid('Online content immutable manifest checksum is invalid');
+        }
+        const manifest = /** @type {import('./term-content-layout.js').Manifest|null} */ (/** @type {unknown} */ (this._safeParseJson(json, null)));
+        if (!manifest || manifest.version !== 1 || manifest.regionId !== descriptor.regionId ||
+        manifest.logicalStart !== descriptor.logicalStart || manifest.logicalLength !== descriptor.logicalLength ||
+        !Array.isArray(manifest.extents) || !Array.isArray(manifest.blocks) || !Array.isArray(manifest.removed)) {
+            invalid('Online content manifest does not match its region directory');
+        }
+        if (cache.size >= 64) {
+            const oldest = cache.keys().next().value;
+            if (typeof oldest === 'string') { cache.delete(oldest); }
+        }
+        cache.set(descriptor.layoutId, {sha256: digest, manifest});
+        return manifest;
+    }
+
+    /**
+     * Looks up the original frame identity before reading intervals which a
+     * replacement may already have removed from the active logical layout.
+     * @param {{kind: import('./term-content-layout.js').FrameIdentity['kind'], logicalOffset: number, recordLength: number, originalCodecId: string|null}} query
+     * @param {OnlineContentRootSnapshot} snapshot
+     * @param {OnlineContentReadResources|null} [readResources]
+     * @returns {Promise<import('./term-content-layout.js').FrameIdentity|null>}
+     */
+    async _findOnlineContentFrameOverride(query, snapshot, readResources = null) {
+        // Import-owned references may be read just beyond the leased root's
+        // committed high-water mark. They still live in the staging store and
+        // have no immutable frame metadata yet.
+        if (!Number.isSafeInteger(query.logicalOffset) || query.logicalOffset < 0 ||
+        query.logicalOffset >= snapshot.logicalHighWater) { return null; }
+        const window = await this.getOnlineContentLayoutWindow(query.logicalOffset, snapshot, readResources);
+        if (window === null) { throw new Error('Immutable content frame metadata is unavailable'); }
+        /** @type {import('./term-content-layout.js').Frame|null} */
+        let found = null;
+        for (const manifest of window.resolverData.manifests) {
+            const relative = query.logicalOffset - manifest.logicalStart;
+            if (relative < 0 || relative >= manifest.logicalLength) { continue; }
+            let first = 0;
+            let last = manifest.blocks.length;
+            while (first < last) {
+                const middle = first + Math.floor((last - first) / 2);
+                if (manifest.blocks[middle].logicalOffset < relative) {
+                    first = middle + 1;
+                } else {
+                    last = middle;
+                }
+            }
+            const candidate = manifest.blocks[first];
+            if (candidate?.logicalOffset === relative) { found = {...candidate, logicalOffset: query.logicalOffset}; }
+        }
+        for (const candidate of window.resolverData.externalFrames) {
+            if (candidate.logicalOffset === query.logicalOffset) { found = candidate; }
+        }
+        if (found === null) { return null; }
+        if (found.kind !== query.kind || found.recordLength !== query.recordLength || found.originalCodecId !== query.originalCodecId) {
+            throw new TermContentIntegrityError('Active frame override disagrees with its stable record identity');
+        }
+        return {kind: found.kind,
+            logicalOffset: found.logicalOffset,
+            recordLength: found.recordLength,
+            sourceStoredLength: found.sourceStoredLength,
+            originalCodecId: found.originalCodecId,
+            expectedDecodedLength: found.expectedDecodedLength,
+            originalEnvelope: found.originalEnvelope};
+    }
+
+    /**
+     * Resolves and reads one immutable compressed block under its active root.
+     * The returned bytes are owned, so physical file leases end after this
+     * method settles and decode never touches logical cache state.
+     * @param {{kind: 'block', logicalOffset: number, recordLength: number, sourceStoredLength: number, originalCodecId: string|null, expectedDecodedLength: number, originalEnvelope: 'mbc2'|'none'}} identity
+     * @param {boolean} [allowRetry]
+     * @returns {Promise<import('./term-content-block-store.js').TermContentResolvedFrame|null>}
+     */
+    async _resolveOnlineContentFrame(identity, allowRetry = true) {
+        if (this._onlineContentSnapshots === null) {
+            const state = this.getOnlineContentStorageState();
+            if (state.epoch === 0 || this._onlineContentSnapshots === null) { return null; }
+        }
+        const snapshots = this._onlineContentSnapshots;
+        if (snapshots === null || this._onlineContentSnapshotsRootId === null) { return null; }
+        const lease = snapshots.acquire();
+        const snapshot = {
+            rootId: this._onlineContentSnapshotsRootId,
+            epoch: lease.root.epoch,
+            logicalHighWater: lease.root.logicalHighWater,
+        };
+        let transferred = false;
+        try {
+            const frame = await this._resolveOnlineContentFrameUnderSnapshot(identity, snapshot);
+            if (frame === null) { return null; }
+            transferred = true;
+            return {...frame, release: () => lease.release()};
+        } catch (error) {
+            if (allowRetry) {
+                let current;
+                try {
+                    current = this.getOnlineContentStorageState();
+                } catch (reconcileError) {
+                    // Do not let a stale physical CRC/layout error escape as
+                    // authoritative while current-root identity is unknown.
+                    throw new Error('Unable to reconcile online content root after a physical read failure', {cause: reconcileError});
+                }
+                if (current.rootId !== snapshot.rootId) {
+                    // Keep the retry outside this catch. A transient/current
+                    // corruption error must retain its own identity and type.
+                    return await this._resolveOnlineContentFrame(identity, false);
+                }
+            }
+            throw error;
+        } finally {
+            if (!transferred) { lease.release(); }
+        }
+    }
+
+    /**
+     * @param {import('./term-content-layout.js').FrameIdentity} identity
+     * @param {OnlineContentRootSnapshot} snapshot
+     * @returns {Promise<Omit<import('./term-content-block-store.js').TermContentResolvedFrame, 'release'>|null>}
+     */
+    async _resolveOnlineContentFrameUnderSnapshot(identity, snapshot) {
+        const description = await this._describeOnlineContentFrame(identity, snapshot);
+        if (description === null) { return null; }
+        const {rootWindow, frame, physicalKey} = description;
+        try {
+            return await this._readOnlineContentResolvedFrame(rootWindow, frame, physicalKey);
+        } catch (error) {
+            if (error instanceof TermContentIntegrityError) { Reflect.set(error, 'physicalKey', physicalKey); }
+            throw error;
+        }
+    }
+
+    /**
+     * Resolves immutable physical identity before payload or dictionary I/O.
+     * @param {import('./term-content-layout.js').FrameIdentity} identity
+     * @param {OnlineContentRootSnapshot} snapshot
+     * @param {OnlineContentReadResources|null} [readResources]
+     * @returns {Promise<{rootWindow: OnlineContentLayoutWindow, frame: import('./term-content-layout.js').ResolvedContentFrame, physicalKey: string}|null>}
+     * @throws {Error} If current immutable metadata is invalid or unavailable.
+     */
+    async _describeOnlineContentFrame(identity, snapshot, readResources = null) {
+        const rootWindow = await this.getOnlineContentLayoutWindow(identity.logicalOffset, snapshot, readResources);
+        if (rootWindow === null) { return null; }
+        let frame;
+        try {
+            frame = createContentLayoutResolver(rootWindow.resolverData).resolveFrame(identity);
+        } catch (error) {
+            throw new TermContentIntegrityError(`Active online content layout is invalid: ${toError(error).message}`);
+        }
+        const physicalParts = frame.spans.map((span) => {
+            const file = rootWindow.fileLocators.get(span.fileId);
+            if (typeof file === 'undefined') { throw new TermContentIntegrityError('Active frame physical file closure is incomplete'); }
+            return `${file.fileId}/${file.path}:${file.byteLength}:${span.physicalOffset}:${span.length}`;
+        });
+        const codec = rootWindow.resolverData.codecs.find((entry) => entry.codecId === frame.codecId);
+        const codecIdentity = typeof codec === 'undefined' ?
+frame.codecId ?? 'vanilla' :
+            `${codec.codecId}/${codec.fileId}/${codec.dictionarySha256}`;
+        const physicalKey = `${rootWindow.rootId}:${physicalParts.join(',')}:${codecIdentity}:${frame.envelope}:${frame.decodedLength}`;
+        return {rootWindow, frame, physicalKey};
+    }
+
+    /**
+     * @param {OnlineContentLayoutWindow} rootWindow
+     * @param {import('./term-content-layout.js').ResolvedContentFrame} frame
+     * @param {string} physicalKey
+     * @returns {Promise<Omit<import('./term-content-block-store.js').TermContentResolvedFrame, 'release'>>}
+     */
+    async _readOnlineContentResolvedFrame(rootWindow, frame, physicalKey) {
+        const codecId = frame.codecId;
+        const activeCodec = rootWindow.resolverData.codecs.find((entry) => entry.codecId === codecId);
+        if (codecId !== null && codecId !== 'jmdict' &&
+        (typeof activeCodec === 'undefined' || codecId !== 'manabitan-zstd-' + activeCodec.dictionarySha256)) {
+            throw new TermContentIntegrityError('Online term block codec metadata is missing or invalid');
+        }
+        if (!Number.isSafeInteger(frame.storedLength) || frame.storedLength <= 0 ||
+        (frame.decodedLength !== null && frame.storedLength > frame.decodedLength + Math.ceil(frame.decodedLength / 128) + 256)) {
+            throw new TermContentIntegrityError('Online term block exceeds its validated decoded-length envelope');
+        }
+        const fileById = new Map(rootWindow.resolverData.files.map((file) => [file.fileId, file]));
+        const bytes = new Uint8Array(frame.storedLength);
+        let cursor = 0;
+        for (const span of frame.spans) {
+            const file = fileById.get(span.fileId);
+            if (typeof file === 'undefined' || span.length > bytes.byteLength - cursor) {
+                throw new TermContentIntegrityError('Online term block physical file closure is incomplete');
+            }
+            let spanCursor = 0;
+            while (spanCursor < span.length) {
+                const chunkLength = Math.min(4 * 1024 * 1024, span.length - spanCursor);
+                const locator = rootWindow.fileLocators.get(span.fileId);
+                if (typeof locator === 'undefined') { throw new TermContentIntegrityError('Online content immutable physical locator is missing'); }
+                const part = await this._readOnlineContentPhysicalSlice(locator, span.physicalOffset + spanCursor, chunkLength);
+                if (part.byteLength !== chunkLength) { throw new Error('Online term block physical slice ended early'); }
+                bytes.set(part, cursor);
+                cursor += part.byteLength;
+                spanCursor += part.byteLength;
+            }
+        }
+        if (cursor !== frame.storedLength) { throw new Error('Online term block frame spans do not match stored length'); }
+
+        if (activeCodec && this._onlineContentDictionaryCache.has(codecId) &&
+        this._onlineContentDictionaryCache.get(codecId) !== activeCodec.dictionarySha256) {
+            throw new TermContentIntegrityError('Immutable online content codec identity changed');
+        }
+        if (typeof codecId === 'string' && activeCodec &&
+        !this._onlineContentDictionaryCache.has(codecId)) {
+            const db = this._requireDb();
+            const codec = db.selectObject(`
+                SELECT fileId, dictionaryBytes, dictionarySha256
+                FROM termContentStorageCodecs WHERE codecId = $codecId
+            `, {$codecId: codecId});
+            if (typeof codec === 'undefined' || codec.fileId !== activeCodec.fileId ||
+            codec.dictionaryBytes !== activeCodec.dictionaryBytes || codec.dictionarySha256 !== activeCodec.dictionarySha256) {
+                throw new TermContentIntegrityError('Online term block codec metadata is missing or differs from the resolved layout');
+            }
+            const dictionaryBytes = this._asNumber(codec.dictionaryBytes, -1);
+            const dictionaryFileId = this._asString(codec.fileId);
+            const file = fileById.get(dictionaryFileId) ?? db.selectObject(`
+                SELECT fileId, byteLength, sha256 FROM termContentStorageFiles
+                WHERE fileId = $fileId AND state = 'active'
+            `, {$fileId: dictionaryFileId});
+            if (typeof file === 'undefined' || dictionaryBytes < 8 || dictionaryBytes > 112640 ||
+            this._asNumber(file.byteLength, -1) !== dictionaryBytes) {
+                throw new TermContentIntegrityError('Online term block dictionary file identity is invalid');
+            }
+            const dictionaryLocator = rootWindow.fileLocators.get(dictionaryFileId);
+            if (typeof dictionaryLocator === 'undefined') { throw new TermContentIntegrityError('Online content dictionary physical locator is missing'); }
+            let dictionary;
+            try {
+                dictionary = await this._readOnlineContentPhysicalSlice(dictionaryLocator, 0, dictionaryBytes);
+            } catch (error) {
+                if ((error instanceof DOMException || error instanceof Error) && error.name === 'NotFoundError') {
+                    throw new TermContentIntegrityError('Online term block dictionary sidecar is missing');
+                }
+                throw error;
+            }
+            const digestBytes = await globalThis.crypto.subtle.digest('SHA-256', dictionary);
+            const digest = [...new Uint8Array(digestBytes)].map((value) => value.toString(16).padStart(2, '0')).join('');
+            if (digest !== this._asString(codec.dictionarySha256) || (file.sha256 !== null && digest !== file.sha256)) {
+                throw new TermContentIntegrityError('Online term block dictionary checksum is invalid');
+            }
+            registerTermContentZstdDictionary(codecId, dictionary);
+            this._onlineContentDictionaryCache.set(codecId, digest);
+        }
+        return {
+            bytes,
+            codecId,
+            envelope: frame.envelope,
+            decodedLength: frame.decodedLength,
+            physicalKey,
+        };
+    }
+
+    /**
+     * Payloads and codec dictionaries are equally authoritative immutable bytes.
+     * Preserve transient access failures while classifying confirmed truncation.
+     * @param {import('./term-content-physical-file-store.js').ContentPhysicalLocator} locator
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array>}
+     */
+    async _readOnlineContentPhysicalSlice(locator, offset, length) {
+        try {
+            return await this._onlineContentPhysicalFileStore.readSlice(locator, offset, length);
+        } catch (error) {
+            if (error instanceof ContentPhysicalFileIntegrityError) {
+                const integrity = new TermContentIntegrityError(`Active online content file is truncated or changed: ${locator.fileId}`);
+                Reflect.set(integrity, 'physicalFile', error.physicalFile);
+                throw integrity;
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * Reserves a deterministic private OPFS filename before file creation.
+     * @param {string} jobId
+     * @param {string} fileId
+     * @returns {string} Relative path owned by the optimizer.
+     * @throws {Error} If storage metadata, ownership or publication is invalid.
+     */
+    reserveOnlineContentStorageFile(jobId, fileId) {
+        if (!/^[a-zA-Z0-9._-]{1,128}$/.test(jobId) || !/^[a-zA-Z0-9._-]{1,128}$/.test(fileId)) {
+            throw new TypeError('Invalid online content file ownership identity');
+        }
+        const path = `manabitan-online-content-v1/${fileId}.bin`;
+        const db = this._requireDb();
+        db.exec({
+            sql: `
+                INSERT OR IGNORE INTO termContentStorageFiles(fileId, path, byteLength, sha256, state, ownerJobId)
+                SELECT $fileId, $path, 0, NULL, 'intent', $jobId
+                WHERE EXISTS (
+                    SELECT 1 FROM termContentOptimizationJobs
+                    WHERE jobId = $jobId AND phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim')
+                )
+            `,
+            bind: {$fileId: fileId, $path: path, $jobId: jobId},
+        });
+        const file = db.selectObject(`SELECT path, ownerJobId, state FROM termContentStorageFiles
+            WHERE fileId = $fileId AND EXISTS (
+                SELECT 1 FROM termContentOptimizationJobs WHERE jobId = $jobId
+                    AND phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim')
+            )`, {$fileId: fileId, $jobId: jobId});
+        if (typeof file === 'undefined' || this._asString(file.ownerJobId) !== jobId || this._asString(file.path) !== path ||
+        this._asString(file.state) !== 'intent') {
+            throw new Error('Online content file intent is missing, conflicting, or already sealed');
+        }
+        return path;
+    }
+
+    /**
+     * Publishes only metadata for a fully closed and readback-validated file.
+     * Large data files may have a null SHA; dictionary and manifest hashes are
+     * validated and stored separately.
+     * @param {string} jobId
+     * @param {string} fileId
+     * @param {number} byteLength
+     * @param {string|null} sha256
+     * @throws {Error} If storage metadata, ownership or publication is invalid.
+     */
+    sealOnlineContentStorageFile(jobId, fileId, byteLength, sha256 = null) {
+        if (!Number.isSafeInteger(byteLength) || byteLength <= 0 || byteLength > 2 ** 40 ||
+        (sha256 !== null && !/^[a-f0-9]{64}$/.test(sha256))) {
+            throw new TypeError('Invalid online content file observation');
+        }
+        const db = this._requireDb();
+        db.exec({
+            sql: `
+                UPDATE termContentStorageFiles SET byteLength = $byteLength, sha256 = $sha256, state = 'staged'
+                WHERE fileId = $fileId AND ownerJobId = $jobId AND state = 'intent'
+            `,
+            bind: {$byteLength: byteLength, $sha256: sha256, $fileId: fileId, $jobId: jobId},
+        });
+        if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) {
+            const observed = db.selectObject(`SELECT ownerJobId, state, byteLength, sha256
+                FROM termContentStorageFiles WHERE fileId = $fileId`, {$fileId: fileId});
+            if (typeof observed === 'undefined' || this._asString(observed.ownerJobId) !== jobId ||
+            this._asString(observed.state) !== 'staged' || this._asNumber(observed.byteLength, -1) !== byteLength ||
+            (observed.sha256 ?? null) !== sha256) {
+                throw new Error('Online content file intent could not be sealed');
+            }
+        }
+    }
+
+    /**
+     * Stores one bounded state transition for the single post-import optimizer.
+     * Large sample/output bytes belong in closed OPFS checkpoints and are
+     * referenced by metadata rather than embedded in these JSON columns.
+     * @param {{jobId: string, dictionaryTitle: string, dictionaryGeneration: string, strategyVersion: string, phase: string, cursor: unknown, checkpoint: unknown, expectedCheckpointVersion?: number, retryAfter?: number|null}} job
+     * @returns {number} The committed checkpoint version.
+     * @throws {Error} If storage metadata, ownership or publication is invalid.
+     */
+    saveOnlineContentOptimizationJob(job) {
+        const phases = new Set(['discover', 'sample', 'train', 'recompress', 'reclaim', 'completed', 'no-gain', 'deferred', 'failed']);
+        if (!job || typeof job !== 'object' ||
+        typeof job.jobId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(job.jobId) ||
+        typeof job.dictionaryTitle !== 'string' || job.dictionaryTitle.length === 0 || job.dictionaryTitle.length > 512 ||
+        typeof job.dictionaryGeneration !== 'string' || job.dictionaryGeneration.length === 0 || job.dictionaryGeneration.length > 256 ||
+        typeof job.strategyVersion !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(job.strategyVersion) ||
+        !phases.has(job.phase) ||
+        (typeof job.retryAfter !== 'undefined' && job.retryAfter !== null && (!Number.isSafeInteger(job.retryAfter) || job.retryAfter < 0))) {
+            throw new TypeError('Invalid online content optimization job');
+        }
+        const cursorJson = JSON.stringify(job.cursor);
+        const checkpointJson = JSON.stringify(job.checkpoint);
+        if (typeof cursorJson !== 'string' || typeof checkpointJson !== 'string' ||
+        cursorJson.length > 1024 * 1024 || checkpointJson.length > 1024 * 1024) {
+            throw new RangeError('Online content optimization checkpoint metadata exceeds its bound');
+        }
+        const db = this._requireDb();
+        if ((job.phase === 'completed' || job.phase === 'no-gain' || job.phase === 'failed') && this._hasUnreclaimedOnlineContentFiles(job.jobId)) {
+            throw new Error('Online content job must reclaim its pending files before completion');
+        }
+        if (['discover', 'sample', 'train', 'recompress', 'reclaim'].includes(job.phase)) {
+            const otherOwner = db.selectValue(`
+                SELECT 1 FROM termContentOptimizationJobs AS job
+                WHERE job.jobId <> $jobId AND (
+                    job.phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim') OR
+                    (job.phase = 'deferred' AND (
+                        EXISTS (SELECT 1 FROM termContentStorageFiles AS file WHERE file.ownerJobId = job.jobId
+                            AND file.state IN ('intent', 'staged', 'retired', 'deleting')) OR
+                        EXISTS (SELECT 1 FROM termContentOptimizationCheckpoints AS checkpoint WHERE checkpoint.jobId = job.jobId
+                            AND checkpoint.kind = 'retired-file')
+                    ))
+                ) LIMIT 1
+            `, {$jobId: job.jobId});
+            if (this._asNumber(otherOwner, 0) === 1) { throw new Error('Another unfinished online content job owns maintenance'); }
+        }
+        const existing = db.selectObject(`
+            SELECT dictionaryTitle, dictionaryGeneration, strategyVersion, phase, checkpointVersion
+            FROM termContentOptimizationJobs WHERE jobId = $jobId
+        `, {$jobId: job.jobId});
+        if (typeof existing === 'undefined') {
+            if (['discover', 'sample', 'train', 'recompress'].includes(job.phase) && this._getOnlineContentOptimizationTarget(job) === null) {
+                throw new Error('Online content optimization target generation is no longer current');
+            }
+            if (typeof job.expectedCheckpointVersion !== 'undefined') { throw new Error('Online content job checkpoint is stale'); }
+            const allocationPages = this._asNullableNumber(db.selectValue('PRAGMA page_count')) ?? null;
+            db.exec({
+                sql: `INSERT INTO termContentOptimizationJobs(
+                    jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase,
+                    cursorJson, checkpointJson, checkpointVersion, retryAfter, updatedAt, allocationPages
+                ) VALUES ($jobId, $dictionaryTitle, $dictionaryGeneration, $strategyVersion, $phase,
+                    $cursorJson, $checkpointJson, 0, $retryAfter, $updatedAt, $allocationPages)`,
+                bind: {$jobId: job.jobId,
+                    $dictionaryTitle: job.dictionaryTitle,
+                    $dictionaryGeneration: job.dictionaryGeneration,
+                    $strategyVersion: job.strategyVersion,
+                    $phase: job.phase,
+                    $cursorJson: cursorJson,
+                    $checkpointJson: checkpointJson,
+                    $retryAfter: job.retryAfter ?? null,
+                    $updatedAt: Date.now(),
+                    $allocationPages: allocationPages},
+            });
+            if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) { throw new Error('Online content job creation failed'); }
+            return 0;
+        }
+        if (this._asString(existing.dictionaryTitle) !== job.dictionaryTitle ||
+        this._asString(existing.dictionaryGeneration) !== job.dictionaryGeneration ||
+        this._asString(existing.strategyVersion) !== job.strategyVersion) {
+            throw new Error('Online content job identity is immutable');
+        }
+        if (['discover', 'sample', 'train', 'recompress'].includes(job.phase) && this._getOnlineContentOptimizationTarget(job) === null) {
+            throw new Error('Online content optimization target generation is no longer current');
+        }
+        const checkpointVersion = this._asNumber(existing.checkpointVersion, -1);
+        if (!Number.isSafeInteger(job.expectedCheckpointVersion) || job.expectedCheckpointVersion !== checkpointVersion) {
+            throw new Error('Online content job checkpoint is stale');
+        }
+        const previousPhase = this._asString(existing.phase);
+        const transitions = {
+            'discover': ['discover', 'sample', 'reclaim', 'no-gain', 'deferred', 'failed'],
+            'sample': ['sample', 'train', 'reclaim', 'no-gain', 'deferred', 'failed'],
+            'train': ['train', 'recompress', 'reclaim', 'no-gain', 'deferred', 'failed'],
+            'recompress': ['recompress', 'reclaim', 'deferred', 'failed'],
+            'reclaim': ['reclaim', 'recompress', 'completed', 'no-gain', 'deferred', 'failed'],
+            'deferred': ['discover', 'sample', 'train', 'recompress', 'reclaim', 'deferred', 'failed'],
+            'failed': ['discover', 'sample', 'train', 'recompress', 'reclaim', 'failed'],
+            'completed': [],
+            'no-gain': [],
+        };
+        if (!transitions[previousPhase]?.includes(job.phase)) { throw new Error('Invalid online content job phase transition'); }
+        db.exec({
+            sql: `UPDATE termContentOptimizationJobs SET phase = $phase, cursorJson = $cursorJson,
+                checkpointJson = $checkpointJson, checkpointVersion = checkpointVersion + 1,
+                retryAfter = $retryAfter, updatedAt = $updatedAt
+                WHERE jobId = $jobId AND checkpointVersion = $expectedVersion
+                    AND dictionaryTitle = $dictionaryTitle AND dictionaryGeneration = $dictionaryGeneration
+                    AND strategyVersion = $strategyVersion AND phase = $previousPhase`,
+            bind: {$phase: job.phase,
+                $cursorJson: cursorJson,
+                $checkpointJson: checkpointJson,
+                $retryAfter: job.retryAfter ?? null,
+                $updatedAt: Date.now(),
+                $jobId: job.jobId,
+                $expectedVersion: checkpointVersion,
+                $dictionaryTitle: job.dictionaryTitle,
+                $dictionaryGeneration: job.dictionaryGeneration,
+                $strategyVersion: job.strategyVersion,
+                $previousPhase: previousPhase},
+        });
+        if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) { throw new Error('Online content job checkpoint compare-and-swap failed'); }
+        return checkpointVersion + 1;
+    }
+
+    /**
+     * Atomically switches the durable immutable content root and the owning
+     * job cursor after every staged file has been closed and validated.
+     * Filesystem work is deliberately complete before this short SQL section.
+     * @param {{jobId: string, dictionaryGeneration: string, strategyVersion: string, expectedCheckpointVersion: number, expectedRootId: string, rootId: string, logicalHighWater: number, manifest: unknown, layouts: Array<{layoutId: string, regionId: string, manifest: unknown, manifestSha256: string}>, activatedFileIds: string[], retiredFileIds: string[], codecs?: Array<{codecId: string, fileId: string, dictionaryBytes: number, dictionarySha256: string, strategy: unknown}>, cursor: unknown, checkpoint: unknown, physicalSavings?: number, retireFramesThrough?: number}} publication
+     * @throws {Error} If storage metadata, ownership or publication is invalid.
+     * @returns {OnlineContentRootSnapshot}
+     */
+    publishOnlineContentStorageRoot(publication) {
+        this._assertOnlineContentMutationReady();
+        const {jobId, dictionaryGeneration, strategyVersion, expectedCheckpointVersion,
+            expectedRootId, rootId, logicalHighWater, manifest, layouts, activatedFileIds,
+            retiredFileIds, codecs = [], cursor, checkpoint, physicalSavings, retireFramesThrough} = publication;
+        const identifier = /^[a-zA-Z0-9._-]{1,128}$/;
+        if (typeof jobId !== 'string' || !identifier.test(jobId) ||
+        typeof dictionaryGeneration !== 'string' || typeof strategyVersion !== 'string' ||
+        !Number.isSafeInteger(expectedCheckpointVersion) || expectedCheckpointVersion < 0 ||
+        typeof expectedRootId !== 'string' || !identifier.test(expectedRootId) ||
+        typeof rootId !== 'string' || !identifier.test(rootId) || rootId === expectedRootId ||
+        !Number.isSafeInteger(logicalHighWater) || logicalHighWater < 0 ||
+        !Array.isArray(layouts) || layouts.length > 32768 ||
+        !Array.isArray(activatedFileIds) || !Array.isArray(retiredFileIds) ||
+        activatedFileIds.length > 32768 || retiredFileIds.length > 32768 ||
+        [...activatedFileIds, ...retiredFileIds].some((value) => typeof value !== 'string' || !identifier.test(value)) ||
+        new Set(activatedFileIds).size !== activatedFileIds.length || new Set(retiredFileIds).size !== retiredFileIds.length ||
+        activatedFileIds.some((value) => retiredFileIds.includes(value))) {
+            throw new TypeError('Invalid online content root publication');
+        }
+        if (!Array.isArray(codecs) || codecs.length > 8 || new Set(codecs.map((codec) => codec.codecId)).size !== codecs.length) {
+            throw new TypeError('Invalid staged codec publication');
+        }
+        const codecRows = codecs.map((codec) => {
+            const strategyJson = JSON.stringify(codec.strategy);
+            if (!codec || typeof codec.dictionarySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(codec.dictionarySha256) ||
+            codec.codecId !== 'manabitan-zstd-' + codec.dictionarySha256 || !identifier.test(codec.fileId) ||
+            !Number.isSafeInteger(codec.dictionaryBytes) || codec.dictionaryBytes < 8 || codec.dictionaryBytes > 112640 ||
+            typeof strategyJson !== 'string' || strategyJson.length > 16384) {
+                throw new TypeError('Invalid content-addressed staged codec');
+            }
+            return {...codec, strategyJson};
+        });
+        const db = this._requireDb();
+        if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) !== 1) {
+            throw new Error('Online content publication requires transaction ownership');
+        }
+        const current = db.selectObject('SELECT activeEpoch, logicalHighWater FROM termContentStorageState WHERE singleton = 1 AND activeRootId = $rootId', {$rootId: expectedRootId});
+        if (typeof current === 'undefined' || logicalHighWater !== this._asNumber(current.logicalHighWater, -1)) {
+            throw new Error('Online content root changed or logical high-water differs');
+        }
+        if (typeof physicalSavings !== 'undefined' && (!Number.isSafeInteger(physicalSavings) || physicalSavings <= 0)) {
+            throw new TypeError('Invalid content repack physical savings');
+        }
+        if (typeof retireFramesThrough !== 'undefined' && (!Number.isSafeInteger(retireFramesThrough) || retireFramesThrough < 0)) {
+            throw new TypeError('Invalid content repack frame retirement bound');
+        }
+        const pagesBefore = typeof physicalSavings === 'undefined' ? 0 : this._asNumber(db.selectValue('PRAGMA page_count'), -1);
+        const pageSize = typeof physicalSavings === 'undefined' ? 0 : this._asNumber(db.selectValue('PRAGMA page_size'), -1);
+        if (typeof physicalSavings !== 'undefined' && (pagesBefore < 0 || pageSize <= 0)) {
+            throw new Error('Cannot measure dictionary database allocation');
+        }
+        const previousEpoch = this._asNumber(current.activeEpoch, -1);
+        if (previousEpoch < 1 || !Number.isSafeInteger(previousEpoch + 1)) {
+            throw new Error('Content repacking requires an activated immutable root');
+        }
+        this._termContentStore.assertRepackableRoot(previousEpoch, logicalHighWater);
+        const epoch = previousEpoch + 1;
+        const manifestJson = JSON.stringify(manifest);
+        const cursorJson = JSON.stringify(cursor);
+        const checkpointJson = JSON.stringify(checkpoint);
+        if (typeof manifestJson !== 'string' || manifestJson.length > 1024 * 1024 ||
+        typeof cursorJson !== 'string' || cursorJson.length > 1024 * 1024 ||
+        typeof checkpointJson !== 'string' || checkpointJson.length > 1024 * 1024) {
+            throw new RangeError('Online content publication metadata exceeds its bound');
+        }
+        if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest) ||
+        Reflect.get(manifest, 'version') !== 1 || !Array.isArray(Reflect.get(manifest, 'regions'))) {
+            throw new TypeError('Online content root directory is invalid');
+        }
+        const regionDirectory = parseOnlineContentRootManifest(manifest, epoch, logicalHighWater).regions;
+        if (regionDirectory.length > 32768 || (regionDirectory.length === 0 && logicalHighWater !== 0)) {
+            throw new RangeError('Online content root region directory does not cover logical high-water');
+        }
+        let nextLogicalStart = 0;
+        /** @type {Map<string, import('./term-content-storage-snapshots.js').ContentRootRegion>} */
+        const layoutById = new Map();
+        /** @type {Map<string, import('./term-content-storage-snapshots.js').ContentRootRegion>} */
+        const regionById = new Map();
+        for (const region of regionDirectory) {
+            const {regionId, layoutId, logicalStart, logicalLength} = region;
+            if (typeof regionId !== 'string' || !identifier.test(regionId) || typeof layoutId !== 'string' || !identifier.test(layoutId) ||
+            regionById.has(regionId) || layoutById.has(layoutId) || !Number.isSafeInteger(logicalStart) ||
+            logicalStart !== nextLogicalStart || !Number.isSafeInteger(logicalLength) || logicalLength <= 0 ||
+            logicalStart > Number.MAX_SAFE_INTEGER - logicalLength || logicalLength > 128 * 1024 * 1024) {
+                throw new TypeError('Online content regions must uniquely and contiguously cover the logical address space');
+            }
+            const value = {regionId, layoutId, logicalStart, logicalLength};
+            regionById.set(regionId, value);
+            layoutById.set(layoutId, value);
+            nextLogicalStart += logicalLength;
+        }
+        if (nextLogicalStart !== logicalHighWater) { throw new Error('Online content regions do not reach logical high-water'); }
+        const newLayoutIds = new Set();
+        for (const layout of layouts) {
+            const region = regionById.get(layout.regionId);
+            const layoutJson = JSON.stringify(layout.manifest);
+            if (!identifier.test(layout.layoutId) || newLayoutIds.has(layout.layoutId) || typeof region === 'undefined' ||
+            region.layoutId !== layout.layoutId || typeof layoutJson !== 'string' || layoutJson.length > 1024 * 1024 ||
+            !/^[a-f0-9]{64}$/.test(layout.manifestSha256) ||
+            typeof layout.manifest !== 'object' || layout.manifest === null || Array.isArray(layout.manifest) ||
+            Reflect.get(layout.manifest, 'version') !== 1 || Reflect.get(layout.manifest, 'regionId') !== region.regionId ||
+            Reflect.get(layout.manifest, 'logicalStart') !== region.logicalStart ||
+            Reflect.get(layout.manifest, 'logicalLength') !== region.logicalLength) {
+                throw new TypeError('Online content region manifest does not match its root directory entry');
+            }
+            newLayoutIds.add(layout.layoutId);
+        }
+        try {
+            db.exec('BEGIN IMMEDIATE');
+            const job = db.selectObject(`
+                SELECT jobId, dictionaryTitle, dictionaryGeneration, strategyVersion, phase, checkpointVersion, allocationPages
+                FROM termContentOptimizationJobs WHERE jobId = $jobId
+            `, {$jobId: jobId});
+            if (typeof job === 'undefined' ||
+            this._asString(job.dictionaryGeneration) !== dictionaryGeneration ||
+            this._asString(job.strategyVersion) !== strategyVersion ||
+            this._asNumber(job.checkpointVersion, -1) !== expectedCheckpointVersion ||
+            !['recompress', 'reclaim'].includes(this._asString(job.phase))) {
+                throw new Error('Online content publication job identity or checkpoint is stale');
+            }
+            if (this._getOnlineContentOptimizationTarget({dictionaryTitle: this._asString(job.dictionaryTitle), dictionaryGeneration}) === null) {
+                throw new Error('Online content target dictionary generation changed before publication');
+            }
+            if (typeof retireFramesThrough !== 'undefined') {
+                // Verified frames at or before the new cursor cannot be read
+                // again. Let new manifests reuse these pages inside this
+                // transaction. Rollback restores them and the previous cursor.
+                db.exec({
+                    sql: `
+                        DELETE FROM termContentOptimizationCheckpoints WHERE jobId = $jobId AND sequence IN (
+                            SELECT sequence FROM termContentOptimizationCheckpoints
+                            WHERE jobId = $jobId AND kind = 'frame' AND sequence <= $offset
+                            ORDER BY sequence LIMIT 256
+                        )
+                    `,
+                    bind: {$jobId: jobId, $offset: retireFramesThrough},
+                });
+            }
+            for (const codec of codecRows) {
+                const file = db.selectObject('SELECT byteLength, sha256, state, ownerJobId FROM termContentStorageFiles WHERE fileId = $fileId', {$fileId: codec.fileId});
+                if (typeof file === 'undefined' || this._asNumber(file.byteLength, -1) !== codec.dictionaryBytes ||
+                file.sha256 !== codec.dictionarySha256 ||
+                (file.state !== 'active' && !(file.state === 'staged' && file.ownerJobId === jobId && activatedFileIds.includes(codec.fileId)))) {
+                    throw new Error('Staged codec dictionary is not sealed or owned by this cutover');
+                }
+                db.exec({sql: 'INSERT OR IGNORE INTO termContentStorageCodecs(codecId, fileId, formatVersion, dictionaryBytes, dictionarySha256, strategyJson) VALUES ($codecId, $fileId, 1, $dictionaryBytes, $sha256, $strategyJson)',
+                    bind: {$codecId: codec.codecId,
+                        $fileId: codec.fileId,
+                        $dictionaryBytes: codec.dictionaryBytes,
+                        $sha256: codec.dictionarySha256,
+                        $strategyJson: codec.strategyJson}});
+                const stored = db.selectObject('SELECT fileId, formatVersion, dictionaryBytes, dictionarySha256, strategyJson FROM termContentStorageCodecs WHERE codecId = $codecId', {$codecId: codec.codecId});
+                if (!stored || stored.fileId !== codec.fileId || stored.formatVersion !== 1 ||
+                stored.dictionaryBytes !== codec.dictionaryBytes || stored.dictionarySha256 !== codec.dictionarySha256 ||
+                stored.strategyJson !== codec.strategyJson) {
+                    throw new Error('Content-addressed codec metadata conflicts with its immutable identity');
+                }
+            }
+            const providedLayouts = new Map(layouts.map((layout) => [layout.layoutId, layout.manifest]));
+            const referencedNewFiles = new Set();
+            const referencedNewCodecs = new Set();
+            for (const region of regionDirectory) {
+                const layoutId = region.layoutId;
+                let layoutManifest = providedLayouts.get(layoutId);
+                if (typeof layoutManifest === 'undefined') {
+                    const row = db.selectObject('SELECT manifestJson FROM termContentStorageLayouts WHERE layoutId = $layoutId', {$layoutId: layoutId});
+                    if (typeof row === 'undefined') { throw new Error('Published root layout closure is incomplete'); }
+                    layoutManifest = this._safeParseJson(this._asString(row.manifestJson), null);
+                }
+                if (typeof layoutManifest !== 'object' || layoutManifest === null || Array.isArray(layoutManifest)) {
+                    throw new Error('Published root layout manifest is invalid');
+                }
+                for (const extent of Reflect.get(layoutManifest, 'extents') ?? []) {
+                    referencedNewFiles.add(Reflect.get(extent, 'fileId'));
+                }
+                for (const frame of Reflect.get(layoutManifest, 'blocks') ?? []) {
+                    referencedNewFiles.add(Reflect.get(frame, 'fileId'));
+                    referencedNewCodecs.add(Reflect.get(frame, 'codecId'));
+                }
+            }
+            if ([...referencedNewFiles, ...referencedNewCodecs].some((value) => typeof value !== 'string')) {
+                throw new Error('Published root contains an invalid file or codec reference');
+            }
+            if (referencedNewCodecs.size > 0) {
+                const codecIds = [...referencedNewCodecs];
+                const codecFiles = db.selectObjects(`SELECT codecId, fileId, dictionaryBytes, dictionarySha256 FROM termContentStorageCodecs
+                    WHERE codecId IN (${codecIds.map(() => '?').join(',')})`, codecIds);
+                if (codecFiles.length !== codecIds.length) { throw new Error('Published root codec closure is incomplete'); }
+                for (const codec of codecFiles) {
+                    const codecFileId = this._asString(codec.fileId);
+                    const codecFile = db.selectObject('SELECT byteLength, sha256 FROM termContentStorageFiles WHERE fileId = $fileId', {$fileId: codecFileId});
+                    if (typeof codecFile === 'undefined' ||
+                    this._asNumber(codec.dictionaryBytes, -1) !== this._asNumber(codecFile.byteLength, -2) ||
+                    typeof codec.dictionarySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(codec.dictionarySha256) ||
+                    codec.dictionarySha256 !== codecFile.sha256) {
+                        throw new Error('Published root codec dictionary identity is incomplete or invalid');
+                    }
+                    referencedNewFiles.add(codecFileId);
+                }
+            }
+            for (const codec of codecRows) {
+                if (!referencedNewCodecs.has(codec.codecId)) { throw new Error('Publication registers a codec outside the next root closure'); }
+            }
+            const referencedFileRows = referencedNewFiles.size === 0 ?
+[] :
+db.selectObjects(`
+                SELECT fileId, byteLength, sha256, state, ownerJobId FROM termContentStorageFiles
+                WHERE fileId IN (${[...referencedNewFiles].map(() => '?').join(',')})
+            `, [...referencedNewFiles]);
+            if (referencedFileRows.length !== referencedNewFiles.size) {
+                throw new Error('Published root physical file closure is missing a reserved or unknown file');
+            }
+            const activatedFiles = new Set(activatedFileIds);
+            for (const file of referencedFileRows) {
+                const fileId = this._asString(file.fileId);
+                const state = this._asString(file.state);
+                if (!Number.isSafeInteger(this._asNumber(file.byteLength, -1)) || this._asNumber(file.byteLength, -1) <= 0 ||
+                (state !== 'active' && !(state === 'staged' && this._asString(file.ownerJobId) === jobId && activatedFiles.has(fileId)))) {
+                    throw new Error('Published root references a file that is not active or sealed by this job');
+                }
+            }
+            for (const fileId of activatedFiles) {
+                if (!referencedNewFiles.has(fileId)) {
+                    throw new Error('Publication activates a staged file outside the next root closure');
+                }
+            }
+            for (const fileId of retiredFileIds) {
+                if (referencedNewFiles.has(fileId)) { throw new Error('Published root still references a retired physical file'); }
+            }
+            const currentLayouts = db.selectObjects(`
+                SELECT l.manifestJson FROM termContentStorageRootLayouts r
+                JOIN termContentStorageLayouts l ON l.layoutId = r.layoutId
+                WHERE r.rootId = $rootId
+            `, {$rootId: expectedRootId});
+            const currentFileIds = new Set();
+            const currentCodecIds = new Set();
+            for (const row of currentLayouts) {
+                const currentManifest = this._safeParseJson(this._asString(row.manifestJson), null);
+                if (typeof currentManifest !== 'object' || currentManifest === null || Array.isArray(currentManifest)) {
+                    throw new Error('Current online content layout closure is invalid');
+                }
+                for (const extent of Reflect.get(currentManifest, 'extents') ?? []) { currentFileIds.add(Reflect.get(extent, 'fileId')); }
+                for (const frame of Reflect.get(currentManifest, 'blocks') ?? []) {
+                    currentFileIds.add(Reflect.get(frame, 'fileId'));
+                    currentCodecIds.add(Reflect.get(frame, 'codecId'));
+                }
+            }
+            if (currentCodecIds.size > 0) {
+                const codecIds = [...currentCodecIds];
+                const currentCodecs = db.selectObjects(`SELECT codecId, fileId FROM termContentStorageCodecs
+                    WHERE codecId IN (${codecIds.map(() => '?').join(',')})`, codecIds);
+                if (currentCodecs.length !== codecIds.length) { throw new Error('Current online content codec closure is invalid'); }
+                for (const codec of currentCodecs) { currentFileIds.add(this._asString(codec.fileId)); }
+            }
+            for (const fileId of retiredFileIds) {
+                if (!currentFileIds.has(fileId)) { throw new Error('Publication retires a file outside the current root closure'); }
+            }
+            for (const layout of layouts) {
+                const layoutJson = JSON.stringify(layout.manifest);
+                const existing = db.selectObject('SELECT regionId, manifestJson, manifestSha256 FROM termContentStorageLayouts WHERE layoutId = $layoutId', {$layoutId: layout.layoutId});
+                if (typeof existing !== 'undefined') {
+                    if (this._asString(existing.regionId) !== layout.regionId || this._asString(existing.manifestSha256) !== layout.manifestSha256 ||
+                    this._asString(existing.manifestJson) !== layoutJson) {
+                        throw new Error('Immutable online content layout identity was reused with different bytes');
+                    }
+                    continue;
+                }
+                db.exec({
+                    sql: `INSERT INTO termContentStorageLayouts(layoutId, version, regionId, manifestJson, manifestSha256)
+                        VALUES ($layoutId, 1, $regionId, $manifestJson, $manifestSha256)`,
+                    bind: {$layoutId: layout.layoutId,
+                        $regionId: layout.regionId,
+                        $manifestJson: layoutJson,
+                        $manifestSha256: layout.manifestSha256},
+                });
+            }
+            db.exec({
+                sql: `
+                    INSERT INTO termContentStorageRoots(rootId, epoch, logicalHighWater, state, manifestJson, createdAt)
+                    VALUES ($rootId, $epoch, $logicalHighWater, 'staged', $manifestJson, $createdAt)
+                `,
+                bind: {$rootId: rootId, $epoch: epoch, $logicalHighWater: logicalHighWater, $manifestJson: manifestJson, $createdAt: Date.now()},
+            });
+            for (const region of regionDirectory) {
+                const layoutExists = db.selectValue('SELECT 1 FROM termContentStorageLayouts WHERE layoutId = $layoutId', {$layoutId: region.layoutId});
+                if (this._asNumber(layoutExists, 0) !== 1) { throw new Error('A root region points to an unpublished immutable layout'); }
+                db.exec({
+                    sql: `INSERT INTO termContentStorageRootLayouts(rootId, regionId, layoutId, logicalStart, logicalLength)
+                        VALUES ($rootId, $regionId, $layoutId, $logicalStart, $logicalLength)`,
+                    bind: {$rootId: rootId,
+                        $regionId: region.regionId,
+                        $layoutId: region.layoutId,
+                        $logicalStart: region.logicalStart,
+                        $logicalLength: region.logicalLength},
+                });
+            }
+            for (const fileId of activatedFileIds) {
+                db.exec({
+                    sql: 'UPDATE termContentStorageFiles SET state = \'active\' WHERE fileId = $fileId AND ownerJobId = $jobId AND state = \'staged\'',
+                    bind: {$fileId: fileId, $jobId: jobId},
+                });
+                if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) {
+                    throw new Error('A staged online content file changed before publication');
+                }
+            }
+            let retirementSequence = Math.min(0, this._asNumber(db.selectValue('SELECT MIN(sequence) FROM termContentOptimizationCheckpoints WHERE jobId = $jobId', {$jobId: jobId}), 0));
+            for (const fileId of retiredFileIds) {
+                const observation = db.selectObject('SELECT path, byteLength, sha256, ownerJobId FROM termContentStorageFiles WHERE fileId = $fileId AND state = \'active\'', {$fileId: fileId});
+                if (typeof observation === 'undefined') { throw new Error('A source content file changed before retirement'); }
+                db.exec({
+                    sql: 'UPDATE termContentStorageFiles SET state = \'retired\' WHERE fileId = $fileId AND state = \'active\'',
+                    bind: {$fileId: fileId},
+                });
+                if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) {
+                    throw new Error('A source content file changed before retirement');
+                }
+                --retirementSequence;
+                if (!Number.isSafeInteger(retirementSequence)) { throw new RangeError('Retired file checkpoint sequence exceeds admission'); }
+                // The retiring job owns this GC intent even when the file was
+                // originally created by activation or another import. This
+                // receipt survives cutover and cannot vanish in a caller JSON.
+                db.exec({sql: 'INSERT INTO termContentOptimizationCheckpoints(jobId, sequence, kind, fileId, byteOffset, byteLength, sha256, metadataJson) VALUES ($jobId, $sequence, \'retired-file\', $fileId, 0, $byteLength, $sha256, $metadataJson)',
+                    bind: {$jobId: jobId,
+                        $sequence: retirementSequence,
+                        $fileId: fileId,
+                        $byteLength: observation.byteLength,
+                        $sha256: observation.sha256,
+                        $metadataJson: JSON.stringify({version: 1, path: observation.path, ownerJobId: observation.ownerJobId, sourceRootId: expectedRootId})}});
+            }
+            db.exec({
+                sql: 'UPDATE termContentStorageRoots SET state = \'retired\' WHERE rootId = $rootId AND state = \'active\'',
+                bind: {$rootId: expectedRootId},
+            });
+            if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) {
+                throw new Error('The prior online content root is no longer active');
+            }
+            db.exec({
+                sql: 'UPDATE termContentStorageRoots SET state = \'active\' WHERE rootId = $rootId AND state = \'staged\'',
+                bind: {$rootId: rootId},
+            });
+            db.exec({
+                sql: `
+                    UPDATE termContentStorageState
+                    SET activeEpoch = $epoch, logicalHighWater = $logicalHighWater, activeRootId = $rootId
+                    WHERE singleton = 1 AND activeRootId = $expectedRootId AND activeEpoch = $expectedEpoch
+                `,
+                bind: {$epoch: epoch,
+                    $logicalHighWater: logicalHighWater,
+                    $rootId: rootId,
+                    $expectedRootId: expectedRootId,
+                    $expectedEpoch: epoch - 1},
+            });
+            if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) {
+                throw new Error('Online content root compare-and-swap failed');
+            }
+            db.exec({
+                sql: `
+                    UPDATE termContentOptimizationJobs
+                    SET phase = 'reclaim', cursorJson = $cursorJson, checkpointJson = $checkpointJson,
+                        checkpointVersion = checkpointVersion + 1,
+                        retryAfter = NULL, updatedAt = $updatedAt
+                    WHERE jobId = $jobId AND dictionaryGeneration = $dictionaryGeneration
+                        AND strategyVersion = $strategyVersion AND checkpointVersion = $expectedVersion
+                `,
+                bind: {$cursorJson: cursorJson,
+                    $checkpointJson: checkpointJson,
+                    $updatedAt: Date.now(),
+                    $jobId: jobId,
+                    $dictionaryGeneration: dictionaryGeneration,
+                    $strategyVersion: strategyVersion,
+                    $expectedVersion: expectedCheckpointVersion},
+            });
+            if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) {
+                throw new Error('Online content publication job compare-and-swap failed');
+            }
+            if (typeof physicalSavings !== 'undefined') {
+                // The saved baseline includes work since job creation or the
+                // last accepted cutover, including discovery and staging.
+                const baseline = this._asNumber(job.allocationPages, -1);
+                const pagesAfter = this._asNumber(db.selectValue('PRAGMA page_count'), -1);
+                if (pagesAfter < 0 || baseline < 0) { throw new OnlineContentRepackNoGainError(); }
+                db.exec({sql: 'UPDATE termContentOptimizationJobs SET allocationPages = $pages WHERE jobId = $jobId',
+                    bind: {$pages: pagesAfter, $jobId: jobId}});
+                const committedPages = this._asNumber(db.selectValue('PRAGMA page_count'), -1);
+                if (committedPages < 0 || Math.max(0, committedPages - Math.min(pagesBefore, baseline)) * pageSize >= physicalSavings) {
+                    throw new OnlineContentRepackNoGainError();
+                }
+            }
+            this._raiseDictionaryStorageVersion(ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION);
+            db.exec('COMMIT');
+        } catch (error) {
+            this._requireCommittedOnlineContentRoot(db, rootId, expectedRootId, error);
+            try {
+                const receipt = db.selectObject(`SELECT dictionaryGeneration, strategyVersion, phase,
+                    checkpointVersion, cursorJson, checkpointJson
+                    FROM termContentOptimizationJobs WHERE jobId = $jobId`, {$jobId: jobId});
+                if (typeof receipt === 'undefined' ||
+                this._asString(receipt.dictionaryGeneration) !== dictionaryGeneration ||
+                this._asString(receipt.strategyVersion) !== strategyVersion ||
+                this._asString(receipt.phase) !== 'reclaim' ||
+                this._asNumber(receipt.checkpointVersion, -1) !== expectedCheckpointVersion + 1 ||
+                this._asString(receipt.cursorJson) !== cursorJson ||
+                this._asString(receipt.checkpointJson) !== checkpointJson) {
+                    throw new Error('Committed online content root has no matching job receipt');
+                }
+            } catch (receiptError) {
+                this._onlineContentPublicationRecoveryRequired = true;
+                const errors = [toError(error), toError(receiptError)];
+                this._quarantineBulkImportConnection(errors);
+                throw new AggregateError(errors, 'Committed online content root has no matching job receipt');
+            }
+        }
+        this._onlineContentLayoutWindowCache.clear();
+        try {
+            this._termContentStore.adoptRepackedRoot(previousEpoch, logicalHighWater);
+            this.getOnlineContentStorageState();
+        } catch (error) {
+            // SQL already committed. A reopen reconstructs both runtime roots
+            // before another import or maintenance step can be admitted.
+            this._onlineContentPublicationRecoveryRequired = true;
+            const errors = [toError(error)];
+            this._quarantineBulkImportConnection(errors);
+            throw new AggregateError(errors, 'Published content repack requires connection recovery');
+        }
+        return {rootId, epoch, logicalHighWater};
+    }
+
+    /**
      * Durable reconciliation after a runtime restart. A title match alone is
      * never evidence that this operation published; require its exact receipt.
      * @param {string} operationId
@@ -4274,6 +7501,35 @@ null;
             const reason = this._asString(row.reason).trim() || 'Dictionary record data is damaged';
             this._termRecordStore.markDictionaryReimportRequired(this._getTermRecordStorageName(title), reason);
         }
+    }
+
+    /**
+     *
+     */
+    async _checkStartupGenerationMediaHealth() {
+        this._startupGenerationMediaHealth = null;
+        if (this._generationMediaByDictionary.size === 0) { return; }
+        const unavailable = [];
+        for (const [dictionary, descriptor] of this._generationMediaByDictionary) {
+            const generationId = this._termRecordGenerationByStorage.get(this._getTermRecordStorageName(dictionary));
+            try {
+                if (typeof generationId !== 'string') { throw new Error('Missing generation media owner'); }
+                await this._generationMediaStore.inspect(generationId, descriptor);
+            } catch (error) {
+                unavailable.push({dictionary, reason: toError(error).message});
+            }
+        }
+        this._startupGenerationMediaHealth = {checkedCount: this._generationMediaByDictionary.size, unavailable};
+        if (unavailable.length > 0) {
+            reportDiagnostics('dictionary-generation-media-startup-unavailable', this._startupGenerationMediaHealth);
+        }
+    }
+
+    /**
+     * @returns {typeof this._startupGenerationMediaHealth}
+     */
+    getStartupGenerationMediaHealth() {
+        return this._startupGenerationMediaHealth;
     }
 
     /**
@@ -4692,6 +7948,7 @@ null;
             for (const table of tables) {
                 total[table] = this._asNumber(db.selectValue(`SELECT COUNT(*) FROM ${table}`), 0);
             }
+            for (const {count} of this._generationMediaByDictionary.values()) { total.media += count; }
             counts.push(total);
         }
 
@@ -4705,6 +7962,7 @@ null;
                     0,
                 );
             }
+            countGroup.media += this._generationMediaByDictionary.get(dictionaryName)?.count ?? 0;
             counts.push(countGroup);
         }
 
@@ -4752,10 +8010,23 @@ null;
         }
 
         if (objectStoreName === 'terms') {
+            this._restoreSparseTermContentIndex();
             await this._bulkAddTerms(/** @type {import('dictionary-database').ObjectStoreData<'terms'>[]} */ (items), start, count);
             return;
         }
         const descriptor = this._getBulkInsertDescriptor(objectStoreName);
+        if (objectStoreName === 'media' && count >= MEDIA_BULK_INSERT_BATCH_SIZE) {
+            // Limit the amount of blob data SQLite can hold in bound parameters.
+            // Keep the normal small statements for a batch with large payloads.
+            let bytes = 0;
+            for (let i = start, end = start + count; i < end; ++i) {
+                bytes += (/** @type {import('dictionary-database').MediaDataArrayBufferContent} */ (items[i])).content.byteLength;
+                if (bytes > MEDIA_BULK_INSERT_BATCH_MAX_BYTES) { break; }
+            }
+            if (bytes <= MEDIA_BULK_INSERT_BATCH_MAX_BYTES) {
+                descriptor.batchSize = MEDIA_BULK_INSERT_BATCH_SIZE;
+            }
+        }
         const useLocalTransaction = !this._bulkImportTransactionOpen;
 
         if (useLocalTransaction) {
@@ -4783,7 +8054,7 @@ null;
     }
 
     /**
-     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, sequenceList: (number|undefined)[]|Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List?: number[]|Uint32Array, contentHash2List?: number[]|Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentMetaList?: Uint32Array, contentDictNameList: ((string|null)[]|null), termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null, uniformContentDictName?: string|null, dictionaryTotalRows?: number}} chunk
+     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, sequenceList: (number|undefined)[]|Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List?: number[]|Uint32Array, contentHash2List?: number[]|Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentMetaList?: Uint32Array, contentMetaByUniqueIndex?: boolean, contentDictNameList: ((string|null)[]|null), termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null, uniformContentDictName?: string|null, dictionaryTotalRows?: number, isCompleteCompressedSourceGroup?: boolean}} chunk
      * @returns {Promise<void>}
      */
     async bulkAddArtifactTermsChunk(chunk) {
@@ -4802,12 +8073,13 @@ null;
             const hasContentSlab = (
                 chunk.contentBytesBuffer instanceof Uint8Array &&
                 chunk.contentMetaList instanceof Uint32Array &&
-                chunk.contentMetaList.length >= chunk.rowCount * 4
+                (chunk.contentMetaByUniqueIndex === true || chunk.contentMetaList.length >= chunk.rowCount * 4)
             );
             if (hasHashArrays || hasContentSlab) {
                 await this._bulkAddArtifactTermsChunkWithContentDedup(chunk);
                 return;
             }
+            this._restoreSparseTermContentIndex();
             const rows = this._materializeArtifactChunkTermEntries(chunk);
             await this._bulkAddTerms(rows, 0, rows.length);
             return;
@@ -5017,31 +8289,19 @@ null;
         ) {
             throw new TermContentLookupReadError('corrupt', 'Compressed shared glossary decoded length is invalid');
         }
-        const readResult = await this._termContentBlockStore.readDetailed(meta.contentOffset, meta.contentLength, 'raw');
+        const readResult = meta.contentDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ?
+            await this._termContentBlockStore.readDecodedFrameDetailed({kind: 'shared-glossary',
+                logicalOffset: meta.contentOffset,
+                recordLength: meta.contentLength,
+                sourceStoredLength: meta.contentLength,
+                originalCodecId: null,
+                expectedDecodedLength: meta.uncompressedLength,
+                originalEnvelope: 'none'}) :
+            await this._termContentBlockStore.readDetailed(meta.contentOffset, meta.contentLength, 'raw');
         if (readResult.status !== 'ok') {
-            throw new TermContentLookupReadError(readResult.status, readResult.reason);
+            throw new TermContentLookupReadError(readResult.status, readResult.reason, 'cause' in readResult ? {cause: readResult.cause} : {});
         }
-        const compressedBytes = readResult.bytes;
-        let inflatedBytes = compressedBytes;
-        if (meta.contentDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME) {
-            const exactOutputSize = meta.uncompressedLength;
-            try {
-                const decoded = /** @type {unknown} */ (zstdDecompress(compressedBytes, {
-                    defaultHeapSize: exactOutputSize,
-                    maxOutputSize: exactOutputSize,
-                }));
-                if (!(decoded instanceof Uint8Array)) {
-                    throw new TypeError('Shared glossary decoder returned non-byte data');
-                }
-                inflatedBytes = decoded;
-            } catch (error) {
-                throw new TermContentLookupReadError(
-                    isZstdResourceError(error) ? 'temporarilyUnavailable' : 'corrupt',
-                    'Shared glossary decompression failed',
-                    {cause: error},
-                );
-            }
-        }
+        const inflatedBytes = readResult.bytes;
         if (meta.uncompressedLength > 0 && inflatedBytes.byteLength !== meta.uncompressedLength) {
             throw new TermContentLookupReadError(
                 'corrupt',
@@ -5090,6 +8350,163 @@ null;
         this._sharedGlossaryArtifactInflatedByDictionary.delete(dictionary);
         this._sharedGlossaryArtifactInflatePromiseByDictionary.delete(dictionary);
         return span;
+    }
+
+    /**
+     * @returns {boolean}
+     */
+    canWriteGenerationMedia() {
+        return !this._usesFallbackStorage && this._bulkImportState === BULK_IMPORT_STATE_ACTIVE &&
+        this._bulkImportTransactionOpen && this._bulkImportJournalRecord !== null &&
+        this._generationMediaWrite === null && DictionaryGenerationMediaStore.supportsWrite();
+    }
+
+    /**
+     * The existing bulk-import journal owns this file by its unique session ID
+     * even if the worker dies before the complete summary is published.
+     * @param {Blob} blob
+     * @param {import('./dictionary-generation-media-store.js').GenerationMediaIndex} plan
+     * @returns {Promise<boolean>} Whether the pack was written, or the caller can use ordinary media storage.
+     */
+    async writeGenerationMedia(blob, plan) {
+        if (!this.canWriteGenerationMedia() || this._bulkImportJournalRecord === null) {
+            throw new Error('No active owner for dictionary generation media');
+        }
+        const {sessionId: generationId} = this._bulkImportJournalRecord;
+        const descriptor = {...plan.descriptor};
+        const promise = Promise.resolve().then(async () => await this._generationMediaStore.write(generationId, blob, {descriptor, index: plan.index}));
+        const write = {generationId, descriptorKey: encodeGenerationMediaDescriptor(descriptor), promise, cancel: null, cleanup: null};
+        this._generationMediaWrite = write;
+        try {
+            await promise;
+            return true;
+        } catch (error) {
+            await this._rollbackGenerationMedia(generationId);
+            if (this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE) { throw error; }
+            this._generationMediaWrite = null;
+            reportDiagnostics('dictionary-generation-media-write-fallback', {reason: toError(error).message});
+            return false;
+        }
+    }
+
+    /**
+     * Register the readonly worker's verified Blob under the live journal.
+     * The returned owner only seals or discards this exact staged operation.
+     * @param {Blob} blob
+     * @param {import('./dictionary-generation-media-store.js').GenerationMediaIndex} plan
+     * @returns {{seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>}}
+     * @throws {Error} If no active import owns the payload.
+     */
+    stageGenerationMediaPayload(blob, plan) {
+        if (!this.canWriteGenerationMedia() || this._bulkImportJournalRecord === null) {
+            throw new Error('No active owner for staged generation media');
+        }
+        const {sessionId: generationId} = this._bulkImportJournalRecord;
+        const staged = this._generationMediaStore.stage(generationId, blob, plan);
+        /** @type {NonNullable<DictionaryDatabase['_generationMediaWrite']>} */
+        const write = {generationId, descriptorKey: null, promise: staged.promise, cancel: staged.cancel, cleanup: null};
+        // No OPFS work runs until the microtask after this assignment.
+        this._generationMediaWrite = write;
+        void write.promise.catch(() => {});
+        return {
+            seal: async (selectedPlan) => {
+                if (
+                    this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE ||
+                    write.cleanup !== null || this._bulkImportJournalRecord?.sessionId !== generationId
+                ) {
+                    throw new Error('Staged generation media no longer owns this import');
+                }
+                write.descriptorKey = staged.select(selectedPlan);
+                await write.promise;
+            },
+            discard: async () => {
+                if (this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE) { return; }
+                await this._rollbackGenerationMedia(generationId);
+                if (this._generationMediaWrite === write && this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
+                    this._generationMediaWrite = null;
+                }
+            },
+        };
+    }
+
+    /**
+     * Begin a journal-owned media range write before source CRC validation
+     * completes. Publication still requires the completed validated index.
+     * @param {Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>} geometry
+     * @returns {{appendRange: (offset: number, blob: Blob) => Promise<void>, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
+     * @throws {Error} If there is no active journal-owned media import.
+     */
+    stageGenerationMediaPayloadRanges(geometry) {
+        if (!this.canWriteGenerationMedia() || this._bulkImportJournalRecord === null) {
+            throw new Error('No active owner for staged generation media ranges');
+        }
+        const {sessionId: generationId} = this._bulkImportJournalRecord;
+        const staged = this._generationMediaStore.stageRanges(generationId, geometry);
+        /** @type {NonNullable<DictionaryDatabase['_generationMediaWrite']>} */
+        const write = {generationId, descriptorKey: null, promise: staged.promise, cancel: staged.cancel, cleanup: null};
+        this._generationMediaWrite = write;
+        void write.promise.catch(() => {});
+        return {
+            appendRange: staged.appendRange,
+            getTimings: staged.getTimings,
+            seal: async (selectedPlan) => {
+                if (
+                    this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE ||
+                    write.cleanup !== null || this._bulkImportJournalRecord?.sessionId !== generationId
+                ) {
+                    throw new Error('Staged generation media ranges no longer own this import');
+                }
+                write.descriptorKey = staged.select(selectedPlan);
+                await write.promise;
+            },
+            discard: async () => {
+                if (this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE) { return; }
+                await this._rollbackGenerationMedia(generationId);
+                if (this._generationMediaWrite === write && this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
+                    this._generationMediaWrite = null;
+                }
+            },
+        };
+    }
+
+    /**
+     * @param {import('./dictionary-generation-media-store.js').GenerationMediaDescriptor|undefined} descriptor
+     */
+    async _awaitGenerationMediaPublication(descriptor) {
+        const write = this._generationMediaWrite;
+        if (write === null && typeof descriptor === 'undefined') { return; }
+        if (
+            write === null ||
+            write.generationId !== this._bulkImportJournalRecord?.sessionId ||
+            write.cleanup !== null ||
+            !isGenerationMediaDescriptor(descriptor) ||
+            write.descriptorKey !== encodeGenerationMediaDescriptor(descriptor)
+        ) {
+            throw new Error('Generation media publication does not match the owned write');
+        }
+        await write.promise;
+    }
+
+    /**
+     * @param {string} generationId
+     */
+    async _rollbackGenerationMedia(generationId) {
+        const write = this._generationMediaWrite;
+        if (write === null) {
+            await this._generationMediaStore.remove(generationId);
+            return;
+        }
+        if (write.generationId !== generationId) {
+            throw new Error('Generation media rollback does not own the active write');
+        }
+        write.cancel?.();
+        write.cleanup ??= (async () => {
+            // Failed/cancelled writes still have to settle before we unlink.
+            // All concurrent cleanup requests join this same operation.
+            await write.promise.catch(() => {});
+            await this._generationMediaStore.remove(generationId);
+        })();
+        await write.cleanup;
     }
 
     /**
@@ -5476,6 +8893,19 @@ null;
      * @returns {Promise<void>}
      */
     async _bulkAddTerms(items, start, count) {
+        await this._withGroupLocalContentDedupOwner(async () => {
+            if (count > 0 && this._sparseTermContentSample === null) { this._fallbackGroupLocalContentDedup(); }
+            await this._bulkAddTermsAfterGroupLocalFallback(items, start, count);
+        });
+    }
+
+    /**
+     * @param {import('dictionary-database').ObjectStoreData<'terms'>[]} items
+     * @param {number} start
+     * @param {number} count
+     * @returns {Promise<void>}
+     */
+    async _bulkAddTermsAfterGroupLocalFallback(items, start, count) {
         if (!this._enableTermEntryContentDedup) {
             await this._bulkAddTermsWithoutContentDedup(items, start, count);
             return;
@@ -5914,6 +9344,7 @@ null;
 
     /** */
     _clearTermEntryContentMetaCaches() {
+        this._resetGroupLocalContentDedupPolicy();
         this._termContentMetadataArena = null;
         this._termEntryContentMetaByHash.clear();
         this._termContentBlockStore.clearCache();
@@ -5942,6 +9373,8 @@ null;
         this._inFlightTermContentSourceBatches.clear();
         this._recentTermContentSourceBatches.clear();
         this._recentTermContentSourceBatchBytes = 0;
+        // eslint-disable-next-line @stylistic/semi
+        this._recentTermContentBoundaryBatchId = 0
         this._nextRecentTermContentSourceBatchId = 1;
     }
 
@@ -5990,28 +9423,7 @@ null;
         if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
             throw new TypeError('Term content byte comparison requires Uint8Array inputs');
         }
-        if (a.byteLength !== b.byteLength) { return false; }
-        let i = 0;
-        const length = a.byteLength;
-        const unrolledLength = length & ~7;
-        for (; i < unrolledLength; i += 8) {
-            if (
-                a[i] !== b[i] ||
-                a[i + 1] !== b[i + 1] ||
-                a[i + 2] !== b[i + 2] ||
-                a[i + 3] !== b[i + 3] ||
-                a[i + 4] !== b[i + 4] ||
-                a[i + 5] !== b[i + 5] ||
-                a[i + 6] !== b[i + 6] ||
-                a[i + 7] !== b[i + 7]
-            ) {
-                return false;
-            }
-        }
-        for (; i < length; ++i) {
-            if (a[i] !== b[i]) { return false; }
-        }
-        return true;
+        return this._termContentBytesEqualSpan(a, b, 0, b.byteLength);
     }
 
     /**
@@ -6023,21 +9435,32 @@ null;
      */
     _termContentBytesEqualSpan(a, buffer, offset, length) {
         if (a.byteLength !== length) { return false; }
+        if (a[0] !== buffer[offset] && length !== 0) { return false; }
         let i = 0;
         const unrolledLength = length & ~7;
-        for (; i < unrolledLength; i += 8) {
-            const j = offset + i;
-            if (
-                a[i] !== buffer[j] ||
-                a[i + 1] !== buffer[j + 1] ||
-                a[i + 2] !== buffer[j + 2] ||
-                a[i + 3] !== buffer[j + 3] ||
-                a[i + 4] !== buffer[j + 4] ||
-                a[i + 5] !== buffer[j + 5] ||
-                a[i + 6] !== buffer[j + 6] ||
-                a[i + 7] !== buffer[j + 7]
-            ) {
-                return false;
+        // Keep small values allocation-free; amortize views over larger content.
+        if (length >= 256) {
+            if (offset < 0 || offset > buffer.byteLength || length > buffer.byteLength - offset) { return false; }
+            const left = new DataView(a.buffer, a.byteOffset, length);
+            const right = new DataView(buffer.buffer, buffer.byteOffset + offset, length);
+            for (; i < unrolledLength; i += 8) {
+                if (left.getUint32(i) !== right.getUint32(i) || left.getUint32(i + 4) !== right.getUint32(i + 4)) { return false; }
+            }
+        } else {
+            for (; i < unrolledLength; i += 8) {
+                const j = offset + i;
+                if (
+                    a[i] !== buffer[j] ||
+                    a[i + 1] !== buffer[j + 1] ||
+                    a[i + 2] !== buffer[j + 2] ||
+                    a[i + 3] !== buffer[j + 3] ||
+                    a[i + 4] !== buffer[j + 4] ||
+                    a[i + 5] !== buffer[j + 5] ||
+                    a[i + 6] !== buffer[j + 6] ||
+                    a[i + 7] !== buffer[j + 7]
+                ) {
+                    return false;
+                }
             }
         }
         for (; i < length; ++i) {
@@ -6118,13 +9541,9 @@ null;
      * @returns {boolean}
      */
     _canExactlyComparePersistedTermContent(dictName) {
-        return (
-            dictName === 'raw' ||
-            dictName === RAW_TERM_CONTENT_DICT_NAME ||
-            dictName === RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME ||
-            dictName === RAW_TERM_CONTENT_TOKEN_DICT_NAME ||
-            typeof getRawTermContentBlockCompressionDictName(dictName) !== 'undefined'
-        );
+        // Store reads normalize supported legacy Zstd and block-reference
+        // representations to canonical entry bytes before exact comparison.
+        return typeof dictName === 'string';
     }
 
     /**
@@ -6133,6 +9552,8 @@ null;
      * @returns {Promise<{id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number, tableIndex?: number}|undefined>}
      */
     async _findMatchingPersistedTermEntryContentMeta(candidates, contentBytes) {
+        // An empty span has no payload to read or compare.
+        if (contentBytes.byteLength === 0) { return candidates.find(({length}) => length === 0); }
         for (const meta of candidates) {
             const recentSource = this._findRecentTermContentSource(meta);
             if (typeof recentSource !== 'undefined') {
@@ -6199,6 +9620,11 @@ null;
             candidateLists[i] = candidates;
             if (candidates === null) {
                 results[i] = {existingMeta: void 0, exactFallback: false};
+                completed[i] = 1;
+                --remaining;
+            } else if (contentBytes.byteLength === 0) {
+                // Candidate selection already required the same length.
+                results[i] = {existingMeta: candidates[0], exactFallback: true};
                 completed[i] = 1;
                 --remaining;
             }
@@ -6383,14 +9809,18 @@ null;
         return {buffer, offset, length};
     }
 
+    /* eslint-disable @stylistic/semi */
     /**
-     * Retains a bounded owned copy so the next parser groups can verify exact
-     * duplicates without reading recently written OPFS blocks.
+     * Retains bounded owned bytes so the next parser groups can verify exact
+     * duplicates without reading recently written OPFS blocks. Immutable parser
+     * slabs can back a retained view when their full allocation fits the budget.
      * @param {{indexes: Int32Array, active: boolean}|null} staged
      * @param {{buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null} spans
+     * @param {Record<string, number>|null} [importMetrics]
+     * @param {boolean} [publishedContiguous] Result of publishing these same reservations in this synchronous call.
      * @returns {number} Number of owned source bytes retained.
      */
-    _cacheRecentPublishedTermContentSources(staged, spans) {
+    _cacheRecentPublishedTermContentSources(staged, spans, importMetrics = null, publishedContiguous = false) {
         if (staged === null || spans === null || staged.indexes.length === 0) { return 0; }
         if (
             !(spans.buffer instanceof Uint8Array) ||
@@ -6399,6 +9829,19 @@ null;
         ) {
             return 0;
         }
+        // The previous boundary has already been available to this group's
+        // resolver. Retire it before considering the newly published boundary.
+        const previousBoundary = this._recentTermContentSourceBatches.get(this._recentTermContentBoundaryBatchId)
+        if (typeof previousBoundary !== 'undefined') {
+            this._recentTermContentSourceBatches.delete(this._recentTermContentBoundaryBatchId)
+            this._recentTermContentSourceBatchBytes -= previousBoundary.buffer.byteLength
+        }
+        this._recentTermContentBoundaryBatchId = 0
+        // Reuse the synchronous publication check only while the reservation
+        // indices cannot be overwritten by cache identifier wrap or mapping writes.
+        const reusePublishedRange = publishedContiguous &&
+        staged.indexes.buffer !== this._termEntryContentMetaRecentSourceBatchIdTable.buffer &&
+        staged.indexes.buffer !== this._termEntryContentMetaRecentSourceOffsetTable.buffer;
         const averageSampleCount = Math.min(
             staged.indexes.length,
             TERM_CONTENT_RECENT_SOURCE_CACHE_AVERAGE_SAMPLE_COUNT,
@@ -6409,24 +9852,42 @@ null;
             const sourceIndex = averageSampleCount === 1 ?
                 0 :
                 Math.floor(i * (staged.indexes.length - 1) / (averageSampleCount - 1));
-            const index = staged.indexes[sourceIndex];
-            if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            if (!reusePublishedRange) {
+                const index = staged.indexes[sourceIndex];
+                if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            }
             ++sampledPublishedCount;
             sampledContentBytes += spans.lengths[sourceIndex];
         }
-        if (
+        let retainBoundaryOnly = (
             sampledPublishedCount >= Math.min(16, averageSampleCount) &&
             sampledContentBytes > sampledPublishedCount * TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES
-        ) {
-            return 0;
+        )
+        let sourceStart = 0
+        let sourceEnd = staged.indexes.length
+        if (retainBoundaryOnly) {
+            // Aliases of the final definition can continue into the next
+            // parser group even when retaining this whole slab is wasteful.
+            // Keep only its last published indexed span, under the same budget.
+            sourceStart = sourceEnd - 1
+            while (sourceStart >= 0) {
+                const index = staged.indexes[sourceStart]
+                if (index >= 0 && this._termEntryContentMetaStateTable[index] === TERM_CONTENT_META_SLOT_PUBLISHED) { break }
+                --sourceStart
+            }
+            if (sourceStart < 0) { return 0 }
+            sourceEnd = sourceStart + 1
         }
         let minimumOffset = Infinity;
         let maximumEnd = 0;
         let publishedCount = 0;
         let publishedContentBytes = 0;
-        for (let i = 0; i < staged.indexes.length; ++i) {
-            const index = staged.indexes[i];
-            if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+        let lastPublishedSource = -1
+        for (let i = sourceStart; i < sourceEnd; ++i) {
+            if (!reusePublishedRange) {
+                const index = staged.indexes[i];
+                if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+            }
             const offset = spans.offsets[i];
             const length = spans.lengths[i];
             if (offset > spans.buffer.byteLength || length > spans.buffer.byteLength - offset) { return 0; }
@@ -6434,40 +9895,95 @@ null;
             maximumEnd = Math.max(maximumEnd, offset + length);
             ++publishedCount;
             publishedContentBytes += length;
+            lastPublishedSource = i
+        }
+        if (!retainBoundaryOnly && publishedContentBytes > publishedCount * TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES) {
+            retainBoundaryOnly = true
+            sourceStart = lastPublishedSource
+            sourceEnd = sourceStart + 1
+            minimumOffset = spans.offsets[sourceStart]
+            maximumEnd = minimumOffset + spans.lengths[sourceStart]
+            publishedCount = 1
         }
         if (!Number.isFinite(minimumOffset) || maximumEnd <= minimumOffset) { return 0; }
-        if (publishedContentBytes > publishedCount * TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES) {
-            return 0;
-        }
-        const byteLength = maximumEnd - minimumOffset;
-        if (byteLength > TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES) { return 0; }
+        const source = spans.buffer;
+        const sharedSource = !(source.buffer instanceof ArrayBuffer);
+        const padding = sharedSource ? (source.byteOffset + minimumOffset) & 7 : 0;
+        const copyByteLength = maximumEnd - minimumOffset + padding;
+        const cacheMaxBytes = this._recentTermContentSourceCacheMaxBytes;
+        if (copyByteLength > cacheMaxBytes || (retainBoundaryOnly && copyByteLength > TERM_CONTENT_BLOCK_TARGET_BYTES)) { return 0; }
+        const adoptTransferredSource = (
+            !retainBoundaryOnly && source.buffer.byteLength <= cacheMaxBytes && takeOwnedTermContent(source)
+        );
+        // A retained view avoids copying an immutable slab to trim its edges.
+        // Charge the complete backing allocation, including those unused edges.
+        const byteLength = adoptTransferredSource ? source.buffer.byteLength : copyByteLength;
         while (
-            this._recentTermContentSourceBatchBytes + byteLength > TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES &&
+            this._recentTermContentSourceBatchBytes + byteLength > cacheMaxBytes &&
             this._recentTermContentSourceBatches.size > 0
         ) {
             const first = this._recentTermContentSourceBatches.entries().next();
             if (first.done) { break; }
             this._recentTermContentSourceBatches.delete(first.value[0]);
-            this._recentTermContentSourceBatchBytes -= first.value[1].byteLength;
+            this._recentTermContentSourceBatchBytes -= first.value[1].buffer.byteLength;
         }
         if (this._nextRecentTermContentSourceBatchId > 0xffffffff) {
             this._recentTermContentSourceBatches.clear();
             this._recentTermContentSourceBatchBytes = 0;
+            this._recentTermContentBoundaryBatchId = 0
             this._termEntryContentMetaRecentSourceBatchIdTable.fill(0);
             this._nextRecentTermContentSourceBatchId = 1;
         }
         const batchId = this._nextRecentTermContentSourceBatchId++;
-        const owned = spans.buffer.slice(minimumOffset, maximumEnd);
+        // Match the source alignment so the shared bytes need only one copy.
+        const copySource = retainBoundaryOnly || sharedSource
+        const owned = adoptTransferredSource ?
+            (minimumOffset === 0 && maximumEnd === source.byteLength ?
+                source :
+                source.subarray(minimumOffset, maximumEnd)) :
+            (copySource ?
+                new Uint8Array(byteLength).subarray(padding) :
+                source.slice(minimumOffset, maximumEnd));
+        if (copySource && !adoptTransferredSource) {
+            owned.set(source.subarray(minimumOffset, maximumEnd));
+        }
         this._recentTermContentSourceBatches.set(batchId, owned);
-        this._recentTermContentSourceBatchBytes += owned.byteLength;
-        for (let i = 0; i < staged.indexes.length; ++i) {
-            const index = staged.indexes[i];
-            if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
-            this._termEntryContentMetaRecentSourceBatchIdTable[index] = batchId;
-            this._termEntryContentMetaRecentSourceOffsetTable[index] = spans.offsets[i] - minimumOffset;
+        this._recentTermContentSourceBatchBytes += owned.buffer.byteLength;
+        if (retainBoundaryOnly) { this._recentTermContentBoundaryBatchId = batchId }
+        if (adoptTransferredSource && importMetrics !== null) {
+            importMetrics.dedupRecentSourceAdoptedBytes = (importMetrics.dedupRecentSourceAdoptedBytes ?? 0) + owned.byteLength;
+        }
+        const firstIndex = staged.indexes[0];
+        const endIndex = firstIndex + staged.indexes.length;
+        let contiguousPublished = (
+            minimumOffset === 0 && publishedCount === staged.indexes.length &&
+            firstIndex >= 0 && spans.offsets instanceof Uint32Array &&
+            endIndex <= this._termEntryContentMetaRecentSourceBatchIdTable.length &&
+            endIndex <= this._termEntryContentMetaRecentSourceOffsetTable.length
+        );
+        if (contiguousPublished && !reusePublishedRange) {
+            for (let i = 1; i < staged.indexes.length; ++i) {
+                if (staged.indexes[i] !== firstIndex + i) {
+                    contiguousPublished = false;
+                    break;
+                }
+            }
+        }
+        // This per-call witness stays within the same synchronous publication.
+        if (contiguousPublished) {
+            this._termEntryContentMetaRecentSourceBatchIdTable.fill(batchId, firstIndex, endIndex);
+            this._termEntryContentMetaRecentSourceOffsetTable.set(spans.offsets.subarray(0, staged.indexes.length), firstIndex);
+        } else {
+            for (let i = sourceStart; i < sourceEnd; ++i) {
+                const index = staged.indexes[i];
+                if (index < 0 || this._termEntryContentMetaStateTable[index] !== TERM_CONTENT_META_SLOT_PUBLISHED) { continue; }
+                this._termEntryContentMetaRecentSourceBatchIdTable[index] = batchId;
+                this._termEntryContentMetaRecentSourceOffsetTable[index] = spans.offsets[i] - minimumOffset;
+            }
         }
         return owned.byteLength;
     }
+    /* eslint-enable @stylistic/semi */
 
     /**
      * Builds diagnostic strings only on a read failure, not for every imported
@@ -6495,6 +10011,7 @@ null;
      * @param {string|string[]} pendingResolvedDictNames
      * @param {Uint8Array[]} pendingContentBytes
      * @param {{buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null} pendingContentSpans
+     * @param {{offsets: Float64Array, lengths: Uint32Array, spans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}, dictName: string}|null} [producerWitness]
      * @returns {() => void}
      * @throws {Error} If source metadata is inconsistent or aliases an active reservation.
      */
@@ -6504,10 +10021,46 @@ null;
         pendingResolvedDictNames,
         pendingContentBytes,
         pendingContentSpans,
+        producerWitness = null,
     ) {
         const count = pendingOffsets.length;
         if (pendingLengths.length !== count) {
             throw new RangeError('In-flight term content offset and length counts do not match');
+        }
+        if (
+            count > 0 &&
+            this._inFlightTermContentSourceBatches.size === 0 &&
+            producerWitness !== null &&
+            producerWitness.offsets === pendingOffsets &&
+            producerWitness.lengths === pendingLengths &&
+            producerWitness.spans === pendingContentSpans &&
+            pendingContentSpans !== null &&
+            pendingContentSpans.lengths === pendingLengths &&
+            producerWitness.dictName === pendingResolvedDictNames &&
+            typeof pendingResolvedDictNames === 'string'
+        ) {
+            const start = pendingOffsets[0];
+            const end = pendingOffsets[count - 1];
+            const expectedEnd = start + (count - 1) * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
+            if (
+                Number.isSafeInteger(start) && start >= 0 &&
+                Number.isSafeInteger(end) && end === expectedEnd
+            ) {
+                const batch = {
+                    offsets: pendingOffsets,
+                    lengths: pendingLengths,
+                    dictNames: pendingResolvedDictNames,
+                    contentBytes: pendingContentBytes,
+                    contentSpans: pendingContentSpans,
+                    sortedOffsets: true,
+                    minimumOffset: start,
+                    maximumOffset: end,
+                };
+                this._inFlightTermContentSourceBatches.add(batch);
+                return () => {
+                    this._inFlightTermContentSourceBatches.delete(batch);
+                };
+            }
         }
         let sortedOffsets = true;
         let minimumOffset = Infinity;
@@ -6661,7 +10214,22 @@ null;
      * @returns {Promise<Uint8Array|null>}
      */
     async readRawTermContentBytesForDiagnostics(contentOffset, contentLength) {
-        return await this._termContentStore.readSlice(contentOffset, contentLength);
+        return await this._readRetainedTermContentBytes(contentOffset, contentLength);
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array|null>}
+     */
+    async _readRetainedTermContentBytes(offset, length) {
+        const context = this._acquireTermContentReadContext();
+        if (context === null) { return await this._termContentStore.readSlice(offset, length); }
+        try {
+            return await context.readSlice(offset, length);
+        } finally {
+            context.release();
+        }
     }
 
     /**
@@ -6686,10 +10254,21 @@ null;
      * @returns {number}
      */
     _getTermEntryContentMetaHashPairSlot(hash1, hash2, mask) {
-        let value = (hash1 ^ Math.imul(hash2, 0x9e3779b1)) >>> 0;
-        value ^= value >>> 16;
-        return value & mask;
+        // eslint-disable-next-line @stylistic/semi
+        return this._getTermEntryContentMetaHashPairHash(hash1, hash2) & mask
     }
+
+    /* eslint-disable @stylistic/semi */
+    /**
+     * @param {number} hash1
+     * @param {number} hash2
+     * @returns {number}
+     */
+    _getTermEntryContentMetaHashPairHash(hash1, hash2) {
+        const value = (hash1 ^ Math.imul(hash2, 0x9e3779b1)) >>> 0
+        return (value ^ (value >>> 16)) >>> 0
+    }
+    /* eslint-enable @stylistic/semi */
 
     /**
      * @param {string} value
@@ -6704,13 +10283,16 @@ null;
         return id;
     }
 
+    /* eslint-disable @stylistic/semi */
     /**
      * @param {number} index
      * @returns {{id: number, offset: number, length: number, dictName: string, hash2: number, signature1?: number, signature2?: number, signature3?: number, tableIndex: number}}
      */
     _readTermEntryContentMetaHashPairIndex(index) {
         const meta = {
-            id: this._termEntryContentMetaIdTable[index],
+            id: this._termEntryContentMetaIdTable.length === 0 && typeof this._termEntryContentMetaStateTable[index] !== 'undefined' ?
+                0 :
+                this._termEntryContentMetaIdTable[index],
             offset: this._termEntryContentMetaOffsetTable[index],
             length: this._termEntryContentMetaLengthTable[index] === TERM_CONTENT_META_U32_NULL ?
                 -1 :
@@ -6733,8 +10315,9 @@ null;
      * @throws {RangeError} If the metadata cannot be represented by the typed tables.
      */
     _writeTermEntryContentMetaHashPairIndex(index, meta) {
-        if (!Number.isSafeInteger(meta.id) || meta.id < 0) {
-            throw new RangeError(`Invalid term content metadata id: ${meta.id}`);
+        const id = meta.id
+        if (!Number.isSafeInteger(id) || id < 0) {
+            throw new RangeError(`Invalid term content metadata id: ${id}`)
         }
         if (!Number.isSafeInteger(meta.offset) || meta.offset < 0) {
             throw new RangeError(`Invalid term content metadata offset: ${meta.offset}`);
@@ -6745,10 +10328,16 @@ null;
         ) {
             throw new RangeError(`Invalid term content metadata length: ${meta.length}`);
         }
-        // Interning can allocate and fail; retain an existing entry unchanged
-        // until its replacement is ready to write.
+        // Normal import IDs are implicitly zero. Allocate the legacy column
+        // only for a distinct value, including signed zero, and publish it only
+        // after interning succeeds so either allocation failure remains atomic.
+        let idTable = this._termEntryContentMetaIdTable
+        if (idTable.length === 0 && !Object.is(id, 0)) {
+            idTable = new Float64Array(this._termEntryContentMetaStateTable.length)
+        }
         const dictNameId = this._internTermEntryContentMetaDictName(meta.dictName);
-        this._termEntryContentMetaIdTable[index] = meta.id;
+        this._termEntryContentMetaIdTable = idTable
+        idTable[index] = id
         this._termEntryContentMetaOffsetTable[index] = meta.offset;
         this._termEntryContentMetaLengthTable[index] = meta.length < 0 ? TERM_CONTENT_META_U32_NULL : meta.length;
         this._termEntryContentMetaDictNameIdTable[index] = dictNameId;
@@ -6764,6 +10353,7 @@ null;
             this._termEntryContentMetaSignature3Table[index] = meta.signature3;
         }
     }
+    /* eslint-enable @stylistic/semi */
 
     /**
      * @param {number} requiredCount
@@ -6786,36 +10376,51 @@ null;
         let capacity = Math.max(16, oldCapacity);
         while (capacity < requiredCount) { capacity *= 2; }
         const arena = new TermContentMetadataArena(capacity, slotCapacity);
+        /* eslint-disable @stylistic/semi */
+        // The high-water mark includes empty IDs retained for reuse after
+        // rollback. Never truncate to the published/pending entry count.
+        const denseCount = this._termEntryContentMetaDenseCount
+        const oldIndexMask = this._termContentMetadataArena?.slotIndexMask ?? 0xffffffff
+        const rehash = forceRehash || oldSlotTable.length !== slotCapacity || oldIndexMask !== arena.slotIndexMask
         if (this._termContentMetadataArena !== null) {
-            arena.copyFrom(this._termContentMetadataArena);
+            arena.copyFrom(this._termContentMetadataArena, denseCount, !rehash)
         }
+        /* eslint-enable @stylistic/semi */
         const growDense = capacity !== oldCapacity;
-        const idTable = growDense ? new Float64Array(capacity) : this._termEntryContentMetaIdTable;
+        // eslint-disable-next-line @stylistic/semi
+        const idTable = growDense && this._termEntryContentMetaIdTable.length > 0 ? new Float64Array(capacity) : this._termEntryContentMetaIdTable
         const offsetTable = growDense ? new Float64Array(capacity) : this._termEntryContentMetaOffsetTable;
         const dictNameIdTable = growDense ? new Uint32Array(capacity) : this._termEntryContentMetaDictNameIdTable;
         const recentSourceBatchIdTable = growDense ? new Uint32Array(capacity) : this._termEntryContentMetaRecentSourceBatchIdTable;
         const recentSourceOffsetTable = growDense ? new Uint32Array(capacity) : this._termEntryContentMetaRecentSourceOffsetTable;
+        /* eslint-disable @stylistic/semi */
         if (growDense) {
-            idTable.set(this._termEntryContentMetaIdTable);
-            offsetTable.set(this._termEntryContentMetaOffsetTable);
-            dictNameIdTable.set(this._termEntryContentMetaDictNameIdTable);
-            recentSourceBatchIdTable.set(this._termEntryContentMetaRecentSourceBatchIdTable);
-            recentSourceOffsetTable.set(this._termEntryContentMetaRecentSourceOffsetTable);
+            idTable.set(this._termEntryContentMetaIdTable.subarray(0, denseCount))
+            offsetTable.set(this._termEntryContentMetaOffsetTable.subarray(0, denseCount))
+            dictNameIdTable.set(this._termEntryContentMetaDictNameIdTable.subarray(0, denseCount))
+            recentSourceBatchIdTable.set(this._termEntryContentMetaRecentSourceBatchIdTable.subarray(0, denseCount))
+            recentSourceOffsetTable.set(this._termEntryContentMetaRecentSourceOffsetTable.subarray(0, denseCount))
         }
-        if (forceRehash || oldSlotTable.length !== slotCapacity) {
-            arena.slots.fill(0);
+        /* eslint-enable @stylistic/semi */
+        if (rehash) {
+            // A fresh WASM memory is already zeroed; no old slots were copied.
             const mask = slotCapacity - 1;
-            const denseCount = this._termEntryContentMetaDenseCount;
             const useDense = denseCount <= oldSlotTable.length;
             const scanLength = useDense ? denseCount : oldSlotTable.length;
             for (let i = 0; i < scanLength; ++i) {
-                const encodedIndex = useDense ? i + 1 : oldSlotTable[i];
+                /* eslint-disable @stylistic/semi */
+                const encodedIndex = useDense ? i + 1 : oldSlotTable[i] & oldIndexMask
+                /* eslint-enable @stylistic/semi */
                 if (encodedIndex === 0) { continue; }
                 const index = encodedIndex - 1;
                 if (arena.state[index] === TERM_CONTENT_META_SLOT_EMPTY) { continue; }
-                let slot = this._getTermEntryContentMetaHashPairSlot(arena.hash1[index], arena.hash2[index], mask);
+                /* eslint-disable @stylistic/semi */
+                const hash = this._getTermEntryContentMetaHashPairHash(arena.hash1[index], arena.hash2[index])
+                let slot = hash & mask
+                /* eslint-enable @stylistic/semi */
                 while (arena.slots[slot] !== 0) { slot = (slot + 1) & mask; }
-                arena.slots[slot] = encodedIndex;
+                // eslint-disable-next-line @stylistic/semi
+                arena.slots[slot] = encodedIndex | (hash & ~arena.slotIndexMask)
             }
         }
         this._termContentMetadataArena = arena;
@@ -6903,10 +10508,18 @@ null;
             return baseline;
         }
         const estimatedUniqueCount = Math.ceil(totalRows * uniqueCount / sourceRowCount);
-        return Math.max(
+        const fullCapacity = Math.max(
             baseline,
             Math.min(estimatedUniqueCount, totalRows, TERM_CONTENT_META_PREALLOC_MAX_ENTRIES),
         );
+        const sparseSample = this._sparseTermContentSample;
+        if (sparseSample !== null && sparseSample.sampledGroups === 0) {
+            // A sparse import indexes only its initial sample. Remember the
+            // ordinary capacity so any fallback can restore it in one step.
+            sparseSample.stockCapacityHint = fullCapacity;
+            return Math.max(baseline, Math.min(fullCapacity, pendingContentCount * (SPARSE_TERM_CONTENT_SAMPLE_GROUPS + 1)));
+        }
+        return fullCapacity;
     }
 
     /**
@@ -6950,6 +10563,8 @@ null;
         const signature3Table = this._termEntryContentMetaSignature3Table;
         const freeIndexes = this._termEntryContentMetaFreeIndexes;
         const mask = this._termEntryContentMetaHashPairMask;
+        // eslint-disable-next-line @stylistic/semi
+        const indexMask = this._termContentMetadataArena?.slotIndexMask ?? 0xffffffff
         let stagedCount = 0;
         try {
             for (let i = 0; i < count; ++i) {
@@ -6972,10 +10587,15 @@ null;
                 ) {
                     throw new RangeError(`Invalid staged term content source span: ${contentByteOffset}+${contentLength}`);
                 }
-                let slot = this._getTermEntryContentMetaHashPairSlot(hash1, hash2, mask);
+                /* eslint-disable @stylistic/semi */
+                const hash = this._getTermEntryContentMetaHashPairHash(hash1, hash2)
+                const tag = hash & ~indexMask
+                let slot = hash & mask
+                /* eslint-enable @stylistic/semi */
                 while (slotTable[slot] !== 0) {
-                    const existingIndex = slotTable[slot] - 1;
-                    if (hash1Table[existingIndex] === hash1 && hash2Table[existingIndex] === hash2) {
+                    // eslint-disable-next-line @stylistic/semi
+                    const existingIndex = (slotTable[slot] & indexMask) - 1
+                    if ((slotTable[slot] & ~indexMask) === tag && hash1Table[existingIndex] === hash1 && hash2Table[existingIndex] === hash2) {
                         slot = -1;
                         break;
                     }
@@ -7002,7 +10622,8 @@ null;
                 );
                 signature3Table[index] = this._readTermContentSignature(contentBytes, contentByteOffset + lastOffset);
                 stateTable[index] = TERM_CONTENT_META_SLOT_PENDING;
-                slotTable[slot] = index + 1;
+                // eslint-disable-next-line @stylistic/semi
+                slotTable[slot] = (index + 1) | tag
                 indexes[i] = index;
                 ++stagedCount;
             }
@@ -7111,11 +10732,17 @@ this._readTermContentSignature(
         const hash2Table = this._termEntryContentMetaHash2Table;
         const slotTable = this._termEntryContentMetaHashPairTable;
         const mask = this._termEntryContentMetaHashPairMask;
-        let slot = this._getTermEntryContentMetaHashPairSlot(hash1, hash2, mask);
+        /* eslint-disable @stylistic/semi */
+        const indexMask = this._termContentMetadataArena?.slotIndexMask ?? 0xffffffff
+        const hash = this._getTermEntryContentMetaHashPairHash(hash1, hash2)
+        const tag = hash & ~indexMask
+        let slot = hash & mask
+        /* eslint-enable @stylistic/semi */
         let probeCount = 0;
         while (slotTable[slot] !== 0) {
-            const existingIndex = slotTable[slot] - 1;
-            if (hash1Table[existingIndex] === hash1 && hash2Table[existingIndex] === hash2) {
+            // eslint-disable-next-line @stylistic/semi
+            const existingIndex = (slotTable[slot] & indexMask) - 1
+            if ((slotTable[slot] & ~indexMask) === tag && hash1Table[existingIndex] === hash1 && hash2Table[existingIndex] === hash2) {
                 return -1;
             }
             if (++probeCount >= slotTable.length) {
@@ -7132,7 +10759,8 @@ this._readTermContentSignature(
         this._termEntryContentMetaSignature2Table[index] = signature2;
         this._termEntryContentMetaSignature3Table[index] = signature3;
         this._termEntryContentMetaStateTable[index] = TERM_CONTENT_META_SLOT_PENDING;
-        slotTable[slot] = index + 1;
+        // eslint-disable-next-line @stylistic/semi
+        slotTable[slot] = (index + 1) | tag
         ++this._termEntryContentMetaHashPairPendingCount;
         return index;
     }
@@ -7197,10 +10825,14 @@ this._readTermContentSignature(
             this._termEntryContentMetaFreeIndexes.push(index);
         }
         for (const batchId of recentSourceBatchIds) {
+            if (this._recentTermContentBoundaryBatchId === batchId) {
+                // eslint-disable-next-line @stylistic/semi
+                this._recentTermContentBoundaryBatchId = 0
+            }
             const source = this._recentTermContentSourceBatches.get(batchId);
             if (typeof source === 'undefined') { continue; }
             this._recentTermContentSourceBatches.delete(batchId);
-            this._recentTermContentSourceBatchBytes -= source.byteLength;
+            this._recentTermContentSourceBatchBytes -= source.buffer.byteLength;
         }
         if (indexesToClear.length > 0) {
             this._ensureTermEntryContentMetaHashPairCapacity(
@@ -7270,12 +10902,19 @@ this._readTermContentSignature(
         const stateTable = this._termEntryContentMetaStateTable;
         const slotTable = this._termEntryContentMetaHashPairTable;
         const mask = this._termEntryContentMetaHashPairMask;
-        let slot = this._getTermEntryContentMetaHashPairSlot(hash1, hash2, mask);
+        /* eslint-disable @stylistic/semi */
+        const indexMask = this._termContentMetadataArena?.slotIndexMask ?? 0xffffffff
+        const hash = this._getTermEntryContentMetaHashPairHash(hash1, hash2)
+        const tag = hash & ~indexMask
+        let slot = hash & mask
+        /* eslint-enable @stylistic/semi */
         while (true) {
             const encodedIndex = slotTable[slot];
             if (encodedIndex === 0) { return -1; }
-            const index = encodedIndex - 1;
+            // eslint-disable-next-line @stylistic/semi
+            const index = (encodedIndex & indexMask) - 1
             if (
+                (encodedIndex & ~indexMask) === tag &&
                 stateTable[index] === TERM_CONTENT_META_SLOT_PUBLISHED &&
                 hash1Table[index] === hash1 && hash2Table[index] === hash2
             ) {
@@ -7300,7 +10939,12 @@ this._readTermContentSignature(
         const stateTable = this._termEntryContentMetaStateTable;
         const slotTable = this._termEntryContentMetaHashPairTable;
         const mask = this._termEntryContentMetaHashPairMask;
-        let slot = this._getTermEntryContentMetaHashPairSlot(hash1, hash2, mask);
+        /* eslint-disable @stylistic/semi */
+        const indexMask = this._termContentMetadataArena?.slotIndexMask ?? 0xffffffff
+        const hash = this._getTermEntryContentMetaHashPairHash(hash1, hash2)
+        const tag = hash & ~indexMask
+        let slot = hash & mask
+        /* eslint-enable @stylistic/semi */
         while (true) {
             const encodedIndex = slotTable[slot];
             if (encodedIndex === 0) {
@@ -7316,12 +10960,15 @@ this._readTermContentSignature(
                 hash1Table[index] = hash1;
                 hash2Table[index] = hash2;
                 stateTable[index] = TERM_CONTENT_META_SLOT_PUBLISHED;
-                slotTable[slot] = index + 1;
+                // eslint-disable-next-line @stylistic/semi
+                slotTable[slot] = (index + 1) | tag
                 ++this._termEntryContentMetaHashPairCount;
                 return;
             }
-            const index = encodedIndex - 1;
+            // eslint-disable-next-line @stylistic/semi
+            const index = (encodedIndex & indexMask) - 1
             if (
+                (encodedIndex & ~indexMask) === tag &&
                 stateTable[index] === TERM_CONTENT_META_SLOT_PUBLISHED &&
                 hash1Table[index] === hash1 && hash2Table[index] === hash2
             ) {
@@ -7353,11 +11000,18 @@ this._readTermContentSignature(
         const stateTable = this._termEntryContentMetaStateTable;
         const slotTable = this._termEntryContentMetaHashPairTable;
         const mask = this._termEntryContentMetaHashPairMask;
-        let slot = this._getTermEntryContentMetaHashPairSlot(hash1, hash2, mask);
+        /* eslint-disable @stylistic/semi */
+        const indexMask = this._termContentMetadataArena?.slotIndexMask ?? 0xffffffff
+        const hash = this._getTermEntryContentMetaHashPairHash(hash1, hash2)
+        const tag = hash & ~indexMask
+        let slot = hash & mask
+        /* eslint-enable @stylistic/semi */
         let probeCount = 0;
         while (slotTable[slot] !== 0) {
-            const existingIndex = slotTable[slot] - 1;
+            // eslint-disable-next-line @stylistic/semi
+            const existingIndex = (slotTable[slot] & indexMask) - 1
             if (
+                (slotTable[slot] & ~indexMask) === tag &&
                 stateTable[existingIndex] === TERM_CONTENT_META_SLOT_PUBLISHED &&
                 hash1Table[existingIndex] === hash1 && hash2Table[existingIndex] === hash2
             ) {
@@ -7401,7 +11055,8 @@ this._readTermContentSignature(
         hash1Table[index] = hash1;
         hash2Table[index] = hash2;
         stateTable[index] = TERM_CONTENT_META_SLOT_PUBLISHED;
-        slotTable[slot] = index + 1;
+        // eslint-disable-next-line @stylistic/semi
+        slotTable[slot] = (index + 1) | tag
         this._termEntryContentMetaIdTable[index] = 0;
         this._termEntryContentMetaOffsetTable[index] = offset;
         this._termEntryContentMetaLengthTable[index] = length;
@@ -7691,6 +11346,14 @@ this._readTermContentSignature(
      * @returns {Promise<void>}
      */
     async _bulkAddArtifactTermsChunkWithoutContentDedup(chunk) {
+        await this._withGroupLocalContentDedupOwner(async () => {
+            if (chunk.rowCount > 0 && this._sparseTermContentSample === null) { this._fallbackGroupLocalContentDedup(); }
+            await this._bulkAddArtifactTermsChunkWithoutContentDedupOwned(chunk);
+        });
+    }
+
+    /** @param {ArtifactTermRecordChunk} chunk @returns {Promise<void>} */
+    async _bulkAddArtifactTermsChunkWithoutContentDedupOwned(chunk) {
         const useLocalTransaction = !this._bulkImportTransactionOpen;
         const count = chunk.rowCount;
         if (count <= 0) {
@@ -7879,10 +11542,185 @@ this._readTermContentSignature(
     }
 
     /**
+     * Serializes bounded imports and an existing policy's mixed paths.
+     * A queued fallback must see every earlier durable journal publication.
+     * @param {() => Promise<void>} operation
+     * @returns {Promise<void>}
+     * @throws {Error} If finalization already owns this import.
+     */
+    async _withGroupLocalContentDedupOwner(operation) {
+        if (this._groupLocalContentDedupClosing) {
+            throw new Error('Dictionary bulk import finalization is already active');
+        }
+        if (!this._experimentalGroupLocalContentDedup && this._groupLocalContentDedupPolicy === null && this._groupLocalContentDedupTail === null) {
+            await operation();
+            return;
+        }
+        if (this._bulkImportState === BULK_IMPORT_STATE_FINALIZING) {
+            throw new Error('Dictionary bulk import finalization is already active');
+        }
+        const previous = this._groupLocalContentDedupTail;
+        let resolveOwner;
+        let rejectOwner;
+        const owner = new Promise((resolve, reject) => {
+            resolveOwner = resolve;
+            rejectOwner = reject;
+        });
+        this._groupLocalContentDedupTail = owner;
+        void owner.catch(() => {});
+        try {
+            if (previous !== null) { await previous; }
+            await operation();
+            resolveOwner();
+        } catch (error) {
+            rejectOwner(error);
+            throw error;
+        } finally {
+            if (this._groupLocalContentDedupTail === owner) { this._groupLocalContentDedupTail = null; }
+        }
+    }
+
+    /** */
+    _resetGroupLocalContentDedupPolicy() {
+        this._groupLocalContentDedupPolicy?.discard();
+        this._groupLocalContentDedupPolicy = null;
+        this._groupLocalContentDedupDictionary = null;
+    }
+
+    /** @returns {boolean} Whether this call selected the global fallback. */
+    _fallbackGroupLocalContentDedup() {
+        let policy = this._groupLocalContentDedupPolicy;
+        if (policy === null) {
+            if (!this._experimentalGroupLocalContentDedup) { return false; }
+            policy = new GroupLocalContentDedupPolicy();
+            this._groupLocalContentDedupPolicy = policy;
+        }
+        const before = policy.getDiagnostics();
+        if (before.journalEntries > 0) {
+            this._ensureTermEntryContentMetaHashPairCapacity(this._termEntryContentMetaHashPairCount + before.journalEntries);
+        }
+        policy.fallback((hash1, hash2, offset, length, dictName) => {
+            const existing = this._getTermEntryContentMetaByHashPair(hash1, hash2);
+            const meta = {id: 0, offset, length, dictName};
+            if (typeof existing === 'undefined') {
+                this._setTermEntryContentMetaByHashPair(hash1, hash2, meta);
+                return;
+            }
+            if (existing.offset === offset && existing.length === length && existing.dictName === dictName) { return; }
+            // Without source signatures the generic cache helper replaces its
+            // primary. Preserve every collision for later exact byte checks.
+            const key = `${hash1 >>> 0}:${hash2 >>> 0}`;
+            let collisions = this._termEntryContentMetaCollisionsByHashPair.get(key);
+            if (typeof collisions === 'undefined') {
+                collisions = [];
+                this._termEntryContentMetaCollisionsByHashPair.set(key, collisions);
+            }
+            if (!collisions.some((entry) => entry.offset === offset && entry.length === length && entry.dictName === dictName)) {
+                collisions.push(meta);
+            }
+        });
+        return !before.global;
+    }
+
+    /**
+     * Restricts admission to one complete raw-token content group.
+     * Split, already-resolved and other-codec plans retain global dedup.
+     * The existing resolver still validates content spans before persistence.
+     * @param {ArtifactTermRecordChunk} chunk
+     * @returns {boolean}
+     */
+    _canUseGroupLocalContentDedup(chunk) {
+        if (
+            !this._experimentalGroupLocalContentDedup ||
+            this._termEntryContentMetaHashPairCount !== 0 || this._termEntryContentMetaHashPairPendingCount !== 0 ||
+            !this._bulkImportTransactionOpen ||
+            this._termContentStorageMode !== TERM_CONTENT_STORAGE_MODE_RAW_BYTES ||
+            chunk.useResolvedContentReferences !== true ||
+            chunk.uniformContentDictName !== RAW_TERM_CONTENT_TOKEN_DICT_NAME ||
+            chunk.contentDictNameList !== null ||
+            chunk.contentRowStart !== 0 ||
+            !Number.isSafeInteger(chunk.rowCount) || chunk.rowCount <= 0 || chunk.rowCount > 262144 ||
+            !(chunk.contentBytesBuffer instanceof Uint8Array) ||
+            !(chunk.contentMetaList instanceof Uint32Array) ||
+            !(chunk.contentMetaList.buffer instanceof ArrayBuffer) || chunk.contentMetaList.buffer.resizable === true ||
+            !(chunk.contentUniqueIndexList instanceof Uint32Array) ||
+            !(chunk.contentUniqueIndexList.buffer instanceof ArrayBuffer) || chunk.contentUniqueIndexList.buffer.resizable === true ||
+            chunk.contentUniqueIndexList.length !== chunk.rowCount
+        ) {
+            return false;
+        }
+        const plan = chunk.contentDedupPlan;
+        if (
+            typeof plan !== 'object' || plan === null ||
+            plan.sourceRowCount !== chunk.rowCount ||
+            !Number.isSafeInteger(plan.uniqueCount) || plan.uniqueCount <= 0 || plan.uniqueCount > chunk.rowCount ||
+            !(plan.uniqueRowIndexes instanceof Uint32Array) ||
+            !(plan.uniqueRowIndexes.buffer instanceof ArrayBuffer) || plan.uniqueRowIndexes.buffer.resizable === true ||
+            plan.uniqueRowIndexes.length !== plan.uniqueCount ||
+            !(plan.resolvedFlags instanceof Uint8Array) ||
+            !(plan.resolvedOffsets instanceof Float64Array) ||
+            !(plan.resolvedLengths instanceof Uint32Array) ||
+            !(plan.resolvedFlags.buffer instanceof ArrayBuffer) || plan.resolvedFlags.buffer.resizable === true ||
+            !(plan.resolvedOffsets.buffer instanceof ArrayBuffer) || plan.resolvedOffsets.buffer.resizable === true ||
+            !(plan.resolvedLengths.buffer instanceof ArrayBuffer) || plan.resolvedLengths.buffer.resizable === true ||
+            !((plan.pendingEpochs === null && plan.pendingIndexes === null) || (
+                plan.pendingEpochs instanceof Uint32Array && plan.pendingIndexes instanceof Uint32Array
+            )) ||
+            plan.resolvedDictNames !== null || typeof plan.resolvedUniformDictName !== 'undefined' ||
+            (plan.resolutionDeferred !== true && (
+                plan.resolvedFlags.length !== plan.uniqueCount ||
+                plan.resolvedOffsets.length !== plan.uniqueCount ||
+                plan.resolvedLengths.length !== plan.uniqueCount
+            ))
+        ) {
+            return false;
+        }
+        const outputBuffers = [plan.resolvedFlags.buffer, plan.resolvedOffsets.buffer, plan.resolvedLengths.buffer];
+        for (const scratch of [plan.pendingEpochs, plan.pendingIndexes, plan.pendingSpanOffsetsScratch, plan.pendingSpanLengthsScratch]) {
+            if (scratch === null || typeof scratch === 'undefined') { continue; }
+            if (!(scratch instanceof Uint32Array) || !(scratch.buffer instanceof ArrayBuffer) || scratch.buffer.resizable === true) {
+                return false;
+            }
+            outputBuffers.push(scratch.buffer);
+        }
+        if (
+            new Set(outputBuffers).size !== outputBuffers.length ||
+            outputBuffers.some((buffer) => (
+                buffer === chunk.contentBytesBuffer.buffer ||
+                buffer === chunk.contentMetaList.buffer ||
+                buffer === chunk.contentUniqueIndexList.buffer ||
+                buffer === plan.uniqueRowIndexes.buffer
+            ))
+        ) {
+            return false;
+        }
+        for (const flag of plan.resolvedFlags) {
+            if (flag !== 0) { return false; }
+        }
+        let nextUniqueIndex = 0;
+        for (let rowIndex = 0; rowIndex < chunk.rowCount; ++rowIndex) {
+            const uniqueIndex = chunk.contentUniqueIndexList[rowIndex];
+            if (uniqueIndex > nextUniqueIndex || uniqueIndex >= plan.uniqueCount) { return false; }
+            if (uniqueIndex === nextUniqueIndex) {
+                if (plan.uniqueRowIndexes[uniqueIndex] !== rowIndex) { return false; }
+                ++nextUniqueIndex;
+            }
+        }
+        return nextUniqueIndex === plan.uniqueCount;
+    }
+
+    /**
      * @param {ArtifactTermRecordChunk} chunk
      * @returns {Promise<void>}
      */
     async _bulkAddArtifactTermsChunkWithContentDedup(chunk) {
+        await this._withGroupLocalContentDedupOwner(async () => {
+            await this._bulkAddArtifactTermsChunkWithContentDedupOwned(chunk);
+        });
+    }
+
+    /** @param {ArtifactTermRecordChunk} chunk @returns {Promise<void>} */
+    async _bulkAddArtifactTermsChunkWithContentDedupOwned(chunk) {
         const useLocalTransaction = !this._bulkImportTransactionOpen;
         const count = chunk.rowCount;
         if (count <= 0) {
@@ -7892,23 +11730,80 @@ this._readTermContentSignature(
         const hasContentSlab = chunk.contentBytesBuffer instanceof Uint8Array && chunk.contentMetaList instanceof Uint32Array;
         if (
             hasContentSlab ?
-                chunk.contentMetaList.length < count * 4 :
+                (chunk.contentMetaByUniqueIndex !== true && chunk.contentMetaList.length < count * 4) :
                 (chunk.contentHash1List.length < count || chunk.contentHash2List.length < count)
         ) {
             throw new Error('Artifact chunk content hash arrays are smaller than row count');
         }
+        const perGroupContentOnly = this._selectSparseTermContentGroup(chunk);
         const importMetrics = createTermImportMetrics();
         /** @type {{indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null} */
         let stagedContentMetadata = null;
         /** @type {{plan: ArtifactTermContentDedupPlan, start: number|null, indexes: number[]|Uint32Array, count: number, previousResolvedDictNames: string[]|null, previousResolvedUniformDictName: string|undefined}|null} */
         let dedupPlanRollbackState = null;
+        /** @type {UnindexedTermContentGroup|null} */
+        let unindexedGroup = null;
+        let groupLocalReservation = null;
+        let groupLocalPersistence = null;
 
         if (useLocalTransaction) {
             await this._beginImmediateTransaction(this._requireDb());
         }
         try {
             const tContentAppendStart = safePerformance.now();
-            const dedup = await this._resolveArtifactTermContentDedup(chunk, true);
+            let policy = this._groupLocalContentDedupPolicy;
+            let groupLocalContentDedup = (
+                // The current sparse-import policy owns its own sample,
+                // Bloom threshold and fallback journal. Keep the two
+                // mechanisms disjoint so neither can publish stale hints.
+                this._sparseTermContentSample === null &&
+                !perGroupContentOnly &&
+                (policy === null || !policy.getDiagnostics().global) &&
+                this._termEntryContentMetaHashPairCount === 0 &&
+                (this._groupLocalContentDedupDictionary === null || this._groupLocalContentDedupDictionary === chunk.dictionary) &&
+                this._canUseGroupLocalContentDedup(chunk)
+            );
+            /** @type {Awaited<ReturnType<DictionaryDatabase['_resolveArtifactTermContentDedup']>>} */
+            let dedup;
+            if (groupLocalContentDedup) {
+                if (policy === null) {
+                    policy = new GroupLocalContentDedupPolicy();
+                    this._groupLocalContentDedupPolicy = policy;
+                    this._groupLocalContentDedupDictionary = chunk.dictionary;
+                }
+                dedup = await this._resolveArtifactTermContentDedup(chunk, false, false, true);
+                const tGroupLocalPrepareStart = safePerformance.now();
+                const token = policy.prepare(
+                    chunk.contentMetaList,
+                    dedup.contentDedupPlan.uniqueRowIndexes,
+                    dedup.pendingContentSpans.lengths,
+                    chunk.contentMetaByUniqueIndex === true,
+                );
+                importMetrics.dedupGroupLocalPrepareMs += safePerformance.now() - tGroupLocalPrepareStart;
+                if (token !== null) {
+                    groupLocalReservation = {policy, token};
+                } else {
+                    groupLocalContentDedup = false;
+                }
+            }
+            if (!groupLocalContentDedup) {
+                const hasGroupLocalJournal = (this._groupLocalContentDedupPolicy?.getDiagnostics().journalEntries ?? 0) > 0;
+                if (hasGroupLocalJournal && chunk.contentDedupPlan !== null && typeof chunk.contentDedupPlan === 'object') {
+                    // A dry local resolve may have cached false before this
+                    // journal became visible to global dedup. Invalidate before
+                    // a failing seed can be completed by a different owner.
+                    // An empty global policy leaves source-plan caching intact.
+                    chunk.contentDedupPlan.persistedLookupRequired = null;
+                }
+                if (this._sparseTermContentSample === null && this._fallbackGroupLocalContentDedup()) {
+                    ++importMetrics.dedupGroupLocalFallbackCount;
+                }
+                dedup = await this._resolveArtifactTermContentDedup(chunk, !perGroupContentOnly, perGroupContentOnly);
+            }
+            if (groupLocalContentDedup) {
+                ++importMetrics.dedupGroupLocalChunkCount;
+                importMetrics.dedupGroupLocalUniqueCount += dedup.pendingContentCount;
+            }
             const {
                 contentOffsets,
                 contentLengths,
@@ -7997,7 +11892,7 @@ this._readTermContentSignature(
                     }
                 };
                 try {
-                    if (stagedContentMetadata === null) {
+                    if (!perGroupContentOnly && !groupLocalContentDedup && stagedContentMetadata === null) {
                         const tContentMetadataPrepareStart = safePerformance.now();
                         this._ensureTermEntryContentMetaHashPairCapacity(
                             this._getArtifactTermContentMetaCapacityHint(chunk, pendingContentCount),
@@ -8036,43 +11931,41 @@ this._readTermContentSignature(
                         pendingLengths,
                         pendingResolvedDictNames,
                     } = persistenceResult;
+                    if (groupLocalContentDedup && (
+                        pendingOffsets.length !== pendingContentCount ||
+                        pendingLengths.length !== pendingContentCount ||
+                        (Array.isArray(pendingResolvedDictNames) && pendingResolvedDictNames.length !== pendingContentCount)
+                    )) {
+                        throw new RangeError('Group-local term content persistence metadata count is invalid');
+                    }
+                    if (groupLocalContentDedup) {
+                        groupLocalPersistence = {pendingOffsets, pendingLengths, pendingResolvedDictNames};
+                    }
                     if (earlyContentPersistence === null) {
                         this._addTermContentBlockProfile(importMetrics, persistenceResult.blockProfile ?? null);
                         importMetrics.contentStoreMs += safePerformance.now() - tContentStoreStart;
                     }
                     const tContentMetadataStart = safePerformance.now();
                     if (contentDedupPlan !== null) {
-                        const {
-                            resolvedFlags,
-                            resolvedOffsets,
-                            resolvedLengths,
-                        } = contentDedupPlan;
-                        const planUniqueCount = pendingPlanUniqueStart === null ?
-                            pendingPlanUniqueIndexes.length :
-                            pendingOffsets.length;
-                        for (let i = 0; i < planUniqueCount; ++i) {
-                            const uniqueIndex = pendingPlanUniqueStart === null ?
-                                pendingPlanUniqueIndexes[i] :
-                                pendingPlanUniqueStart + i;
-                            resolvedOffsets[uniqueIndex] = pendingOffsets[i];
-                            resolvedLengths[uniqueIndex] = pendingLengths[i];
-                            setResolvedTermContentPlanDictName(
-                                contentDedupPlan,
-                                uniqueIndex,
-                                Array.isArray(pendingResolvedDictNames) ?
-                                    pendingResolvedDictNames[i] :
-                                    pendingResolvedDictNames,
-                            );
-                            resolvedFlags[uniqueIndex] = 1;
-                        }
+                        /* eslint-disable @stylistic/semi */
+                        this._publishResolvedArtifactTermContentPlan(
+                            contentDedupPlan,
+                            pendingPlanUniqueStart,
+                            pendingPlanUniqueIndexes,
+                            pendingOffsets,
+                            pendingLengths,
+                            pendingResolvedDictNames,
+                        )
+                        /* eslint-enable @stylistic/semi */
                     }
-                    if (earlyContentPersistence !== null) {
+                    if (earlyContentPersistence !== null && !groupLocalContentDedup) {
                         unregisterInFlightContentSources = this._registerInFlightTermContentSources(
                             pendingOffsets,
                             pendingLengths,
                             pendingResolvedDictNames,
                             pendingContentBytes,
                             pendingContentSpans,
+                            persistenceResult[IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS] ?? null,
                         );
                     }
                     resolvedContentDictNames = this._publishArtifactTermContentMetadata({
@@ -8094,19 +11987,25 @@ this._readTermContentSignature(
                         importMetrics,
                         metadataValidated: persistenceResult[VALIDATED_TERM_CONTENT_METADATA] === true,
                         useResolvedContentReferences,
+                        publishGlobalMetadata: !perGroupContentOnly && !groupLocalContentDedup,
                     });
+                    if (perGroupContentOnly) {
+                        // These arrays are owned by the resolver and writer.
+                        // Do not retain a view of the parser's content slab.
+                        unindexedGroup = {
+                            hash1s: pendingContentHash1s,
+                            hash2s: pendingContentHash2s,
+                            offsets: pendingOffsets,
+                            lengths: pendingLengths,
+                            codecs: pendingResolvedDictNames,
+                        };
+                    }
                     const contentMetadataPublishMs = safePerformance.now() - tContentMetadataStart;
                     importMetrics.contentMetadataPublishMs += contentMetadataPublishMs;
                     importMetrics.contentMetadataMs += contentMetadataPublishMs;
                     if (earlyContentPersistence !== null) {
                         const metadataPublishedAt = safePerformance.now();
                         let contentCompletedAt = metadataPublishedAt;
-                        const measuredContentCompletion = earlyContentPersistence.completion
-                            .then((blockProfile) => {
-                                contentCompletedAt = safePerformance.now();
-                                return blockProfile;
-                            })
-                            .finally(releaseInFlightContentSources);
                         const recordChunk = this._createResolvedArtifactTermRecordChunk(
                             chunk,
                             preparedLookupIndexes,
@@ -8121,6 +12020,14 @@ this._readTermContentSignature(
                             resolvedContentDictNames,
                             importMetrics,
                         );
+                        // Prepare the record append before creating the derived
+                        // promise so both operations can be joined immediately.
+                        const measuredContentCompletion = earlyContentPersistence.completion
+                            .then((blockProfile) => {
+                                contentCompletedAt = safePerformance.now();
+                                return blockProfile;
+                            })
+                            .finally(releaseInFlightContentSources);
                         const concurrentResults = await Promise.allSettled([
                             measuredContentCompletion,
                             pendingRecordAppend,
@@ -8187,16 +12094,150 @@ this._readTermContentSignature(
             if (useLocalTransaction) {
                 this._requireDb().exec('COMMIT');
             }
+            if (groupLocalReservation !== null) {
+                const {policy: owner, token} = groupLocalReservation;
+                if (this._groupLocalContentDedupPolicy !== owner || groupLocalPersistence === null) {
+                    throw new Error('Group-local dedup import ownership changed before commit');
+                }
+                const tGroupLocalCommitStart = safePerformance.now();
+                const {rawBytes, possibleDuplicateBytes} = owner.getPreparedMetrics(token);
+                owner.commit(
+                    token,
+                    groupLocalPersistence.pendingOffsets,
+                    groupLocalPersistence.pendingLengths,
+                    groupLocalPersistence.pendingResolvedDictNames,
+                );
+                importMetrics.dedupGroupLocalCommitMs += safePerformance.now() - tGroupLocalCommitStart;
+                importMetrics.dedupGroupLocalRawBytes += rawBytes;
+                importMetrics.dedupGroupLocalPossibleDuplicateBytes += possibleDuplicateBytes;
+            }
             stagedContentMetadata = null;
             dedupPlanRollbackState = null;
+            if (unindexedGroup !== null) {
+                this._sparseTermContentSample?.groups.push(unindexedGroup);
+                ++importMetrics.dedupPerGroupCount;
+            }
+            this._recordSparseTermContentSample(persistedHitCount, pendingContentCount);
             this._lastBulkAddTermsMetrics = importMetrics;
         } catch (e) {
+            if (groupLocalReservation !== null) { groupLocalReservation.policy.discardPrepared(groupLocalReservation.token); }
             this._rollbackStagedArtifactTermContentMetadata(stagedContentMetadata);
             this._rollbackArtifactTermContentDedupPlan(dedupPlanRollbackState);
             if (useLocalTransaction) {
                 try { this._requireDb().exec('ROLLBACK'); } catch (_) { /* NOP */ }
             }
             throw e;
+        }
+    }
+
+    /**
+     * Samples ordinary exact matches at the start of the import. For later
+     * groups, a Bloom filter charges all possible repeats (including hash
+     * collisions) against a raw-byte limit. It never decides glossary identity.
+     * @param {ArtifactTermRecordChunk} chunk
+     * @returns {boolean}
+     */
+    _selectSparseTermContentGroup(chunk) {
+        const sample = this._sparseTermContentSample;
+        if (sample === null) { return false; }
+        const meta = chunk.contentMetaList;
+        const uniqueRows = chunk.contentDedupPlan?.uniqueRowIndexes;
+        const perUnique = chunk.contentMetaByUniqueIndex === true;
+        if (
+            chunk.isCompleteCompressedSourceGroup !== true || chunk.useResolvedContentReferences !== true ||
+            chunk.uniformContentDictName !== RAW_TERM_CONTENT_TOKEN_DICT_NAME || chunk.contentDictNameList !== null ||
+            !(chunk.contentBytesBuffer instanceof Uint8Array) || !(chunk.contentUniqueIndexList instanceof Uint32Array) ||
+            !(meta instanceof Uint32Array) || !(uniqueRows instanceof Uint32Array) ||
+            meta.length !== (perUnique ? uniqueRows.length : chunk.rowCount) * 4
+        ) {
+            this._restoreSparseTermContentIndex();
+            return false;
+        }
+
+        const skipIndex = sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS;
+        const filter = sample.filter;
+        const mask = SPARSE_TERM_CONTENT_FILTER_BITS - 1;
+        let possibleRepeatBytes = sample.possibleRepeatBytes;
+        for (let i = 0; i < uniqueRows.length; ++i) {
+            const offset = (perUnique ? i : uniqueRows[i]) * 4;
+            const hash1 = meta[offset + 2];
+            const hash2 = meta[offset + 3];
+            const a = hash1 & mask;
+            const b = hash2 & mask;
+            const c = (Math.imul(hash1, 0x9e3779b1) ^ (hash2 >>> 10) ^ (hash2 << 22)) & mask;
+            const bitA = 1 << (a & 31);
+            const bitB = 1 << (b & 31);
+            const bitC = 1 << (c & 31);
+            if (skipIndex && (filter[a >>> 5] & bitA) && (filter[b >>> 5] & bitB) && (filter[c >>> 5] & bitC)) {
+                possibleRepeatBytes += meta[offset + 1];
+                if (possibleRepeatBytes > SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT) {
+                    this._restoreSparseTermContentIndex();
+                    return false;
+                }
+            }
+            filter[a >>> 5] |= bitA;
+            filter[b >>> 5] |= bitB;
+            filter[c >>> 5] |= bitC;
+        }
+        sample.possibleRepeatBytes = possibleRepeatBytes;
+        return skipIndex;
+    }
+
+    /**
+     * @param {number} hits
+     * @param {number} misses
+     * @returns {void}
+     */
+    _recordSparseTermContentSample(hits, misses) {
+        const sample = this._sparseTermContentSample;
+        if (sample === null || sample.sampledGroups >= SPARSE_TERM_CONTENT_SAMPLE_GROUPS) { return; }
+        if (sample.sampledGroups > 0) {
+            sample.sampledCandidates += hits + misses;
+            sample.sampledHits += hits;
+        }
+        if (++sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS && (
+            sample.sampledCandidates < 10000 || sample.sampledHits * 50 > sample.sampledCandidates
+        )) {
+            this._restoreSparseTermContentIndex();
+        } else if (sample.sampledGroups === SPARSE_TERM_CONTENT_SAMPLE_GROUPS) {
+            this._termContentStore.setSparseImportFlushEnabled?.(true);
+        }
+    }
+
+    /**
+     * Restores stock exact matching if the archive changes shape or exceeds
+     * the repeat budget. All restored candidates still require a byte match.
+     * @returns {void}
+     */
+    _restoreSparseTermContentIndex() {
+        const sample = this._sparseTermContentSample;
+        if (sample === null) { return; }
+        this._termContentStore.setSparseImportFlushEnabled?.(false);
+        this._sparseTermContentSample = null;
+        const {groups, stockCapacityHint = 0} = sample;
+        if (groups.length === 0 && stockCapacityHint === 0) { return; }
+        this._ensureTermEntryContentMetaHashPairCapacity(Math.max(
+            stockCapacityHint,
+            this._termEntryContentMetaHashPairCount + groups.reduce((count, group) => count + group.offsets.length, 0),
+        ));
+        for (const {hash1s, hash2s, offsets, lengths, codecs} of groups) {
+            for (let i = 0; i < offsets.length; ++i) {
+                const hash1 = hash1s[i];
+                const hash2 = hash2s[i];
+                const dictName = typeof codecs === 'string' ? codecs : codecs[i];
+                const meta = {id: 0, offset: offsets[i], length: lengths[i], dictName};
+                if (this._findTermEntryContentMetaHashPairIndex(hash1, hash2) < 0) {
+                    this._setTermEntryContentMetaByHashPair(hash1, hash2, meta);
+                    continue;
+                }
+                const key = `${hash1}:${hash2}`;
+                let collisions = this._termEntryContentMetaCollisionsByHashPair.get(key);
+                if (typeof collisions === 'undefined') {
+                    collisions = [];
+                    this._termEntryContentMetaCollisionsByHashPair.set(key, collisions);
+                }
+                collisions.push(meta);
+            }
         }
     }
 
@@ -8231,20 +12272,23 @@ this._readTermContentSignature(
      * Resolves intra-chunk duplicates and content already persisted by earlier chunks.
      * @param {ArtifactTermContentChunk} chunk
      * @param {boolean} [reserveMetadata]
+     * @param {boolean} [perGroupContentOnly]
+     * @param {boolean} [groupLocalContentDedup] Complete bounded group-local route.
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingContentDictNames: (string|null)[]|null, pendingRowToUniqueIndex: Int32Array|null, pendingContentCount: number, pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, uniformContentDictName: string|null, pendingHitCount: number, persistedHitCount: number, exactFallbackCount: number, recentSourceHitCount?: number, contentDedupPlan: ArtifactTermContentDedupPlan|null, pendingPlanUniqueIndexes: number[]|Uint32Array, pendingPlanUniqueStart: number|null, nativeScanMetrics?: Record<string, number>, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|undefined}>}
      */
-    async _resolveArtifactTermContentDedup(chunk, reserveMetadata = false) {
+    async _resolveArtifactTermContentDedup(chunk, reserveMetadata = false, perGroupContentOnly = false, groupLocalContentDedup = false) {
         const count = chunk.rowCount;
         const contentBytesBuffer = chunk.contentBytesBuffer instanceof Uint8Array ? chunk.contentBytesBuffer : null;
         const contentMetaList = contentBytesBuffer !== null && chunk.contentMetaList instanceof Uint32Array ? chunk.contentMetaList : null;
         const useContentSlab = contentMetaList !== null;
+        const useUniqueContentMetadata = chunk.contentMetaByUniqueIndex === true;
         const contentBytesBaseOffset = useContentSlab ? chunk.contentBytesBaseOffset : 0;
         if (
             useContentSlab &&
             (
                 !Number.isSafeInteger(contentBytesBaseOffset) ||
                 contentBytesBaseOffset < 0 ||
-                contentMetaList.length < count * 4
+                (!useUniqueContentMetadata && contentMetaList.length < count * 4)
             )
         ) {
             throw new RangeError('Artifact term content slab metadata is invalid');
@@ -8269,12 +12313,21 @@ this._readTermContentSignature(
                 typeof candidateDedupPlan.resolvedUniformDictName === 'undefined' ||
                 typeof candidateDedupPlan.resolvedUniformDictName === 'string'
             ) &&
-            candidateDedupPlan.pendingEpochs instanceof Uint32Array &&
-            candidateDedupPlan.pendingIndexes instanceof Uint32Array
+            (
+                (candidateDedupPlan.pendingEpochs instanceof Uint32Array && candidateDedupPlan.pendingIndexes instanceof Uint32Array) ||
+                (candidateDedupPlan.pendingEpochs === null && candidateDedupPlan.pendingIndexes === null)
+            )
         ) ?
             /** @type {ArtifactTermContentDedupPlan} */ (candidateDedupPlan) :
             null;
+        if (contentDedupPlan !== null) { initializeTermContentPlanResolution(contentDedupPlan); }
         const useResolvedContentReferences = chunk.useResolvedContentReferences === true && contentDedupPlan !== null;
+        if (
+            useUniqueContentMetadata &&
+            (!useContentSlab || contentDedupPlan === null || contentMetaList.length !== contentDedupPlan.resolvedFlags.length * 4)
+        ) {
+            throw new RangeError('Artifact term content unique metadata is invalid');
+        }
         const uniqueSignatures = (
             contentDedupPlan?.uniqueSignatures instanceof Uint32Array &&
             contentDedupPlan.uniqueSignatures.length >= contentDedupPlan.resolvedFlags.length * 3
@@ -8284,18 +12337,18 @@ null;
         const contentOffsets = new Float64Array(useResolvedContentReferences ? 0 : count);
         const contentLengths = new Uint32Array(useResolvedContentReferences ? 0 : count);
         let pendingPlanEpoch = 0;
-        let persistedLookupRequired = true;
+        let persistedLookupRequired = !perGroupContentOnly && !groupLocalContentDedup;
         if (contentDedupPlan !== null) {
             pendingPlanEpoch = contentDedupPlan.nextEpoch >>> 0;
             if (pendingPlanEpoch === 0) {
-                contentDedupPlan.pendingEpochs.fill(0);
+                contentDedupPlan.pendingEpochs?.fill(0);
                 pendingPlanEpoch = 1;
             }
             contentDedupPlan.nextEpoch = (pendingPlanEpoch + 1) >>> 0;
             if (typeof contentDedupPlan.persistedLookupRequired !== 'boolean') {
                 contentDedupPlan.persistedLookupRequired = this._termEntryContentMetaHashPairCount > 0;
             }
-            persistedLookupRequired = contentDedupPlan.persistedLookupRequired;
+            persistedLookupRequired &&= contentDedupPlan.persistedLookupRequired;
         }
         /** @type {number[]} */
         const pendingPlanUniqueIndexes = [];
@@ -8322,6 +12375,64 @@ null :
         const ensureResolvedContentDictNamesArray = (fillUntil) => (
             resolvedContentDictNames = expandUniformContentDictNames(resolvedContentDictNames, count, fillUntil)
         );
+        if (groupLocalContentDedup) {
+            if (
+                contentDedupPlan === null || contentBytesBuffer === null || contentMetaList === null || uniqueIndexList === null ||
+                !(contentDedupPlan.uniqueRowIndexes instanceof Uint32Array) ||
+                typeof contentDedupPlan.uniqueCount !== 'number' || typeof chunk.contentRowStart !== 'number'
+            ) {
+                throw new Error('Group-local content admission is incomplete');
+            }
+            // Admission proved one complete, unresolved canonical group. Its
+            // persisted unique indexes are exactly 0..uniqueCount-1, so retain
+            // that range for bulk publication instead of a JS index journal.
+            // Global hash columns are unused when no global metadata is built.
+            const scanStart = safePerformance.now();
+            const uniqueCount = contentDedupPlan.uniqueCount;
+            const pendingSpanOffsets = getOrCreateTermContentPlanScratch(contentDedupPlan, 'pendingSpanOffsetsScratch', uniqueCount);
+            const pendingSpanLengths = getOrCreateTermContentPlanScratch(contentDedupPlan, 'pendingSpanLengthsScratch', uniqueCount);
+            for (let uniqueIndex = 0; uniqueIndex < uniqueCount; ++uniqueIndex) {
+                const rowIndex = contentDedupPlan.uniqueRowIndexes[uniqueIndex] - chunk.contentRowStart;
+                if (rowIndex < 0 || rowIndex >= count || uniqueIndexList[rowIndex] !== uniqueIndex) {
+                    throw new Error(`Artifact term content canonical row is invalid for unique index ${uniqueIndex}`);
+                }
+                const meta = (useUniqueContentMetadata ? uniqueIndex : rowIndex) * 4;
+                const offset = contentBytesBaseOffset + contentMetaList[meta];
+                const length = contentMetaList[meta + 1];
+                if (offset < contentBytesBaseOffset || offset + length > contentBytesBuffer.byteLength) {
+                    throw new TypeError(`Artifact term content bytes are invalid at row ${rowIndex}`);
+                }
+                if (offset > 0xffffffff) {
+                    throw new RangeError(`Artifact term content offset exceeds Uint32 at row ${rowIndex}`);
+                }
+                pendingSpanOffsets[uniqueIndex] = offset;
+                pendingSpanLengths[uniqueIndex] = length;
+            }
+            return {
+                contentOffsets,
+                contentLengths,
+                resolvedContentDictNames,
+                pendingContentBytes,
+                pendingContentHash1s,
+                pendingContentHash2s,
+                pendingContentDictNames,
+                pendingRowToUniqueIndex: null,
+                pendingContentCount: uniqueCount,
+                pendingContentSpans: {
+                    buffer: contentBytesBuffer,
+                    offsets: pendingSpanOffsets.subarray(0, uniqueCount),
+                    lengths: pendingSpanLengths.subarray(0, uniqueCount),
+                },
+                uniformContentDictName,
+                pendingHitCount: count - uniqueCount,
+                persistedHitCount: 0,
+                exactFallbackCount: 0,
+                dedupCanonicalScanMs: safePerformance.now() - scanStart,
+                contentDedupPlan,
+                pendingPlanUniqueIndexes,
+                pendingPlanUniqueStart: 0,
+            };
+        }
         if (
             contentDedupPlan !== null &&
             uniqueIndexList !== null &&
@@ -8379,7 +12490,7 @@ null :
                     }
                     const pendingIndex = uniqueIndex - firstPendingUniqueIndex;
                     if (uniqueIndex === nextPendingUniqueIndex) {
-                        const contentMetaOffset = i * 4;
+                        const contentMetaOffset = (useUniqueContentMetadata ? uniqueIndex : i) * 4;
                         const contentOffset = useContentSlab ?
                             contentBytesBaseOffset + contentMetaList[contentMetaOffset] :
                             0;
@@ -8504,7 +12615,7 @@ null :
             const firstUniqueIndex = lowerBoundUint32(uniqueRowIndexes, contentRowStart);
             const lastUniqueIndex = lowerBoundUint32(uniqueRowIndexes, contentRowEnd);
             const maximumPendingContentCount = lastUniqueIndex - firstUniqueIndex;
-            // The native helper adopts owned typed columns; fallback appends normally.
+            // The native helper copies typed columns in bulk; fallback appends normally.
             /** @type {number[]|Uint32Array} */
             let pendingCanonicalUniqueIndexes = pendingPlanUniqueIndexes;
             // These hash words already have Uint32 semantics. Allocate only
@@ -8598,12 +12709,13 @@ null :
                 ++pendingContentCount;
             };
             /**
-             * Atomically adopts one native segment's owned columns. Only the
+             * Atomically copies one native segment's borrowed columns. Only the
              * newly appended tail is touched; accepted segments remain owned by
-             * the ordinary outer rollback. The helper restores plan snapshots
-             * and its insertion journal if any synchronous step throws.
-             * @param {{columns: Uint32Array[], planStart: number, epochs: Uint32Array, indexes: Uint32Array}} batch
-             * @param {() => void} complete Build bounded exact descriptors before committing the segment.
+             * the ordinary outer rollback. The native scanner restores hash
+             * metadata on failure and this helper clears any copied IDs.
+             * @param {{columns: Uint32Array[], planStart: number}} batch
+             * @param {() => undefined} complete Build bounded exact descriptors before committing the segment.
+             * @returns {undefined} The native scratch views are consumed synchronously.
              * @throws {RangeError} If the native batch cannot fit the canonical pending owner.
              */
             const adoptPendingColumns = (batch, complete) => {
@@ -8641,6 +12753,7 @@ null :
                     if (stagedIndexes !== null) { stagedIndexes.fill(-1, base, base + size); }
                     throw error;
                 }
+                return void 0;
             };
             const resolveExactCandidates = async () => {
                 if (exactCandidates.length === 0) { return; }
@@ -8691,7 +12804,7 @@ null :
                     persistedLookupRequired,
                     reserveMetadata,
                     adoptPendingColumns,
-                    getPendingState: () => ({pendingBase: pendingContentCount, pendingEpoch: pendingPlanEpoch}),
+                    getPendingCount: () => pendingContentCount,
                     exactCandidates,
                     resolveExactCandidates,
                 }, nativeScanMetrics);
@@ -8710,7 +12823,7 @@ null :
                             ++alreadyResolvedUniqueCount;
                             continue;
                         }
-                        const contentMetaOffset = rowIndex * 4;
+                        const contentMetaOffset = (useUniqueContentMetadata ? uniqueIndex : rowIndex) * 4;
                         const contentOffset = contentBytesBaseOffset + contentMetaList[contentMetaOffset];
                         const contentLength = contentMetaList[contentMetaOffset + 1];
                         const hash1 = contentMetaList[contentMetaOffset + 2] >>> 0;
@@ -8816,6 +12929,16 @@ null :
                     },
             };
         }
+        if (contentDedupPlan !== null && contentDedupPlan.pendingEpochs === null && contentDedupPlan.pendingIndexes === null) {
+            // Build both columns before publishing either. A failed allocation
+            // must leave the deferred pair intact for rollback or a later scan.
+            const epochs = new Uint32Array(contentDedupPlan.resolvedFlags.length);
+            const indexes = new Uint32Array(contentDedupPlan.resolvedFlags.length);
+            contentDedupPlan.pendingEpochs = epochs;
+            contentDedupPlan.pendingIndexes = indexes;
+        }
+        const pendingEpochs = contentDedupPlan?.pendingEpochs ?? null;
+        const pendingIndexes = contentDedupPlan?.pendingIndexes ?? null;
         let tableSize = 1;
         while (tableSize < count * 2) { tableSize *= 2; }
         const tableMask = tableSize - 1;
@@ -8861,10 +12984,10 @@ null :
          * @returns {number}
          */
         const findPendingContentIndex = (hash1, hash2, contentBytes, contentOffset, contentLength) => {
-            if (contentDedupPlan !== null && uniqueIndexList !== null) {
+            if (pendingEpochs !== null && pendingIndexes !== null && uniqueIndexList !== null) {
                 const uniqueIndex = uniqueIndexList[currentRowIndex];
-                return contentDedupPlan.pendingEpochs[uniqueIndex] === pendingPlanEpoch ?
-                    contentDedupPlan.pendingIndexes[uniqueIndex] :
+                return pendingEpochs[uniqueIndex] === pendingPlanEpoch ?
+                    pendingIndexes[uniqueIndex] :
                     -1;
             }
             let slot = getPendingHashSlot(hash1, hash2);
@@ -8896,11 +13019,11 @@ null :
          * @throws {Error} If the selected hash-table slot is unavailable.
          */
         const insertPendingContentIndex = (hash1, hash2) => {
-            if (contentDedupPlan !== null && uniqueIndexList !== null) {
+            if (pendingEpochs !== null && pendingIndexes !== null && uniqueIndexList !== null) {
                 const pendingIndex = pendingContentCount;
                 const uniqueIndex = uniqueIndexList[currentRowIndex];
-                contentDedupPlan.pendingEpochs[uniqueIndex] = pendingPlanEpoch;
-                contentDedupPlan.pendingIndexes[uniqueIndex] = pendingIndex;
+                pendingEpochs[uniqueIndex] = pendingPlanEpoch;
+                pendingIndexes[uniqueIndex] = pendingIndex;
                 pendingPlanUniqueIndexes.push(uniqueIndex);
                 return pendingIndex;
             }
@@ -8918,7 +13041,7 @@ null :
         try {
             for (let i = 0; i < count; ++i) {
                 currentRowIndex = i;
-                const contentMetaOffset = i * 4;
+                const contentMetaOffset = (useUniqueContentMetadata ? uniqueIndexList[i] : i) * 4;
                 const hash1 = (useContentSlab ? contentMetaList[contentMetaOffset + 2] : chunk.contentHash1List[i]) >>> 0;
                 const hash2 = (useContentSlab ? contentMetaList[contentMetaOffset + 3] : chunk.contentHash2List[i]) >>> 0;
                 const contentOffset = useContentSlab ? contentBytesBaseOffset + contentMetaList[contentMetaOffset] : 0;
@@ -9075,6 +13198,16 @@ null :
             return null;
         }
         const compressionDictName = resolveTermContentZstdDictName(dictionary);
+        // Reservation requires shared JMdict content. Ordinary persistence
+        // validates ineligible spans; do not scan them for a rejected attempt.
+        if (
+            compressionDictName !== 'jmdict' ||
+            typeof SharedArrayBuffer !== 'function' ||
+            !(pendingContentSpans.buffer.buffer instanceof SharedArrayBuffer)
+        ) {
+            // eslint-disable-next-line @stylistic/semi
+            return null
+        }
         const operation = this._termContentBlockImportSession.tryBeginAppendSpans(
             dictionary,
             pendingContentSpans.buffer,
@@ -9088,6 +13221,22 @@ null :
             pendingLengths: blockStorage.contentLengths,
             pendingResolvedDictNames: blockStorage.contentDictName,
             [VALIDATED_TERM_CONTENT_METADATA]: true,
+            [IN_FLIGHT_TERM_CONTENT_SOURCE_WITNESS]: (
+                blockStorage.singleReferenceSlab === true &&
+                blockStorage.contentLengths === pendingContentSpans.lengths &&
+                pendingContentSpans.offsets.buffer instanceof ArrayBuffer &&
+                pendingContentSpans.offsets.buffer.resizable !== true &&
+                pendingContentSpans.lengths.buffer instanceof ArrayBuffer &&
+                pendingContentSpans.lengths.buffer.resizable !== true &&
+                pendingContentSpans.offsets.length === pendingContentSpans.lengths.length ?
+                    {
+                        offsets: blockStorage.contentOffsets,
+                        lengths: blockStorage.contentLengths,
+                        spans: pendingContentSpans,
+                        dictName: blockStorage.contentDictName,
+                    } :
+                    null
+            ),
         }));
         const completion = operation.completion.then((blockStorage) => ({
             packMs: blockStorage.packMs,
@@ -9186,9 +13335,206 @@ null :
         return {pendingOffsets, pendingLengths, pendingResolvedDictNames, blockProfile: null};
     }
 
+    /* eslint-disable @stylistic/semi */
+    /**
+     * Publishes one synchronous batch to its parser-owned resolution columns.
+     * Uniform codecs need one update; consecutive unique IDs can then copy
+     * their persisted columns directly without visiting every field in JS.
+     * @param {ArtifactTermContentDedupPlan} plan
+     * @param {number|null} pendingStart
+     * @param {number[]|Uint32Array} pendingIndexes
+     * @param {number[]|Float64Array} pendingOffsets
+     * @param {number[]|Uint32Array} pendingLengths
+     * @param {string|string[]} pendingDictNames
+     */
+    _publishResolvedArtifactTermContentPlan(plan, pendingStart, pendingIndexes, pendingOffsets, pendingLengths, pendingDictNames) {
+        const {resolvedFlags, resolvedOffsets, resolvedLengths} = plan
+        const count = pendingStart === null ? pendingIndexes.length : pendingOffsets.length
+        if (count === 0) { return }
+        const offsetBuffer = resolvedOffsets.buffer
+        const lengthBuffer = resolvedLengths.buffer
+        const flagBuffer = resolvedFlags.buffer
+        const hasCompatibleIndexes = pendingStart === null ?
+            pendingIndexes instanceof Uint32Array :
+            Number.isSafeInteger(pendingStart) && pendingStart >= 0
+        const canCopyRuns = (
+            typeof pendingDictNames === 'string' &&
+            !Array.isArray(plan.resolvedDictNames) &&
+            (typeof plan.resolvedUniformDictName !== 'string' || plan.resolvedUniformDictName === pendingDictNames) &&
+            pendingOffsets instanceof Float64Array && pendingOffsets.length >= count &&
+            pendingLengths instanceof Uint32Array && pendingLengths.length >= count &&
+            resolvedOffsets instanceof Float64Array &&
+            resolvedLengths instanceof Uint32Array && resolvedFlags instanceof Uint8Array &&
+            hasCompatibleIndexes &&
+            // Scalar writes must keep their established order for aliased views.
+            offsetBuffer !== lengthBuffer && offsetBuffer !== flagBuffer && lengthBuffer !== flagBuffer &&
+            pendingOffsets.buffer !== offsetBuffer && pendingOffsets.buffer !== lengthBuffer && pendingOffsets.buffer !== flagBuffer &&
+            pendingLengths.buffer !== offsetBuffer && pendingLengths.buffer !== lengthBuffer && pendingLengths.buffer !== flagBuffer &&
+            (pendingStart !== null || (
+                pendingIndexes.buffer !== offsetBuffer && pendingIndexes.buffer !== lengthBuffer && pendingIndexes.buffer !== flagBuffer
+            ))
+        )
+        let i = 0
+        if (canCopyRuns) {
+            const capacity = Math.min(resolvedOffsets.length, resolvedLengths.length, resolvedFlags.length)
+            plan.resolvedUniformDictName = pendingDictNames
+            while (i < count) {
+                const uniqueIndex = pendingStart === null ? pendingIndexes[i] : pendingStart + i
+                let end = pendingStart === null ? i + 1 : count
+                while (end < count && pendingIndexes[end] === uniqueIndex + end - i) { ++end }
+                const length = end - i
+                // Keep malformed/private callers on the original scalar path;
+                // typed-array set must not introduce a new out-of-range throw.
+                if (uniqueIndex + length > capacity) { break }
+                if (length === 1) {
+                    resolvedOffsets[uniqueIndex] = pendingOffsets[i]
+                    resolvedLengths[uniqueIndex] = pendingLengths[i]
+                    resolvedFlags[uniqueIndex] = 1
+                } else {
+                    resolvedOffsets.set(pendingOffsets.subarray(i, end), uniqueIndex)
+                    resolvedLengths.set(pendingLengths.subarray(i, end), uniqueIndex)
+                    resolvedFlags.fill(1, uniqueIndex, uniqueIndex + length)
+                }
+                i = end
+            }
+        }
+        for (; i < count; ++i) {
+            const uniqueIndex = pendingStart === null ? pendingIndexes[i] : pendingStart + i
+            resolvedOffsets[uniqueIndex] = pendingOffsets[i]
+            resolvedLengths[uniqueIndex] = pendingLengths[i]
+            setResolvedTermContentPlanDictName(
+                plan,
+                uniqueIndex,
+                Array.isArray(pendingDictNames) ? pendingDictNames[i] : pendingDictNames,
+            )
+            resolvedFlags[uniqueIndex] = 1
+        }
+    }
+    /* eslint-enable @stylistic/semi */
+
+    /* eslint-disable @stylistic/semi */
+    /**
+     * Publishes a fully checked consecutive reservation without per-row table
+     * writes. The witness is local to this synchronous call. An unsupported or
+     * invalid row leaves every table untouched so the scalar path preserves its
+     * original partial-publication and error behavior.
+     * @param {{indexes: Int32Array, active: boolean}|null} staged
+     * @param {number[]|Uint32Array} hash1s
+     * @param {number[]|Uint32Array} hash2s
+     * @param {number[]|Float64Array} offsets
+     * @param {number[]|Uint32Array} lengths
+     * @param {number} dictNameId
+     * @param {boolean} metadataValidated
+     * @returns {boolean} Whether the complete range was published.
+     */
+    _tryPublishContiguousArtifactTermContentMetadata(staged, hash1s, hash2s, offsets, lengths, dictNameId, metadataValidated) {
+        if (
+            staged === null ||
+            !(staged.indexes instanceof Int32Array) ||
+            !(hash1s instanceof Uint32Array) ||
+            !(hash2s instanceof Uint32Array) ||
+            !(offsets instanceof Float64Array) ||
+            !(lengths instanceof Uint32Array) ||
+            !(staged.indexes.buffer instanceof ArrayBuffer) ||
+            !(hash1s.buffer instanceof ArrayBuffer) ||
+            !(hash2s.buffer instanceof ArrayBuffer) ||
+            !(offsets.buffer instanceof ArrayBuffer) ||
+            !(lengths.buffer instanceof ArrayBuffer)
+        ) {
+            return false
+        }
+        const count = offsets.length
+        const firstIndex = staged.indexes[0]
+        const endIndex = firstIndex + count
+        if (
+            count === 0 ||
+            staged.indexes.length !== count ||
+            hash1s.length < count || hash2s.length < count || lengths.length < count ||
+            firstIndex < 0 ||
+            endIndex > this._termEntryContentMetaStateTable.length ||
+            endIndex > this._termEntryContentMetaHash1Table.length ||
+            endIndex > this._termEntryContentMetaHash2Table.length ||
+            endIndex > this._termEntryContentMetaLengthTable.length ||
+            (this._termEntryContentMetaIdTable.length > 0 && endIndex > this._termEntryContentMetaIdTable.length) ||
+            endIndex > this._termEntryContentMetaOffsetTable.length ||
+            endIndex > this._termEntryContentMetaDictNameIdTable.length
+        ) {
+            return false
+        }
+        const indexes = staged.indexes
+        const stateTable = this._termEntryContentMetaStateTable
+        const hash1Table = this._termEntryContentMetaHash1Table
+        const hash2Table = this._termEntryContentMetaHash2Table
+        const lengthTable = this._termEntryContentMetaLengthTable
+        // Caller-owned columns may be views into metadata storage. Scalar
+        // publication interleaves its reads and writes; bulk operations require
+        // every input to remain unchanged until all writes finish. Native arena
+        // tables share one buffer but occupy disjoint byte ranges.
+        const reads = [
+            {values: indexes, start: 0},
+            {values: hash1s, start: 0},
+            {values: hash2s, start: 0},
+            {values: offsets, start: 0},
+            {values: lengths, start: 0},
+            {values: hash1Table, start: firstIndex},
+            {values: hash2Table, start: firstIndex},
+            {values: lengthTable, start: firstIndex},
+        ]
+        const writes = [
+            this._termEntryContentMetaIdTable,
+            this._termEntryContentMetaOffsetTable,
+            this._termEntryContentMetaDictNameIdTable,
+            stateTable,
+        ]
+        for (let i = 0; i < writes.length; ++i) {
+            const target = writes[i]
+            if (target.length === 0) { continue }
+            const targetStart = target.byteOffset + firstIndex * target.BYTES_PER_ELEMENT
+            const targetEnd = target.byteOffset + endIndex * target.BYTES_PER_ELEMENT
+            for (const {values, start} of reads) {
+                if (values.buffer !== target.buffer) { continue }
+                const inputStart = values.byteOffset + start * values.BYTES_PER_ELEMENT
+                const inputEnd = inputStart + count * values.BYTES_PER_ELEMENT
+                if (inputStart < targetEnd && targetStart < inputEnd) { return false }
+            }
+            for (let j = i + 1; j < writes.length; ++j) {
+                const other = writes[j]
+                if (other.buffer !== target.buffer) { continue }
+                const otherStart = other.byteOffset + firstIndex * other.BYTES_PER_ELEMENT
+                const otherEnd = other.byteOffset + endIndex * other.BYTES_PER_ELEMENT
+                if (otherStart < targetEnd && targetStart < otherEnd) { return false }
+            }
+        }
+        for (let i = 0; i < count; ++i) {
+            const index = firstIndex + i
+            const offset = offsets[i]
+            const length = lengths[i]
+            if (
+                indexes[i] !== index ||
+                stateTable[index] !== TERM_CONTENT_META_SLOT_PENDING ||
+                hash1Table[index] !== hash1s[i] || hash2Table[index] !== hash2s[i] ||
+                lengthTable[index] !== length ||
+                (!metadataValidated && (
+                    !Number.isSafeInteger(offset) || offset < 0 || length >= TERM_CONTENT_META_U32_NULL
+                ))
+            ) {
+                return false
+            }
+        }
+        this._termEntryContentMetaIdTable.fill(0, firstIndex, endIndex)
+        this._termEntryContentMetaOffsetTable.set(offsets, firstIndex)
+        this._termEntryContentMetaDictNameIdTable.fill(dictNameId, firstIndex, endIndex)
+        stateTable.fill(TERM_CONTENT_META_SLOT_PUBLISHED, firstIndex, endIndex)
+        this._termEntryContentMetaHashPairPendingCount -= count
+        this._termEntryContentMetaHashPairCount += count
+        return true
+    }
+
+    /* eslint-enable @stylistic/semi */
+
     /**
      * Publishes persisted offsets to rows and to the in-memory dedup index.
-     * @param {{count: number, contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingRowToUniqueIndex: Int32Array|null, pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingOffsets: number[]|Float64Array, pendingLengths: number[]|Uint32Array, pendingResolvedDictNames: string|string[], pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, contentDedupPlan?: ArtifactTermContentDedupPlan|null, contentUniqueIndexList?: Uint32Array, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null, importMetrics?: Record<string, number>, metadataValidated?: boolean, useResolvedContentReferences?: boolean}} state
+     * @param {{count: number, contentOffsets: Float64Array, contentLengths: Uint32Array, resolvedContentDictNames: string|(string|null)[], pendingRowToUniqueIndex: Int32Array|null, pendingContentBytes: Uint8Array[], pendingContentHash1s: number[]|Uint32Array, pendingContentHash2s: number[]|Uint32Array, pendingOffsets: number[]|Float64Array, pendingLengths: number[]|Uint32Array, pendingResolvedDictNames: string|string[], pendingContentSpans: {buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null, contentDedupPlan?: ArtifactTermContentDedupPlan|null, contentUniqueIndexList?: Uint32Array, stagedContentMetadata?: {indexes: Int32Array, active: boolean, collisionEntries?: Array<{key: string, meta: {id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number}}>}|null, importMetrics?: Record<string, number>, metadataValidated?: boolean, useResolvedContentReferences?: boolean, publishGlobalMetadata?: boolean}} state
      * @returns {string|(string|null)[]}
      * @throws {Error} If dedup projections or persisted metadata are invalid.
      */
@@ -9211,6 +13557,7 @@ null :
             importMetrics = null,
             metadataValidated = false,
             useResolvedContentReferences = false,
+            publishGlobalMetadata = true,
         } = state;
         let {resolvedContentDictNames} = state;
         /**
@@ -9270,12 +13617,45 @@ null :
         if (importMetrics !== null) {
             importMetrics.contentMetadataProjectionMs += safePerformance.now() - projectionStart;
         }
+        // The complete-group diagnostic keeps the parser's exact references,
+        // but never publishes global hash slots or retains source-cache slabs.
+        if (!publishGlobalMetadata) {
+            // Preserve the persisted-coordinate validation normally performed
+            // while publishing staged hash slots, without allocating a table.
+            for (let i = 0; i < pendingOffsets.length; ++i) {
+                const offset = pendingOffsets[i];
+                const length = pendingLengths[i];
+                if (!metadataValidated && (!Number.isSafeInteger(offset) || offset < 0)) {
+                    throw new RangeError(`Invalid term content metadata offset: ${offset}`);
+                }
+                if (
+                    (!metadataValidated && (
+                        !Number.isSafeInteger(length) || length < 0 || length >= TERM_CONTENT_META_U32_NULL
+                    )) ||
+                    pendingContentSpans === null || pendingContentSpans.lengths[i] !== length
+                ) {
+                    throw new RangeError(`Invalid staged term content metadata length: ${length}`);
+                }
+            }
+            return resolvedContentDictNames;
+        }
         const indexPublishStart = importMetrics === null ? 0 : safePerformance.now();
         const uniformPendingDictName = Array.isArray(pendingResolvedDictNames) ? null : pendingResolvedDictNames;
         const uniformPendingDictNameId = uniformPendingDictName === null ?
             -1 :
             this._internTermEntryContentMetaDictName(uniformPendingDictName);
-        for (let i = 0; i < pendingOffsets.length; ++i) {
+        /* eslint-disable @stylistic/semi */
+        const publishedContiguous = typeof uniformPendingDictName === 'string' && this._tryPublishContiguousArtifactTermContentMetadata(
+            stagedContentMetadata,
+            pendingContentHash1s,
+            pendingContentHash2s,
+            pendingOffsets,
+            pendingLengths,
+            uniformPendingDictNameId,
+            metadataValidated,
+        )
+        /* eslint-enable @stylistic/semi */
+        for (let i = publishedContiguous ? pendingOffsets.length : 0; i < pendingOffsets.length; ++i) {
             const dictName = uniformPendingDictName ?? pendingResolvedDictNames[i];
             const dictNameId = uniformPendingDictNameId >= 0 ?
                 uniformPendingDictNameId :
@@ -9347,6 +13727,8 @@ null :
         const recentSourceCacheBytes = this._cacheRecentPublishedTermContentSources(
             stagedContentMetadata,
             pendingContentSpans,
+            importMetrics,
+            publishedContiguous,
         );
         if (importMetrics !== null) {
             importMetrics.dedupRecentSourceCacheMs += safePerformance.now() - recentSourceCacheStart;
@@ -9385,23 +13767,20 @@ null :
         contentDedupPlan,
         useResolvedContentReferences,
     ) {
-        /** @type {Partial<ArtifactTermRecordChunk>} */
-        const additions = {};
-        if (preparedLookupIndexes !== null) {
-            additions.preparedLookupIndexes = preparedLookupIndexes;
-        }
         if (
             useResolvedContentReferences &&
             contentDedupPlan !== null &&
             chunk.contentUniqueIndexList instanceof Uint32Array
         ) {
-            additions.resolvedContentReferences = {
-                uniqueIndexList: chunk.contentUniqueIndexList,
-                offsets: contentDedupPlan.resolvedOffsets,
-                lengths: contentDedupPlan.resolvedLengths,
-            };
+            return createArtifactTermRecordChunkWithResolvedContent(
+                chunk,
+                chunk.contentUniqueIndexList,
+                contentDedupPlan.resolvedOffsets,
+                contentDedupPlan.resolvedLengths,
+                preparedLookupIndexes,
+            );
         }
-        return Object.keys(additions).length === 0 ? chunk : {...chunk, ...additions};
+        return preparedLookupIndexes === null ? chunk : {...chunk, preparedLookupIndexes};
     }
 
     /**
@@ -9454,8 +13833,9 @@ null :
 
     /**
      * @param {MessagePort} port
+     * @param {(() => (() => void))|null} [foregroundStarted]
      */
-    async connectToDatabaseWorker(port) {
+    async connectToDatabaseWorker(port, foregroundStarted = null) {
         if (this._worker !== null) {
             this._worker.postMessage({action: 'connectToDatabaseWorker'}, [port]);
             return;
@@ -9463,7 +13843,8 @@ null :
 
         port.onmessage = (/** @type {MessageEvent<import('dictionary-database').ApiMessageAny>} */ event) => {
             const {action, params} = event.data;
-            return invokeApiMapHandler(this._apiMap, action, params, [port], () => {});
+            const release = foregroundStarted?.();
+            return invokeApiMapHandler(this._apiMap, action, params, [port], () => release?.(), release);
         };
         port.onmessageerror = (event) => {
             const error = new ExtensionError('DictionaryDatabase: Error receiving message from main thread');
@@ -9480,10 +13861,54 @@ null :
     // Private
 
     /**
+     * @returns {Promise<FileSystemDirectoryHandle|null>}
+     */
+    async _getDictionaryPurgeRoot() {
+        if (typeof navigator === 'undefined' || typeof navigator.storage?.getDirectory !== 'function') { return null; }
+        return await navigator.storage.getDirectory();
+    }
+
+    /**
+     * @returns {Promise<boolean>} Whether a previously authorized purge was completed.
+     */
+    async _resumePersistentDictionaryPurge() {
+        const root = await this._getDictionaryPurgeRoot();
+        if (root === null) { return false; }
+        try {
+            await root.getFileHandle(DICTIONARY_PURGE_MARKER);
+        } catch (error) {
+            if ((error instanceof DOMException || error instanceof Error) && error.name === 'NotFoundError') { return false; }
+            throw error;
+        }
+        // The guarded open has checked SQLite before any payload removal.
+        // Release its VFS ownership before deleting the files.
+        this._requireDb().close();
+        this._db = null;
+        await this._finishPersistentDictionaryPurge(root);
+        return true;
+    }
+
+    /**
+     * SQLite owns the references to the payload files. Wipe it before deleting
+     * those files and retain the marker until every cleanup operation succeeds.
+     * @param {FileSystemDirectoryHandle} root
+     * @returns {Promise<boolean>}
+     */
+    async _finishPersistentDictionaryPurge(root) {
+        const result = await deleteOpfsDatabaseFiles();
+        const errors = await this._collectPersistentStoreResetErrors();
+        if (errors.length === 1) { throw errors[0]; }
+        if (errors.length > 1) { throw new AggregateError(errors, 'Failed to reset dictionary payloads'); }
+        await this._importJournal.clear();
+        await root.removeEntry(DICTIONARY_PURGE_MARKER);
+        return result;
+    }
+
+    /**
+     * Opens and checks the persisted format before reading or mutating payload files.
      * @returns {Promise<void>}
      */
-    async _openConnection() {
-        this._sqlite3 = await getSqlite3();
+    async _openSupportedDictionaryConnection() {
         try {
             this._db = await openOpfsDatabase('DictionaryDatabase._openConnection');
         } catch (error) {
@@ -9493,14 +13918,36 @@ null :
         }
         this._usesFallbackStorage = didLastOpenUseFallbackStorage();
         this._openStorageDiagnostics = getLastOpenStorageDiagnostics();
-        // A downgraded build must not initialize old tables or inspect newer
-        // OPFS formats before it rejects an unsupported database version.
-        this._getSupportedInstalledSchemaVersion();
-        // An interrupted rollback can leave a sticky store error or gaps among
-        // unpublished segments. Recover the journal before ordinary preparation
-        // tries to admit that incomplete state as a readable content inventory.
+        const installedSchemaVersion = this._getSupportedInstalledSchemaVersion();
+        const db = this._requireDb();
+        const hasContentState = db.selectValue(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'termContentStorageState'",
+        ) === 1;
+        const committedContent = hasContentState ?
+            db.selectObject('SELECT activeEpoch, logicalHighWater FROM termContentStorageState WHERE singleton = 1') :
+            void 0;
+        const storageEpoch = this._asNumber(committedContent?.activeEpoch, 0);
+        if (!Number.isSafeInteger(storageEpoch) || storageEpoch < 0 ||
+        (storageEpoch > 0 && installedSchemaVersion < ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION) ||
+        (storageEpoch === 0 && installedSchemaVersion === ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION)) {
+            throw new Error('Dictionary schema version and immutable content root disagree');
+        }
+        return {storageEpoch, logicalHighWater: this._asNumber(committedContent?.logicalHighWater, -1)};
+    }
+
+    /**
+     * @returns {Promise<void>}
+     */
+    async _openConnection() {
+        this._sqlite3 = await getSqlite3();
+        let committedContent = await this._openSupportedDictionaryConnection();
+        if (await this._resumePersistentDictionaryPurge()) {
+            committedContent = await this._openSupportedDictionaryConnection();
+        }
+        // An interrupted rollback can leave gaps among unpublished segments.
+        // Reconcile its journal before preparing the corresponding store.
         await this._recoverInterruptedImportSession();
-        await this._termContentStore.prepare();
+        await (committedContent.storageEpoch > 0 ? this._termContentStore.activateCommittedRoot(committedContent) : this._termContentStore.prepare());
         await this._termRecordStore.prepare();
         this._termContentBlockStore.clearCache();
         this._clearTermsVtabCursorState();
@@ -9510,7 +13957,15 @@ null :
 
         await this._initializeSchema();
         await this._runSchemaMigrations();
+        this.getOnlineContentStorageState();
         this._restoreTermRecordDictionaryHealth();
+        if (!this._hasUnresolvedImportJournal()) {
+            try {
+                await this._generationMediaStore.removeOrphans(new Set(this._termRecordGenerationByStorage.values()));
+            } catch (error) {
+                reportDiagnostics('dictionary-generation-media-orphan-cleanup-failed', {error: toError(error).message});
+            }
+        }
     }
 
     /** */
@@ -9529,10 +13984,17 @@ null :
                 'SELECT 1 FROM dictionaryImportPublications WHERE sessionId = $sessionId LIMIT 1',
                 {$sessionId: record.sessionId},
             ), 0) === 1;
+            if (published && record.contentCheckpoint.version === 2) {
+                const state = this.getOnlineContentStorageState();
+                await this._termContentStore.adoptImportArena(record.contentCheckpoint, {
+                    storageEpoch: state.epoch, logicalHighWater: state.logicalHighWater,
+                });
+            }
             if (!published) {
                 const rollbackResults = await Promise.allSettled([
                     this._termContentStore.rollbackImportSession(record.contentCheckpoint),
                     this._termRecordStore.rollbackImportSession(record.recordCheckpoint),
+                    this._generationMediaStore.remove(record.sessionId),
                 ]);
                 const rollbackErrors = rollbackResults
                     .filter((result) => result.status === 'rejected')
@@ -9734,6 +14196,8 @@ null :
             ) WITHOUT ROWID;
         `);
         this._migrateDictionaryStorageHealthSchema();
+        this._initializeOnlineContentSchema();
+        this._seedTermContentStorageState();
         await this._ensureTermsVirtualTable();
         await this._migrateTermsContentSchema();
         await this._migrateMediaSchema();
@@ -9745,6 +14209,146 @@ null :
         for (const createIndexSql of this._createIndexesSql()) {
             db.exec(createIndexSql);
         }
+    }
+
+    /** Creates additive metadata independently of the base schema setup order. */
+    _initializeOnlineContentSchema() {
+        const db = this._requireDb();
+        db.exec(`
+            -- Additive online content-layout metadata. Existing stores remain
+            -- readable as the implicit epoch-0 legacy root until a validated
+            -- replacement root is published.
+            CREATE TABLE IF NOT EXISTS termContentStorageState (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                activeEpoch INTEGER NOT NULL,
+                logicalHighWater INTEGER NOT NULL,
+                activeRootId TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS termContentStorageRoots (
+                rootId TEXT PRIMARY KEY,
+                epoch INTEGER NOT NULL UNIQUE,
+                logicalHighWater INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('staged', 'active', 'retired')),
+                manifestJson TEXT NOT NULL,
+                createdAt INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS termContentStorageLayouts (
+                layoutId TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                regionId TEXT NOT NULL,
+                manifestJson TEXT NOT NULL,
+                manifestSha256 TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS termContentStorageRootLayouts (
+                rootId TEXT NOT NULL,
+                regionId TEXT NOT NULL,
+                layoutId TEXT NOT NULL,
+                logicalStart INTEGER NOT NULL,
+                logicalLength INTEGER NOT NULL,
+                PRIMARY KEY (rootId, regionId),
+                UNIQUE (rootId, layoutId),
+                FOREIGN KEY (rootId) REFERENCES termContentStorageRoots(rootId),
+                FOREIGN KEY (layoutId) REFERENCES termContentStorageLayouts(layoutId)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS termContentStorageFiles (
+                fileId TEXT PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                byteLength INTEGER NOT NULL,
+                sha256 TEXT,
+                state TEXT NOT NULL CHECK (state IN ('intent', 'staged', 'active', 'retired', 'deleting')),
+                ownerJobId TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS termContentStorageCodecs (
+                codecId TEXT PRIMARY KEY,
+                fileId TEXT NOT NULL,
+                formatVersion INTEGER NOT NULL,
+                dictionaryBytes INTEGER NOT NULL,
+                dictionarySha256 TEXT NOT NULL,
+                strategyJson TEXT NOT NULL,
+                FOREIGN KEY (fileId) REFERENCES termContentStorageFiles(fileId)
+            );
+
+            CREATE TABLE IF NOT EXISTS termContentOptimizationJobs (
+                jobId TEXT PRIMARY KEY,
+                dictionaryTitle TEXT NOT NULL,
+                dictionaryGeneration TEXT NOT NULL,
+                strategyVersion TEXT NOT NULL,
+                phase TEXT NOT NULL CHECK (phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim', 'completed', 'no-gain', 'deferred', 'failed')),
+                cursorJson TEXT NOT NULL,
+                checkpointJson TEXT NOT NULL,
+                checkpointVersion INTEGER NOT NULL DEFAULT 0,
+                retryAfter INTEGER,
+                updatedAt INTEGER NOT NULL,
+                allocationPages INTEGER,
+                UNIQUE (dictionaryGeneration, strategyVersion)
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_term_content_single_active_job
+                ON termContentOptimizationJobs ((1))
+                WHERE phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim');
+
+            CREATE TABLE IF NOT EXISTS termContentOptimizationCheckpoints (
+                jobId TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                fileId TEXT,
+                byteOffset INTEGER NOT NULL,
+                byteLength INTEGER NOT NULL,
+                sha256 TEXT,
+                metadataJson TEXT NOT NULL,
+                PRIMARY KEY (jobId, sequence),
+                FOREIGN KEY (jobId) REFERENCES termContentOptimizationJobs(jobId)
+            ) WITHOUT ROWID;
+
+        `);
+        const columns = db.selectObjects('PRAGMA table_info(termContentOptimizationJobs)');
+        if (!columns.some((column) => column.name === 'checkpointVersion')) {
+            db.exec('ALTER TABLE termContentOptimizationJobs ADD COLUMN checkpointVersion INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!columns.some((column) => column.name === 'allocationPages')) {
+            db.exec('ALTER TABLE termContentOptimizationJobs ADD COLUMN allocationPages INTEGER');
+        }
+    }
+
+    /**
+     * Existing OPFS content stays the implicit legacy root. This row only
+     * establishes the additive publication cursor; it does not scan file data.
+     */
+    _seedTermContentStorageState() {
+        const db = this._requireDb();
+        const logicalHighWater = this._termContentStore.getLogicalLength();
+        db.exec(`
+            INSERT OR IGNORE INTO termContentStorageRoots
+                (rootId, epoch, logicalHighWater, state, manifestJson, createdAt)
+            VALUES ('legacy-root-v0', 0, ${logicalHighWater}, 'active', '{"version":1,"legacy":true}', 0)
+        `);
+        db.exec({
+            sql: `
+            INSERT OR IGNORE INTO termContentStorageState
+                (singleton, activeEpoch, logicalHighWater, activeRootId)
+            VALUES (1, 0, $logicalHighWater, 'legacy-root-v0')
+            `,
+            bind: {$logicalHighWater: logicalHighWater},
+        });
+        // Legacy imports may have advanced the immutable stream since the
+        // epoch-0 cursor was first seeded. Never overwrite a published v1 root.
+        db.exec({
+            sql: `UPDATE termContentStorageRoots SET logicalHighWater = $logicalHighWater
+                WHERE rootId = 'legacy-root-v0' AND state = 'active'
+                    AND EXISTS (SELECT 1 FROM termContentStorageState
+                        WHERE singleton = 1 AND activeRootId = 'legacy-root-v0')`,
+            bind: {$logicalHighWater: logicalHighWater},
+        });
+        db.exec({
+            sql: `UPDATE termContentStorageState SET logicalHighWater = $logicalHighWater
+                WHERE singleton = 1 AND activeRootId = 'legacy-root-v0'`,
+            bind: {$logicalHighWater: logicalHighWater},
+        });
     }
 
     /** Additive metadata migration; never rewrites or removes dictionary files. */
@@ -9765,15 +14369,27 @@ null :
         if (!Number.isSafeInteger(installedSchemaVersion) || installedSchemaVersion < 0) {
             throw new Error('Dictionary storage schema version is invalid');
         }
-        if (installedSchemaVersion > CURRENT_DICTIONARY_SCHEMA_VERSION) {
+        if (installedSchemaVersion > MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION) {
             reportDiagnostics('dictionary-schema-migration-skipped', {
                 reason: 'newer-installed-version',
                 installedSchemaVersion,
-                currentSchemaVersion: CURRENT_DICTIONARY_SCHEMA_VERSION,
+                currentSchemaVersion: MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION,
             });
-            throw new Error(`Dictionary storage schema ${installedSchemaVersion} is newer than this build supports (${CURRENT_DICTIONARY_SCHEMA_VERSION}). Update Manabitan before opening these dictionaries.`);
+            throw new Error(`Dictionary storage schema ${installedSchemaVersion} is newer than this build supports (${MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION}). Update Manabitan before opening these dictionaries.`);
         }
         return installedSchemaVersion;
+    }
+
+    /**
+     * Advances the format gate in the transaction that publishes its references.
+     * Online roots and packed media cannot lower an existing record-field gate.
+     * @param {number} requiredVersion
+     */
+    _raiseDictionaryStorageVersion(requiredVersion) {
+        const installedVersion = this._getSupportedInstalledSchemaVersion();
+        if (installedVersion < requiredVersion) {
+            this._requireDb().exec(`PRAGMA user_version = ${requiredVersion}`);
+        }
     }
 
     /** */
@@ -9878,7 +14494,7 @@ null :
         }
         // Read and validate the inventory before destructive storage I/O. A
         // metadata read failure must leave the old files available for retry.
-        const resetErrors = await this._collectPersistentStoreResetErrors(false);
+        const resetErrors = await this._collectPersistentStoreResetErrors();
         if (resetErrors.length === 1) {
             throw resetErrors[0];
         }
@@ -10576,6 +15192,45 @@ null :
     }
 
     /**
+     * @param {string[]} dictionaryNames
+     * @returns {string[]}
+     */
+    _getLookupAvailableTermDictionaryNames(dictionaryNames) {
+        const isDictionaryAvailable = Reflect.get(this._termRecordStore, 'isDictionaryAvailable');
+        if (typeof isDictionaryAvailable !== 'function') {
+            return this._getUnquarantinedTermDictionaryNames(dictionaryNames);
+        }
+        return dictionaryNames.filter((name) => isDictionaryAvailable.call(
+            this._termRecordStore,
+            this._getTermRecordStorageName(name),
+        ));
+    }
+
+    /**
+     * Preserve generation and quarantine errors, and reject partial results if
+     * a selected owner becomes unavailable while rows are being hydrated.
+     * @param {number} generation
+     * @param {string[]} dictionaryNames
+     * @param {import('./term-record-opfs-store.js').ExactLookupView|null} [view=null]
+     * @throws {TermContentLookupReadError}
+     */
+    _assertTermLookupAvailability(generation, dictionaryNames, view = null) {
+        this._assertTermLookupGeneration(generation, dictionaryNames);
+        if (view !== null && !view.isCurrent()) {
+            throw new TermContentLookupReadError('temporarilyUnavailable', 'Dictionary lookup data changed while the lookup was running');
+        }
+        const isDictionaryAvailable = Reflect.get(this._termRecordStore, 'isDictionaryAvailable');
+        if (typeof isDictionaryAvailable !== 'function') { return; }
+        for (const name of dictionaryNames) {
+            if (isDictionaryAvailable.call(this._termRecordStore, this._getTermRecordStorageName(name))) { continue; }
+            throw new TermContentLookupReadError(
+                'temporarilyUnavailable',
+                `Dictionary lookup data is temporarily unavailable: ${name}`,
+            );
+        }
+    }
+
+    /**
      * Quarantine can be discovered by a concurrent read without replacing the
      * dictionary generation. Fence cache writes and result publication as well
      * as the initial index lookup, while healthy dictionaries remain usable.
@@ -10606,9 +15261,10 @@ null :
 
     /**
      * @param {Iterable<number>} ids
+     * @param {import('./term-record-opfs-store.js').ExactLookupView|null} [view=null]
      * @returns {Promise<Map<number, import('dictionary-database').DatabaseTermEntryWithId>>}
      */
-    async _fetchTermRowsByIds(ids) {
+    async _fetchTermRowsByIds(ids, view = null) {
         const generation = this._directTermIndexGeneration;
         try {
             await this._termContentStore.ensureLoadedForRead();
@@ -10624,7 +15280,7 @@ null :
         /** @type {number[]} */
         const uncachedIds = [];
         for (const id of ids) {
-            const cached = this._getCachedTermRow(id);
+            const cached = view === null ? this._getCachedTermRow(id) : void 0;
             if (typeof cached !== 'undefined') {
                 rowsById.set(id, cached);
             } else {
@@ -10635,12 +15291,24 @@ null :
             return rowsById;
         }
         const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
-        const recordsById = typeof getByIdsAsync === 'function' ?
-            await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds) :
-            this._termRecordStore.getByIds(uncachedIds);
+        /** @type {Map<number, import('./term-record-opfs-store.js').TermRecord>} */
+        let recordsById;
+        if (view !== null) {
+            recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
+        } else if (typeof getByIdsAsync === 'function') {
+            recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+        } else {
+            recordsById = this._termRecordStore.getByIds(uncachedIds);
+        }
         this._assertTermLookupGeneration(generation);
+        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
+        const groupedForSchedule = view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
+            this._groupTermRecordEntriesByContentCacheKey(recordsById) :
+            null;
+        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
+        const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
         const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
-        if (typeof warmSlices === 'function') {
+        if (groupSchedule === null && typeof warmSlices === 'function') {
             try {
                 await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
                     this._termContentStore,
@@ -10652,7 +15320,8 @@ null :
             }
             this._assertTermLookupGeneration(generation);
         }
-        const entryGroups = this._groupTermRecordEntriesByContentCacheKey(recordsById);
+        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} */
+        const entryGroups = groupSchedule ?? groupedForSchedule ?? this._groupTermRecordEntriesByContentCacheKey(recordsById);
         const concurrency = Math.min(8, Math.max(1, entryGroups.length));
         let nextIndex = 0;
         let failed = false;
@@ -10686,7 +15355,7 @@ null :
                         if (failed) { return; }
                         this._assertTermLookupGeneration(generation, row.dictionary);
                         rowsById.set(id, row);
-                        this._setCachedTermRow(id, row);
+                        if (view === null) { this._setCachedTermRow(id, row); }
                     }
                 }
             } catch (error) {
@@ -10706,13 +15375,60 @@ null :
     }
 
     /**
-     * @param {Iterable<import('./term-record-opfs-store.js').TermRecord>} records
+     * Starts one ordinary hydration group per cold page in the first worker wave.
+     * Unsupported snapshots, mixed groups, or warm pages retain the stock path.
+     * @param {import('./term-record-opfs-store.js').ExactLookupView|null} view
+     * @param {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} groups
+     * @returns {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null}
+     */
+    _scheduleColdCompactReferenceGroups(view, groups) {
+        if (view === null || groups.length < 8 || groups.length > 32 || !view.isCurrent() ||
+        this._onlineContentSnapshots !== null || this._onlineContentPublicationRecoveryRequired ||
+        typeof this._termContentStore.getColdReferencePageKeys !== 'function') { return null; }
+        const offsets = [];
+        const eligibleContentDictName = createRawTermContentCompactBlockDictName('jmdict');
+        for (const group of groups) {
+            const record = group[0][1];
+            // The suffix identifies the persisted codec/layout, not the dictionary title.
+            if (group.some(([, item]) => item.dictionary !== view.dictionaryName) ||
+            record.entryContentDictName !== eligibleContentDictName ||
+            getRawTermContentBlockReferenceBytes(record.entryContentDictName) !== RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES ||
+            !Number.isSafeInteger(record.entryContentLength) || record.entryContentLength <= 0) { return null; }
+            offsets.push(record.entryContentOffset);
+        }
+        const pages = this._termContentStore.getColdReferencePageKeys(offsets, RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
+        if (pages === null || pages.length !== groups.length || pages.some((page) => !Number.isSafeInteger(page) || page < 0)) { return null; }
+        const seen = new Set();
+        const first = [];
+        const rest = [];
+        for (let i = 0; i < groups.length; ++i) {
+            const page = pages[i];
+            if (seen.has(page)) {
+                rest.push(groups[i]);
+            } else {
+                seen.add(page);
+                first.push(groups[i]);
+            }
+        }
+        return [...first, ...rest];
+    }
+
+    /**
+     * @param {Iterable<Pick<import('./term-record-opfs-store.js').TermRecord, 'entryContentOffset'|'entryContentLength'|'entryContentDictName'>>} records
      * @yields {{offset: number, length: number}}
      * @returns {IterableIterator<{offset: number, length: number}>}
      */
     *_iterateTermRecordContentSpans(records) {
-        for (const {entryContentOffset: offset, entryContentLength: length} of records) {
-            yield {offset, length};
+        for (const {entryContentOffset: offset, entryContentLength: length, entryContentDictName} of records) {
+            let prefetchLength = length;
+            if (offset >= 0 && length > 0) {
+                const dictName = typeof entryContentDictName === 'string' ? entryContentDictName : '';
+                const referenceBytes = getRawTermContentBlockReferenceBytes(dictName);
+                if (typeof referenceBytes !== 'undefined') {
+                    prefetchLength = referenceBytes;
+                }
+            }
+            yield {offset, length: prefetchLength};
         }
     }
 
@@ -10890,23 +15606,9 @@ null :
                                     glossary: Array.isArray(glossary) ? glossary : [],
                                 };
                             } else {
-                                // Block references describe their container compression; the
-                                // extracted entry is the original raw payload and must not be
-                                // decompressed a second time.
-                                const isBlockContent = typeof getRawTermContentBlockCompressionDictName(contentDictName) !== 'undefined';
-                                let decodedContentBytes = contentBytes;
-                                if (contentDictName !== 'raw' && !isBlockContent) {
-                                    try {
-                                        decodedContentBytes = decompressTermContentZstd(contentBytes, contentDictName.length > 0 ? contentDictName : null);
-                                    } catch (error) {
-                                        throw new TermContentLookupReadError(
-                                            isZstdResourceError(error) ? 'temporarilyUnavailable' : 'corrupt',
-                                            'Term content decompression failed',
-                                            {cause: error},
-                                        );
-                                    }
-                                }
-                                const contentJson = this._textDecoder.decode(decodedContentBytes);
+                                // Detailed block-store reads return the canonical
+                                // entry payload for legacy compression and block references.
+                                const contentJson = this._textDecoder.decode(contentBytes);
                                 const parsedHeader = this._parseSerializedTermEntryContentHeader(contentJson);
                                 if (parsedHeader !== null) {
                                     definitionTags = parsedHeader.definitionTags;
@@ -11357,7 +16059,7 @@ null :
         let content = this._toArrayBuffer(row.content);
         if (contentLength > 0 && content.byteLength === 0) {
             try {
-                let contentBytes = await this._termContentStore.readSlice(contentOffset, contentLength);
+                let contentBytes = await this._readRetainedTermContentBytes(contentOffset, contentLength);
                 if (contentBytes !== null) {
                     if (contentCompressionMethod !== ZIP_COMPRESSION_METHOD_STORE) {
                         contentBytes = await inflateZipMediaContent(contentBytes, contentCompressionMethod, contentUncompressedLength);
@@ -11437,6 +16139,18 @@ null :
     _computeTermExactPresenceCacheMaxEntries() {
         const memoryGiB = this._getApproximateDeviceMemoryGiB();
         return memoryGiB !== null && memoryGiB <= 4 ? LOW_MEMORY_TERM_EXACT_PRESENCE_CACHE_MAX_ENTRIES : DEFAULT_TERM_EXACT_PRESENCE_CACHE_MAX_ENTRIES;
+    }
+
+    /**
+     * @returns {number}
+     */
+    _computeRecentTermContentSourceCacheMaxBytes() {
+        const memoryGiB = this._getApproximateDeviceMemoryGiB();
+        // Retaining short definitions can avoid loading and decoding whole
+        // OPFS blocks for exact comparisons later in the import.
+        return memoryGiB !== null && memoryGiB >= 8 ?
+            HIGH_MEMORY_TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES :
+            TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES;
     }
 
     /**

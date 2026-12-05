@@ -62,6 +62,10 @@ export type ImportExperiments = {
     /** Qualified automatic middle-CPU policy: true. Explicit false retains two workers for diagnostics. */
     experimentalParserWorkers3?: boolean;
     experimentalGenericSpanCompression?: boolean;
+    /** Default off: persist repeated term-content references using per-chunk u16 keys. */
+    experimentalReferenceTableFields?: boolean;
+    /** Default true: bounded complete-group dedup (at most 2 MiB / 2% extra raw bytes). Explicit false retains exact global dedup. */
+    experimentalGroupLocalContentDedup?: boolean;
     experimentalSkipFusedParse?: boolean;
     /** Qualified production default: true. Explicit false retains the allocation oracle. */
     experimentalLookupScratchReuse?: boolean;
@@ -115,10 +119,21 @@ export type DictionaryAutoUpdateInfo = {
 
 export type DictionaryStorageHealth = 'available' | 'repairPending' | 'repairing' | 'temporarilyUnavailable' | 'reimportRequired';
 
+export type GenerationMediaDescriptor = {
+    version: 2;
+    prefix: string;
+    suffix: string;
+    firstId: number;
+    slotCount: number;
+    count: number;
+    dataBytes: number;
+};
+
 export type Summary = {
     title: string;
     termRecordStorageName?: string;
     storageGenerationId?: string;
+    generationMedia?: GenerationMediaDescriptor;
     storageImportOperationId?: string;
     sourceTitle?: string | null;
     replacedDictionaryTitle?: string | null;
@@ -183,7 +198,8 @@ export type SummaryMetaCount = {
 
 export type ImportRequirement = (
     ImageImportRequirement |
-    StructuredContentImageImportRequirement
+    StructuredContentImageImportRequirement |
+    ImageReferenceImportRequirement
 );
 
 export type ImageImportRequirement = {
@@ -198,6 +214,29 @@ export type StructuredContentImageImportRequirement = {
     target: StructuredContent.ImageElement;
     source: StructuredContent.ImageElement;
     entry: DictionaryDatabase.DatabaseTermEntry;
+};
+
+export type MediaImportDiagnosticKeys = {
+    bytes: Uint8Array;
+    spans: Uint32Array;
+    decodedKeys: Map<number, string> | null;
+};
+
+export type MediaImportEntry = Pick<DictionaryDatabase.DatabaseTermEntry, 'dictionary' | 'expression' | 'reading'> | {
+    dictionary: string;
+    diagnosticKeys: MediaImportDiagnosticKeys;
+    diagnosticIndex: number;
+};
+
+export type ImageReferenceImportRequirement = {
+    type: 'image-reference';
+    source: {path: string};
+    entry: MediaImportEntry;
+};
+
+export type DeferredMediaImportRequirement = MediaImportEntry & {
+    type: ImportRequirement['type'];
+    source: {path: string};
 };
 
 export type ImportRequirementContext = {
@@ -234,7 +273,7 @@ export type MdxImportSource = {
     options?: MdxImportOptions;
 };
 
-export type ArchiveFileMap = Map<string, ImportFileEntry>;
+export type ArchiveFileMap = Map<string, ImportFileEntry> | import('../../ext/js/dictionary/dense-zip-file-map.js').DenseZipFileMap;
 
 /**
  * An array of tuples of a file type inside a dictionary and its corresponding regular expression.

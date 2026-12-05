@@ -17,6 +17,7 @@
 
 import {afterEach, describe, expect, vi} from 'vitest';
 import {createDictionaryImportBusyError} from '../ext/js/core/dictionary-import-busy-error.js';
+import {createDictionaryStorageUnavailableError} from '../ext/js/core/dictionary-storage-unavailable-error.js';
 import {EventDispatcher} from '../ext/js/core/event-dispatcher.js';
 import {ExtensionError} from '../ext/js/core/extension-error.js';
 import {log} from '../ext/js/core/log.js';
@@ -24,6 +25,7 @@ import {deferPromise} from '../ext/js/core/utilities.js';
 import {CollapsibleDictionaryController} from '../ext/js/pages/settings/collapsible-dictionary-controller.js';
 import {PopupFrequencyBlurController} from '../ext/js/pages/settings/popup-frequency-blur-controller.js';
 import {SecondarySearchDictionaryController} from '../ext/js/pages/settings/secondary-search-dictionary-controller.js';
+import {SettingsController} from '../ext/js/pages/settings/settings-controller.js';
 import {SortFrequencyDictionaryController} from '../ext/js/pages/settings/sort-frequency-dictionary-controller.js';
 import {createDomTest} from './fixtures/dom-test.js';
 
@@ -126,6 +128,37 @@ function createHarness(Controller, window) {
 
 afterEach(() => { vi.restoreAllMocks(); });
 
+test('shares one catalog read per publication while keeping independent results and later reads fresh', async () => {
+    const oldRead = /** @type {import('core').DeferredPromiseDetails<import('dictionary-importer').Summary[]>} */ (deferPromise());
+    const getDictionaryInfo = vi.fn()
+        .mockReturnValueOnce(oldRead.promise)
+        .mockResolvedValueOnce(dictionaryInfo('Next'))
+        .mockResolvedValueOnce(dictionaryInfo('Direct'));
+    const application = /** @type {import('../ext/js/application.js').Application} */ (
+        /** @type {unknown} */ ({api: {getDictionaryInfo}})
+    );
+    const settings = new SettingsController(application);
+    /** @type {import('application').EventArgument<'databaseUpdated'>} */
+    const publication = {type: 'dictionary', cause: 'import'};
+    const shared = Promise.all([
+        settings.getDictionaryInfo(publication),
+        settings.getDictionaryInfo(publication),
+    ]);
+    expect(getDictionaryInfo).toHaveBeenCalledTimes(1);
+    expect(await settings.getDictionaryInfo({...publication})).toStrictEqual(dictionaryInfo('Next'));
+    expect(await settings.getDictionaryInfo()).toStrictEqual(dictionaryInfo('Direct'));
+    oldRead.resolve(dictionaryInfo('First'));
+    const [first, second] = await shared;
+    expect(first).toStrictEqual(dictionaryInfo('First'));
+    expect(first).toStrictEqual(second);
+    const counts = first[0].counts;
+    if (typeof counts === 'undefined') { throw new Error('Missing fixture counts'); }
+    counts.terms.total = 99;
+    expect(second[0].counts?.terms.total).toBe(1);
+    expect(await settings.getDictionaryInfo(publication)).toStrictEqual(dictionaryInfo('First'));
+    expect(getDictionaryInfo).toHaveBeenCalledTimes(3);
+});
+
 for (const Controller of controllers) {
     describe(`${Controller.name} metadata ownership`, () => {
         test('initial busy prepare subscribes and recovers on publication', async ({window}) => {
@@ -136,6 +169,19 @@ for (const Controller of controllers) {
             expect(h.events.hasListeners('optionsChanged')).toBe(true);
             expect(h.getOptions).not.toHaveBeenCalled();
             expect(Reflect.get(h.controller, '_getDictionaryInfoToken')).toBeNull();
+            h.publish();
+            await vi.waitFor(() => { expect(h.container.textContent).toContain('Old'); });
+            expect(h.getDictionaryInfo).toHaveBeenCalledTimes(2);
+        });
+
+        test('storage startup failure keeps the section subscribed for recovery', async ({window}) => {
+            const h = createHarness(Controller, window);
+            const logError = vi.spyOn(log, 'error').mockImplementation(() => {});
+            const failure = ExtensionError.deserialize(ExtensionError.serialize(createDictionaryStorageUnavailableError(new Error('Dictionary storage failed to open'))));
+            h.getDictionaryInfo.mockRejectedValueOnce(failure);
+            await expect(h.controller.prepare()).resolves.toBeUndefined();
+            expect(logError).toHaveBeenCalledWith(failure);
+            expect(h.getOptions).not.toHaveBeenCalled();
             h.publish();
             await vi.waitFor(() => { expect(h.container.textContent).toContain('Old'); });
             expect(h.getDictionaryInfo).toHaveBeenCalledTimes(2);

@@ -18,8 +18,8 @@
 import assert from 'node:assert/strict';
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
-import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
-import {hashTermLookupKeyBytes} from '../ext/js/dictionary/term-lookup-index.js';
+import {createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
+import {encodePersistedTermLookupIndex, hashTermLookupKeyBytes, parseChecksummedPersistedTermLookupIndex, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
@@ -52,7 +52,7 @@ function asFileHandle(handle) {
 
 /**
  * @param {Map<string, Uint8Array>} fileBytesByName
- * @param {{removeEntryFailures?: Map<string, number>, truncateFailures?: Map<string, number>, getFileFailures?: Map<string, number>, beforeWrite?: (name: string, value: FileSystemWriteChunkType) => Promise<void>|void, beforeClose?: (name: string) => Promise<void>|void, onGetFile?: (name: string) => void, onAbort?: () => Promise<void>|void, fileFactory?: ((name: string, bytes: Uint8Array) => File|null)}} [options]
+ * @param {{removeEntryFailures?: Map<string, number>, truncateFailures?: Map<string, number>, getFileFailures?: Map<string, number>, beforeWrite?: (name: string, value: FileSystemWriteChunkType) => Promise<void>|void, beforeClose?: (name: string) => Promise<void>|void, onGetFile?: (name: string) => void, onSeek?: (name: string, position: number) => void, onAbort?: () => Promise<void>|void, fileFactory?: ((name: string, bytes: Uint8Array) => File|null), syncAccessHandleFactory?: (name: string) => import('../ext/js/dictionary/term-record-import-index-writer.js').SyncAccessHandle|Promise<import('../ext/js/dictionary/term-record-import-index-writer.js').SyncAccessHandle>}} [options]
  * @returns {FileSystemDirectoryHandle}
  */
 function createFakeDirectoryHandle(
@@ -64,8 +64,10 @@ function createFakeDirectoryHandle(
         beforeWrite = () => {},
         beforeClose = () => {},
         onGetFile = () => {},
+        onSeek = () => {},
         onAbort = () => {},
         fileFactory = () => null,
+        syncAccessHandleFactory,
     } = {},
 ) {
     /**
@@ -88,6 +90,7 @@ function createFakeDirectoryHandle(
                 return false;
             },
             async createSyncAccessHandle() {
+                if (syncAccessHandleFactory !== undefined) { return await syncAccessHandleFactory(name); }
                 const error = new Error('SyncAccessHandle not implemented in test double');
                 error.name = 'NotSupportedError';
                 throw error;
@@ -111,6 +114,7 @@ function createFakeDirectoryHandle(
                 let cursor = nextBytes.byteLength;
                 return {
                     async seek(/** @type {number} */ position) {
+                        onSeek(name, position);
                         cursor = Math.max(0, position);
                     },
                     async truncate(/** @type {number} */ length) {
@@ -176,6 +180,29 @@ function createFakeDirectoryHandle(
 }
 
 describe('TermRecordOpfsStore', () => {
+    test.each([
+        {initialBytes: new Uint8Array(), fileLength: 0, expectedSeekOffsets: []},
+        {initialBytes: new Uint8Array([10, 20, 30, 40]), fileLength: 4, expectedSeekOffsets: [2]},
+    ])('skips only a zero seek when opening a fresh shard writer ($fileLength bytes)', async ({initialBytes, fileLength, expectedSeekOffsets}) => {
+        const fileName = 'test-term-record-zero-seek.bin';
+        const fileBytesByName = new Map([[fileName, initialBytes]]);
+        const onSeek = vi.fn();
+        const directory = createFakeDirectoryHandle(fileBytesByName, {onSeek});
+        const fileHandle = await directory.getFileHandle(fileName, {create: true});
+        const store = new TermRecordOpfsStore();
+        const state = store._createShardState(fileName, fileHandle, fileLength, 'raw');
+        state.pendingWriteBytes = 2;
+        state.pendingWriteChunks = [new Uint8Array([80, 90])];
+
+        await store._flushPendingWritesForShard(state);
+        await store._closeShardWritable(state);
+
+        expect(onSeek.mock.calls.map(([, position]) => position)).toEqual(expectedSeekOffsets);
+        expect(fileBytesByName.get(fileName)).toStrictEqual(
+            fileLength === 0 ? new Uint8Array([80, 90]) : new Uint8Array([10, 20, 80, 90]),
+        );
+    });
+
     test('does not publish available-to-available health changes during append', async () => {
         const store = new TermRecordOpfsStore();
         const healthChanges = vi.fn();
@@ -384,6 +411,116 @@ describe('TermRecordOpfsStore', () => {
         expect(small.byteLength).toBe(2 * 12);
         expect(largeLength.byteLength).toBe(8 * 12);
     });
+
+    test('preserves compact score keys across the inline table and map', () => {
+        const store = new TermRecordOpfsStore();
+        const values = [-256, 255, 256, -257, -2147483648, 2147483647, 0];
+        const scores = Int32Array.from({length: 128}, (_, i) => values[i % values.length]);
+        const offsets = Uint32Array.from(scores, (_, i) => i * 8);
+        const lengths = new Uint32Array(scores.length).fill(8);
+        const compact = store._encodeArtifactRecordFields({rowCount: scores.length, scoreList: scores}, offsets, lengths, 0);
+        const expected = store._encodeArtifactRecordFields({rowCount: scores.length, scoreList: [...scores]}, offsets, lengths, 0);
+        expect(compact.byteLength).toBe(16 + (values.length * 4) + (scores.length * 8));
+        expect(compact).toEqual(expected);
+    });
+
+    /* eslint-disable @stylistic/semi */
+    test.each([65534, 65535, 65536])('round-trips %i distinct scores through the persisted field reader', async (distinctScoreCount) => {
+        // Keep enough repeated rows for compact fields to win the size check,
+        // including at the reader-reserved count of 65535 scores.
+        const rowCount = distinctScoreCount + 16
+        const dictionary = `Score-table boundary ${distinctScoreCount}`
+        const expressionBytes = new TextEncoder().encode('boundary')
+        const scores = Int32Array.from({length: rowCount}, (_, i) => (i % distinctScoreCount) - 32768)
+        const offsets = Float64Array.from({length: rowCount}, (_, i) => 2 ** 40 + i * 8)
+        const lengths = new Uint32Array(rowCount).fill(7)
+        const chunk = {
+            dictionary,
+            rowCount,
+            expressionBytesList: new Array(rowCount).fill(expressionBytes),
+            readingBytesList: new Array(rowCount).fill(expressionBytes),
+            readingEqualsExpressionList: new Uint8Array(rowCount).fill(1),
+            scoreList: scores,
+            sequenceList: Int32Array.from({length: rowCount}, (_, i) => i),
+            termRecordPreinternedPlan: {
+                stringLengths: Uint16Array.of(expressionBytes.byteLength),
+                stringOffsets: Uint32Array.of(0),
+                stringsBuffer: expressionBytes,
+                expressionIndexes: new Uint32Array(rowCount),
+                readingIndexes: new Uint32Array(rowCount),
+            },
+        }
+        const fileBytesByName = new Map()
+        const recordsDirectoryHandle = createFakeDirectoryHandle(fileBytesByName)
+        const writer = new TermRecordOpfsStore()
+        Reflect.set(writer, '_recordsDirectoryHandle', recordsDirectoryHandle)
+        const fields = writer._encodeArtifactRecordFields(chunk, offsets, lengths, offsets[0])
+        const format = fields.byteLength === rowCount * 12 ? 1 : 2
+        const compact = distinctScoreCount < 65535
+        // Use the real field header/key parser. This small lookup payload only
+        // reaches field validation; the oversized container is never persisted.
+        const payload = encodePersistedTermLookupIndex([{expressionBytes, readingBytes: null, sequence: null}])
+        writer._createLookupIndexChunk(1, rowCount, offsets[0], payload, fields, format)
+        assert.equal(format, compact ? 2 : 1)
+        const expected = new Uint8Array(compact ? 16 + distinctScoreCount * 4 + rowCount * 8 : rowCount * 12)
+        if (compact) {
+            new Uint32Array(expected.buffer, 0, 4).set([0x3246524d, rowCount, distinctScoreCount, 2])
+            new Int32Array(expected.buffer, 16, distinctScoreCount).set(scores.subarray(0, distinctScoreCount))
+            let cursor = 16 + distinctScoreCount * 4
+            new Uint32Array(expected.buffer, cursor, rowCount).set(Uint32Array.from(offsets, (offset) => offset - offsets[0]))
+            cursor += rowCount * 4
+            new Uint16Array(expected.buffer, cursor, rowCount).fill(7)
+            cursor += rowCount * 2
+            new Uint16Array(expected.buffer, cursor, rowCount).set(Uint16Array.from(scores, (_, i) => i % distinctScoreCount))
+        } else {
+            const view = new DataView(expected.buffer)
+            for (let i = 0; i < rowCount; ++i) {
+                view.setUint32(i * 12, offsets[i] - offsets[0], true)
+                view.setUint32(i * 12 + 4, lengths[i], true)
+                view.setInt32(i * 12 + 8, scores[i], true)
+            }
+        }
+        assert.deepEqual(fields, expected)
+
+        // The public path splits these inputs into supported lookup chunks.
+        // Reopen that actual persisted representation and read every row.
+        const prepared = writer.prepareArtifactChunkLookupIndexes(chunk)
+        assert(prepared)
+        assert.equal(prepared.indexes.size, 3)
+        await writer.beginImportSession()
+        await writer.appendBatchFromArtifactChunkResolvedContent(
+            {...chunk, preparedLookupIndexes: prepared.indexes},
+            offsets,
+            lengths,
+            'raw',
+        )
+        await writer.endImportSession()
+
+        const indexBytes = [...fileBytesByName.entries()].find(([name]) => name.endsWith('.mbti'))?.[1]
+        assert(indexBytes instanceof Uint8Array)
+        const indexView = new DataView(indexBytes.buffer, indexBytes.byteOffset, indexBytes.byteLength)
+        assert.equal(indexView.getUint32(16, true), 3)
+        assert.equal(indexView.getUint32(20, true), rowCount)
+
+        const reader = new TermRecordOpfsStore()
+        Reflect.set(reader, '_recordsDirectoryHandle', recordsDirectoryHandle)
+        await reader._loadShardFiles(false)
+        await reader.ensureDictionariesLoaded([dictionary])
+        const ids = Array.from({length: rowCount}, (_, i) => i + 1)
+        const records = await reader.getByIdsAsync(ids)
+        assert.equal(records.size, rowCount)
+        for (let i = 0; i < rowCount; ++i) {
+            const record = records.get(i + 1)
+            assert(record, `Missing record ${i + 1}`)
+            assert.equal(record.expression, 'boundary')
+            assert.equal(record.reading, 'boundary')
+            assert.equal(record.entryContentOffset, offsets[i])
+            assert.equal(record.entryContentLength, lengths[i])
+            assert.equal(record.sequence, i)
+            assert.equal(record.score, scores[i])
+        }
+    })
+    /* eslint-enable @stylistic/semi */
 
     test('round-trips non-int32 scores through ordinary record persistence', async () => {
         const dictionaryName = 'Float scores ordinary';
@@ -1508,7 +1645,7 @@ describe('TermRecordOpfsStore', () => {
         const readRange = reader._readFileRange.bind(reader);
         let failedReads = 0;
         vi.spyOn(reader, '_readFileRange').mockImplementation(async (file, start, end) => {
-            if (file.name === indexName && start === fieldsStart && end === fieldsStart + 16 && failedReads < failureCount) {
+            if (file.name === indexName && start <= fieldsStart && end >= fieldsStart + 16 && failedReads < failureCount) {
                 ++failedReads;
                 throw new DOMException('Injected temporary compact header read failure', 'NotReadableError');
             }
@@ -3126,6 +3263,80 @@ describe('TermRecordOpfsStore', () => {
         expect(index.expression.get('二')).toHaveLength(1);
     });
 
+    test('truncates a fresh synchronous lookup sidecar once before writing its placeholder', async () => {
+        const descriptorFileName = 'fresh-sync-index.mbtr';
+        const indexFileName = `${descriptorFileName}.mbti`;
+        const fileBytesByName = new Map([
+            [descriptorFileName, new Uint8Array()],
+            [indexFileName, new Uint8Array([0xaa, 0xbb, 0xcc])],
+        ]);
+        /** @type {number[]} */
+        const truncateCalls = [];
+        const directory = createFakeDirectoryHandle(fileBytesByName, {
+            syncAccessHandleFactory(name) {
+                return {
+                    write(buffer, {at = 0} = {}) {
+                        const current = fileBytesByName.get(name) ?? new Uint8Array();
+                        const end = at + buffer.byteLength;
+                        const next = new Uint8Array(Math.max(current.byteLength, end));
+                        next.set(current);
+                        next.set(buffer, at);
+                        fileBytesByName.set(name, next);
+                        return buffer.byteLength;
+                    },
+                    truncate(size) {
+                        truncateCalls.push(size);
+                        const current = fileBytesByName.get(name) ?? new Uint8Array();
+                        fileBytesByName.set(name, current.slice(0, size));
+                    },
+                    flush() {},
+                    close() {},
+                };
+            },
+        });
+        const store = new TermRecordOpfsStore();
+        Reflect.set(store, '_recordsDirectoryHandle', directory);
+        Reflect.set(store, '_importSessionActive', true);
+        const descriptorHandle = await directory.getFileHandle(descriptorFileName, {create: false});
+        const state = store._createShardState(descriptorFileName, descriptorHandle, 0);
+        state.pendingLookupIndexChunks = [new Uint8Array([0x11, 0x22])];
+        state.pendingLookupIndexBytes = 2;
+        state.pendingLookupIndexRecordCount = 1;
+
+        await store._flushPendingLookupIndexChunks(state);
+
+        expect(truncateCalls).toEqual([0]);
+        const indexBytes = fileBytesByName.get(indexFileName);
+        expect(indexBytes).toHaveLength(42);
+        expect(indexBytes?.subarray(0, 40)).toEqual(new Uint8Array(40));
+        expect(indexBytes?.subarray(40)).toEqual(new Uint8Array([0x11, 0x22]));
+        await store._closeAllWritables();
+    });
+
+    test('aborts the asynchronous lookup-index writer when initialization truncation fails', async () => {
+        const descriptorFileName = 'failed-index-init.mbtr';
+        const indexFileName = `${descriptorFileName}.mbti`;
+        const truncateFailures = new Map([[indexFileName, 1]]);
+        let abortCount = 0;
+        const directory = createFakeDirectoryHandle(new Map([[descriptorFileName, new Uint8Array()]]), {
+            truncateFailures,
+            onAbort() { ++abortCount; },
+        });
+        const store = new TermRecordOpfsStore();
+        Reflect.set(store, '_recordsDirectoryHandle', directory);
+        Reflect.set(store, '_importSessionActive', true);
+        const descriptorHandle = await directory.getFileHandle(descriptorFileName, {create: false});
+        const state = store._createShardState(descriptorFileName, descriptorHandle, 0);
+        state.pendingLookupIndexChunks = [new Uint8Array([1])];
+        state.pendingLookupIndexBytes = 1;
+        state.pendingLookupIndexRecordCount = 1;
+
+        await expect(store._flushPendingLookupIndexChunks(state)).rejects.toThrow('Injected truncate failure');
+        expect(abortCount).toBe(1);
+        expect(state.lookupIndexWritable).toBeNull();
+        expect(state.lookupIndexWriteError?.message).toContain('Injected truncate failure');
+    });
+
     test('streams lookup sidecar writes without blocking import chunk ingestion', async () => {
         const fileBytesByName = new Map();
         /** @type {() => void} */
@@ -3783,6 +3994,73 @@ void 0,
         expect(records.map(({entryContentLength}) => entryContentLength)).toStrictEqual([7, 7, 9]);
     });
 
+    /* eslint-disable @stylistic/semi */
+    test('splits high resolved offsets even with a prepared whole-chunk lookup index', async () => {
+        const dictionary = 'Reserved shared content offsets'
+        const expressions = ['old', 'reserved', 'repeated', 'far-reserved']
+        const bytes = expressions.map((value) => new TextEncoder().encode(value))
+        const builder = createTermRecordPreinternedPlanBuilder(expressions.length)
+        const indexes = bytes.map((value) => builder.internStringBytes(value))
+        const plan = builder.buildPlan(indexes, indexes)
+        const uniqueOffsets = new Float64Array([16, 0x100000010, Number.MAX_SAFE_INTEGER - 64])
+        const uniqueIndexes = new Uint32Array([0, 1, 0, 2])
+        const expectedOffsets = [...uniqueIndexes].map((index) => uniqueOffsets[index])
+        const files = new Map()
+        const directory = createFakeDirectoryHandle(files)
+        const writer = new TermRecordOpfsStore()
+        Reflect.set(writer, '_recordsDirectoryHandle', directory)
+        const chunkData = {
+            dictionary,
+            dictionaryTotalRows: 1_000_000,
+            rowCount: expressions.length,
+            expressionBytesList: bytes,
+            readingBytesList: bytes,
+            readingEqualsExpressionList: new Uint8Array(expressions.length).fill(1),
+            scoreList: new Int32Array([1, 2, 3, 4]),
+            sequenceList: new Int32Array(expressions.length).fill(-1),
+            termRecordPreinternedPlan: plan,
+        }
+        const lengths = new Uint32Array(uniqueOffsets.length).fill(8)
+        const prepared = writer.prepareArtifactChunkLookupIndexes(chunkData)
+        expect(prepared?.indexes.size).toBe(1)
+        assert(prepared)
+        const chunk = createArtifactTermRecordChunkWithResolvedContent(
+            chunkData,
+            uniqueIndexes,
+            uniqueOffsets,
+            lengths,
+            prepared.indexes,
+        )
+        const encode = vi.spyOn(writer, '_encodeArtifactChunkRecords')
+        await writer.beginImportSession()
+        await writer.appendBatchFromArtifactChunkResolvedContent(
+            chunk,
+            new Float64Array(0),
+            new Uint32Array(0),
+            'raw-block-v2:jmdict',
+        )
+        await writer.endImportSession()
+        expect(encode.mock.calls.map(([run]) => run.rowCount)).toStrictEqual([1, 1, 1, 1])
+
+        const reader = new TermRecordOpfsStore()
+        Reflect.set(reader, '_recordsDirectoryHandle', directory)
+        await reader._loadShardFiles(false)
+        await reader.ensureDictionariesLoaded([dictionary])
+        for (let i = 0; i < expressions.length; ++i) {
+            const ids = reader.findTermIds(dictionary, expressions[i], 'expression')
+            expect(ids).toHaveLength(1)
+            const record = (await reader.getByIdsAsync(ids)).get(ids[0])
+            expect(record).toMatchObject({
+                expression: expressions[i],
+                reading: expressions[i],
+                score: i + 1,
+                entryContentOffset: expectedOffsets[i],
+                entryContentLength: 8,
+            })
+        }
+    })
+    /* eslint-enable @stylistic/semi */
+
     test('rejects unresolved content reference indexes', async () => {
         const textEncoder = new TextEncoder();
         const store = new TermRecordOpfsStore();
@@ -3960,6 +4238,7 @@ void 0,
         const fullRead = vi.fn(async () => {
             throw new Error('full lookup-index materialization is forbidden');
         });
+        let shortReadCount = 0;
         const readerDirectory = createFakeDirectoryHandle(fileBytesByName, {
             fileFactory(name, bytes) {
                 if (name !== indexFileName) { return null; }
@@ -3973,6 +4252,9 @@ void 0,
                      */
                     slice(start, end) {
                         ranges.push([start, end]);
+                        if (start === 0 && end === bytes.byteLength && shortReadCount++ === 0) {
+                            return new Blob([bytes.subarray(start, end - 1)]);
+                        }
                         return new Blob([bytes.subarray(start, end)]);
                     },
                 }));
@@ -3984,10 +4266,12 @@ void 0,
         await readerStore.ensureDictionariesLoaded([dictionaryName]);
 
         expect(fullRead).not.toHaveBeenCalled();
-        expect(ranges.length).toBeGreaterThan(2);
-        expect(ranges[0]).toEqual([0, 40]);
+        expect(ranges).toEqual([
+            [0, indexBytes.byteLength],
+            [0, indexBytes.byteLength],
+        ]);
         expect(ranges.every(([start, end]) => start >= 0 && end > start && end <= indexBytes.byteLength)).toBe(true);
-        expect(Math.max(...ranges.map(([start, end]) => end - start))).toBeLessThan(indexBytes.byteLength);
+        expect(Math.max(...ranges.map(([start, end]) => end - start))).toBeLessThanOrEqual(32 * 1024 * 1024);
         expect(readerStore.getDictionaryRecordCount(dictionaryName)).toBe(5);
         const firstChunkId = readerStore.findTermIds(dictionaryName, '二', 'expression')[0] ?? -1;
         const secondChunkId = readerStore.findTermIds(dictionaryName, '五', 'expression')[0] ?? -1;
@@ -4017,6 +4301,116 @@ void 0,
                 }),
             ],
         ]));
+
+        const overCapRanges = /** @type {[number, number][]} */ ([]);
+        const overCapFileSize = indexBytes.byteLength + (32 * 1024 * 1024) + 1;
+        const overCapDirectory = createFakeDirectoryHandle(fileBytesByName, {
+            fileFactory(name, bytes) {
+                if (name !== indexFileName) { return null; }
+                return /** @type {File} */ (/** @type {unknown} */ ({
+                    size: overCapFileSize,
+                    arrayBuffer: vi.fn(async () => new Uint8Array(bytes)),
+                    /**
+                     * @param {number} start
+                     * @param {number} end
+                     * @returns {Blob}
+                     */
+                    slice(start, end) {
+                        overCapRanges.push([start, end]);
+                        return new Blob([bytes.subarray(start, end)]);
+                    },
+                }));
+            },
+        });
+        const overCapReader = new TermRecordOpfsStore();
+        Reflect.set(overCapReader, '_recordsDirectoryHandle', overCapDirectory);
+        await overCapReader._loadShardFiles(false);
+        const overCapLoaded = await overCapReader._loadPersistentDictionaryIndex(
+            dictionaryName,
+            Reflect.get(overCapReader, '_persistentLookupGeneration'),
+            overCapReader._getPersistentLookupGeneration(dictionaryName),
+        );
+        expect(overCapLoaded).toBe(false);
+        expect(overCapRanges).toEqual([[0, 40], [40, 40 + 16 * 1024 * 1024]]);
+        expect(Reflect.get(overCapReader, '_persistentIndexFailureByDictionary').get(dictionaryName)).toMatchObject({
+            kind: 'transient',
+            message: expect.stringContaining('Short lookup index read'),
+        });
+        expect(overCapReader.findTermIds(dictionaryName, '二', 'expression')).toEqual([]);
+    });
+
+    test.each(['complete', 'short', 'unavailable'])('reads a bounded lookup index with %s read-only access', async (outcome) => {
+        const store = new TermRecordOpfsStore();
+        const size = 8 * 1024 * 1024;
+        const file = /** @type {File} */ (/** @type {unknown} */ ({size}));
+        const close = vi.fn();
+        const open = vi.fn(async () => {
+            if (outcome === 'unavailable') { throw new TypeError('Read-only access is unavailable'); }
+            return {
+                getSize: () => size,
+                read: (/** @type {Uint8Array} */ bytes) => {
+                    bytes[0] = 17;
+                    return outcome === 'short' ? size - 1 : size;
+                },
+                close,
+            };
+        });
+        const handle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({createSyncAccessHandle: open}));
+        const fallbackBytes = new Uint8Array([42]);
+        const readFallback = vi.spyOn(store, '_readFileRange').mockResolvedValue(fallbackBytes);
+        const bytes = await store._readWholeLookupIndex(handle, file);
+
+        expect(open).toHaveBeenCalledExactlyOnceWith({mode: 'read-only'});
+        expect(close).toHaveBeenCalledTimes(outcome === 'unavailable' ? 0 : 1);
+        if (outcome === 'complete') {
+            expect(bytes.byteLength).toBe(size);
+            expect(bytes[0]).toBe(17);
+            expect(readFallback).not.toHaveBeenCalled();
+        } else {
+            expect(bytes).toBe(fallbackBytes);
+            expect(readFallback).toHaveBeenCalledExactlyOnceWith(file, 0, size);
+        }
+    });
+
+    test('reuses a read-only handle for bounded windows and closes it before snapshot fallback', async () => {
+        const store = new TermRecordOpfsStore();
+        const size = 33 * 1024 * 1024;
+        const file = /** @type {File} */ (/** @type {unknown} */ ({size}));
+        const scheduler = {yield: vi.fn(async () => {})};
+        const close = vi.fn();
+        const read = vi.fn((/** @type {Uint8Array} */ bytes) => {
+            bytes[0] = 17;
+            return bytes.byteLength;
+        });
+        const open = vi.fn(async () => ({getSize: () => size, read, close}));
+        const handle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({createSyncAccessHandle: open}));
+        const snapshot = new Uint8Array([42]);
+        const readSnapshot = vi.spyOn(store, '_readFileRange').mockResolvedValue(snapshot);
+
+        vi.stubGlobal('scheduler', scheduler);
+        try {
+            const reader = await store._openRangedLookupIndexReader(handle, file);
+            if (reader === null) { throw new Error('Expected the read-only reader'); }
+            const first = await reader.read(40, 44);
+            expect(first).toEqual(new Uint8Array([17, 0, 0, 0]));
+            expect(read).toHaveBeenCalledExactlyOnceWith(first, {at: 40});
+            expect(scheduler.yield).toHaveBeenCalledTimes(1);
+            expect(readSnapshot).not.toHaveBeenCalled();
+
+            expect(await reader.read(0, 17 * 1024 * 1024)).toBe(snapshot);
+            expect(close).not.toHaveBeenCalled();
+
+            read.mockReturnValueOnce(3);
+            expect(await reader.read(44, 48)).toBe(snapshot);
+            expect(await reader.read(48, 52)).toBe(snapshot);
+            reader.close();
+            expect(close).toHaveBeenCalledTimes(1);
+            expect(read).toHaveBeenCalledTimes(2);
+            expect(scheduler.yield).toHaveBeenCalledTimes(2);
+            expect(open).toHaveBeenCalledExactlyOnceWith({mode: 'read-only'});
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 
     test('gets cold MBTIDX11 dictionary counts and samples without materializing Maps', async () => {
@@ -6156,6 +6550,373 @@ describe('TermRecordOpfsStore preserves length-delimited Unicode fields', () => 
     }
 });
 
+
+/**
+ * @param {Uint8Array} payload
+ * @returns {import('../ext/js/dictionary/term-lookup-index.js').NativeTermLookupEncodingProof}
+ */
+function nativeProof(payload) {
+    const {base, derived} = splitPersistedTermLookupIndex(payload);
+    return {
+        baseLength: base.byteLength,
+        derivedLength: derived.byteLength,
+        baseHash: hashTermLookupKeyBytes(base),
+        derivedHash: hashTermLookupKeyBytes(derived),
+    };
+}
+
+describe('TermRecordOpfsStore query-scoped exact reads', () => {
+    /**
+     * @param {{fileFactory?: (name: string, bytes: Uint8Array) => File|null, beforeClose?: (name: string) => void, onGetFile?: (name: string) => void, finish?: boolean, sourceBytes?: number}} [options]
+     * @returns {Promise<{dictionaryName: string, store: TermRecordOpfsStore, files: Map<string, Uint8Array>}>}
+     */
+    async function importFixture({fileFactory = () => null, beforeClose = () => {}, onGetFile = () => {}, finish = true, sourceBytes = 128 * 1024 * 1024} = {}) {
+        const dictionaryName = 'Scoped';
+        /** @type {Map<string, Uint8Array>} */
+        const files = new Map();
+        const store = new TermRecordOpfsStore();
+        store._recordsDirectoryHandle = createFakeDirectoryHandle(files, {fileFactory, beforeClose, onGetFile});
+        store.setRawTermBankSourceBytes(sourceBytes);
+        await store.beginImportSession();
+        for (const [i, expression, reading] of /** @type {const} */ ([[0, '猫', 'ねこ'], [1, '犬', 'いぬ']])) {
+            await store.appendBatch([{
+                dictionary: dictionaryName,
+                expression,
+                reading,
+                expressionReverse: null,
+                readingReverse: null,
+                entryContentOffset: i * 8,
+                entryContentLength: 8,
+                entryContentDictName: 'raw',
+                score: i,
+                sequence: i,
+            }]);
+        }
+        if (finish) { await store.endImportSession(); }
+        return {dictionaryName, store, files};
+    }
+
+    /* eslint-disable @stylistic/semi */
+    test('retains private encoder output through asynchronous writes and exact reads', async () => {
+        const encode = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk')
+        try {
+            const {store, dictionaryName} = await importFixture({
+                fileFactory: (name, bytes) => new File([bytes], name),
+            })
+            const originalChunks = encode.mock.results.map(({value}) => value)
+            const route = store._exactLookupRoute
+            if (route === null) { throw new Error('Expected retained route') }
+            const cachedChunks = [...route.shards.values()].flatMap(({chunks}) => chunks)
+            expect(cachedChunks).toHaveLength(originalChunks.length)
+            for (const [i, chunk] of cachedChunks.entries()) { expect(chunk.bytes).toBe(originalChunks[i]) }
+            store.publishExactLookupRoute(dictionaryName)
+            const view = await store.prepareExactLookupView(dictionaryName, ['猫'])
+            expect(view).not.toBeNull()
+            expect(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view)).toEqual([{expression: [1], reading: []}])
+        } finally {
+            encode.mockRestore()
+        }
+    })
+    /* eslint-enable @stylistic/semi */
+
+    test('probes retained medium-source keys without building filters or conflating expression and reading', async () => {
+        const {store, dictionaryName} = await importFixture({sourceBytes: 32 * 1024 * 1024});
+        store.publishExactLookupRoute(dictionaryName);
+        const route = store._exactLookupRoute;
+        assert.ok(route);
+        assert.equal(route.bytes, 0);
+        assert.equal(route.chunkCount, 2);
+        for (const shard of route.shards.values()) {
+            assert.ok(shard.chunks.every(({filter, bytes}) => filter === null && bytes !== null));
+        }
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫', 'ねこ', '𠮷']);
+        assert.ok(view);
+        assert.equal(view.chunks.length, 1);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], 'ねこ', view), [{expression: [], reading: [1]}]);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '𠮷', view), [{expression: [], reading: []}]);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫', '犬']), null);
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(store.findTermIds(dictionaryName, '猫', 'expression'), [1]);
+        assert.deepEqual(store.findTermIds(dictionaryName, 'いぬ', 'reading'), [2]);
+    });
+
+    test('abandons a medium-source route rather than skipping an unretained chunk', async () => {
+        const {store, dictionaryName} = await importFixture({sourceBytes: 32 * 1024 * 1024, finish: false});
+        const route = store._exactLookupRoute;
+        assert.ok(route);
+        route.cachedBytes = 32 * 1024 * 1024;
+        await store.appendBatch([{
+            dictionary: dictionaryName,
+            expression: '鳥',
+            reading: 'とり',
+            expressionReverse: null,
+            readingReverse: null,
+            entryContentOffset: 16,
+            entryContentLength: 8,
+            entryContentDictName: 'raw',
+            score: 2,
+            sequence: 2,
+        }]);
+        await store.endImportSession();
+        store.publishExactLookupRoute(dictionaryName);
+        assert.equal(store.getExactLookupRouteOwner(), null);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['鳥']), null);
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(store.findTermIds(dictionaryName, '鳥', 'expression'), [3]);
+    });
+
+    test('reuses retained route chunks for native File snapshots', async () => {
+        const {store, dictionaryName} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        const readRange = vi.spyOn(store, '_readFileRange');
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+        assert.ok(view);
+        assert.equal(
+            readRange.mock.calls.filter(([file, start]) => file.name.endsWith('.mbti') && start >= 40).length,
+            0,
+        );
+    });
+
+    test.each([false, true])('rejects a posting changed after native emission before the writer copies it (copy: %s)', async (copy) => {
+        const create = TermRecordOpfsStore.prototype._createLookupIndexChunk;
+        let mutated = false;
+        const hook = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk').mockImplementation(
+            /**
+             * @param {...any} args
+             * @this {TermRecordOpfsStore}
+             * @returns {ReturnType<typeof create>}
+             */ function interceptChunkCreation(...args) {
+                if (mutated) { return create.apply(this, /** @type {Parameters<typeof create>} */ (args)); }
+                mutated = true;
+                const encoded = args[3];
+                const emitted = nativeProof(encoded);
+                rememberNativeTermLookupEncoding(encoded, emitted);
+                const originalIndex = parseChecksummedPersistedTermLookupIndex(encoded);
+                // Mutate a posting without touching shape, key routing, or
+                // framing. The proof and the writer must keep the old hash.
+                originalIndex.expressionPostingRows[0] = 0xfffe;
+                const delivered = copy ? new Uint8Array(encoded) : encoded;
+                assert.throws(() => parseChecksummedPersistedTermLookupIndex(delivered));
+                if (copy) { rememberNativeTermLookupEncoding(delivered, {...emitted}); }
+                args[3] = delivered;
+                const written = create.apply(this, /** @type {Parameters<typeof create>} */ (args));
+                const header = new DataView(written.buffer, written.byteOffset, written.byteLength);
+                assert.equal(header.getUint32(28, true), emitted.derivedHash);
+                assert.notEqual(header.getUint32(28, true), nativeProof(delivered).derivedHash);
+                return written;
+            },
+        );
+        try {
+            const {store, dictionaryName} = await importFixture({
+                sourceBytes: 32 * 1024 * 1024,
+                fileFactory: (name, bytes) => new File([bytes], name),
+            });
+            store.publishExactLookupRoute(dictionaryName);
+            assert.equal(mutated, true);
+            assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+            assert.equal(store.getExactLookupRouteOwner(), null);
+        } finally {
+            hook.mockRestore();
+        }
+    });
+
+    test.each([
+        {sourceBytes: 32 * 1024 * 1024, proofExpected: true},
+        {sourceBytes: 256 * 1024 * 1024, proofExpected: true},
+        {sourceBytes: 256 * 1024 * 1024, proofExpected: false, workerOwns: true},
+        {sourceBytes: 1024 * 1024 * 1024, proofExpected: false},
+    ])('rejects changed writer-owned bytes at source size $sourceBytes with proof=$proofExpected, worker=$workerOwns', async ({sourceBytes, proofExpected, workerOwns = false}) => {
+        const create = TermRecordOpfsStore.prototype._createLookupIndexChunk;
+        const hook = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk').mockImplementation(
+            /**
+             * @param {...any} args
+             * @this {TermRecordOpfsStore}
+             * @returns {ReturnType<typeof create>}
+             */ function interceptChunkCreation(...args) {
+                if (workerOwns) { this._importIndexWorkerPromise ??= Promise.resolve(null); }
+                const proof = nativeProof(args[3]);
+                rememberNativeTermLookupEncoding(args[3], proof);
+                const output = create.apply(this, /** @type {Parameters<typeof create>} */ (args));
+                const payload = output.subarray(40, 40 + args[3].byteLength);
+                let validationCount = 0;
+                parseChecksummedPersistedTermLookupIndex(
+                    payload,
+                    () => { ++validationCount; return false; },
+                    {chunk: output, baseHash: proof.baseHash, derivedHash: proof.derivedHash},
+                );
+                expect(validationCount).toBe(proofExpected ? 0 : 1);
+                return output;
+            },
+        );
+        try {
+            const {store, dictionaryName} = await importFixture({
+                sourceBytes,
+                fileFactory: (name, bytes) => new File([bytes], name),
+            });
+            store.publishExactLookupRoute(dictionaryName);
+            const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+            assert.ok(view);
+            assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
+
+            const retained = [...(store._exactLookupRoute?.shards.values() ?? [])][0]?.chunks[0];
+            assert.ok(retained?.bytes);
+            const payload = retained.bytes.subarray(40, 40 + retained.payloadLength);
+            const {derived} = splitPersistedTermLookupIndex(payload);
+            derived[derived.length - 1] ^= 1;
+            assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+            assert.equal(store.getExactLookupRouteOwner(), null);
+            await store.ensureDictionariesLoaded([dictionaryName]);
+            assert.deepEqual(store.findTermIds(dictionaryName, 'ねこ', 'reading'), [1]);
+        } finally {
+            hook.mockRestore();
+        }
+    });
+
+    test('reuses the finalized sidecar handle while validating fresh snapshots', async () => {
+        const snapshots = new Map();
+        const {store, dictionaryName, files} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+            onGetFile: (name) => snapshots.set(name, (snapshots.get(name) ?? 0) + 1),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        const indexName = [...files.keys()].find((name) => name.endsWith('.mbti'));
+        const recordName = [...files.keys()].find((name) => name.endsWith('.mbtr'));
+        assert.ok(indexName);
+        assert.ok(recordName);
+        snapshots.clear();
+        const directory = store._recordsDirectoryHandle;
+        assert.ok(directory);
+        const originalGetFileHandle = directory.getFileHandle.bind(directory);
+        let indexDirectoryOpens = 0;
+        directory.getFileHandle = async (name, options) => {
+            if (name.endsWith('.mbti')) { ++indexDirectoryOpens; }
+            return await originalGetFileHandle(name, options);
+        };
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+        assert.ok(view);
+        assert.equal(indexDirectoryOpens, 0);
+        assert.equal(snapshots.get(indexName), 1);
+        assert.equal(snapshots.get(recordName), 1);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', view), [{expression: [1], reading: []}]);
+    });
+
+    test.each([32, 128])('rejects a recreated sidecar generation after a %s MiB import and recovers through the full reader', async (sourceMiB) => {
+        const {store, dictionaryName, files} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+            sourceBytes: sourceMiB * 1024 * 1024,
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        const indexName = [...files.keys()].find((name) => name.endsWith('.mbti'));
+        const recordName = [...files.keys()].find((name) => name.endsWith('.mbtr'));
+        assert.ok(indexName);
+        assert.ok(recordName);
+        const indexBytes = files.get(indexName);
+        const recordBytes = files.get(recordName);
+        assert.ok(indexBytes);
+        assert.ok(recordBytes);
+        const replacementGeneration = new Uint8Array(16).fill(0x5a);
+        const replacementIndex = new Uint8Array(indexBytes);
+        const replacementRecord = new Uint8Array(recordBytes);
+        replacementIndex.set(replacementGeneration, 24);
+        replacementRecord.set(replacementGeneration, 8);
+        files.delete(indexName);
+        files.delete(recordName);
+        files.set(indexName, replacementIndex);
+        files.set(recordName, replacementRecord);
+
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+        assert.equal(store.getExactLookupRouteOwner(), null);
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(store.findTermIds(dictionaryName, '猫', 'expression'), [1]);
+    });
+
+    test('does not retain or publish the sidecar handle when its writable close fails', async () => {
+        const {store, dictionaryName} = await importFixture({
+            finish: false,
+            beforeClose: (name) => {
+                if (name.endsWith('.mbti')) { throw new Error('Injected lookup-index close failure'); }
+            },
+        });
+        await assert.rejects(store.endImportSession(), /Injected lookup-index close failure/);
+        assert.equal(store.getExactLookupRouteOwner(), null);
+        const route = store._exactLookupRoute;
+        if (route !== null) {
+            for (const shard of route.shards.values()) { assert.equal(shard.indexFileHandle, null); }
+        }
+    });
+
+    test('falls back to ranged reads when routed chunk bodies are not retained', async () => {
+        const {store, dictionaryName} = await importFixture({
+            fileFactory: (name, bytes) => new File([bytes], name),
+        });
+        store.publishExactLookupRoute(dictionaryName);
+        assert.ok(store._exactLookupRoute);
+        for (const shard of store._exactLookupRoute.shards.values()) {
+            for (const chunk of shard.chunks) {
+                chunk.bytes = null;
+            }
+        }
+        const readRange = vi.spyOn(store, '_readFileRange');
+        const view = await store.prepareExactLookupView(dictionaryName, ['猫']);
+        assert.ok(view);
+        assert.ok(readRange.mock.calls.some(([file]) => file.name.endsWith('.mbti')));
+    });
+
+    test('keeps independent exact reads private until a full prefix load', async () => {
+        const {store, dictionaryName} = await importFixture();
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+        store.publishExactLookupRoute(dictionaryName);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫', '犬']), null);
+        const [cat, dog] = await Promise.all([
+            store.prepareExactLookupView(dictionaryName, ['猫']),
+            store.prepareExactLookupView(dictionaryName, ['いぬ']),
+        ]);
+        assert.ok(cat);
+        assert.ok(dog);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], '猫', cat), [{expression: [1], reading: []}]);
+        assert.deepEqual(store.findTermIdMatchesForDictionaries([dictionaryName], 'いぬ', dog), [{expression: [], reading: [2]}]);
+        assert.equal((await store.getByIdsAsync([1], cat)).get(1)?.expression, '猫');
+        assert.equal((await store.getByIdsAsync([2], dog)).get(2)?.expression, '犬');
+        assert.equal(store.hasPersistentTermLookupIndex(dictionaryName), false);
+        assert.equal(store.getById(1), undefined);
+
+        await store.ensureDictionariesLoaded([dictionaryName]);
+        assert.equal(store.hasPersistentTermLookupIndex(dictionaryName), true);
+        assert.deepEqual(store.findTermPrefixIdMatches(dictionaryName, 'い', 'reading'), [{id: 2, exact: false}]);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+        assert.equal(cat.isCurrent(), true);
+        await store.deleteByDictionary(dictionaryName);
+        assert.equal(cat.isCurrent(), false);
+        assert.equal((await store.getByIdsAsync([1], cat)).size, 0);
+    });
+
+    test('rejects a changed index and declines to reuse its route', async () => {
+        const {store, dictionaryName, files} = await importFixture();
+        store.publishExactLookupRoute(dictionaryName);
+        const indexName = [...files.keys()].find((name) => name.endsWith('.mbti'));
+        assert.ok(indexName);
+        const healthyBytes = files.get(indexName);
+        assert.ok(healthyBytes);
+        const damaged = new Uint8Array(healthyBytes);
+        // First chunk's framed base payload after the two 40-byte headers.
+        damaged[128] ^= 1;
+        files.set(indexName, damaged);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+        files.set(indexName, healthyBytes);
+        assert.equal(await store.prepareExactLookupView(dictionaryName, ['猫']), null);
+
+        const reopened = new TermRecordOpfsStore();
+        reopened._recordsDirectoryHandle = createFakeDirectoryHandle(files);
+        await reopened._loadShardFiles(false);
+        assert.equal(await reopened.prepareExactLookupView(dictionaryName, ['猫']), null);
+        await reopened.ensureDictionariesLoaded([dictionaryName]);
+        assert.deepEqual(reopened.findTermIds(dictionaryName, '猫', 'expression'), [1]);
+    });
+});
+
 describe('TermRecordOpfsStore exact dictionary identity', () => {
     const names = ['Dictionary', ' Dictionary ', '\ufeffDictionary', 'Dictionary\t', ' '];
     /**
@@ -6372,5 +7133,212 @@ describe('TermRecordOpfsStore exact dictionary identity', () => {
         expect(reader.getDictionaryHealth('Damaged').status).toBe('reimportRequired');
         const unrelatedId = reader.findTermIds('Unrelated', '三', 'expression')[0];
         expect((await reader.getByIdsAsync([unrelatedId])).get(unrelatedId)?.dictionary).toBe('Unrelated');
+    });
+});
+
+/** @typedef {Parameters<TermRecordOpfsStore['appendBatchFromArtifactChunkResolvedContent']>[0]} ReferenceTableArtifactChunk */
+
+/**
+ * @param {string} dictionary
+ * @param {number} group
+ * @returns {ReferenceTableArtifactChunk & {resolvedContentReferences: NonNullable<ReferenceTableArtifactChunk['resolvedContentReferences']>}}
+ */
+function createReferenceTableChunk(dictionary, group) {
+    const count = 128;
+    const expressions = Array.from({length: count}, (_, row) => new TextEncoder().encode(`g${group}-row${row}`));
+    return createArtifactTermRecordChunkWithResolvedContent({
+        dictionary,
+        dictionaryTotalRows: 528299,
+        rowCount: count,
+        expressionBytesList: expressions,
+        readingBytesList: expressions,
+        readingEqualsExpressionList: new Uint8Array(count).fill(1),
+        scoreList: Int32Array.from({length: count}, (_, row) => (row % 5) - 2),
+        sequenceList: Int32Array.from({length: count}, (_, row) => group * count + row),
+    }, Uint32Array.from({length: count}, (_, row) => row % 3), Float64Array.of(16, 40, 100), Uint32Array.of(7, 9, 11));
+}
+
+/**
+ * @param {number} [groups=1]
+ * @returns {Promise<{writer: TermRecordOpfsStore, dictionary: string, files: Map<string, Uint8Array>, directory: FileSystemDirectoryHandle}>}
+ */
+async function importReferenceTableFixture(groups = 1) {
+    const dictionary = 'Reference table fields';
+    /** @type {Map<string, Uint8Array>} */
+    const files = new Map();
+    const directory = createFakeDirectoryHandle(files);
+    const writer = new TermRecordOpfsStore();
+    writer._recordsDirectoryHandle = directory;
+    writer.setRawTermBankSourceBytes(128 * 1024 * 1024);
+    writer.setImportExperiments({experimentalReferenceTableFields: true});
+    await writer.beginImportSession();
+    for (let group = 0; group < groups; ++group) {
+        await writer.appendBatchFromArtifactChunkResolvedContent(createReferenceTableChunk(dictionary, group), [], [], 'raw');
+    }
+    await writer.endImportSession();
+    return {writer, dictionary, files, directory};
+}
+
+/**
+ * @param {Map<string, Uint8Array>} files
+ * @returns {{name: string, bytes: Uint8Array, view: DataView, fieldsOffset: number, fieldsLength: number}}
+ */
+function getReferenceTableFile(files) {
+    const item = [...files].find(([name]) => name.endsWith('.mbti'));
+    if (typeof item === 'undefined') { throw new Error('Missing reference-table container'); }
+    const [name, bytes] = item;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(view.getUint32(76, true)).toBe(4);
+    const fieldsOffset = 80 + view.getUint32(56, true);
+    return {name, bytes, view, fieldsOffset, fieldsLength: bytes.byteLength - fieldsOffset};
+}
+
+describe('TermRecordOpfsStore persisted reference-table fields', () => {
+    test('reads legacy, compact, float64 and reference fields together after reopening', async () => {
+        const files = new Map();
+        const directory = createFakeDirectoryHandle(files);
+        const dictionary = 'Mixed field formats';
+        const writer = new TermRecordOpfsStore();
+        writer._recordsDirectoryHandle = directory;
+        writer.setImportExperiments({experimentalReferenceTableFields: true});
+        await writer.beginImportSession();
+        for (let group = 0; group < 4; ++group) {
+            let chunk = createReferenceTableChunk(dictionary, group);
+            if (group === 0) { chunk.resolvedContentReferences.lengths[2] = 70000; }
+            if (group === 1) { chunk = {...chunk}; }
+            if (group === 2) { chunk.scoreList = Float64Array.from({length: 128}, (_, i) => i + 0.5); }
+            if (group === 3) { chunk.resolvedContentReferences.offsets[0] = -1; }
+            await writer.appendBatchFromArtifactChunkResolvedContent(chunk, [], [], 'raw');
+        }
+        await writer.endImportSession();
+        expect(writer.getLastEndImportSessionMetrics()?.referenceTableFieldChunkCount).toBe(1);
+        const bytes = [...files].find(([name]) => name.endsWith('.mbti'))?.[1];
+        if (typeof bytes === 'undefined') { throw new Error('Missing mixed-format container'); }
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const formats = [];
+        let cursor = 40;
+        while (cursor < bytes.byteLength) {
+            const count = view.getUint32(cursor + 4, true);
+            const format = view.getUint32(cursor + 36, true);
+            formats.push(format);
+            cursor += 40 + view.getUint32(cursor + 16, true);
+            if (format === 1 || format === 3) {
+                cursor += count * (format === 1 ? 12 : 16);
+            } else {
+                const scores = view.getUint32(cursor + 8, true);
+                const references = format === 4 ? view.getUint32(cursor + 16, true) : 0;
+                cursor += format === 4 ? 20 + scores * 4 + references * 4 + Math.ceil(references / 2) * 4 + count * 4 : 16 + scores * 4 + count * 8;
+            }
+        }
+        expect(cursor).toBe(bytes.byteLength);
+        expect(formats).toEqual([1, 2, 3, 4]);
+        const reader = new TermRecordOpfsStore();
+        reader._recordsDirectoryHandle = directory;
+        await reader._loadShardFiles(false);
+        await reader.ensureDictionariesLoaded([dictionary]);
+        const records = await reader.getByIdsAsync(Array.from({length: 512}, (_, i) => i + 1));
+        expect(records.size).toBe(512);
+        for (let i = 0; i < 512; ++i) {
+            const row = i % 128;
+            const group = Math.floor(i / 128);
+            expect(records.get(i + 1)).toMatchObject({
+                expression: `g${group}-row${row}`,
+                entryContentOffset: group === 3 && row % 3 === 0 ? -1 : [16, 40, 100][row % 3],
+                entryContentLength: group === 0 && row % 3 === 2 ? 70000 : [7, 9, 11][row % 3],
+                score: group === 2 ? row + 0.5 : (row % 5) - 2,
+                sequence: i,
+            });
+        }
+    });
+
+    test('supports cold ID reservation, full hydration and scoped random-access reads', async () => {
+        const {writer, dictionary, files, directory} = await importReferenceTableFixture(3);
+        expect(writer.getLastEndImportSessionMetrics()?.referenceTableFieldChunkCount).toBe(3);
+        writer.publishExactLookupRoute(dictionary);
+        const scoped = await writer.prepareExactLookupView(dictionary, ['g1-row4']);
+        expect(scoped).not.toBeNull();
+        expect((await writer.getByIdsAsync([133], scoped)).get(133)).toMatchObject({
+            expression: 'g1-row4', entryContentOffset: 40, entryContentLength: 9, score: 2, sequence: 132,
+        });
+        const reader = new TermRecordOpfsStore();
+        reader._recordsDirectoryHandle = directory;
+        await reader._loadShardFiles(false);
+        reader._nextIdMayNeedShardScan = true;
+        await reader._ensureNextIdReadyForAppend(1);
+        expect(reader._nextId).toBe(385);
+        const index = [...files].find(([name]) => name.endsWith('.mbti'))?.[1];
+        expect(index).toBeDefined();
+        expect(reader._scanPersistentIndexMaxRecordId(/** @type {Uint8Array} */ (index))).toBe(384);
+        await reader.ensureDictionariesLoaded([dictionary]);
+        const ids = Array.from({length: 384}, (_, i) => i + 1);
+        const records = await reader.getByIdsAsync(ids);
+        expect(records.size).toBe(384);
+        for (let i = 0; i < ids.length; ++i) {
+            const row = i % 128;
+            expect(records.get(i + 1)).toMatchObject({
+                expression: `g${Math.floor(i / 128)}-row${row}`,
+                reading: `g${Math.floor(i / 128)}-row${row}`,
+                entryContentOffset: [16, 40, 100][row % 3],
+                entryContentLength: [7, 9, 11][row % 3],
+                score: (row % 5) - 2,
+                sequence: i,
+            });
+        }
+        expect(reader.getDictionaryHealth(dictionary).status).toBe('available');
+    });
+
+    test('repairs only derived lookup data and preserves exact authoritative reference fields', async () => {
+        const {dictionary, files, directory} = await importReferenceTableFixture();
+        const {name, bytes, view, fieldsOffset} = getReferenceTableFile(files);
+        const fields = bytes.slice(fieldsOffset);
+        view.setUint32(68, view.getUint32(68, true) ^ 1, true);
+        const reader = new TermRecordOpfsStore();
+        reader._recordsDirectoryHandle = directory;
+        await reader._loadShardFiles(false);
+        await reader.ensureDictionariesLoaded([dictionary]);
+        expect(reader.getDictionaryHealth(dictionary).status).toBe('available');
+        expect(files.get(name)?.subarray(fieldsOffset)).toEqual(fields);
+        expect((await reader.getByIdsAsync([1, 128])).size).toBe(2);
+    });
+
+    test.each(['reference-count-zero', 'reference-count-sentinel', 'reference-key', 'reference-key-sentinel', 'score-key', 'padding', 'checksum', 'truncation'])('fails closed on %s without replacing authoritative bytes', async (kind) => {
+        const {dictionary, files, directory} = await importReferenceTableFixture();
+        const {name, bytes, view, fieldsOffset, fieldsLength} = getReferenceTableFile(files);
+        const scoreCount = view.getUint32(fieldsOffset + 8, true);
+        const referenceCount = view.getUint32(fieldsOffset + 16, true);
+        const lengths = fieldsOffset + 20 + scoreCount * 4 + referenceCount * 4;
+        const keys = lengths + Math.ceil(referenceCount / 2) * 4;
+        if (kind === 'reference-count-zero') { view.setUint32(fieldsOffset + 16, 0, true); }
+        if (kind === 'reference-count-sentinel') { view.setUint32(fieldsOffset + 16, 65535, true); }
+        if (kind === 'reference-key') { view.setUint16(keys, referenceCount, true); }
+        if (kind === 'reference-key-sentinel') { view.setUint16(keys, 65535, true); }
+        if (kind === 'score-key') { view.setUint16(keys + 256, scoreCount, true); }
+        if (kind === 'padding') { view.setUint16(lengths + referenceCount * 2, 1, true); }
+        if (kind === 'checksum') { bytes[fieldsOffset + 20] ^= 1; }
+        if (kind === 'truncation') { files.set(name, bytes.slice(0, -1)); }
+        if (kind !== 'checksum' && kind !== 'truncation') {
+            view.setUint32(72, hashTermLookupKeyBytes(bytes.subarray(fieldsOffset, fieldsOffset + fieldsLength)), true);
+        }
+        const damaged = files.get(name)?.slice();
+        const reader = new TermRecordOpfsStore();
+        reader._recordsDirectoryHandle = directory;
+        await reader._loadShardFiles(false);
+        await reader.ensureDictionariesLoaded([dictionary]);
+        expect(reader.getDictionaryHealth(dictionary).status).toBe('reimportRequired');
+        expect((await reader.getByIdsAsync([1])).size).toBe(0);
+        expect(files.get(name)).toEqual(damaged);
+    });
+
+    test('retains pre-import bytes and clears format-use accounting after rollback', async () => {
+        const {writer, dictionary, files} = await importReferenceTableFixture();
+        const original = new Map([...files].map(([name, bytes]) => [name, Uint8Array.from(bytes)]));
+        const checkpoint = await writer.createImportCheckpoint();
+        writer.setImportExperiments({experimentalReferenceTableFields: true});
+        await writer.beginImportSession();
+        await writer.appendBatchFromArtifactChunkResolvedContent(createReferenceTableChunk(`${dictionary} new`, 1), [], [], 'raw');
+        await writer.rollbackImportSession(checkpoint);
+        expect(files).toEqual(original);
+        expect(writer._referenceTableFieldChunkCount).toBe(0);
+        expect(writer._experimentalReferenceTableFields).toBe(false);
     });
 });

@@ -82,6 +82,25 @@ test('directory and ZIP targets contain the same selected files and bytes', asyn
     }
 });
 
+test.each([
+    'js/dictionary/term-bank-wasm-parser-worker.js',
+    'js/dictionary/source-zip-media-preparation-worker.js',
+])('directory and ZIP builds replace %s without modifying source', async (member) => {
+    const value = await fixture();
+    await mkdir(value.builds);
+    const workerSource = join(value.source, member);
+    await mkdir(dirname(workerSource), {recursive: true});
+    await writeFile(workerSource, 'original worker');
+    const fileOverrides = new Map([[member, Buffer.from('bundled worker')]]);
+    const archive = join(value.builds, 'worker.zip');
+    await createDirectory(value.source, [], value.output, false, fileOverrides);
+    await createZip(value.source, [], archive, [], null, false, fileOverrides);
+    const zip = await JSZip.loadAsync(await readFile(archive), {checkCRC32: true});
+    expect(await zip.files[member].async('string')).toBe('bundled worker');
+    expect(await readFile(join(value.output, member), 'utf8')).toBe('bundled worker');
+    expect(await readFile(workerSource, 'utf8')).toBe('original worker');
+});
+
 test('failed directory copying leaves the previous build intact', async () => {
     const value = await fixture();
     await mkdir(value.output, {recursive: true});

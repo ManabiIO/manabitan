@@ -15,14 +15,23 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {buildTermLookupFilter} from './term-lookup-route.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
+import {verifyTermBankSourceCrc} from './term-bank-source-crc.js';
 import {parseJson} from '../core/json.js';
+import {tryCollectGlossaryImagePaths} from './dictionary-image-references.js';
+import {copyMediaDiagnosticKeys} from './dictionary-media-diagnostics.js';
+import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {RetryablePromiseCache} from '../core/retryable-promise-cache.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {createTermRecordPreinternedPlanBuilder} from './term-record-preinterned-plan.js';
 import {createRetiredLookupScratchAllocator} from './term-lookup-scratch.js';
+import {getNativeTermLookupEncoding, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from './term-lookup-index.js';
 import {MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS} from './term-lookup-index-preparation.js';
 import {getTermBankExperimentMask, snapshotTermBankExperiments} from './term-bank-experiments.js';
+import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
+import {registerOwnedTermContent} from './term-content-ownership.js';
+import {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
 
 const META_U32_FIELDS = 17;
 const U8_BACKSLASH = 0x5c;
@@ -38,6 +47,11 @@ const CONTENT_META_U32_FIELDS = 4;
 const CONTENT_SIGNATURE_U32_FIELDS = 3;
 const DEFAULT_ROW_CHUNK_SIZE = 2048;
 const INITIAL_META_ROWS_PER_SOURCE = 10_000;
+const SPARSE_STRUCTURED_BANK_ROWS_PER_SOURCE = 2500;
+const SPARSE_STRUCTURED_BANK_MIN_BYTES = 1024 * 1024;
+const SPARSE_STRUCTURED_BANK_MAX_BYTES = 5 * 1024 * 1024;
+const SPARSE_STRUCTURED_BANK_SAMPLE_BYTES = 512;
+const SPACED_STRUCTURED_GLOSSARY_MARKER = new TextEncoder().encode('"type": "structured-content"');
 const OVERLAPPED_SOURCE_GROUP_COUNT = 1;
 const DEFAULT_PARALLEL_SOURCE_WORKER_COUNT = 2;
 const HIGH_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 5;
@@ -47,24 +61,38 @@ const MID_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 3;
 const LOW_MEMORY_DEVICE_GIB = 4;
 const PLAIN_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 4;
 const MEDIA_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 3;
+// The cursor is qualified for long queues. Shorter queues keep their existing policy.
+const MIN_WINDOWS_FOR_INCREMENTAL_SOURCE_ACTIVATION = 4;
+const TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT = 12;
 const LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES = 24 * 1024 * 1024;
 const PARALLEL_WORKER_READY_TIMEOUT_MS = 60_000;
 const PARALLEL_WORKER_PARSE_TIMEOUT_MS = 300_000;
 const PARALLEL_WORKER_CANCELLATION_POLL_MS = 25;
+const OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES = 512 * 1024 * 1024;
 const LOW_MEMORY_PARALLEL_SOURCE_LIMIT_BYTES = 64 * 1024 * 1024;
 const MAX_WASM32_BUFFER_BYTES = 0xffffffff;
 const MAX_WASM_MEDIA_BATCH_BYTES = 4 * 1024 * 1024;
-const MAX_WASM_MEDIA_BATCH_SOURCES = 256;
+// Match the source-media packer's existing maximum relative range overhead.
+// eslint-disable-next-line @stylistic/semi
+const MAX_WASM_MEDIA_INPUT_GAP_RATIO = 1 / 8
+const CRC_REUSE_MIN_SOURCE_BYTES = 4 * 1024 * 1024;
+const CRC_REUSE_MIN_COMPRESSION_RATIO = 32;
 const U32_NULL = 0xffffffff;
 const MAX_META_ROW_CAPACITY = Math.floor(0xffffffff / (META_U32_FIELDS * 4));
 const EMPTY_UINT8_ARRAY = new Uint8Array(0);
+const EMPTY_UINT32_ARRAY = new Uint32Array(0);
+const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {{expression: string, reading: string, expressionBytes?: Uint8Array, readingBytes?: Uint8Array, readingEqualsExpression?: boolean, definitionTags: string, rules: string, score: number, glossaryJson: string, glossaryJsonBytes?: Uint8Array, glossaryMayContainMedia?: boolean, sequence: number|null, termTags: string, termEntryContentHash1?: number, termEntryContentHash2?: number, termEntryContentBytes: Uint8Array}} ParsedTermBankRow */
-/** @typedef {{rowCount: number, contentRowStart?: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: Uint8Array, scoreList: Int32Array|Float64Array, sequenceList: Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List: Uint32Array, contentHash2List: Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentMetaList?: Uint32Array, contentUniqueIndexList: Uint32Array|null, contentDedupPlan: import('core').SafeAny|null, useResolvedContentReferences?: boolean, releaseBorrowedContent?: () => void, termRecordPreinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, preparedLookupIndexEncodeMs?: number, mediaRows: Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>}>}} TermBankColumnChunk */
-/** @typedef {{type?: unknown, id?: unknown, rowCount?: unknown, resultSentEpochMs?: unknown, borrowsWorkerMemory?: unknown, chunk?: unknown, profile?: unknown, error?: unknown}} ParallelParserWorkerMessage */
+/** @typedef {{rowCount: number, contentRowStart?: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: Uint8Array, scoreList: Int32Array|Float64Array, sequenceList: Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List: Uint32Array, contentHash2List: Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentBytesLength?: number, contentMetaList?: Uint32Array, contentMetaByUniqueIndex?: boolean, contentUniqueIndexList: Uint32Array|null, contentDedupPlan: import('core').SafeAny|null, useResolvedContentReferences?: boolean, releaseBorrowedContent?: () => void, termRecordPreinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, preparedLookupIndexEncodeMs?: number, mediaRows: Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>, imagePaths?: string[]}>}} TermBankColumnChunk */
+/** @typedef {{rowIndexes: Uint32Array, pathEnds: Uint32Array, paths: string[], diagnosticKeys: import('dictionary-importer').MediaImportDiagnosticKeys}} ProjectedMediaReferences */
+/** @typedef {TermBankColumnChunk & {projectedMedia?: ProjectedMediaReferences}} ProjectedTermBankColumnChunk */
+/** @typedef {{type?: unknown, id?: unknown, rowCount?: unknown, resultSentEpochMs?: unknown, borrowsWorkerMemory?: unknown, ownsContentBytes?: unknown, chunk?: unknown, profile?: unknown, error?: unknown}} ParallelParserWorkerMessage */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {Uint8Array|CompressedTermBankSource} ParallelTermBankSourceValue */
-/** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
+/** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
+/** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -72,19 +100,23 @@ const EMPTY_UINT8_ARRAY = new Uint8Array(0);
  * initialContentBytesPerRow?: number,
  * mediaHintFastScan?: boolean,
  * validateGlossaryTypes?: boolean,
+ * projectImagePaths?: boolean,
+ * ownContentBytes?: boolean,
  * maxPendingChunks?: number,
  * computeContentHashes?: boolean,
  * emitContentSlab?: boolean,
+ * compactContentMetadata?: boolean,
  * emitTokenBinaryContent?: boolean,
  * useNativeStringPlan?: boolean,
  * emitTermByteLists?: boolean,
  * singleChunk?: boolean,
  * prepareLookupIndexes?: boolean,
+ * prepareLookupRoute?: boolean,
  * }} TermBankColumnParserOptions
  */
 /** @typedef {{stringLengths: Uint16Array, stringOffsets: Uint32Array, stringHashes: Uint32Array, stringsBuffer: Uint8Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array, readingEqualsExpressionList: Uint8Array, scoreList: Int32Array, sequenceList: Int32Array}} FusedTermStringPlan */
-/** @typedef {{experiments?: ReturnType<typeof snapshotTermBankExperiments>, fusedParseAttempts?: number, fusedParseFallbacks?: number, discardedFusedParseMs?: number, discardedFusedRows?: number, bankSpanCount?: number, escapedKeyDecodeCount?: number, validatedGlossaryReuseCount?: number, globalExactContentReuseCount?: number, fastGlossaryNormalizationCount?: number, fastGlossaryNormalizationFallbackCount?: number, fusedSingleBankGroups?: number, maxWasmHeapBytes?: number}} TermBankExperimentProfile */
-/** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
+/** @typedef {{experiments?: ReturnType<typeof snapshotTermBankExperiments>, fusedParseAttempts?: number, fusedParseFallbacks?: number, discardedFusedParseMs?: number, discardedFusedRows?: number, bankSpanCount?: number, escapedKeyDecodeCount?: number, validatedGlossaryReuseCount?: number, globalExactContentReuseCount?: number, fastGlossaryNormalizationCount?: number, fastGlossaryNormalizationFallbackCount?: number, fusedSingleBankGroups?: number, maxWasmHeapBytes?: number, compactContentMetadataGroups?: number, compactContentMetadataBytesAvoided?: number, mediaHintRowsSkipped?: number}} TermBankExperimentProfile */
+/** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, mediaHintPresent?: boolean, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
 const wasmCache = new RetryablePromiseCache();
 const wasmModuleCache = new RetryablePromiseCache();
 /** @type {WebAssembly.Module|null} */
@@ -93,13 +125,56 @@ let suppliedWasmModule = null;
 // Tokens are fields within JSON, not standalone documents with a BOM.
 /** @type {TextDecoder} */
 const textDecoder = new TextDecoder('utf-8', {ignoreBOM: true});
+const glossaryJsonDecoder = new TextDecoder();
 /** @type {TextEncoder} */
 const textEncoder = new TextEncoder();
 
-/** @type {(TermBankExperimentProfile & {bufferSetupMs: number, allocationMs: number, nativeStringPlanAllocationMs?: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, rowDecodeMs: number, nativeStringPlanMs?: number, nativeStringPlanChunkCount?: number, nativeStringPlanFallbackChunkCount?: number, chunkDispatchMs: number, sourcePreparationMs?: number, sourceDeliveryMs?: number, sourceTransferredBytes?: number, sourceInflateMs?: number, sourceCompressedBytes?: number, sourceUncompressedBytes?: number, resultCopyMs?: number, resultDeliveryMs?: number, orderedSinkWaitMs?: number, borrowedContentResultCount?: number, nativeLookupScratchReusedBytes?: number, nativeLookupScratchReuseGroups?: number, nativeLookupScratchReuseMisses?: number, nativeSegmentedLookupSegments?: number, directLookupArenaSegments?: number, directLookupArenaCopiedBytesAvoided?: number, lookupCompactionSourceValidationPasses?: number, nativeSegmentedLookupFallbacks?: number, lookupIndexPrepareMs?: number, lookupIndexCompactMs?: number, lookupIndexEncodeMs?: number, rowCount: number, metaCapacity: number, metaAllocatedBytes: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, chunkCount: number, chunkSize: number, maxPendingChunks: number, minimalDecode: boolean, includeContentMetadata: boolean, copyContentBytes: boolean, reuseExpressionForReadingDecode: boolean, skipTagRuleDecode: boolean, lazyGlossaryDecode: boolean, mediaHintFastScan: boolean, parallelWorkerCount?: number, parallelPipelineGroupsPerWorker?: number, parallelGroupCount?: number, parallelWorkerWallMs?: number, parallelSourceReadWallMs?: number})|null} */
+/** @type {(TermBankExperimentProfile & {bufferSetupMs: number, allocationMs: number, nativeStringPlanAllocationMs?: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, rowDecodeMs: number, nativeStringPlanMs?: number, nativeStringPlanChunkCount?: number, nativeStringPlanFallbackChunkCount?: number, chunkDispatchMs: number, sourcePreparationMs?: number, sourceDeliveryMs?: number, sourceTransferredBytes?: number, sourceInflateMs?: number, sourceCrcMs?: number, sourceCrcScannedBytes?: number, sourceCrcReusedBytes?: number, sourceCrcReusedGlossaryCount?: number, sourceCompressedBytes?: number, sourceUncompressedBytes?: number, maxDenseFormMetaCapacity?: number, maxCompressedRetryInputBytes?: number, resultCopyMs?: number, resultDeliveryMs?: number, orderedSinkWaitMs?: number, borrowedContentResultCount?: number, nativeLookupScratchReusedBytes?: number, nativeLookupScratchReuseGroups?: number, nativeLookupScratchReuseMisses?: number, nativeSegmentedLookupSegments?: number, directLookupArenaSegments?: number, directLookupArenaCopiedBytesAvoided?: number, lookupCompactionSourceValidationPasses?: number, nativeSegmentedLookupFallbacks?: number, lookupIndexPrepareMs?: number, lookupIndexCompactMs?: number, lookupIndexEncodeMs?: number, rowCount: number, metaCapacity: number, metaAllocatedBytes: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, chunkCount: number, chunkSize: number, maxPendingChunks: number, minimalDecode: boolean, includeContentMetadata: boolean, copyContentBytes: boolean, reuseExpressionForReadingDecode: boolean, skipTagRuleDecode: boolean, lazyGlossaryDecode: boolean, mediaHintFastScan: boolean, parallelWorkerCount?: number, parallelRetiredWorkerCount?: number, parallelPipelineGroupsPerWorker?: number, parallelGroupCount?: number, parallelWorkerWallMs?: number, parallelSourceReadWallMs?: number, parallelOwnedContentBytes?: number, parallelPeakQueuedOwnedContentBytes?: number})|null} */
 let lastTermBankWasmParseProfile = null;
 /** @type {string|null} */
 let lastParallelParserSkipReason = null;
+/** @type {WeakMap<ParallelTermBankSourceLoaders, {estimatedByteLengths: number[], loaders: ParallelTermBankSourceLoaders, sizes: number[]}>} */
+const finalParallelSourceRuns = new WeakMap();
+
+/**
+ * The importer alone knows whether a lazy plan exhausts its remaining source
+ * files. Bind that proof to the exact arrays used by one host-side parser call;
+ * ordinary parser options and worker messages cannot request retirement.
+ * @param {{files: object[], loaders: ParallelTermBankSourceLoaders, estimatedByteLengths: number[]}} plan
+ * @param {object[]} sourceFiles
+ * @param {number} startIndex
+ */
+export function registerFinalParallelTermBankSourceRun(plan, sourceFiles, startIndex) {
+    finalParallelSourceRuns.delete(plan.loaders);
+    if (
+        !Number.isSafeInteger(startIndex) || startIndex < 0 ||
+        plan.files.length === 0 || startIndex + plan.files.length !== sourceFiles.length ||
+        plan.loaders.length !== plan.files.length || plan.estimatedByteLengths.length !== plan.files.length ||
+        !plan.files.every((file, index) => file === sourceFiles[startIndex + index])
+    ) { return; }
+    finalParallelSourceRuns.set(plan.loaders, {
+        estimatedByteLengths: plan.estimatedByteLengths,
+        loaders: [...plan.loaders],
+        sizes: [...plan.estimatedByteLengths],
+    });
+}
+
+/**
+ * @param {ParallelTermBankSourceLoaders} loaders
+ * @param {number[]} estimatedByteLengths
+ * @returns {boolean}
+ */
+function consumeFinalParallelTermBankSourceRun(loaders, estimatedByteLengths) {
+    const proof = finalParallelSourceRuns.get(loaders);
+    finalParallelSourceRuns.delete(loaders);
+    return (
+        typeof proof !== 'undefined' &&
+        proof.estimatedByteLengths === estimatedByteLengths &&
+        proof.loaders.length === loaders.length && proof.sizes.length === estimatedByteLengths.length &&
+        proof.loaders.every((load, index) => load === loaders[index]) &&
+        proof.sizes.every((size, index) => size === estimatedByteLengths[index])
+    );
+}
 
 export class TermBankWasmResourceError extends Error {
     /** @param {string} message */
@@ -174,12 +249,15 @@ async function getWasm() {
             wasm_get_last_parse_capacity: exports.wasm_get_last_parse_capacity,
             wasm_get_last_content_capacity: exports.wasm_get_last_content_capacity,
             inflate_and_join_term_banks: exports.inflate_and_join_term_banks,
+            verify_term_bank_source_crcs: typeof exports.verify_term_bank_source_crcs === 'function' ? exports.verify_term_bank_source_crcs : void 0,
             inflate_zip_media_batch: exports.inflate_zip_media_batch,
+            project_single_glossary_image_path: typeof exports.project_single_glossary_image_path === 'function' ? exports.project_single_glossary_image_path : void 0,
             parse_term_bank: exports.parse_term_bank,
             parse_term_bank_with_media_hints: exports.parse_term_bank_with_media_hints,
             parse_and_encode_term_bank_token_binary_dedup: exports.parse_and_encode_term_bank_token_binary_dedup,
             build_term_string_plan: exports.build_term_string_plan,
             encode_term_lookup_index: exports.encode_term_lookup_index,
+            hash_term_lookup_index_section: typeof exports.hash_term_lookup_index_section === 'function' ? exports.hash_term_lookup_index_section : void 0,
             compact_term_lookup_keys: typeof exports.compact_term_lookup_keys === 'function' ? exports.compact_term_lookup_keys : void 0,
             encode_term_content: exports.encode_term_content,
             encode_term_content_no_hash: exports.encode_term_content_no_hash,
@@ -195,9 +273,10 @@ async function getWasm() {
  * operation.
  * @param {CompressedTermBankSource[]} sources
  * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @param {boolean} [reuseGlossaryCrc] Internal worker transaction; verify before publishing results.
  * @returns {Promise<PreloadedTermBankSource>}
  */
-export async function inflateCompressedTermBankSourcesWasm(sources, options = {}) {
+export async function inflateCompressedTermBankSourcesWasm(sources, options = {}, reuseGlossaryCrc = false) {
     const experiments = snapshotTermBankExperiments(options);
     if (!Array.isArray(sources) || sources.length === 0) {
         throw new TypeError('Compressed term-bank sources are empty');
@@ -227,21 +306,32 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
     }
 
     const wasm = await getWasm();
+    // Reuse is profitable only for highly repetitive source groups. Every other
+    // caller keeps immediate whole-bank CRC validation, including standalone
+    // inflation and source groups without the fused glossary witness proof.
+    const deferCrc = reuseGlossaryCrc && sources.length > 1 &&
+    experiments.experimentalValidatedGlossaryReuse && !experiments.experimentalSkipFusedParse &&
+    uncompressedBytes >= CRC_REUSE_MIN_SOURCE_BYTES &&
+    compressedBytes <= Math.floor(uncompressedBytes / CRC_REUSE_MIN_COMPRESSION_RATIO) &&
+    typeof wasm.verify_term_bank_source_crcs === 'function';
     wasm.wasm_reset_heap();
-    const inputPtr = allocateWasmBuffer(wasm, compressedBytes, 'compressed term-bank input');
-    const inputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank offset');
-    const compressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank length');
-    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'uncompressed term-bank length');
-    const compressionMethodsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'term-bank compression method');
+    // Decoded banks and deferred CRC metadata outlive inflation. Keep them in
+    // a prefix so later parser allocations can reuse the compressed scratch.
+    const outputCapacity = uncompressedBytes + 2;
+    const outputPtr = allocateWasmBuffer(wasm, outputCapacity, 'inflated term-bank output');
     const signaturesPtr = allocateWasmBuffer(wasm, sources.length * 4, 'term-bank CRC');
+    const crcStatsPtr = deferCrc ? allocateWasmBuffer(wasm, 12, 'source CRC stats') : 0;
     // Multiple source banks are independent JSON documents. Keep their bounds
     // through inflation so the native cursor validates each bank separately.
     const preserveBankBoundaries = sources.length > 1 || experiments.experimentalTermBankSpans;
     const bankSpansPtr = preserveBankBoundaries ?
         allocateWasmBuffer(wasm, sources.length * 8, 'term-bank spans') :
 0;
-    const outputCapacity = uncompressedBytes + 2;
-    const outputPtr = allocateWasmBuffer(wasm, outputCapacity, 'inflated term-bank output');
+    const inputPtr = allocateWasmBuffer(wasm, compressedBytes, 'compressed term-bank input');
+    const inputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank offset');
+    const compressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'compressed term-bank length');
+    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'uncompressed term-bank length');
+    const compressionMethodsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'term-bank compression method');
     const heap = new Uint8Array(wasm.memory.buffer);
     const inputOffsets = new Uint32Array(wasm.memory.buffer, inputOffsetsPtr, sources.length);
     const compressedLengths = new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, sources.length);
@@ -260,7 +350,7 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
         inputOffset += source.compressedSize;
     }
     const startedAt = safePerformance.now();
-    const jsonLength = wasm.inflate_and_join_term_banks(
+    let jsonLength = wasm.inflate_and_join_term_banks(
         inputPtr,
         compressedBytes,
         inputOffsetsPtr,
@@ -272,7 +362,27 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
         outputPtr,
         outputCapacity,
         bankSpansPtr,
+        deferCrc ? 1 : 0,
     );
+    if (deferCrc && jsonLength < 0) {
+        // Preserve the original per-bank failure order: an earlier CRC error
+        // must still precede a later DEFLATE/wrapper error, and vice versa.
+        // The input and all metadata remain disjoint from the output arena.
+        jsonLength = wasm.inflate_and_join_term_banks(
+            inputPtr,
+            compressedBytes,
+            inputOffsetsPtr,
+            compressedLengthsPtr,
+            uncompressedLengthsPtr,
+            compressionMethodsPtr,
+            signaturesPtr,
+            sources.length,
+            outputPtr,
+            outputCapacity,
+            bankSpansPtr,
+            0,
+        );
+    }
     const inflateMs = Math.max(0, safePerformance.now() - startedAt);
     if (jsonLength < 0) {
         const messages = new Map([
@@ -291,6 +401,13 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
     if (jsonLength < 2 || jsonLength > outputCapacity) {
         throw new Error('Compressed term-bank source returned an invalid JSON length');
     }
+    // Inflation and its failure-order retry are finished. The bump allocator
+    // does not clear reserved bytes; retain the exact live prefix synchronously
+    // and let parsing overwrite only the now-unused input and descriptors.
+    wasm.wasm_reset_heap();
+    if (wasm.wasm_alloc(inputPtr - outputPtr) !== outputPtr) {
+        throw new Error('Inflated term-bank source reservation moved unexpectedly');
+    }
     return {
         wasm,
         jsonPtr: outputPtr,
@@ -298,6 +415,8 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
         sourceCount: sources.length,
         bankSpansPtr,
         bankSpanCount: bankSpansPtr === 0 ? 0 : sources.length,
+        crcSignaturesPtr: deferCrc ? signaturesPtr : 0,
+        crcStatsPtr,
         inflateMs,
         compressedBytes,
         uncompressedBytes,
@@ -310,20 +429,41 @@ export async function inflateCompressedTermBankSourcesWasm(sources, options = {}
  * @returns {Promise<{sources: Uint8Array[], inflateMs: number, compressedBytes: number, uncompressedBytes: number}>}
  */
 export async function inflateCompressedZipMediaBatchWasm(sources) {
+    return await processCompressedZipMediaBatchWasm(sources, true);
+}
+
+/**
+ * Validates all CRCs and decoded lengths with one reusable DEFLATE scratch
+ * span. Stored payloads are checked in place without decoded output copies.
+ * @param {CompressedTermBankSource[]} sources
+ * @returns {Promise<void>}
+ */
+export async function validateCompressedZipMediaBatchWasm(sources) {
+    await processCompressedZipMediaBatchWasm(sources, false);
+}
+
+/**
+ * @param {CompressedTermBankSource[]} sources
+ * @param {boolean} retainDecodedSources
+ * @returns {Promise<{sources: Uint8Array[], inflateMs: number, compressedBytes: number, uncompressedBytes: number}>}
+ */
+async function processCompressedZipMediaBatchWasm(sources, retainDecodedSources) {
     if (!Array.isArray(sources) || sources.length === 0) {
         throw new TypeError('Compressed ZIP media sources are empty');
     }
-    if (sources.length > MAX_WASM_MEDIA_BATCH_SOURCES) {
+    if (sources.length > RAW_ZIP_BATCH_MAX_FILES) {
         throw new TermBankWasmResourceError('Compressed ZIP media batch exceeds its source count budget');
     }
     let compressedBytes = 0;
     let uncompressedBytes = 0;
+    let maxDeflateBytes = 0;
     for (const [index, source] of sources.entries()) {
         if (!isCompressedTermBankSource(source)) {
             throw new TypeError(`Compressed ZIP media source ${index + 1} metadata is invalid`);
         }
         compressedBytes += source.compressedSize;
         uncompressedBytes += source.uncompressedSize;
+        if (source.compressionMethod === 8) { maxDeflateBytes = Math.max(maxDeflateBytes, source.uncompressedSize); }
     }
     if (
         !Number.isSafeInteger(compressedBytes) || compressedBytes > MAX_WASM_MEDIA_BATCH_BYTES ||
@@ -334,26 +474,38 @@ export async function inflateCompressedZipMediaBatchWasm(sources) {
 
     const wasm = await getWasm();
     wasm.wasm_reset_heap();
-    const inputPtr = allocateWasmBuffer(wasm, compressedBytes, 'ZIP media input');
+    /* eslint-disable @stylistic/semi */
+    const sharedInput = retainDecodedSources ? null : getSharedMediaInputRange(sources, compressedBytes, wasm.memory.buffer)
+    const inputLength = sharedInput === null ? compressedBytes : sharedInput.byteLength
+    const inputPtr = allocateWasmBuffer(wasm, inputLength, 'ZIP media input')
+    /* eslint-enable @stylistic/semi */
     const inputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media input offset');
     const compressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media compressed length');
     const uncompressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media uncompressed length');
     const compressionMethodsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media compression method');
     const signaturesPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media CRC');
-    const outputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media output offset');
-    const outputPtr = allocateWasmBuffer(wasm, uncompressedBytes, 'ZIP media output');
+    const outputOffsetsPtr = retainDecodedSources ? allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media output offset') : 0;
+    const outputCapacity = retainDecodedSources ? uncompressedBytes : maxDeflateBytes;
+    const outputPtr = allocateWasmBuffer(wasm, outputCapacity, 'ZIP media output');
     const input = new Uint8Array(wasm.memory.buffer);
     const inputOffsets = new Uint32Array(wasm.memory.buffer, inputOffsetsPtr, sources.length);
     const compressedLengths = new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, sources.length);
     const uncompressedLengths = new Uint32Array(wasm.memory.buffer, uncompressedLengthsPtr, sources.length);
     const compressionMethods = new Uint32Array(wasm.memory.buffer, compressionMethodsPtr, sources.length);
     const signatures = new Uint32Array(wasm.memory.buffer, signaturesPtr, sources.length);
-    const outputOffsets = new Uint32Array(wasm.memory.buffer, outputOffsetsPtr, sources.length);
+    // eslint-disable-next-line @stylistic/semi
+    if (sharedInput !== null) { input.set(sharedInput, inputPtr) }
     let inputOffset = 0;
     for (let i = 0; i < sources.length; ++i) {
         const source = sources[i];
-        input.set(source.bytes, inputPtr + inputOffset);
-        inputOffsets[i] = inputOffset;
+        /* eslint-disable @stylistic/semi */
+        if (sharedInput === null) {
+            input.set(source.bytes, inputPtr + inputOffset)
+            inputOffsets[i] = inputOffset
+        } else {
+            inputOffsets[i] = source.bytes.byteOffset - sharedInput.byteOffset
+        }
+        /* eslint-enable @stylistic/semi */
         compressedLengths[i] = source.compressedSize;
         uncompressedLengths[i] = source.uncompressedSize;
         compressionMethods[i] = source.compressionMethod;
@@ -363,7 +515,7 @@ export async function inflateCompressedZipMediaBatchWasm(sources) {
     const startedAt = safePerformance.now();
     const outputLength = wasm.inflate_zip_media_batch(
         inputPtr,
-        compressedBytes,
+        inputLength,
         inputOffsetsPtr,
         compressedLengthsPtr,
         uncompressedLengthsPtr,
@@ -371,7 +523,7 @@ export async function inflateCompressedZipMediaBatchWasm(sources) {
         signaturesPtr,
         sources.length,
         outputPtr,
-        uncompressedBytes,
+        outputCapacity,
         outputOffsetsPtr,
     );
     const inflateMs = Math.max(0, safePerformance.now() - startedAt);
@@ -389,10 +541,42 @@ export async function inflateCompressedZipMediaBatchWasm(sources) {
     if (outputLength !== uncompressedBytes) {
         throw new Error('Compressed ZIP media batch returned an invalid byte length');
     }
+    if (!retainDecodedSources) {
+        return {sources: [], inflateMs, compressedBytes, uncompressedBytes};
+    }
+    const outputOffsets = new Uint32Array(wasm.memory.buffer, outputOffsetsPtr, sources.length);
     const output = new Uint8Array(wasm.memory.buffer, outputPtr, outputLength);
     const decoded = sources.map((source, index) => output.slice(outputOffsets[index], outputOffsets[index] + source.uncompressedSize));
     return {sources: decoded, inflateMs, compressedBytes, uncompressedBytes};
 }
+
+/* eslint-disable @stylistic/semi */
+/**
+ * Raw media batches borrow payload views into one bounded archive range. Copy
+ * that range once when its gaps are small, preserving each payload's exact
+ * bounds and the existing input arena limit. Other layouts keep compact copies.
+ * @param {CompressedTermBankSource[]} sources
+ * @param {number} compressedBytes
+ * @param {ArrayBuffer} outputBuffer
+ * @returns {Uint8Array<ArrayBuffer>|null}
+ */
+function getSharedMediaInputRange(sources, compressedBytes, outputBuffer) {
+    if (sources.length < 2) { return null }
+    const first = sources[0].bytes
+    const buffer = first.buffer
+    if (!(buffer instanceof ArrayBuffer) || buffer === outputBuffer || Reflect.get(buffer, 'resizable') === true) { return null }
+    const start = first.byteOffset
+    let end = start + first.byteLength
+    for (let i = 1; i < sources.length; ++i) {
+        const bytes = sources[i].bytes
+        if (bytes.buffer !== buffer || bytes.byteOffset < end) { return null }
+        end = bytes.byteOffset + bytes.byteLength
+    }
+    const length = end - start
+    if (length > MAX_WASM_MEDIA_BATCH_BYTES || length - compressedBytes > compressedBytes * MAX_WASM_MEDIA_INPUT_GAP_RATIO) { return null }
+    return new Uint8Array(buffer, start, length)
+}
+/* eslint-enable @stylistic/semi */
 
 /** @returns {Promise<void>} */
 export async function initializeTermBankWasmParser() {
@@ -418,11 +602,13 @@ export function consumeLastParallelParserSkipReason() {
 /**
  * @param {Uint32Array} rowToUniqueIndex
  * @param {number} uniqueCount
+ * @param {{metas: Uint32Array, rows: number[]}|null} media
  * @returns {Uint32Array}
  * @throws {Error} If the native dedupe projection is incomplete or unordered.
  */
-function buildContentUniqueRowIndexes(rowToUniqueIndex, uniqueCount) {
+function buildContentUniqueRowIndexes(rowToUniqueIndex, uniqueCount, media) {
     const uniqueRowIndexes = new Uint32Array(uniqueCount);
+    const seenMediaContent = media === null ? null : new Uint8Array(uniqueCount);
     let nextUniqueIndex = 0;
     for (let rowIndex = 0; rowIndex < rowToUniqueIndex.length; ++rowIndex) {
         const uniqueIndex = rowToUniqueIndex[rowIndex];
@@ -433,6 +619,11 @@ function buildContentUniqueRowIndexes(rowToUniqueIndex, uniqueCount) {
                 throw new RangeError(`Native term content unique index is invalid at row ${rowIndex}`);
             }
             throw new Error(`Native term content unique index ${uniqueIndex} is out of order`);
+        }
+        if (media !== null && seenMediaContent !== null && media.metas[rowIndex * META_U32_FIELDS + 14] === 1 && seenMediaContent[uniqueIndex] === 0) {
+            // The first raw hint can appear after an equivalent canonical row.
+            seenMediaContent[uniqueIndex] = 1;
+            media.rows.push(rowIndex);
         }
     }
     if (nextUniqueIndex !== uniqueCount) {
@@ -660,6 +851,107 @@ function tokenBytesEqual(source, startA, lengthA, startB, lengthB) {
 }
 
 /**
+ * Size the fused row tables for compact format-3 banks with short linked
+ * glossaries. Samples affect allocation only. The native parser still validates
+ * every row and a missed estimate still takes its normal fallback.
+ * @param {PreloadedTermBankSource|null} source
+ * @param {number} [defaultCapacity]
+ * @returns {number} Zero when the group keeps its ordinary allocation policy.
+ */
+export function estimateDenseFormBankRows(source, defaultCapacity = Math.min(
+    MAX_META_ROW_CAPACITY,
+    Math.max(8192, (source?.sourceCount ?? 1) * INITIAL_META_ROWS_PER_SOURCE),
+)) {
+    const bankSpanCount = source?.bankSpanCount ?? 0;
+    const bankSpansPtr = source?.bankSpansPtr ?? 0;
+    if (
+        source === null || bankSpansPtr === 0 ||
+        bankSpanCount < 2 || bankSpanCount > 4
+    ) { return 0; }
+    const {wasm, jsonPtr, jsonLength} = source;
+    const spans = new Uint32Array(wasm.memory.buffer, bankSpansPtr, bankSpanCount * 2);
+    const windowSize = 4096;
+    let rows = 0;
+    for (let i = 0; i < spans.length; i += 2) {
+        const offset = spans[i];
+        const length = spans[i + 1];
+        if (length < 3 * windowSize || length > 4 * 1024 * 1024 || length > jsonLength - offset) { return 0; }
+        const bytes = new Uint8Array(wasm.memory.buffer, jsonPtr + offset, length);
+        let formPrefix = false;
+        // Keep the probe bounded: the compact form score/glossary prefix must
+        // appear near the start of each bank before any wider sampling.
+        for (let n = 0; n <= 123; ++n) {
+            if (bytes[n] === U8_COMMA && bytes[n + 1] === 0x30 && bytes[n + 2] === U8_COMMA &&
+            bytes[n + 3] === U8_ARRAY_OPEN && bytes[n + 4] === U8_ARRAY_OPEN) {
+                formPrefix = true;
+                break;
+            }
+        }
+        if (!formPrefix) { return 0; }
+        let endings = 0;
+        for (const begin of [0, Math.floor((length - windowSize) / 2), length - windowSize]) {
+            const window = bytes.subarray(begin, begin + windowSize);
+            let count = 0;
+            // The empty final term field and row separator are a cheap density
+            // signal; the native parser still validates every row.
+            for (let j = window.indexOf(U8_ARRAY_CLOSE, 3); j >= 3 && j + 3 < window.length;
+                j = window.indexOf(U8_ARRAY_CLOSE, j + 1)) {
+                if (window[j - 3] === U8_COMMA && window[j - 2] === U8_QUOTE && window[j - 1] === U8_QUOTE &&
+                window[j + 1] === U8_COMMA && window[j + 2] === U8_ARRAY_OPEN && window[j + 3] === U8_QUOTE) {
+                    ++count;
+                }
+            }
+            if (count < 16) { return 0; }
+            endings += count;
+        }
+        rows += Math.min(32768, Math.ceil(length * endings * 1.125 / (3 * windowSize)) + 1);
+    }
+    return rows >= 1.25 * defaultCapacity && rows <= 96 * 1024 ? rows : 0;
+}
+
+/**
+ * Use the sparse structured bank shape only as an allocation hint. Larger
+ * banks retain the normal capacity because the same marker occurs in dense
+ * banks. An underestimated group takes the existing uncapped-by-estimate
+ * fallback.
+ * @param {PreloadedTermBankSource|null} source
+ * @param {number} defaultCapacity
+ * @returns {number}
+ */
+function estimateFusedTermBankMetaCapacity(source, defaultCapacity) {
+    const bankSpanCount = source?.bankSpanCount ?? 0;
+    if (source === null || bankSpanCount < 4) { return defaultCapacity; }
+    const capacity = Math.max(8192, bankSpanCount * SPARSE_STRUCTURED_BANK_ROWS_PER_SOURCE);
+    if (capacity >= defaultCapacity) { return defaultCapacity; }
+    const {wasm, bankSpansPtr, jsonPtr, jsonLength} = source;
+    const spans = new Uint32Array(wasm.memory.buffer, bankSpansPtr, bankSpanCount * 2);
+    const marker = SPACED_STRUCTURED_GLOSSARY_MARKER;
+    for (let i = 0; i < spans.length; i += 2) {
+        const bankBytes = spans[i + 1];
+        if (
+            bankBytes < SPARSE_STRUCTURED_BANK_MIN_BYTES ||
+            bankBytes > SPARSE_STRUCTURED_BANK_MAX_BYTES ||
+            bankBytes > jsonLength - spans[i]
+        ) {
+            return defaultCapacity;
+        }
+        const sample = new Uint8Array(wasm.memory.buffer, jsonPtr + spans[i], SPARSE_STRUCTURED_BANK_SAMPLE_BYTES);
+        let match = false;
+        for (let start = sample.indexOf(U8_QUOTE); start >= 0 && start <= sample.length - marker.length;
+            start = sample.indexOf(U8_QUOTE, start + 1)) {
+            let length = 1;
+            while (length < marker.length && sample[start + length] === marker[length]) { ++length; }
+            if (length === marker.length) {
+                match = true;
+                break;
+            }
+        }
+        if (!match) { return defaultCapacity; }
+    }
+    return capacity;
+}
+
+/**
  * @param {Uint8Array|Uint8Array[]} contentBytes
  * @param {boolean} includeContentMetadata
  * @param {number} initialContentBytesPerRow
@@ -675,6 +967,31 @@ function tokenBytesEqual(source, startA, lengthA, startB, lengthB) {
  * @throws {Error}
  */
 async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse = true, preloadedSource = null, experiments = {}, validateGlossaryTypes = false) {
+    try {
+        return await parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse, preloadedSource, experiments, validateGlossaryTypes);
+    } finally {
+        // Allocation errors, native traps, and every early return still settle
+        // the original source CRC before an importer can select its fallback.
+        verifyTermBankSourceCrc(preloadedSource);
+    }
+}
+
+/**
+ * @param {Uint8Array|Uint8Array[]} contentBytes
+ * @param {boolean} includeContentMetadata
+ * @param {number} initialContentBytesPerRow
+ * @param {boolean} mediaHintFastScan
+ * @param {boolean} computeContentHashes
+ * @param {boolean} emitTokenBinaryContent
+ * @param {boolean} deduplicateContent
+ * @param {boolean} [allowFusedParse]
+ * @param {PreloadedTermBankSource|null} [preloadedSource]
+ * @param {import('dictionary-importer').ImportExperiments} [experiments]
+ * @param {boolean} [validateGlossaryTypes]
+ * @returns {Promise<ParsedTermBankWasmBuffers>}
+ * @throws {Error}
+ */
+async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse = true, preloadedSource = null, experiments = {}, validateGlossaryTypes = false) {
     const sourceArrays = Array.isArray(contentBytes) ? contentBytes : [contentBytes];
     // Every multi-bank route must retain source boundaries until the native
     // term-bank cursor has validated each source as a complete JSON array.
@@ -775,37 +1092,48 @@ async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, in
     );
     if (useFusedParse) {
         tStart = Date.now();
-        const outPtr = wasm.wasm_alloc(initialMetaCapacity * META_U32_FIELDS * 4);
-        const contentMetaPtr = wasm.wasm_alloc(initialMetaCapacity * CONTENT_META_U32_FIELDS * 4);
+        const denseFormRows = typeof preloadedSource?.denseFormMetaCapacity !== 'undefined' ?
+            preloadedSource.denseFormMetaCapacity :
+            0;
+        const fusedMetaCapacity = denseFormRows || estimateFusedTermBankMetaCapacity(preloadedSource, initialMetaCapacity);
+        const outPtr = wasm.wasm_alloc(fusedMetaCapacity * META_U32_FIELDS * 4);
+        const contentMetaPtr = wasm.wasm_alloc(fusedMetaCapacity * CONTENT_META_U32_FIELDS * 4);
         let contentHashTableSize = 1;
-        while (contentHashTableSize < initialMetaCapacity * 2) { contentHashTableSize *= 2; }
+        while (contentHashTableSize < fusedMetaCapacity * 2) { contentHashTableSize *= 2; }
         const contentHashTablePtr = wasm.wasm_alloc(contentHashTableSize * 4);
         const rawContentHashTablePtr = experiments.experimentalGlobalExactContentReuse ?
             wasm.wasm_alloc(contentHashTableSize * 4) :
             0;
         const rawContentHashesPtr = experiments.experimentalGlobalExactContentReuse ?
-            wasm.wasm_alloc(initialMetaCapacity * 4) :
+            wasm.wasm_alloc(fusedMetaCapacity * 4) :
             0;
-        const contentUniqueIndexesPtr = wasm.wasm_alloc(initialMetaCapacity * 4);
+        const glossaryWitnessesPtr = preloadedSource?.crcSignaturesPtr ?
+            allocateWasmBuffer(wasm, fusedMetaCapacity * 4, 'glossary CRC witnesses') :
+0;
+        const sourceCrcResultsPtr = glossaryWitnessesPtr !== 0 ?
+            allocateWasmBuffer(wasm, bankSpanCount * 12, 'source bank CRC results') :
+            0;
+        const contentUniqueIndexesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
         const contentUniqueCountPtr = wasm.wasm_alloc(4);
-        const contentUniqueSignaturesPtr = wasm.wasm_alloc(initialMetaCapacity * CONTENT_SIGNATURE_U32_FIELDS * 4);
+        const contentUniqueSignaturesPtr = wasm.wasm_alloc(fusedMetaCapacity * CONTENT_SIGNATURE_U32_FIELDS * 4);
         const rowCountPtr = wasm.wasm_alloc(4);
-        const stringsCapacity = Math.max(1024 * 1024, Math.min(jsonLength, initialMetaCapacity * 64));
+        const stringsCapacity = Math.max(1024 * 1024, Math.min(jsonLength, fusedMetaCapacity * 64));
         const stringsPtr = wasm.wasm_alloc(stringsCapacity);
-        const stringLengthsPtr = wasm.wasm_alloc(initialMetaCapacity * 2 * 2);
-        const stringOffsetsPtr = wasm.wasm_alloc(initialMetaCapacity * 2 * 4);
-        const stringHashesPtr = wasm.wasm_alloc(initialMetaCapacity * 2 * 4);
-        const expressionIndexesPtr = wasm.wasm_alloc(initialMetaCapacity * 4);
-        const readingIndexesPtr = wasm.wasm_alloc(initialMetaCapacity * 4);
+        const stringLengthsPtr = wasm.wasm_alloc(fusedMetaCapacity * 2 * 2);
+        const stringOffsetsPtr = wasm.wasm_alloc(fusedMetaCapacity * 2 * 4);
+        const stringHashesPtr = wasm.wasm_alloc(fusedMetaCapacity * 2 * 4);
+        const expressionIndexesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
+        const readingIndexesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
         let stringHashTableSize = 1;
-        while (stringHashTableSize < initialMetaCapacity * 4) { stringHashTableSize *= 2; }
+        while (stringHashTableSize < fusedMetaCapacity * 4) { stringHashTableSize *= 2; }
         const stringHashTablePtr = wasm.wasm_alloc(stringHashTableSize * 4);
         const stringUniqueCountPtr = wasm.wasm_alloc(4);
         const stringBytesCountPtr = wasm.wasm_alloc(4);
-        const readingEqualsPtr = wasm.wasm_alloc(initialMetaCapacity);
-        const scoresPtr = wasm.wasm_alloc(initialMetaCapacity * 4);
-        const sequencesPtr = wasm.wasm_alloc(initialMetaCapacity * 4);
+        const readingEqualsPtr = wasm.wasm_alloc(fusedMetaCapacity);
+        const scoresPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
+        const sequencesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
         const recentContentHitsPtr = wasm.wasm_alloc(4);
+        const mediaHintPresentPtr = wasm.wasm_alloc(4);
         const normalizedInitialContentBytesPerRow = Number.isFinite(initialContentBytesPerRow) ? Math.max(16, Math.min(512, Math.trunc(initialContentBytesPerRow))) : 48;
         const contentOutCapacity = Math.min(
             0x7fffffff,
@@ -815,6 +1143,7 @@ async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, in
         // it in place. Escaped keys use unused interner storage, not new scratch.
         const experimentMask = getTermBankExperimentMask({
             ...experiments,
+            experimentalNativeEscapedKeys: experiments.experimentalNativeEscapedKeys === true || denseFormRows > 0,
             // Native fused parsing uses this bit to admit the span cursor. For
             // multi-bank imports the cursor is a correctness invariant.
             experimentalTermBankSpans: experiments.experimentalTermBankSpans || bankSpanCount > 0,
@@ -830,7 +1159,7 @@ async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, in
             stringOffsetsPtr === 0 || stringHashesPtr === 0 || expressionIndexesPtr === 0 ||
             readingIndexesPtr === 0 || stringHashTablePtr === 0 || stringUniqueCountPtr === 0 ||
             stringBytesCountPtr === 0 || readingEqualsPtr === 0 || scoresPtr === 0 ||
-            sequencesPtr === 0 || recentContentHitsPtr === 0 || contentOutPtr === 0
+            sequencesPtr === 0 || recentContentHitsPtr === 0 || mediaHintPresentPtr === 0 || contentOutPtr === 0
         ) {
             throw new TermBankWasmResourceError('Failed to allocate fused term-bank parser buffers');
         }
@@ -844,12 +1173,15 @@ async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, in
         new Uint32Array(wasm.memory.buffer, stringUniqueCountPtr, 1)[0] = 0;
         new Uint32Array(wasm.memory.buffer, stringBytesCountPtr, 1)[0] = 0;
         new Uint32Array(wasm.memory.buffer, recentContentHitsPtr, 1)[0] = 0;
+        // Older WASM ignores the optional output argument. Only an explicit
+        // native absence result can suppress JavaScript media-hint projection.
+        new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0] = 1;
         tStart = Date.now();
         const encodedContentBytes = wasm.parse_and_encode_term_bank_token_binary_dedup(
             jsonPtr,
             jsonLength,
             outPtr,
-            initialMetaCapacity,
+            fusedMetaCapacity,
             contentOutPtr,
             contentOutCapacity,
             contentMetaPtr,
@@ -883,6 +1215,19 @@ async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, in
             rawContentHashTablePtr === 0 ? 0 : contentHashTableSize,
             rawContentHashesPtr,
             validateGlossaryTypes ? 1 : 0,
+            glossaryWitnessesPtr,
+            mediaHintPresentPtr,
+            sourceCrcResultsPtr,
+            preloadedSource?.crcSignaturesPtr ?? 0,
+        );
+        // These parser-owned bytes and columns have no writer, callback, or
+        // await between the native producer and its one-shot receipt consumer.
+        verifyTermBankSourceCrc(
+            preloadedSource,
+            encodedContentBytes >= 0 ? outPtr : 0,
+            encodedContentBytes >= 0 ? new Uint32Array(wasm.memory.buffer, rowCountPtr, 1)[0] : 0,
+            encodedContentBytes >= 0 ? glossaryWitnessesPtr : 0,
+            encodedContentBytes >= 0 ? sourceCrcResultsPtr : 0,
         );
         parseBankMs += Math.max(0, Date.now() - tStart);
         const experimentStats = experimentStatsPtr === 0 ?
@@ -949,20 +1294,21 @@ Array.from({length: bankSpanCount}, (_, i) => owned.subarray(spans[i * 2], spans
         const heap = new Uint8Array(wasm.memory.buffer);
         return {
             wasm,
+            mediaHintPresent: new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0] !== 0,
             bankSpanCount,
             jsonPtr,
             jsonLength,
             metasPtr: outPtr,
             retiredLookupScratch: (experiments.experimentalLookupScratchReuse || experiments.experimentalNativeSegmentedLookup) ?
 [
-    {pointer: outPtr, byteLength: initialMetaCapacity * META_U32_FIELDS * 4},
+    {pointer: outPtr, byteLength: fusedMetaCapacity * META_U32_FIELDS * 4},
     {pointer: stringHashTablePtr, byteLength: stringHashTableSize * 4},
     {pointer: contentHashTablePtr, byteLength: contentHashTableSize * 4},
 ] :
 void 0,
             contentMetasPtr: contentMetaPtr,
             contentUniqueIndexesPtr,
-            contentUniqueSignatures: Uint32Array.from(new Uint32Array(
+            contentUniqueSignatures: new Uint32Array(new Uint32Array(
                 wasm.memory.buffer,
                 contentUniqueSignaturesPtr,
                 contentUniqueCount * CONTENT_SIGNATURE_U32_FIELDS,
@@ -975,7 +1321,7 @@ void 0,
             contentUniqueIndexes: new Uint32Array(wasm.memory.buffer, contentUniqueIndexesPtr, rowCount),
             contentUniqueCount,
             rowCount,
-            metaCapacity: initialMetaCapacity,
+            metaCapacity: fusedMetaCapacity,
             encodedContentBytes,
             contentCapacity,
             initialContentBytesPerRow: normalizedInitialContentBytesPerRow,
@@ -1004,6 +1350,7 @@ void 0,
             },
         };
     }
+    verifyTermBankSourceCrc(preloadedSource);
     tStart = Date.now();
     const outPtr = wasm.wasm_alloc(initialMetaCapacity * META_U32_FIELDS * 4);
     allocationMs += Math.max(0, Date.now() - tStart);
@@ -1183,7 +1530,8 @@ void 0,
  * @throws {Error}
  */
 function allocateWasmBuffer(wasm, size, label) {
-    const pointer = wasm.wasm_alloc(Math.max(1, size));
+    // WebAssembly exposes wasm32 addresses as signed i32 results.
+    const pointer = wasm.wasm_alloc(Math.max(1, size)) >>> 0;
     if (pointer === 0) {
         throw new TermBankWasmResourceError(`Failed to allocate wasm ${label} buffer`);
     }
@@ -1223,7 +1571,7 @@ function createNativeTermStringPlanScratch(wasm, rowCapacity, stringsCapacity) {
  * @param {number} rowStart
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeTermStringPlanScratch>} scratch
- * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array})|null}
+ * @returns {(import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan & {stringOffsets: Uint32Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array})|null}
  * @throws {Error}
  */
 function buildNativeTermStringPlan(wasm, jsonPtr, metasPtr, rowStart, rowCount, scratch) {
@@ -1388,6 +1736,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
+        !(plan.expressionIndexes instanceof Uint32Array) ||
+        !(plan.readingIndexes instanceof Uint32Array) ||
         plan.stringLengths.buffer !== memory ||
         plan.stringOffsets.buffer !== memory ||
         plan.stringHashes?.buffer !== memory ||
@@ -1430,7 +1780,20 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         scratch.sequenceSlotsPtr,
         scratch.sequenceSlotsCount,
     );
-    return length > 0 ? Uint8Array.from(new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length)) : null;
+    if (length <= 0) { return null; }
+    const emitted = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length);
+    const bytes = new Uint8Array(emitted);
+    const hashSection = wasm.hash_term_lookup_index_section;
+    if (typeof hashSection === 'function') {
+        const {base, derived} = splitPersistedTermLookupIndex(emitted);
+        rememberNativeTermLookupEncoding(bytes, {
+            baseLength: base.byteLength,
+            derivedLength: derived.byteLength,
+            baseHash: hashSection(base.byteOffset, base.byteLength) >>> 0,
+            derivedHash: hashSection(derived.byteOffset, derived.byteLength) >>> 0,
+        });
+    }
+    return bytes;
 }
 
 /**
@@ -1473,7 +1836,9 @@ allocator(n, 'segmented lookup compaction'));
 function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, indexScratch, scratch) {
     const compact = wasm.compact_term_lookup_keys;
     const memory = wasm.memory.buffer;
-    if (!(sequences instanceof Int32Array) || typeof compact !== 'function' || plan.stringHashes?.buffer !== memory ||
+    if (!(sequences instanceof Int32Array) || !(plan.expressionIndexes instanceof Uint32Array) ||
+    !(plan.readingIndexes instanceof Uint32Array) ||
+    typeof compact !== 'function' || plan.stringHashes?.buffer !== memory ||
     plan.stringsBuffer.buffer !== memory || plan.stringLengths.buffer !== memory ||
     plan.stringOffsets.buffer !== memory || plan.expressionIndexes.buffer !== memory ||
     plan.readingIndexes.buffer !== memory || equals.buffer !== memory) { return null; }
@@ -1520,14 +1885,22 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             indexScratch,
         );
         if (bytes === null) { return null; }
-        const ownedPlan = {stringLengths: Uint16Array.from(runPlan.stringLengths),
-            stringOffsets: Uint32Array.from(runPlan.stringOffsets),
-            stringHashes: Uint32Array.from(runPlan.stringHashes),
+        /* eslint-disable @stylistic/semi */
+        // The owned v7 base already contains the compact lengths immediately
+        // after its padded key arena, followed by the expression IDs. Reuse
+        // both owned columns; optional offsets can be reconstructed for splits.
+        const stringLengths = new Uint16Array(bytes.buffer, bytes.byteOffset + 48 + Math.ceil(length / 4) * 4, keys)
+        const ownedPlan = {stringLengths,
+            stringHashes: new Uint32Array(runPlan.stringHashes),
             // v7: 16-byte container header, then the 32-byte base header.
             stringsBuffer: bytes.subarray(48, 48 + length),
-            expressionIndexes: Uint32Array.from(runPlan.expressionIndexes),
-            readingIndexes: Uint32Array.from(runPlan.readingIndexes)};
-        indexes.set(`${start}:${rows}`, {bytes, preinternedPlan: ownedPlan});
+            expressionIndexes: new Uint16Array(bytes.buffer, stringLengths.byteOffset + stringLengths.byteLength, rows),
+            // The persisted reading column uses a sentinel for equal readings;
+            // the plan still requires their actual interned string IDs. The
+            // fresh compactor writes IDs below its uint16 key capacity.
+            readingIndexes: new Uint16Array(runPlan.readingIndexes)}
+        indexes.set(`${start}:${rows}`, {bytes, preinternedPlan: ownedPlan})
+        /* eslint-enable @stylistic/semi */
     }
     return indexes;
 }
@@ -1894,7 +2267,7 @@ export async function parseTermBankWithWasmChunks(contentBytes, version, onChunk
  * Only rows which may contain media receive a compatibility row object.
  * @param {Uint8Array|Uint8Array[]} contentBytes
  * @param {number} version
- * @param {(chunk: {rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: Uint8Array, scoreList: Int32Array|Float64Array, sequenceList: Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List: Uint32Array, contentHash2List: Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentMetaList?: Uint32Array, contentUniqueIndexList: Uint32Array|null, contentDedupPlan: import('core').SafeAny|null, termRecordPreinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, preparedLookupIndexEncodeMs?: number, mediaRows: Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>}>}, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void} onChunk
+ * @param {(chunk: TermBankColumnChunk, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void} onChunk
  * @param {number} [chunkSize]
  * @param {TermBankColumnParserOptions & {preloadedSource?: PreloadedTermBankSource}} [options]
  * @returns {Promise<void>}
@@ -2071,21 +2444,33 @@ null :
     const contentUniqueIndexes = parsed.contentUniqueIndexesPtr === 0 || parsed.wasm === null ?
         parsed.contentUniqueIndexes :
         new Uint32Array(parsed.wasm.memory.buffer, parsed.contentUniqueIndexesPtr, rowCount);
-    const contentDedupPlan = contentUniqueIndexes.length === rowCount && contentUniqueCount > 0 ?
+    const hasContentDedupPlan = contentUniqueIndexes.length === rowCount && contentUniqueCount > 0;
+    const mediaHintPresent = parsed.mediaHintPresent !== false;
+    const projectMediaHintsOnly = fusedStringPlan !== null && !emitTermByteLists && emitContentSlab;
+    // Whole fused groups already have their term field columns. Collect their
+    // sparse media representatives as part of mandatory ID validation.
+    /** @type {{metas: Uint32Array, rows: number[]}|null} */
+    const fusedMedia = hasContentDedupPlan && projectMediaHintsOnly && mediaHintFastScan && mediaHintPresent && normalizedChunkSize >= rowCount ?
+        {metas, rows: []} :
+        null;
+    const contentDedupPlan = hasContentDedupPlan ?
         {
             uniqueCount: contentUniqueCount,
             sourceRowCount: rowCount,
-            uniqueRowIndexes: buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount),
+            uniqueRowIndexes: buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount, fusedMedia),
             uniqueSignatures: parsed.contentUniqueSignatures,
-            resolvedFlags: new Uint8Array(contentUniqueCount),
-            resolvedOffsets: new Float64Array(contentUniqueCount),
-            resolvedLengths: new Uint32Array(contentUniqueCount),
+            // Queued parser results need no storage-resolution scratch. The
+            // ordered sink allocates all three columns together on admission.
+            resolutionDeferred: true,
+            resolvedFlags: EMPTY_UINT8_ARRAY,
+            resolvedOffsets: EMPTY_FLOAT64_ARRAY,
+            resolvedLengths: EMPTY_UINT32_ARRAY,
             resolvedDictNames: null,
             resolvedUniformDictName: void 0,
-            pendingEpochs: new Uint32Array(contentUniqueCount),
-            pendingIndexes: new Uint32Array(contentUniqueCount),
-            pendingSpanOffsetsScratch: new Uint32Array(normalizedChunkSize),
-            pendingSpanLengthsScratch: new Uint32Array(normalizedChunkSize),
+            // Canonical scans do not use generic pending-row scratch. The
+            // storage owner allocates it only if a chunk takes that fallback.
+            pendingEpochs: null,
+            pendingIndexes: null,
             nextEpoch: 1,
             nextUnresolvedUniqueIndex: 0,
             persistedLookupRequired: null,
@@ -2094,9 +2479,11 @@ null :
     // Exact canonical-content IDs already include glossary, rules and tags.
     // A media requirement needs one representative of that content, while all
     // term rows and their individual expression/reading/score remain intact.
-    const seenMediaContent = mediaHintFastScan && contentDedupPlan !== null ?
+    const seenMediaContent = fusedMedia === null && mediaHintFastScan && mediaHintPresent && contentDedupPlan !== null ?
         new Uint8Array(contentDedupPlan.uniqueCount) :
         null;
+    const needsRowProjection = fusedMedia === null && (!projectMediaHintsOnly || (mediaHintFastScan && mediaHintPresent));
+    const mediaHintRowsSkipped = projectMediaHintsOnly && mediaHintFastScan && !mediaHintPresent ? rowCount : 0;
     let rowDecodeMs = 0;
     let nativeStringPlanMs = 0;
     let nativeStringPlanChunkCount = 0;
@@ -2104,6 +2491,8 @@ null :
     let nativeLookupIndexEncodeMs = 0;
     let nativeSegmentedLookupSegments = 0;
     let nativeSegmentedLookupFallbacks = segmentedLookup && nativeCompactionScratch === null ? 1 : 0;
+    let compactContentMetadataGroups = 0;
+    let compactContentMetadataBytesAvoided = 0;
     let chunkDispatchMs = 0;
     /** @type {Promise<void>[]} */
     const pendingDispatches = [];
@@ -2175,9 +2564,16 @@ null :
             /** @type {Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>}>} */
             const mediaRows = [];
 
-            const projectMediaHintsOnly = fusedStringPlan !== null && !emitTermByteLists && emitContentSlab;
-            const needsRowProjection = !projectMediaHintsOnly || mediaHintFastScan;
-            const tRowDecodeStart = needsRowProjection ? Date.now() : 0;
+            const tRowDecodeStart = needsRowProjection || fusedMedia !== null ? Date.now() : 0;
+            // Decode only after validation has accepted every canonical ID.
+            if (fusedMedia !== null) {
+                for (const rowIndex of fusedMedia.rows) {
+                    mediaRows.push({
+                        index: rowIndex,
+                        row: decodeParsedTermRowMinimal(source, metas, contentMetas, heap, contentOutPtr, version, rowIndex, false, true, true, true, true),
+                    });
+                }
+            }
             for (let sourceIndex = start, i = 0; needsRowProjection && sourceIndex < end; ++sourceIndex, ++i) {
                 const o = sourceIndex * META_U32_FIELDS;
                 // Fused columns already contain the final term fields. Only
@@ -2279,7 +2675,7 @@ null :
                     }
                 }
             }
-            if (needsRowProjection) {
+            if (needsRowProjection || fusedMedia !== null) {
                 rowDecodeMs += Math.max(0, Date.now() - tRowDecodeStart);
             }
             if (sequenceList instanceof Float64Array) {
@@ -2317,6 +2713,10 @@ null :
                 contentHash2List,
                 contentBytesBuffer: emitContentSlab ? heap : void 0,
                 contentBytesBaseOffset: emitContentSlab ? contentOutPtr : void 0,
+                // Only a complete native group owns the entire encoded slab.
+                contentBytesLength: emitContentSlab && parsed.wasm !== null && start === 0 && end === rowCount ?
+                    parsed.encodedContentBytes :
+                    void 0,
                 contentMetaList,
                 contentUniqueIndexList: contentDedupPlan === null ? null : contentUniqueIndexes.subarray(start, end),
                 contentDedupPlan,
@@ -2324,6 +2724,29 @@ null :
                 termRecordPreinternedPlan,
                 mediaRows,
             };
+            if (
+                options.compactContentMetadata === true && emitContentSlab &&
+                start === 0 && end === rowCount && contentDedupPlan !== null &&
+                contentDedupPlan.uniqueCount * 2 < rowCount
+            ) {
+                // Exact native content IDs include all encoded content fields.
+                // Transfer one descriptor for each unique value; the existing
+                // per-row ID column retains every term's original reference.
+                const uniqueMetas = new Uint32Array(contentDedupPlan.uniqueCount * CONTENT_META_U32_FIELDS);
+                const uniqueRows = contentDedupPlan.uniqueRowIndexes;
+                for (let uniqueIndex = 0; uniqueIndex < uniqueRows.length; ++uniqueIndex) {
+                    const sourceOffset = uniqueRows[uniqueIndex] * CONTENT_META_U32_FIELDS;
+                    const targetOffset = uniqueIndex * CONTENT_META_U32_FIELDS;
+                    uniqueMetas[targetOffset] = contentMetaList[sourceOffset];
+                    uniqueMetas[targetOffset + 1] = contentMetaList[sourceOffset + 1];
+                    uniqueMetas[targetOffset + 2] = contentMetaList[sourceOffset + 2];
+                    uniqueMetas[targetOffset + 3] = contentMetaList[sourceOffset + 3];
+                }
+                chunk.contentMetaList = uniqueMetas;
+                chunk.contentMetaByUniqueIndex = true;
+                ++compactContentMetadataGroups;
+                compactContentMetadataBytesAvoided += contentMetaList.byteLength - uniqueMetas.byteLength;
+            }
             if (
                 nativeLookupIndexScratch !== null &&
                 parsed.wasm !== null &&
@@ -2419,10 +2842,13 @@ null :
         encodeContentMs: parsed.encodeContentMs,
         recentContentDedupHitCount: parsed.recentContentDedupHitCount ?? 0,
         rowDecodeMs,
+        mediaHintRowsSkipped,
         nativeStringPlanMs,
         nativeStringPlanChunkCount,
         nativeStringPlanFallbackChunkCount,
         nativeLookupScratchReusedBytes,
+        compactContentMetadataGroups,
+        compactContentMetadataBytesAvoided,
         nativeLookupScratchReuseGroups,
         nativeLookupScratchReuseMisses,
         nativeSegmentedLookupSegments,
@@ -2458,8 +2884,10 @@ class ParallelTermBankParserPool {
         this._workerCreationAbortController = null;
         /** @type {number} */
         this._workerCount = 0;
-        /** @type {{done: Promise<void>, resolveDone: (value: void|PromiseLike<void>) => void}|null} */
+        /** @type {{done: Promise<void>, resolveDone: (value: void|PromiseLike<void>) => void, retired: boolean}|null} */
         this._activeRun = null;
+        /** @type {Set<Worker>} */
+        this._retiredWorkers = new Set();
         /** @type {Promise<void>|null} */
         this._disposalPromise = null;
         /** @type {boolean} */
@@ -2473,6 +2901,9 @@ class ParallelTermBankParserPool {
      * @returns {Promise<boolean>}
      */
     async prewarm(options = {}) {
+        // A sink callback may await prewarm. Waiting for that same run to drain
+        // would deadlock after retirement invalidates its reusable worker set.
+        if (this._activeRun?.retired === true) { return false; }
         const disposalGeneration = this._disposalGeneration;
         const workerCount = getParallelTermBankParserWorkerCount(options);
         try {
@@ -2494,7 +2925,7 @@ class ParallelTermBankParserPool {
 
     /**
      * @param {number} workerCount
-     * @returns {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}|null}
+     * @returns {ParallelTermBankParserPoolLease|null}
      */
     acquireRun(workerCount) {
         if (this._activeRun !== null || this._disposalPromise !== null) { return null; }
@@ -2503,15 +2934,34 @@ class ParallelTermBankParserPool {
         const owner = {
             done: new Promise((resolve) => { resolveDone = resolve; }),
             resolveDone,
+            retired: false,
         };
         this._activeRun = owner;
         let released = false;
+        /** @type {Worker[]|null} */
+        let runWorkers = null;
         return {
             getWorkers: async () => {
-                if (released || this._activeRun !== owner) {
+                if (released || owner.retired || this._activeRun !== owner) {
                     throw new Error('Parallel term-bank parser run no longer owns the worker pool');
                 }
-                return await this._getWorkers(workerCount);
+                const result = await this._getWorkers(workerCount);
+                runWorkers = result.workers;
+                return result;
+            },
+            retire: (worker) => {
+                if (
+                    released || this._activeRun !== owner || runWorkers === null ||
+                    !runWorkers.includes(worker) || this._retiredWorkers.has(worker)
+                ) { return false; }
+                if (!owner.retired) {
+                    owner.retired = true;
+                    ++this._disposalGeneration;
+                }
+                this._disposalRequested = true;
+                worker.terminate();
+                this._retiredWorkers.add(worker);
+                return true;
             },
             release: async (keepWorkers) => {
                 if (released) { return; }
@@ -2596,16 +3046,20 @@ class ParallelTermBankParserPool {
         }
         const workersPromise = this._workersPromise;
         const abortController = this._workerCreationAbortController;
+        const retiredWorkers = this._retiredWorkers;
         this._workersPromise = null;
         this._workerCount = 0;
         this._workerCreationAbortController = null;
+        this._retiredWorkers = new Set();
         abortController?.abort();
         if (workersPromise === null) { return; }
 
         const disposalPromise = (async () => {
             try {
                 const {workers} = await workersPromise;
-                for (const worker of workers) { worker.terminate(); }
+                for (const worker of workers) {
+                    if (!retiredWorkers.has(worker)) { worker.terminate(); }
+                }
             } catch (_) {
                 // Worker creation terminates any workers it initialized before failing.
             }
@@ -2630,10 +3084,12 @@ class ParallelTermBankPipelineRun {
      * @param {(chunk: TermBankColumnChunk, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void} onChunk
      * @param {Record<string, unknown>} options
      * @param {() => boolean} shouldCancel
-     * @param {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}} poolLease
+     * @param {ParallelTermBankParserPoolLease} poolLease
      * @param {number} pipelineGroupsPerWorker
+     * @param {boolean} overlapFirstCompressedGroup
+     * @param {boolean} retireWorkers
      */
-    constructor(sources, groups, totalBytes, version, onChunk, options, shouldCancel, poolLease, pipelineGroupsPerWorker) {
+    constructor(sources, groups, totalBytes, version, onChunk, options, shouldCancel, poolLease, pipelineGroupsPerWorker, overlapFirstCompressedGroup, retireWorkers) {
         /** @type {ParallelTermBankSource[]} */
         this._sources = sources;
         /** @type {ParallelTermBankSource[][]} */
@@ -2644,15 +3100,27 @@ class ParallelTermBankPipelineRun {
         this._version = version;
         /** @type {(chunk: TermBankColumnChunk, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void} */
         this._onChunk = onChunk;
+        const largeProjectedImport = options.projectImagePaths === true && totalBytes >= OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES;
         /** @type {Record<string, unknown>} */
-        this._options = {...options, ...snapshotTermBankExperiments(options)};
+        this._options = {
+            ...options,
+            ...snapshotTermBankExperiments(options),
+            ownContentBytes: largeProjectedImport,
+            experimentalNativeEscapedKeys: options.experimentalNativeEscapedKeys === true || largeProjectedImport,
+        };
         /** @type {() => boolean} */
         this._shouldCancel = shouldCancel;
-        /** @type {{getWorkers: () => Promise<{workers: Worker[]}>, release: (keepWorkers: boolean) => Promise<void>}} */
+        /** @type {ParallelTermBankParserPoolLease} */
         this._poolLease = poolLease;
+        /** @type {boolean} */
+        this._retireWorkers = retireWorkers;
+        /** @type {number} */
+        this._retiredWorkerCount = 0;
+        /** @type {boolean} */
+        this._overlapFirstCompressedGroup = overlapFirstCompressedGroup;
         /** @type {number} */
         this._pipelineGroupsPerWorker = pipelineGroupsPerWorker;
-        /** @type {Array<{promise: Promise<{chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, consume: (() => void)|null}>, resolve: (value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, consume: (() => void)|null}) => void}>} */
+        /** @type {Array<{promise: Promise<{chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}>, resolve: (value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}) => void}>} */
         this._resultSlots = [];
         /** @type {Set<() => void>} */
         this._pendingResultConsumers = new Set();
@@ -2670,8 +3138,16 @@ class ParallelTermBankPipelineRun {
         this._nextSinkGroupIndex = 0;
         /** @type {number} */
         this._nextWorkerGroupIndex = 0;
+        /** @type {number|null} Null means each activation scans the whole read window. */
+        this._nextSourceActivationGroupIndex = null;
         /** @type {number} */
         this._maxLeadGroups = 1;
+        /** @type {number} */
+        this._ownedContentBytes = 0;
+        /** @type {number} */
+        this._queuedOwnedContentBytes = 0;
+        /** @type {number} */
+        this._peakQueuedOwnedContentBytes = 0;
         /** @type {Set<() => void>} */
         this._leadWaiters = new Set();
     }
@@ -2679,8 +3155,22 @@ class ParallelTermBankPipelineRun {
     /** @returns {Promise<boolean>} */
     async run() {
         try {
+            this._createSlots();
+            // Begin just the first byte-balanced group before worker startup.
+            // This overlaps bounded ZIP reads with module compilation and
+            // worker readiness without opening the wider lead window early.
+            if (this._overlapFirstCompressedGroup) {
+                this._throwIfStopped();
+                this._maxLeadGroups = 1;
+                this._activateLeadSources();
+            }
             const [{workers}] = await waitForParallelWork([this._poolLease.getWorkers()], this._shouldCancel);
             this._throwIfStopped();
+            // The compressed source path is admitted and its workers are ready.
+            // Overlap the best-effort scanner load with the first parse group.
+            if (this._overlapFirstCompressedGroup) {
+                void compileCanonicalScanModule().catch(() => {});
+            }
             await this._runPipeline(workers);
             this._keepWorkers = true;
             return true;
@@ -2697,8 +3187,10 @@ class ParallelTermBankPipelineRun {
 
     /** @param {Worker[]} workers */
     async _runPipeline(workers) {
-        this._createSlots();
         this._maxLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
+        if (this._groups.length >= this._maxLeadGroups * MIN_WINDOWS_FOR_INCREMENTAL_SOURCE_ACTIVATION) {
+            this._nextSourceActivationGroupIndex = 0;
+        }
         this._activateLeadSources();
         this._workerLoops = workers.map((worker) => this._runWorkerLoop(worker));
         try {
@@ -2730,8 +3222,12 @@ class ParallelTermBankPipelineRun {
                 if (result.profile === null) {
                     throw new Error('Parallel term-bank parser returned an incomplete result');
                 }
-                const chunk = result.chunk;
-                if (chunk !== null && result.consume !== null) { chunk.releaseBorrowedContent = result.consume; }
+                const {chunk, consume} = result;
+                // Settled slot promises live until the pipeline drains. Keep
+                // the chunk alive only through its ordered sink callback.
+                result.chunk = null;
+                result.consume = null;
+                if (chunk !== null && consume !== null) { chunk.releaseBorrowedContent = consume; }
                 result.profile.orderedSinkWaitMs = Math.max(0, safePerformance.now() - result.finishedAt);
                 profiles.push(result.profile);
                 workersFinishedAt = Math.max(workersFinishedAt, result.finishedAt);
@@ -2746,8 +3242,9 @@ class ParallelTermBankPipelineRun {
                             chunkCount: this._resultSlots.length,
                         });
                     } finally {
-                        result.consume?.();
+                        consume?.();
                         delete chunk.releaseBorrowedContent;
+                        this._queuedOwnedContentBytes -= result.ownedContentBytes ?? 0;
                     }
                 }
                 this._throwIfStopped();
@@ -2769,10 +3266,13 @@ class ParallelTermBankPipelineRun {
                     profiles.reduce((sum, profile) => sum + profile.chunkDispatchMs, 0),
                 ),
                 parallelWorkerCount: workers.length,
+                parallelRetiredWorkerCount: this._retiredWorkerCount,
                 parallelPipelineGroupsPerWorker: this._pipelineGroupsPerWorker,
                 parallelGroupCount: this._groups.length,
                 parallelWorkerWallMs: Math.max(0, workersFinishedAt - this._startedAt),
                 parallelSourceReadWallMs: getParallelSourceReadWallMs(this._sources, this._startedAt),
+                parallelOwnedContentBytes: this._ownedContentBytes,
+                parallelPeakQueuedOwnedContentBytes: this._peakQueuedOwnedContentBytes,
             };
         } catch (error) {
             this._fail(error);
@@ -2784,7 +3284,7 @@ class ParallelTermBankPipelineRun {
     /** Creates one ordered result slot per byte-balanced source group. */
     _createSlots() {
         this._resultSlots = this._groups.map(() => {
-            /** @type {(value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, consume: (() => void)|null}) => void} */
+            /** @type {(value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}) => void} */
             let resolve = () => {};
             const promise = new Promise((value) => { resolve = value; });
             return {promise, resolve};
@@ -2853,8 +3353,18 @@ class ParallelTermBankPipelineRun {
                     this._pendingResultConsumers.add(consume);
                     if (this._failed) { consumeResult(); }
                 }
-                this._resultSlots[groupIndex].resolve({...result, sourceBytes, consume});
+                const ownedContentBytes = result.borrowsWorkerMemory ? 0 : result.chunk?.contentBytesBuffer?.buffer.byteLength ?? 0;
+                this._ownedContentBytes += ownedContentBytes;
+                this._queuedOwnedContentBytes += ownedContentBytes;
+                this._peakQueuedOwnedContentBytes = Math.max(this._peakQueuedOwnedContentBytes, this._queuedOwnedContentBytes);
+                this._resultSlots[groupIndex].resolve({...result, sourceBytes, ownedContentBytes, consume});
                 if (consumed !== null) { await consumed; }
+            }
+            // This is the same lifetime boundary that permits a following job
+            // to reset the heap. A final import plan has no following source
+            // run, so release this worker without waiting for other sinks.
+            if (this._retireWorkers && !this._pipelineShouldCancel() && this._poolLease.retire(worker)) {
+                ++this._retiredWorkerCount;
             }
         } catch (error) {
             this._fail(error);
@@ -2921,15 +3431,21 @@ class ParallelTermBankPipelineRun {
             this._groups.length,
             this._nextSinkGroupIndex + this._maxLeadGroups,
         );
-        for (let groupIndex = this._nextSinkGroupIndex; groupIndex < end; ++groupIndex) {
+        const start = this._nextSourceActivationGroupIndex ?? this._nextSinkGroupIndex;
+        for (let groupIndex = start; groupIndex < end; ++groupIndex) {
             for (const source of this._groups[groupIndex]) {
                 void loadParallelTermBankSource(source).catch(() => {});
             }
         }
+        if (this._nextSourceActivationGroupIndex !== null) {
+            this._nextSourceActivationGroupIndex = end;
+        }
     }
 }
 
-const parallelTermBankParserPool = new ParallelTermBankParserPool();
+// Keep this constructor free of side effects so packaged parser workers can
+// discard the parent pool and its unused worker orchestration.
+const parallelTermBankParserPool = /* #__PURE__ */ new ParallelTermBankParserPool();
 
 /**
  * Starts parser workers while source ZIP entries are still being inflated.
@@ -3003,6 +3519,7 @@ export async function parseTermBankWithWasmColumnChunksParallelDeferred(contentB
  * @returns {Promise<boolean>}
  */
 export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteLoaders, estimatedByteLengths, version, onChunk, options = {}, shouldCancel = () => false) {
+    const retireWorkers = consumeFinalParallelTermBankSourceRun(contentByteLoaders, estimatedByteLengths);
     if (contentByteLoaders.length !== estimatedByteLengths.length) {
         throw new Error('Lazy term-bank source metadata length mismatch');
     }
@@ -3012,7 +3529,7 @@ export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteL
         estimatedBytes: estimatedByteLengths[index],
         resolvedAt: 0,
     }));
-    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true);
+    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, false, retireWorkers);
 }
 
 /**
@@ -3028,6 +3545,7 @@ export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteL
  * @returns {Promise<boolean>}
  */
 export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(sourceLoaders, estimatedByteLengths, version, onChunk, options = {}, shouldCancel = () => false) {
+    const retireWorkers = consumeFinalParallelTermBankSourceRun(sourceLoaders, estimatedByteLengths);
     if (sourceLoaders.length !== estimatedByteLengths.length) {
         throw new Error('Compressed lazy term-bank source metadata length mismatch');
     }
@@ -3037,7 +3555,7 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
         estimatedBytes: estimatedByteLengths[index],
         resolvedAt: 0,
     }));
-    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true);
+    return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, true, retireWorkers);
 }
 
 /**
@@ -3047,9 +3565,11 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
  * @param {TermBankColumnParserOptions} options
  * @param {() => boolean} shouldCancel
  * @param {boolean} [lazy=false]
+ * @param {boolean} [overlapFirstCompressedGroup=false]
+ * @param {boolean} [retireWorkers=false]
  * @returns {Promise<boolean>}
  */
-async function parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, lazy = false) {
+async function parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, lazy = false, overlapFirstCompressedGroup = false, retireWorkers = false) {
     lastParallelParserSkipReason = null;
     if (sources.length < 4) {
         lastParallelParserSkipReason = 'source-count';
@@ -3089,10 +3609,20 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
             Math.ceil(totalBytes / LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES),
         ) :
         workerCount * pipelineGroupsPerWorker;
+    // Smaller plain groups let the ordered sink start sooner on a two-CPU
+    // device and reduce queued owned content without another parser heap.
+    const useSmallerPlainGroups = (
+        lazy && overlapFirstCompressedGroup &&
+        options.mediaHintFastScan !== true && workerCount === 2 &&
+        typeof navigator !== 'undefined' && navigator.hardwareConcurrency === 2 &&
+        totalBytes >= 2 * LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES &&
+        sources.length >= TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT
+    );
     const groups = partitionSourceBanks(
         sources,
         totalBytes,
-        requestedGroupCount,
+        useSmallerPlainGroups ? Math.max(requestedGroupCount, TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT) : requestedGroupCount,
+        overlapFirstCompressedGroup && options.mediaHintFastScan !== true,
     );
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -3105,6 +3635,8 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         return false;
     }
 
+    const prefetchFirstCompressedGroup = overlapFirstCompressedGroup &&
+    groups[0].reduce((size, {estimatedBytes}) => size + estimatedBytes, 0) <= LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES;
     const run = new ParallelTermBankPipelineRun(
         sources,
         groups,
@@ -3115,6 +3647,8 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
         shouldCancel,
         poolLease,
         pipelineGroupsPerWorker,
+        prefetchFirstCompressedGroup,
+        retireWorkers,
     );
     return await run.run();
 }
@@ -3451,6 +3985,17 @@ function runParallelParserJob(worker, id, sources, version, options, shouldCance
                     profile.resultDeliveryMs = Math.max(0, Date.now() - /** @type {number} */ (data.resultSentEpochMs));
                 }
                 const chunk = /** @type {TermBankColumnChunk|null} */ (data.chunk ?? null);
+                // Only this request-scoped channel from the bundled parser
+                // worker can restore producer provenance after transfer.
+                if (chunk?.preparedLookupIndexes instanceof Map) {
+                    for (const index of chunk.preparedLookupIndexes.values()) {
+                        if (index.nativeEncodingProof) { rememberNativeTermLookupEncoding(index.bytes, index.nativeEncodingProof); }
+                    }
+                }
+                const ownsContentBytes = (
+                    data.ownsContentBytes === true && data.borrowsWorkerMemory !== true &&
+                    registerOwnedTermContent(chunk?.contentBytesBuffer)
+                );
                 resolve({
                     chunk,
                     profile,
@@ -3461,7 +4006,7 @@ function runParallelParserJob(worker, id, sources, version, options, shouldCance
                         data.borrowsWorkerMemory === true ||
                         (
                             typeof SharedArrayBuffer === 'function' &&
-                            chunk?.contentBytesBuffer?.buffer instanceof SharedArrayBuffer
+                            chunk?.contentBytesBuffer?.buffer instanceof SharedArrayBuffer && !ownsContentBytes
                         )
                     ),
                 });
@@ -3671,9 +4216,10 @@ export async function parseTermBankWithWasmColumnChunksOverlapped(contentBytes, 
  * @param {T[]} contentBytes
  * @param {number} totalBytes
  * @param {number} requestedGroupCount
+ * @param {boolean} [splitFirstGroup=false]
  * @returns {T[][]}
  */
-function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
+function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false) {
     const groupCount = Math.min(requestedGroupCount, contentBytes.length);
     const groups = [];
     let start = 0;
@@ -3695,6 +4241,13 @@ function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount) {
         consumedBytes += bytes;
     }
     groups.push(contentBytes.slice(start));
+    // Start the ordered sink sooner without enlarging any later source group.
+    // Both halves retain the multi-bank fused parser path.
+    const firstGroup = groups[0];
+    if (splitFirstGroup && firstGroup.length >= 4) {
+        const midpoint = Math.floor(firstGroup.length / 2);
+        groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
     return groups;
 }
 
@@ -3758,17 +4311,116 @@ function isCompressedTermBankSource(value) {
 }
 
 /**
+ * Projected diagnostics can reuse the result's owned key arena. Check the
+ * actual bytes so foreign or incomplete plans keep the independent-copy path.
+ * @param {Uint8Array|undefined} bytes
+ * @param {number} index
+ * @param {Uint32Array} offsets
+ * @param {Uint16Array} lengths
+ * @param {Uint8Array} ownedStrings
+ * @returns {Uint8Array|undefined}
+ */
+function copyProjectedMediaKeyBytes(bytes, index, offsets, lengths, ownedStrings) {
+    if (!(bytes instanceof Uint8Array)) { return void 0; }
+    const offset = offsets[index];
+    const length = lengths[index];
+    if (
+        bytes.byteLength === 0 || bytes.byteLength !== length ||
+        !Number.isInteger(offset) || offset + length > ownedStrings.byteLength
+    ) { return new Uint8Array(bytes); }
+    for (let i = 0; i < length; ++i) {
+        if (bytes[i] !== ownedStrings[offset + i]) { return new Uint8Array(bytes); }
+    }
+    return ownedStrings.subarray(offset, offset + length);
+}
+
+/**
+ * The worker's live inflated-source capability bounds this synchronous read.
+ * Native projection proves complete collector semantics, not merely a media
+ * hint, and returns one quoted token without allocating or changing the heap.
+ * Foreign/private views and general results retain the JavaScript collector.
+ * @param {ParsedTermBankRow} row
+ * @param {PreloadedTermBankSource|undefined} source
+ * @returns {string[]|null}
+ */
+function tryProjectNativeGlossaryImagePath(row, source) {
+    if (typeof source === 'undefined' || row.glossaryJson.length > 0) { return null; }
+    const bytes = row.glossaryJsonBytes;
+    const {wasm, jsonPtr, jsonLength} = source;
+    const project = wasm.project_single_glossary_image_path;
+    if (
+        typeof project !== 'function' || !(bytes instanceof Uint8Array) ||
+        bytes.buffer !== wasm.memory.buffer || bytes.byteOffset < jsonPtr ||
+        bytes.byteOffset + bytes.byteLength > jsonPtr + jsonLength
+    ) { return null; }
+    const span = project(bytes.byteOffset, bytes.byteLength);
+    if (span === 0n) { return null; }
+    const start = Number((span >> 32n) & 0xffffffffn);
+    const length = Number(span & 0xffffffffn);
+    const path = decodeJsonStringToken(bytes, start, length);
+    return getImageMediaTypeFromFileName(path) === null ? null : [path];
+}
+
+/**
  * @param {TermBankColumnChunk} chunk
  * @param {boolean} [shareContentBytes=false]
- * @returns {TermBankColumnChunk}
+ * @param {boolean} [projectImagePaths=false]
+ * @param {boolean} [prepareLookupRoute=false]
+ * @param {PreloadedTermBankSource|undefined} [preloadedSource]
+ * @param {boolean} [columnarMedia=false]
+ * @returns {ProjectedTermBankColumnChunk}
  * @throws {Error} If the native string plan is incomplete.
  */
-export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false) {
+export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false, projectImagePaths = false, prepareLookupRoute = false, preloadedSource = void 0, columnarMedia = false) {
+    // eslint-disable-next-line @stylistic/semi
+    return copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, null)
+}
+
+/* eslint-disable @stylistic/semi */
+/**
+ * The parser worker calls this synchronously with a fresh native result, before
+ * exposing the chunk. Whole native indexes already own exact v7 key columns;
+ * reuse those columns without changing the generic snapshot helper's contract.
+ * Segmented indexes keep their separate plans and the usual global-plan copy.
+ * @param {TermBankColumnChunk} chunk
+ * @param {boolean} shareContentBytes
+ * @param {boolean} projectImagePaths
+ * @param {boolean} prepareLookupRoute
+ * @param {PreloadedTermBankSource|undefined} preloadedSource
+ * @param {boolean} columnarMedia
+ * @returns {ProjectedTermBankColumnChunk}
+ */
+export function copyWasmBackedColumnChunkForWorker(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia) {
+    const indexes = chunk.preparedLookupIndexes
+    const prepared = indexes?.size === 1 ? indexes.get(`0:${chunk.rowCount}`) : void 0
+    const plan = chunk.termRecordPreinternedPlan
+    const ownedIndex = prepared?.preinternedPlan === plan && prepared.bytes.buffer instanceof ArrayBuffer && prepared.bytes.buffer !== plan.stringsBuffer.buffer ?
+        prepared.bytes :
+        null
+    return copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, ownedIndex)
+}
+/* eslint-enable @stylistic/semi */
+
+/**
+ * @param {TermBankColumnChunk} chunk
+ * @param {boolean} shareContentBytes
+ * @param {boolean} projectImagePaths
+ * @param {boolean} prepareLookupRoute
+ * @param {PreloadedTermBankSource|undefined} preloadedSource
+ * @param {boolean} columnarMedia
+ * @param {Uint8Array|null} ownedIndex
+ * @returns {ProjectedTermBankColumnChunk}
+ * @throws {Error} If the native string plan is incomplete.
+ */
+function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, ownedIndex) {
     const sourceContentMetaList = chunk.contentMetaList ?? new Uint32Array(0);
     const contentMetaList = new Uint32Array(sourceContentMetaList);
-    let contentBytesLength = 0;
-    for (let i = 0; i < contentMetaList.length; i += CONTENT_META_U32_FIELDS) {
-        contentBytesLength = Math.max(contentBytesLength, contentMetaList[i] + contentMetaList[i + 1]);
+    let {contentBytesLength} = chunk;
+    if (typeof contentBytesLength === 'undefined') {
+        contentBytesLength = 0;
+        for (let i = 0; i < contentMetaList.length; i += CONTENT_META_U32_FIELDS) {
+            contentBytesLength = Math.max(contentBytesLength, contentMetaList[i] + contentMetaList[i + 1]);
+        }
     }
     const contentBytesStart = chunk.contentBytesBaseOffset ?? 0;
     const contentBytesSource = chunk.contentBytesBuffer?.subarray(
@@ -3795,18 +4447,82 @@ export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false) {
     if (!(stringOffsets instanceof Uint32Array)) {
         throw new Error('Term record string offsets are unavailable');
     }
-    const mediaRows = chunk.mediaRows.map(({index, row}) => ({
-        index,
-        row: {
-            ...row,
-            expressionBytes: row.expressionBytes instanceof Uint8Array ? new Uint8Array(row.expressionBytes) : void 0,
-            readingBytes: row.readingBytes instanceof Uint8Array ? new Uint8Array(row.readingBytes) : void 0,
-            glossaryJsonBytes: row.glossaryJsonBytes instanceof Uint8Array ? new Uint8Array(row.glossaryJsonBytes) : void 0,
-            termEntryContentBytes: new Uint8Array(row.termEntryContentBytes),
-        },
-    }));
+    /* eslint-disable @stylistic/semi */
+    // v7 has a 16-byte container header and a 32-byte base header. The key
+    // lengths follow its padded string arena, then compact expression IDs.
+    const ownedStrings = ownedIndex === null ? new Uint8Array(plan.stringsBuffer) : ownedIndex.subarray(48, 48 + plan.stringsBuffer.byteLength)
+    /* eslint-enable @stylistic/semi */
+    /** @type {TermBankColumnChunk['mediaRows']} */
+    const mediaRows = [];
+    /** @type {number[]} */
+    const projectedRowIndexes = [];
+    /** @type {number[]} */
+    const projectedPathEnds = [];
+    /** @type {string[]} */
+    const projectedPaths = [];
+    /** @type {Array<string|Uint8Array>} */
+    const diagnosticKeys = [];
+    let diagnosticByteLength = 0;
+    for (const {index, row} of chunk.mediaRows) {
+        const imagePaths = projectImagePaths && row.termEntryContentBytes.length > 0 ?
+            (tryProjectNativeGlossaryImagePath(row, preloadedSource) ?? tryCollectGlossaryImagePaths(row.glossaryJson.length > 0 || !(row.glossaryJsonBytes instanceof Uint8Array) ?
+                row.glossaryJson :
+                glossaryJsonDecoder.decode(row.glossaryJsonBytes.buffer instanceof ArrayBuffer ?
+                    row.glossaryJsonBytes :
+                    new Uint8Array(row.glossaryJsonBytes)))) :
+            [];
+        const useProjectedPaths = imagePaths.length > 0;
+        if (columnarMedia && useProjectedPaths) {
+            // Only the worker transport uses these columns. Sequential
+            // consumers and unsupported-media fallbacks keep their row shape.
+            const expressionBytes = row.expressionBytes ?? chunk.expressionBytesList[index];
+            const readingBytes = row.readingBytes ?? chunk.readingBytesList[index];
+            const expression = row.expression.length > 0 || typeof expressionBytes === 'undefined' ? row.expression : expressionBytes;
+            const reading = chunk.readingEqualsExpressionList[index] === 1 ?
+                expression :
+                (row.reading.length > 0 || typeof readingBytes === 'undefined' ? row.reading : readingBytes);
+            diagnosticKeys.push(expression, reading);
+            if (typeof expression !== 'string') { diagnosticByteLength += expression.byteLength; }
+            if (reading !== expression && typeof reading !== 'string') { diagnosticByteLength += reading.byteLength; }
+            projectedRowIndexes.push(index);
+            for (const path of imagePaths) { projectedPaths.push(path); }
+            projectedPathEnds.push(projectedPaths.length);
+            continue;
+        }
+        mediaRows.push({
+            index,
+            ...(useProjectedPaths ? {imagePaths} : {}),
+            row: {
+                ...row,
+                expressionBytes: useProjectedPaths ?
+                    copyProjectedMediaKeyBytes(row.expressionBytes, plan.expressionIndexes[index], stringOffsets, plan.stringLengths, ownedStrings) :
+                    (row.expressionBytes instanceof Uint8Array ? new Uint8Array(row.expressionBytes) : void 0),
+                readingBytes: useProjectedPaths ?
+                    copyProjectedMediaKeyBytes(row.readingBytes, plan.readingIndexes[index], stringOffsets, plan.stringLengths, ownedStrings) :
+                    (row.readingBytes instanceof Uint8Array ? new Uint8Array(row.readingBytes) : void 0),
+                glossaryJsonBytes: !useProjectedPaths && row.glossaryJsonBytes instanceof Uint8Array ? new Uint8Array(row.glossaryJsonBytes) : void 0,
+                termEntryContentBytes: useProjectedPaths ? EMPTY_UINT8_ARRAY : new Uint8Array(row.termEntryContentBytes),
+            },
+        });
+    }
+    if (!Number.isSafeInteger(diagnosticByteLength) || diagnosticByteLength > 0xffffffff || projectedPaths.length > 0xffffffff) {
+        throw new TermBankWasmResourceError('Media diagnostic keys exceed their offset budget');
+    }
+    const projectedMedia = projectedRowIndexes.length === 0 ?
+        void 0 :
+        {
+            rowIndexes: Uint32Array.from(projectedRowIndexes),
+            pathEnds: Uint32Array.from(projectedPathEnds),
+            paths: projectedPaths,
+            diagnosticKeys: copyMediaDiagnosticKeys(diagnosticKeys, diagnosticByteLength),
+        };
+    /* eslint-disable @stylistic/semi */
+    const ownedLengths = ownedIndex === null ?
+        new Uint16Array(plan.stringLengths) :
+        new Uint16Array(ownedIndex.buffer, ownedIndex.byteOffset + 48 + Math.ceil(plan.stringsBuffer.byteLength / 4) * 4, plan.stringLengths.length)
+    /* eslint-enable @stylistic/semi */
     const stablePlan = {
-        stringLengths: new Uint16Array(plan.stringLengths),
+        stringLengths: ownedLengths,
         stringOffsets: chunk.preparedLookupIndexes instanceof Map ?
             void 0 :
             new Uint32Array(stringOffsets),
@@ -3817,20 +4533,33 @@ export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false) {
                     new Uint32Array(plan.stringHashes) :
                     void 0
             ),
-        stringsBuffer: new Uint8Array(plan.stringsBuffer),
-        expressionIndexes: new Uint32Array(plan.expressionIndexes),
-        readingIndexes: new Uint32Array(plan.readingIndexes),
+        stringsBuffer: ownedStrings,
+        expressionIndexes: ownedIndex === null ?
+            new Uint32Array(plan.expressionIndexes) :
+            new Uint16Array(ownedIndex.buffer, ownedLengths.byteOffset + ownedLengths.byteLength, chunk.rowCount),
+        // The fresh native producer writes actual IDs below its key count.
+        // The v7 index bounds that count; generic snapshots stay full-width.
+        readingIndexes: ownedIndex === null ?
+            new Uint32Array(plan.readingIndexes) :
+            new Uint16Array(plan.readingIndexes),
     };
     /** @type {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|undefined} */
     let preparedLookupIndexes;
     if (chunk.preparedLookupIndexes instanceof Map) {
         preparedLookupIndexes = new Map();
         for (const [key, prepared] of chunk.preparedLookupIndexes) {
+            const bytes = prepared.bytes.buffer === plan.stringsBuffer.buffer ?
+                new Uint8Array(prepared.bytes) :
+                prepared.bytes;
+            const nativeEncodingProof = getNativeTermLookupEncoding(prepared.bytes);
+            if (nativeEncodingProof !== null && bytes !== prepared.bytes) {
+                rememberNativeTermLookupEncoding(bytes, nativeEncodingProof);
+            }
             preparedLookupIndexes.set(key, {
-                bytes: prepared.bytes.buffer === plan.stringsBuffer.buffer ?
-                    new Uint8Array(prepared.bytes) :
-                    prepared.bytes,
+                bytes,
                 preinternedPlan: prepared.preinternedPlan === plan ? stablePlan : prepared.preinternedPlan,
+                ...(prepareLookupRoute ? {routeFilter: buildTermLookupFilter(prepared.preinternedPlan.stringHashes)} : {}),
+                ...(nativeEncodingProof === null ? {} : {nativeEncodingProof}),
             });
         }
     }
@@ -3855,6 +4584,7 @@ export function copyWasmBackedColumnChunk(chunk, shareContentBytes = false) {
             null :
             new Uint32Array(chunk.contentUniqueIndexList),
         mediaRows,
+        ...(typeof projectedMedia === 'undefined' ? {} : {projectedMedia}),
         termRecordPreinternedPlan: stablePlan,
         ...(typeof preparedLookupIndexes === 'undefined' ? {} : {preparedLookupIndexes}),
     };
@@ -3901,6 +4631,7 @@ function aggregateSequentialParseProfiles(profiles, rowCount, chunkDispatchMs) {
         encodeContentMs: sum('encodeContentMs'),
         recentContentDedupHitCount: sum('recentContentDedupHitCount'),
         rowDecodeMs: sum('rowDecodeMs'),
+        mediaHintRowsSkipped: sum('mediaHintRowsSkipped'),
         nativeStringPlanMs: sum('nativeStringPlanMs'),
         nativeStringPlanChunkCount: sum('nativeStringPlanChunkCount'),
         nativeStringPlanFallbackChunkCount: sum('nativeStringPlanFallbackChunkCount'),
@@ -3909,13 +4640,21 @@ function aggregateSequentialParseProfiles(profiles, rowCount, chunkDispatchMs) {
         sourceDeliveryMs: sum('sourceDeliveryMs'),
         sourceTransferredBytes: sum('sourceTransferredBytes'),
         sourceInflateMs: sum('sourceInflateMs'),
+        sourceCrcMs: sum('sourceCrcMs'),
+        sourceCrcScannedBytes: sum('sourceCrcScannedBytes'),
+        sourceCrcReusedBytes: sum('sourceCrcReusedBytes'),
+        sourceCrcReusedGlossaryCount: sum('sourceCrcReusedGlossaryCount'),
         sourceCompressedBytes: sum('sourceCompressedBytes'),
         sourceUncompressedBytes: sum('sourceUncompressedBytes'),
+        maxDenseFormMetaCapacity: Math.max(0, ...profiles.map((profile) => profile.maxDenseFormMetaCapacity ?? 0)),
+        maxCompressedRetryInputBytes: Math.max(0, ...profiles.map((profile) => profile.maxCompressedRetryInputBytes ?? 0)),
         resultCopyMs: sum('resultCopyMs'),
         resultDeliveryMs: sum('resultDeliveryMs'),
         orderedSinkWaitMs: sum('orderedSinkWaitMs'),
         borrowedContentResultCount: sum('borrowedContentResultCount'),
         nativeLookupScratchReusedBytes: sum('nativeLookupScratchReusedBytes'),
+        compactContentMetadataGroups: sum('compactContentMetadataGroups'),
+        compactContentMetadataBytesAvoided: sum('compactContentMetadataBytesAvoided'),
         nativeLookupScratchReuseGroups: sum('nativeLookupScratchReuseGroups'),
         nativeLookupScratchReuseMisses: sum('nativeLookupScratchReuseMisses'),
         nativeSegmentedLookupSegments: sum('nativeSegmentedLookupSegments'),
