@@ -37,8 +37,6 @@
         {"path": "dev/perf/native-lookup-qualification-20260918.json", "ignore": true},
         {"path": "dev/perf/mdict-checksum-overhead-abba-20260920.json", "ignore": true},
         {"path": "dev/perf/mdict-record-cache-abba-20260920.json", "ignore": true},
-        {"path": "test/perf/crc-shift-powers-20261129/evidence-index.json", "ignore": true},
-        {"path": "test/perf/crc-shift-powers-20261129/summary.json", "ignore": true},
 
         {
             "path": "test/perf/dictionaries.lock.json",
