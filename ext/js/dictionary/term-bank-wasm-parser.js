@@ -1110,6 +1110,9 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
         const glossaryWitnessesPtr = preloadedSource?.crcSignaturesPtr ?
             allocateWasmBuffer(wasm, fusedMetaCapacity * 4, 'glossary CRC witnesses') :
 0;
+        const sourceCrcResultsPtr = glossaryWitnessesPtr !== 0 ?
+            allocateWasmBuffer(wasm, bankSpanCount * 12, 'source bank CRC results') :
+            0;
         const contentUniqueIndexesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
         const contentUniqueCountPtr = wasm.wasm_alloc(4);
         const contentUniqueSignaturesPtr = wasm.wasm_alloc(fusedMetaCapacity * CONTENT_SIGNATURE_U32_FIELDS * 4);
@@ -1214,12 +1217,17 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
             validateGlossaryTypes ? 1 : 0,
             glossaryWitnessesPtr,
             mediaHintPresentPtr,
+            sourceCrcResultsPtr,
+            preloadedSource?.crcSignaturesPtr ?? 0,
         );
+        // These parser-owned bytes and columns have no writer, callback, or
+        // await between the native producer and its one-shot receipt consumer.
         verifyTermBankSourceCrc(
             preloadedSource,
             encodedContentBytes >= 0 ? outPtr : 0,
             encodedContentBytes >= 0 ? new Uint32Array(wasm.memory.buffer, rowCountPtr, 1)[0] : 0,
             encodedContentBytes >= 0 ? glossaryWitnessesPtr : 0,
+            encodedContentBytes >= 0 ? sourceCrcResultsPtr : 0,
         );
         parseBankMs += Math.max(0, Date.now() - tStart);
         const experimentStats = experimentStatsPtr === 0 ?
