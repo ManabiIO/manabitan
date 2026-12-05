@@ -2899,7 +2899,7 @@ null;
     _syncMetadataLookupCaches() {
         const db = this._db;
         this._tagMetaByDictionaryCache.clear();
-        if (db === null) {
+        if (db === null || typeof db.selectObjects !== 'function') {
             this._dictionariesWithTermMeta = null;
             this._dictionariesWithTagMeta = null;
             return;
@@ -15395,11 +15395,12 @@ null :
      */
     async _fetchTermRowsByIds(ids, view = null) {
         const generation = this._directTermIndexGeneration;
+        const idList = [...ids];
         /** @type {Map<number, import('dictionary-database').DatabaseTermEntryWithId>} */
         const rowsById = new Map();
         /** @type {number[]} */
-        const uncachedIds = [];
-        for (const id of ids) {
+        let uncachedIds = [];
+        for (const id of idList) {
             const cached = view === null ? this._getCachedTermRow(id) : void 0;
             if (typeof cached !== 'undefined') {
                 rowsById.set(id, cached);
@@ -15408,24 +15409,23 @@ null :
             }
         }
         const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
+        let contentIntegrityFailed = false;
         /** @type {Promise<void>} */
         const contentReadyPromise = this._termContentStore.ensureLoadedForRead().catch((error) => {
             // Required reads below attach confirmed content damage to its owning
             // dictionary. A speculative preparation failure has no row identity.
             if (!(error instanceof TermContentIntegrityError)) { throw error; }
+            contentIntegrityFailed = true;
             this._clearContentCachesAfterIntegrityFailure(generation);
         });
-        if (uncachedIds.length === 0) {
-            await contentReadyPromise;
-            this._assertTermLookupGeneration(generation);
-            return rowsById;
-        }
         /** @type {Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>|null} */
         let recordsPromise = null;
-        if (view !== null) {
-            recordsPromise = this._termRecordStore.getByIdsAsync(uncachedIds, view);
-        } else if (typeof getByIdsAsync === 'function') {
-            recordsPromise = /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+        if (uncachedIds.length > 0) {
+            if (view !== null) {
+                recordsPromise = this._termRecordStore.getByIdsAsync(uncachedIds, view);
+            } else if (typeof getByIdsAsync === 'function') {
+                recordsPromise = /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+            }
         }
         /** @type {Map<number, import('./term-record-opfs-store.js').TermRecord>} */
         let recordsById;
@@ -15433,10 +15433,28 @@ null :
             [, recordsById] = await Promise.all([contentReadyPromise, recordsPromise]);
         } else {
             await contentReadyPromise;
-            this._assertTermLookupGeneration(generation);
-            recordsById = this._termRecordStore.getByIds(uncachedIds);
+            recordsById = new Map();
         }
         this._assertTermLookupGeneration(generation);
+        if (contentIntegrityFailed && rowsById.size > 0) {
+            // Content integrity failure cleared row caches; force re-read of
+            // every requested ID so damaged content is never hidden by stale rows.
+            rowsById.clear();
+            uncachedIds = idList;
+            if (view !== null) {
+                recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
+            } else if (typeof getByIdsAsync === 'function') {
+                recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+            } else {
+                recordsById = this._termRecordStore.getByIds(uncachedIds);
+            }
+            this._assertTermLookupGeneration(generation);
+        } else if (uncachedIds.length === 0) {
+            return rowsById;
+        } else if (recordsPromise === null) {
+            recordsById = this._termRecordStore.getByIds(uncachedIds);
+            this._assertTermLookupGeneration(generation);
+        }
         /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
         const groupedForSchedule = view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
             this._groupTermRecordEntriesByContentCacheKey(recordsById) :
