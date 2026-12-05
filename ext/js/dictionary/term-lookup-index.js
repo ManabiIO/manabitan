@@ -32,6 +32,60 @@ const COMPACT_INDEX_FORMAT_VERSION = 7;
 const WIDE_SEQUENCE_INDEX_FORMAT_VERSION = 8;
 const HASH_SLOT_TARGET_LOAD = 4;
 
+/** @typedef {Readonly<{baseLength: number, derivedLength: number, baseHash: number, derivedHash: number}>} NativeTermLookupEncodingProof */
+/** @type {WeakMap<Uint8Array, NativeTermLookupEncodingProof>} */
+const nativeTermLookupEncodings = new WeakMap();
+/** @type {WeakMap<Uint8Array, {offset: number, length: number, proof: NativeTermLookupEncodingProof}>} */
+const nativeTermLookupWriterPayloads = new WeakMap();
+
+/**
+ * The bundled native encoder validates its inputs and writes all v7 key,
+ * posting, and sequence columns by construction. The supplied checksums were
+ * computed on the encoder's output before it was exposed. A worker transfer
+ * or internal copy must carry those original checksums, without rehashing.
+ * @param {Uint8Array} bytes
+ * @param {NativeTermLookupEncodingProof} proof
+ */
+export function rememberNativeTermLookupEncoding(bytes, proof) {
+    if (
+        bytes instanceof Uint8Array && bytes.buffer instanceof ArrayBuffer &&
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength &&
+        Number.isSafeInteger(proof?.baseLength) && proof.baseLength >= BASE_HEADER_BYTES &&
+        Number.isSafeInteger(proof.derivedLength) && proof.derivedLength >= DERIVED_HEADER_BYTES &&
+        CONTAINER_HEADER_BYTES + proof.baseLength + proof.derivedLength === bytes.byteLength &&
+        Number.isInteger(proof.baseHash) && (proof.baseHash >>> 0) === proof.baseHash &&
+        Number.isInteger(proof.derivedHash) && (proof.derivedHash >>> 0) === proof.derivedHash
+    ) {
+        nativeTermLookupEncodings.set(bytes, Object.freeze({...proof}));
+    }
+}
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {NativeTermLookupEncodingProof|null}
+ */
+export function getNativeTermLookupEncoding(bytes) {
+    return nativeTermLookupEncodings.get(bytes) ?? null;
+}
+
+/**
+ * Copies the payload into the same private writer chunk that is used both for
+ * the durable index and for the retained route. The proof covers only this
+ * copied range; it never attaches to a disk read or a borrowed buffer.
+ * @param {Uint8Array} chunk
+ * @param {number} offset
+ * @param {Uint8Array} bytes
+ * @param {NativeTermLookupEncodingProof|null} nativeProof
+ */
+export function copyTermLookupWriterPayload(chunk, offset, bytes, nativeProof) {
+    chunk.set(bytes, offset);
+    if (nativeProof !== null && nativeTermLookupEncodings.get(bytes) === nativeProof) {
+        nativeTermLookupWriterPayloads.set(chunk, {offset, length: bytes.byteLength, proof: nativeProof});
+    } else {
+        nativeTermLookupWriterPayloads.delete(chunk);
+    }
+}
+
 /**
  * @typedef {object} PersistedTermLookupIndex
  * @property {Uint8Array} keyBytes
@@ -688,11 +742,21 @@ export function parsePersistedTermLookupIndex(bytes) {
  * hash would duplicate the immediately preceding full-payload integrity pass.
  * @param {Uint8Array} bytes
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
+ * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
-export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null) {
-    return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact);
+export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null, writerEvidence = null) {
+    const writerRange = writerEvidence === null ? void 0 : nativeTermLookupWriterPayloads.get(writerEvidence.chunk);
+    const hasNativeWriterProof = (
+        typeof writerRange !== 'undefined' && writerEvidence !== null &&
+        bytes.buffer === writerEvidence.chunk.buffer &&
+        bytes.byteOffset === writerEvidence.chunk.byteOffset + writerRange.offset &&
+        bytes.byteLength === writerRange.length &&
+        writerEvidence.baseHash === writerRange.proof.baseHash &&
+        writerEvidence.derivedHash === writerRange.proof.derivedHash
+    );
+    return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact, hasNativeWriterProof);
 }
 
 /**
@@ -700,9 +764,10 @@ export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact 
  * @param {boolean} validateKeyHashBuckets
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @returns {PersistedTermLookupIndex}
+ * @param {boolean} [hasNativeWriterProof=false]
  * @throws {Error} If the persisted index is malformed.
  */
-function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, validateCompact = null) {
+function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, validateCompact = null, hasNativeWriterProof = false) {
     if (bytes.byteLength < (CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES + DERIVED_HEADER_BYTES) || (bytes.byteOffset & 3) !== 0) {
         throw new Error('Invalid persisted term lookup index header');
     }
@@ -838,7 +903,10 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         forwardReady: false,
         reverseReady: false,
     };
-    if (validateCompact === null || !validateCompact(bytes, index)) {
+    if (
+        (!hasNativeWriterProof || formatVersion !== COMPACT_INDEX_FORMAT_VERSION) &&
+        (validateCompact === null || !validateCompact(bytes, index))
+    ) {
         validateIndex(index, validateKeyHashBuckets);
     }
     return index;
