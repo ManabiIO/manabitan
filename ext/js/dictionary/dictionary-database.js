@@ -763,6 +763,12 @@ export class DictionaryDatabase {
         this._sharedGlossaryArtifactInflatedByDictionary = new Map();
         /** @type {Map<string, Promise<Uint8Array>>} */
         this._sharedGlossaryArtifactInflatePromiseByDictionary = new Map();
+        /** @type {Set<string>|null} */
+        this._dictionariesWithTermMeta = null;
+        /** @type {Set<string>|null} */
+        this._dictionariesWithTagMeta = null;
+        /** @type {Map<string, Map<string, import('dictionary-database').Tag>>} */
+        this._tagMetaByDictionaryCache = new Map();
         /** @type {number} */
         this._sharedGlossaryArtifactGeneration = 0;
         /** @type {Record<string, unknown>|null} */
@@ -1008,6 +1014,7 @@ export class DictionaryDatabase {
                 await this._checkStartupGenerationMediaHealth();
 
                 this._confirmOnlineContentConnectionRecovery();
+                this._syncMetadataLookupCaches();
 
                 // keep existing draw worker split behaviour.
                 const isWorker = self.constructor.name !== 'Window';
@@ -1366,6 +1373,7 @@ export class DictionaryDatabase {
         this._clearTermEntryContentMetaCaches();
         this._termEntryContentCache.clear();
         this._invalidateTermLookupCaches();
+        this._invalidateMetadataLookupCaches();
     }
 
     /**
@@ -2877,6 +2885,66 @@ null;
         this._termRowCache.clear();
         this._clearTermEntryContentMetaCaches();
         this._invalidateTermLookupCaches();
+        this._invalidateMetadataLookupCaches();
+    }
+
+    /** */
+    _invalidateMetadataLookupCaches() {
+        this._dictionariesWithTermMeta = null;
+        this._dictionariesWithTagMeta = null;
+        this._tagMetaByDictionaryCache.clear();
+    }
+
+    /** */
+    _syncMetadataLookupCaches() {
+        const db = this._db;
+        this._tagMetaByDictionaryCache.clear();
+        if (db === null) {
+            this._dictionariesWithTermMeta = null;
+            this._dictionariesWithTagMeta = null;
+            return;
+        }
+        const termMetaDicts = new Set();
+        const tagMetaDicts = new Set();
+        for (const row of db.selectObjects('SELECT DISTINCT dictionary FROM termMeta')) {
+            termMetaDicts.add(this._asString(row.dictionary));
+        }
+        for (const row of db.selectObjects('SELECT DISTINCT dictionary FROM tagMeta')) {
+            tagMetaDicts.add(this._asString(row.dictionary));
+        }
+        this._dictionariesWithTermMeta = termMetaDicts;
+        this._dictionariesWithTagMeta = tagMetaDicts;
+    }
+
+    /**
+     * @param {string} dictionary
+     * @returns {Map<string, import('dictionary-database').Tag>|null}
+     */
+    _getCachedTagMetaMap(dictionary) {
+        const existing = this._tagMetaByDictionaryCache.get(dictionary);
+        if (typeof existing !== 'undefined') {
+            return existing;
+        }
+        const stmt = this._getCachedStatement(
+            'SELECT name, category, ord as "order", notes, score, dictionary FROM tagMeta WHERE dictionary = $dictionary',
+        );
+        stmt.reset(true);
+        stmt.bind({$dictionary: dictionary});
+        /** @type {Map<string, import('dictionary-database').Tag>} */
+        const map = new Map();
+        while (stmt.step()) {
+            const row = /** @type {import('core').SafeAny} */ (stmt.get({}));
+            const tag = this._deserializeTagRow(row);
+            if (!map.has(tag.name)) {
+                map.set(tag.name, tag);
+            }
+            if (map.size > 4096) {
+                stmt.reset(true);
+                return null;
+            }
+        }
+        this._tagMetaByDictionaryCache.set(dictionary, map);
+        return map;
     }
 
     /**
@@ -4351,7 +4419,13 @@ void 0 :
         /** @type {import('dictionary-database').TermMeta[]} */
         const results = [];
         const termIndexMap = this._buildTermIndexMap(termList);
-        const dictionaryNames = this._getDictionaryNames(dictionaries);
+        let dictionaryNames = this._getDictionaryNames(dictionaries);
+        if (this._dictionariesWithTermMeta !== null) {
+            dictionaryNames = dictionaryNames.filter((name) => this._dictionariesWithTermMeta?.has(name));
+            if (dictionaryNames.length === 0) {
+                return results;
+            }
+        }
         const useJsonTerms = (termIndexMap.size + dictionaryNames.length) > SQLITE_MAX_VARIABLE_NUMBER;
         // Keep the common path's existing SQL and bindings. A JSON table keeps
         // large prefix metadata lookups in one statement, avoiding both the
@@ -4453,6 +4527,41 @@ void 0 :
             return [];
         }
         const results = new Array(items.length);
+        if (this._dictionariesWithTagMeta !== null) {
+            /** @type {Set<string>} */
+            const fallbackDictionaries = new Set();
+            /** @type {Map<string, Map<string, import('dictionary-database').Tag>>} */
+            const resolvedMaps = new Map();
+            let hasFallbackItems = false;
+            for (let i = 0; i < items.length; ++i) {
+                const item = items[i];
+                if (!this._dictionariesWithTagMeta.has(item.dictionary)) {
+                    continue;
+                }
+                if (fallbackDictionaries.has(item.dictionary)) {
+                    hasFallbackItems = true;
+                    continue;
+                }
+                let tagMap = resolvedMaps.get(item.dictionary);
+                if (typeof tagMap === 'undefined') {
+                    const loaded = this._getCachedTagMetaMap(item.dictionary);
+                    if (loaded === null) {
+                        fallbackDictionaries.add(item.dictionary);
+                        hasFallbackItems = true;
+                        continue;
+                    }
+                    tagMap = loaded;
+                    resolvedMaps.set(item.dictionary, tagMap);
+                }
+                const tag = tagMap.get(this._asString(item.query));
+                if (typeof tag !== 'undefined') {
+                    results[i] = tag;
+                }
+            }
+            if (!hasFallbackItems) {
+                return results;
+            }
+        }
         /** @type {Map<string, {dictionary: string, query: string, indexes: number[]}>} */
         const requestIndexes = new Map();
         for (let i = 0; i < items.length; ++i) {
@@ -4507,6 +4616,15 @@ void 0 :
      */
     async findTagForTitle(name, dictionary) {
         const db = this._requireDb();
+        if (this._dictionariesWithTagMeta !== null) {
+            if (!this._dictionariesWithTagMeta.has(dictionary)) {
+                return null;
+            }
+            const cachedMap = this._getCachedTagMetaMap(dictionary);
+            if (cachedMap !== null) {
+                return cachedMap.get(name) ?? null;
+            }
+        }
         const row = db.selectObject(
             'SELECT name, category, ord as "order", notes, score, dictionary FROM tagMeta WHERE name = $name AND dictionary = $dictionary LIMIT 1',
             {$name: name, $dictionary: dictionary},
@@ -8036,6 +8154,17 @@ db.selectObjects(`
             await this._bulkInsertWithDescriptor(descriptor, items, start, count);
             if (useLocalTransaction) {
                 db.exec('COMMIT');
+            }
+            if (objectStoreName === 'termMeta' && this._dictionariesWithTermMeta !== null) {
+                for (let i = start, end = start + count; i < end; ++i) {
+                    this._dictionariesWithTermMeta.add((/** @type {import('dictionary-database').DatabaseTermMeta} */ (items[i])).dictionary);
+                }
+            } else if (objectStoreName === 'tagMeta') {
+                for (let i = start, end = start + count; i < end; ++i) {
+                    const dict = (/** @type {import('dictionary-database').Tag} */ (items[i])).dictionary;
+                    this._dictionariesWithTagMeta?.add(dict);
+                    this._tagMetaByDictionaryCache.delete(dict);
+                }
             }
         } catch (e) {
             if (useLocalTransaction) {
@@ -15266,15 +15395,6 @@ null :
      */
     async _fetchTermRowsByIds(ids, view = null) {
         const generation = this._directTermIndexGeneration;
-        try {
-            await this._termContentStore.ensureLoadedForRead();
-        } catch (error) {
-            // Required reads below attach confirmed content damage to its owning
-            // dictionary. A speculative preparation failure has no row identity.
-            if (!(error instanceof TermContentIntegrityError)) { throw error; }
-            this._clearContentCachesAfterIntegrityFailure(generation);
-        }
-        this._assertTermLookupGeneration(generation);
         /** @type {Map<number, import('dictionary-database').DatabaseTermEntryWithId>} */
         const rowsById = new Map();
         /** @type {number[]} */
@@ -15287,17 +15407,33 @@ null :
                 uncachedIds.push(id);
             }
         }
+        const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
+        /** @type {Promise<void>} */
+        const contentReadyPromise = this._termContentStore.ensureLoadedForRead().catch((error) => {
+            // Required reads below attach confirmed content damage to its owning
+            // dictionary. A speculative preparation failure has no row identity.
+            if (!(error instanceof TermContentIntegrityError)) { throw error; }
+            this._clearContentCachesAfterIntegrityFailure(generation);
+        });
         if (uncachedIds.length === 0) {
+            await contentReadyPromise;
+            this._assertTermLookupGeneration(generation);
             return rowsById;
         }
-        const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
+        /** @type {Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>|null} */
+        let recordsPromise = null;
+        if (view !== null) {
+            recordsPromise = this._termRecordStore.getByIdsAsync(uncachedIds, view);
+        } else if (typeof getByIdsAsync === 'function') {
+            recordsPromise = /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+        }
         /** @type {Map<number, import('./term-record-opfs-store.js').TermRecord>} */
         let recordsById;
-        if (view !== null) {
-            recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
-        } else if (typeof getByIdsAsync === 'function') {
-            recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+        if (recordsPromise !== null) {
+            [, recordsById] = await Promise.all([contentReadyPromise, recordsPromise]);
         } else {
+            await contentReadyPromise;
+            this._assertTermLookupGeneration(generation);
             recordsById = this._termRecordStore.getByIds(uncachedIds);
         }
         this._assertTermLookupGeneration(generation);
