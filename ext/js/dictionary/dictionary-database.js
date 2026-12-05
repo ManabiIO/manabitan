@@ -93,13 +93,36 @@ import {getTermRecordPreinternedPlan, sliceTermRecordPreinternedPlan} from './te
 import {takeOwnedTermContent, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES} from './term-content-ownership.js';
 import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
 import {GroupLocalContentDedupPolicy} from './group-local-content-dedup-policy.js';
+import {
+    ZIP_COMPRESSION_METHOD_STORE,
+    OnlineContentRepackNoGainError,
+    TermContentLookupReadError,
+    estimateCachedTermEntryContentBytes,
+    expandUniformContentDictNames,
+    getOrCreateTermContentPlanScratch,
+    getResolvedTermContentPlanDictName,
+    inflateZipMediaContent,
+    lowerBoundUint32,
+    packContentChunksIntoSlabs,
+    packFixedSizeContentChunksIntoSlabs,
+    parseContentHashHexPair,
+    parseOnlineContentRootManifest,
+    resolveArtifactTermContentPlanDictNames,
+    setResolvedTermContentPlanDictName,
+} from './dictionary-database-content-helpers.js';
+import {
+    BASE_DICTIONARY_SCHEMA_SQL,
+    CURRENT_DICTIONARY_SCHEMA_VERSION,
+    MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION,
+    ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION,
+    ONLINE_CONTENT_SCHEMA_SQL,
+    PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION,
+    REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION,
+    createDictionaryIndexesSql,
+    createDropDictionaryIndexesSql,
+} from './dictionary-database-schema.js';
 
-const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
-const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
-const ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION = 12;
 const ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
-const REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION = 13;
-const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION;
 const DICTIONARY_PURGE_MARKER = 'manabitan-dictionary-purge-pending';
 const DICTIONARY_STORAGE_UPGRADE_REASON = 'Dictionary storage was upgraded. Download or import this dictionary again.';
 const TERM_ENTRY_CONTENT_CACHE_MAX_ENTRIES = 4096;
@@ -129,8 +152,6 @@ const DEFAULT_ARTIFACT_FIXED_PACK_MIN_TOTAL_ROWS = 0;
 const EXTERNAL_MEDIA_BULK_INSERT_BATCH_SIZE = 512;
 const MEDIA_BULK_INSERT_BATCH_SIZE = 64;
 const MEDIA_BULK_INSERT_BATCH_MAX_BYTES = 4 * 1024 * 1024;
-const ZIP_COMPRESSION_METHOD_STORE = 0;
-const ZIP_COMPRESSION_METHOD_DEFLATE = 8;
 const TERM_CONTENT_META_U32_NULL = 0xffffffff;
 const TERM_CONTENT_META_SLOT_EMPTY = 0;
 const TERM_CONTENT_META_SLOT_PUBLISHED = 1;
@@ -255,373 +276,10 @@ const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
  * @property {boolean} [recentSourceHit]
  */
 
-/**
- * @param {string|(string|null)[]} names
- * @param {number} count
- * @param {number} fillUntil
- * @returns {(string|null)[]}
- */
-function expandUniformContentDictNames(names, count, fillUntil) {
-    if (Array.isArray(names)) { return names; }
-    /** @type {(string|null)[]} */
-    const values = new Array(count);
-    if (fillUntil > 0) { values.fill(names, 0, fillUntil); }
-    return values;
-}
-
-class OnlineContentRepackNoGainError extends Error {
-    /** */
-    constructor() {
-        super('Dictionary database allocation consumes content repack savings');
-        /** @type {string} */
-        this.name = 'OnlineContentRepackNoGainError';
-    }
-}
-
-class TermContentLookupReadError extends Error {
-    /**
-     * @param {'temporarilyUnavailable'|'corrupt'} status
-     * @param {string} message
-     * @param {{cause?: unknown}} [options]
-     */
-    constructor(status, message, options) {
-        super(message, options);
-        /** @type {string} */
-        this.name = 'TermContentLookupReadError';
-        /** @type {'temporarilyUnavailable'|'corrupt'} */
-        this.status = status;
-    }
-}
-
-/**
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {'pendingSpanOffsetsScratch'|'pendingSpanLengthsScratch'} property
- * @param {number} count
- * @returns {Uint32Array}
- */
-function getOrCreateTermContentPlanScratch(plan, property, count) {
-    const existing = plan[property];
-    if (existing instanceof Uint32Array && existing.length >= count) {
-        return existing;
-    }
-    const scratch = new Uint32Array(count);
-    plan[property] = scratch;
-    return scratch;
-}
-
-/**
- * @param {Uint32Array} values
- * @param {number} target
- * @returns {number}
- */
-function lowerBoundUint32(values, target) {
-    let low = 0;
-    let high = values.length;
-    while (low < high) {
-        const middle = low + ((high - low) >>> 1);
-        if (values[middle] < target) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    return low;
-}
-
-/**
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {number} uniqueIndex
- * @returns {string}
- */
-function getResolvedTermContentPlanDictName(plan, uniqueIndex) {
-    const names = plan.resolvedDictNames;
-    if (Array.isArray(names)) {
-        return names[uniqueIndex] ?? plan.resolvedUniformDictName ?? 'raw';
-    }
-    return typeof plan.resolvedUniformDictName === 'string' ? plan.resolvedUniformDictName : 'raw';
-}
-
-/**
- * Keeps the common single-codec import allocation-free and promotes to a
- * per-unique array only if a later block actually uses another codec.
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {number} uniqueIndex
- * @param {string} value
- */
-function setResolvedTermContentPlanDictName(plan, uniqueIndex, value) {
-    const names = plan.resolvedDictNames;
-    if (Array.isArray(names)) {
-        names[uniqueIndex] = value;
-        return;
-    }
-    const uniform = plan.resolvedUniformDictName;
-    if (typeof uniform !== 'string' || uniform === value) {
-        plan.resolvedUniformDictName = value;
-        return;
-    }
-    const promotedNames = new Array(plan.resolvedFlags.length).fill(uniform);
-    promotedNames[uniqueIndex] = value;
-    plan.resolvedDictNames = promotedNames;
-}
-
-/**
- * Returns a scalar for the common single-codec case and projects only names
- * when persisted content genuinely spans multiple codecs.
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {Uint32Array} uniqueIndexList
- * @param {number} count
- * @returns {string|string[]}
- * @throws {Error} If a referenced unique row has not been published.
- */
-function resolveArtifactTermContentPlanDictNames(plan, uniqueIndexList, count) {
-    if (!Array.isArray(plan.resolvedDictNames)) {
-        return plan.resolvedUniformDictName ?? 'raw';
-    }
-    const result = new Array(count);
-    for (let i = 0; i < count; ++i) {
-        const uniqueIndex = uniqueIndexList[i];
-        if (uniqueIndex >= plan.resolvedFlags.length || plan.resolvedFlags[uniqueIndex] !== 1) {
-            throw new Error(`Artifact term content unique index ${uniqueIndex} was not published`);
-        }
-        result[i] = getResolvedTermContentPlanDictName(plan, uniqueIndex);
-    }
-    return result;
-}
-
-/**
- * @param {unknown} value
- * @returns {number}
- */
-function estimateCachedTermEntryContentBytes(value) {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) { return 0; }
-    const content = /** @type {{definitionTags?: unknown, termTags?: unknown, rules?: unknown, glossaryJson?: unknown}} */ (value);
-    let stringCodeUnits = 0;
-    for (const item of [content.definitionTags, content.termTags, content.rules]) {
-        if (typeof item === 'string') { stringCodeUnits += item.length; }
-    }
-    // Parsed glossary objects generally occupy several times their JSON text.
-    const glossaryCodeUnits = typeof content.glossaryJson === 'string' ? content.glossaryJson.length : 0;
-    return 128 + stringCodeUnits * 2 + glossaryCodeUnits * 4;
-}
-
-/**
- * @param {Uint8Array} bytes
- * @param {number} compressionMethod
- * @param {number} uncompressedLength
- * @returns {Promise<Uint8Array>}
- */
-async function inflateZipMediaContent(bytes, compressionMethod, uncompressedLength) {
-    switch (compressionMethod) {
-        case ZIP_COMPRESSION_METHOD_STORE:
-            return bytes;
-        case ZIP_COMPRESSION_METHOD_DEFLATE: {
-            if (typeof DecompressionStream === 'undefined') {
-                throw new Error('DecompressionStream is unavailable for compressed media content');
-            }
-            if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
-                throw new RangeError(`Invalid compressed media output length: ${String(uncompressedLength)}`);
-            }
-            const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-            const reader = stream.getReader();
-            /** @type {Uint8Array[]} */
-            const chunks = [];
-            let totalLength = 0;
-            try {
-                while (true) {
-                    const {done, value} = await reader.read();
-                    if (done) { break; }
-                    if (!(value instanceof Uint8Array)) {
-                        throw new TypeError('Compressed media decompressor returned non-byte data');
-                    }
-                    if (value.byteLength > uncompressedLength - totalLength) {
-                        throw new RangeError(
-                            `Compressed media output exceeds declared length: expected ${uncompressedLength}`,
-                        );
-                    }
-                    if (value.byteLength > 0) { chunks.push(value); }
-                    totalLength += value.byteLength;
-                }
-            } catch (error) {
-                void reader.cancel(error).catch(() => {});
-                throw error;
-            } finally {
-                reader.releaseLock();
-            }
-            if (totalLength !== uncompressedLength) {
-                throw new Error(`Compressed media length mismatch: expected ${uncompressedLength}, got ${totalLength}`);
-            }
-            if (chunks.length === 1) {
-                return Uint8Array.from(chunks[0]);
-            }
-            const inflated = new Uint8Array(totalLength);
-            let offset = 0;
-            for (const chunk of chunks) {
-                inflated.set(chunk, offset);
-                offset += chunk.byteLength;
-            }
-            return inflated;
-        }
-        default:
-            throw new Error(`Unsupported zip media compression method: ${compressionMethod}`);
-    }
-}
-
-/**
- * @param {string} value
- * @returns {[number, number]|null}
- */
-function parseContentHashHexPair(value) {
-    if (value.length !== 16) { return null; }
-    let hash1 = 0;
-    let hash2 = 0;
-    for (let i = 0; i < 16; ++i) {
-        const code = value.charCodeAt(i);
-        let nibble;
-        if (code >= 0x30 && code <= 0x39) {
-            nibble = code - 0x30;
-        } else {
-            const lower = code | 0x20;
-            if (lower < 0x61 || lower > 0x66) { return null; }
-            nibble = lower - 0x57;
-        }
-        if (i < 8) {
-            hash1 = ((hash1 * 16) + nibble) >>> 0;
-        } else {
-            hash2 = ((hash2 * 16) + nibble) >>> 0;
-        }
-    }
-    return [hash1, hash2];
-}
-
-/**
- * @param {Uint8Array[]} chunks
- * @param {number} targetBytes
- * @returns {{packedChunks: Uint8Array[], sourceChunkIndices: Uint32Array, sourceChunkLocalOffsets: Uint32Array}}
- */
-function packContentChunksIntoSlabs(chunks, targetBytes) {
-    /** @type {Uint8Array[]} */
-    const packedChunks = [];
-    const sourceChunkIndices = new Uint32Array(chunks.length);
-    const sourceChunkLocalOffsets = new Uint32Array(chunks.length);
-    let startIndex = 0;
-    while (startIndex < chunks.length) {
-        let totalBytes = 0;
-        let endIndex = startIndex;
-        while (endIndex < chunks.length) {
-            const nextBytes = chunks[endIndex].byteLength;
-            if (totalBytes > 0 && (totalBytes + nextBytes) > targetBytes) {
-                break;
-            }
-            totalBytes += nextBytes;
-            ++endIndex;
-        }
-        if (totalBytes <= 0) {
-            sourceChunkIndices[startIndex] = packedChunks.length;
-            sourceChunkLocalOffsets[startIndex] = 0;
-            packedChunks.push(chunks[startIndex]);
-            ++startIndex;
-            continue;
-        }
-        const packedIndex = packedChunks.length;
-        const packed = new Uint8Array(totalBytes);
-        let offset = 0;
-        for (let i = startIndex; i < endIndex; ++i) {
-            const chunk = chunks[i];
-            sourceChunkIndices[i] = packedIndex;
-            sourceChunkLocalOffsets[i] = offset;
-            packed.set(chunk, offset);
-            offset += chunk.byteLength;
-        }
-        packedChunks.push(packed);
-        startIndex = endIndex;
-    }
-    return {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets};
-}
-
-
-/**
- * @param {Uint8Array[]} chunks
- * @param {number} targetBytes
- * @param {number} fixedChunkBytes
- * @returns {{packedChunks: Uint8Array[], packedRowStarts: Uint32Array, packedRowCounts: Uint32Array}}
- */
-function packFixedSizeContentChunksIntoSlabs(chunks, targetBytes, fixedChunkBytes) {
-    /** @type {Uint8Array[]} */
-    const packedChunks = [];
-    if (chunks.length === 0 || fixedChunkBytes <= 0) {
-        return {
-            packedChunks,
-            packedRowStarts: new Uint32Array(0),
-            packedRowCounts: new Uint32Array(0),
-        };
-    }
-    const rowsPerPackedChunk = Math.max(1, Math.floor(targetBytes / fixedChunkBytes));
-    const packedChunkCount = Math.ceil(chunks.length / rowsPerPackedChunk);
-    const packedRowStarts = new Uint32Array(packedChunkCount);
-    const packedRowCounts = new Uint32Array(packedChunkCount);
-    for (let startIndex = 0, packedIndex = 0; startIndex < chunks.length; ++packedIndex) {
-        const endIndex = Math.min(chunks.length, startIndex + rowsPerPackedChunk);
-        const rowCount = endIndex - startIndex;
-        const packed = new Uint8Array(rowCount * fixedChunkBytes);
-        let offset = 0;
-        for (let i = startIndex; i < endIndex; ++i) {
-            packed.set(chunks[i], offset);
-            offset += fixedChunkBytes;
-        }
-        packedChunks.push(packed);
-        packedRowStarts[packedIndex] = startIndex;
-        packedRowCounts[packedIndex] = rowCount;
-        startIndex = endIndex;
-    }
-    return {packedChunks, packedRowStarts, packedRowCounts};
-}
-
-/** @typedef {{version: 1, legacy?: true, regions: import('./term-content-storage-snapshots.js').ContentRootRegion[]}} OnlineContentRootManifest */
+/** @typedef {import('./dictionary-database-content-helpers.js').ArtifactTermContentDedupPlan} ArtifactTermContentDedupPlan */
+/** @typedef {import('./dictionary-database-content-helpers.js').OnlineContentRootManifest} OnlineContentRootManifest */
 /** @typedef {OnlineContentRootSnapshot & {manifest: OnlineContentRootManifest}} OnlineContentStorageState */
 /** @typedef {Omit<ReturnType<typeof planContentIdentityLayouts>, 'layouts'> & {layouts: Array<ReturnType<typeof planContentIdentityLayouts>['layouts'][number] & {manifestSha256: string}>}} OnlineContentIdentityPlan */
-
-/**
- * Validates compact root metadata once, preserving safe large logical offsets.
- * @param {unknown} value
- * @param {number} epoch
- * @param {number} highWater
- * @returns {OnlineContentRootManifest}
- * @throws {TermContentIntegrityError} If the persisted directory is inconsistent.
- */
-function parseOnlineContentRootManifest(value, epoch, highWater) {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || Reflect.get(value, 'version') !== 1 ||
-    !Number.isSafeInteger(epoch) || epoch < 0 || !Number.isSafeInteger(highWater) || highWater < 0) {
-        throw new TermContentIntegrityError('Online content root metadata has an unsupported or invalid manifest version');
-    }
-    if (epoch === 0 && Reflect.get(value, 'legacy') === true) { return {version: 1, legacy: true, regions: []}; }
-    const directory = /** @type {unknown} */ (Reflect.get(value, 'regions'));
-    if (epoch === 0 || Reflect.get(value, 'legacy') === true || !Array.isArray(directory) || directory.length > 32768) {
-        throw new TermContentIntegrityError('Online content root directory is missing or unsupported');
-    }
-    const regionIds = new Set();
-    const layoutIds = new Set();
-    let end = 0;
-    const regions = directory.map((/** @type {unknown} */ entry) => {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { throw new TermContentIntegrityError('Online content region is invalid'); }
-        const regionId = /** @type {unknown} */ (Reflect.get(entry, 'regionId'));
-        const layoutId = /** @type {unknown} */ (Reflect.get(entry, 'layoutId'));
-        const logicalStart = /** @type {unknown} */ (Reflect.get(entry, 'logicalStart'));
-        const logicalLength = /** @type {unknown} */ (Reflect.get(entry, 'logicalLength'));
-        if (typeof regionId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(regionId) ||
-        typeof layoutId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(layoutId) || regionIds.has(regionId) || layoutIds.has(layoutId) ||
-        typeof logicalStart !== 'number' || logicalStart !== end || typeof logicalLength !== 'number' ||
-        !Number.isSafeInteger(logicalLength) || logicalLength <= 0 || logicalLength > 128 * 1024 * 1024 || end > Number.MAX_SAFE_INTEGER - logicalLength) {
-            throw new TermContentIntegrityError('Online content root intervals are invalid');
-        }
-        regionIds.add(regionId);
-        layoutIds.add(layoutId);
-        end += logicalLength;
-        return {regionId, layoutId, logicalStart, logicalLength};
-    });
-    if (end !== highWater) { throw new TermContentIntegrityError('Online content root does not reach its logical high-water'); }
-    return {version: 1, regions};
-}
-
 /** @typedef {{rootId: string, epoch: number, logicalHighWater: number}} OnlineContentRootSnapshot */
 /** @typedef {{rootId: string, epoch: number, fileLocators: Map<string, import('./term-content-physical-file-store.js').ContentPhysicalLocator>, resolverData: {manifests: import('./term-content-layout.js').Manifest[], externalFrames: import('./term-content-layout.js').Frame[], files: import('./term-content-layout.js').PhysicalFile[], physicalFiles: import('./term-content-layout.js').PhysicalFile[], codecs: import('./term-content-layout.js').Codec[]}}} OnlineContentLayoutWindow */
 /** @typedef {{physicalFiles: TermContentPhysicalFileStore, windows: Map<string, OnlineContentLayoutWindow>, manifests: Map<string, {sha256: string, manifest: import('./term-content-layout.js').Manifest}>}} OnlineContentReadResources */
@@ -14212,118 +13870,7 @@ null :
     /** */
     async _initializeSchema() {
         const db = this._requireDb();
-        db.exec(`
-            CREATE TABLE IF NOT EXISTS dictionaries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                summaryJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termEntryContent (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                contentHash TEXT NOT NULL,
-                contentZstd BLOB,
-                contentOffset INTEGER,
-                contentLength INTEGER,
-                contentDictName TEXT,
-                rules TEXT NOT NULL,
-                definitionTags TEXT NOT NULL,
-                termTags TEXT NOT NULL,
-                glossaryJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termMeta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                expression TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                dataJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS kanji (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                character TEXT NOT NULL,
-                onyomi TEXT,
-                kunyomi TEXT,
-                tags TEXT,
-                meaningsJson TEXT NOT NULL,
-                statsJson TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS kanjiMeta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                character TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                dataJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tagMeta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                name TEXT NOT NULL,
-                category TEXT,
-                ord INTEGER,
-                notes TEXT,
-                score INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS media (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                path TEXT NOT NULL,
-                mediaType TEXT NOT NULL,
-                width INTEGER NOT NULL,
-                height INTEGER NOT NULL,
-                content BLOB NOT NULL,
-                contentOffset INTEGER NOT NULL DEFAULT 0,
-                contentLength INTEGER NOT NULL DEFAULT 0,
-                contentCompressionMethod INTEGER NOT NULL DEFAULT 0,
-                contentUncompressedLength INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS sharedGlossaryArtifacts (
-                dictionary TEXT PRIMARY KEY,
-                contentOffset INTEGER NOT NULL,
-                contentLength INTEGER NOT NULL,
-                contentDictName TEXT NOT NULL,
-                uncompressedLength INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS dictionaryImportPublications (
-                sessionId TEXT PRIMARY KEY,
-                publishedAt INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS dictionaryStorageHealth (
-                title TEXT PRIMARY KEY,
-                generationId TEXT,
-                reason TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termGlossaryTokens (
-                dictionary TEXT NOT NULL,
-                token TEXT NOT NULL,
-                termId INTEGER NOT NULL,
-                PRIMARY KEY (dictionary, token, termId)
-            ) WITHOUT ROWID;
-
-            CREATE TABLE IF NOT EXISTS termGlossarySearchTerms (
-                dictionary TEXT NOT NULL,
-                termId INTEGER NOT NULL,
-                score INTEGER NOT NULL,
-                PRIMARY KEY (dictionary, termId)
-            ) WITHOUT ROWID;
-
-            CREATE TABLE IF NOT EXISTS dictionaryGlossarySearchIndex (
-                dictionary TEXT PRIMARY KEY,
-                version INTEGER NOT NULL,
-                termCount INTEGER NOT NULL,
-                completedAt INTEGER NOT NULL
-            ) WITHOUT ROWID;
-        `);
+        db.exec(BASE_DICTIONARY_SCHEMA_SQL);
         this._migrateDictionaryStorageHealthSchema();
         this._initializeOnlineContentSchema();
         this._seedTermContentStorageState();
@@ -14343,98 +13890,7 @@ null :
     /** Creates additive metadata independently of the base schema setup order. */
     _initializeOnlineContentSchema() {
         const db = this._requireDb();
-        db.exec(`
-            -- Additive online content-layout metadata. Existing stores remain
-            -- readable as the implicit epoch-0 legacy root until a validated
-            -- replacement root is published.
-            CREATE TABLE IF NOT EXISTS termContentStorageState (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                activeEpoch INTEGER NOT NULL,
-                logicalHighWater INTEGER NOT NULL,
-                activeRootId TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageRoots (
-                rootId TEXT PRIMARY KEY,
-                epoch INTEGER NOT NULL UNIQUE,
-                logicalHighWater INTEGER NOT NULL,
-                state TEXT NOT NULL CHECK (state IN ('staged', 'active', 'retired')),
-                manifestJson TEXT NOT NULL,
-                createdAt INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageLayouts (
-                layoutId TEXT PRIMARY KEY,
-                version INTEGER NOT NULL,
-                regionId TEXT NOT NULL,
-                manifestJson TEXT NOT NULL,
-                manifestSha256 TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageRootLayouts (
-                rootId TEXT NOT NULL,
-                regionId TEXT NOT NULL,
-                layoutId TEXT NOT NULL,
-                logicalStart INTEGER NOT NULL,
-                logicalLength INTEGER NOT NULL,
-                PRIMARY KEY (rootId, regionId),
-                UNIQUE (rootId, layoutId),
-                FOREIGN KEY (rootId) REFERENCES termContentStorageRoots(rootId),
-                FOREIGN KEY (layoutId) REFERENCES termContentStorageLayouts(layoutId)
-            ) WITHOUT ROWID;
-
-            CREATE TABLE IF NOT EXISTS termContentStorageFiles (
-                fileId TEXT PRIMARY KEY,
-                path TEXT NOT NULL UNIQUE,
-                byteLength INTEGER NOT NULL,
-                sha256 TEXT,
-                state TEXT NOT NULL CHECK (state IN ('intent', 'staged', 'active', 'retired', 'deleting')),
-                ownerJobId TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageCodecs (
-                codecId TEXT PRIMARY KEY,
-                fileId TEXT NOT NULL,
-                formatVersion INTEGER NOT NULL,
-                dictionaryBytes INTEGER NOT NULL,
-                dictionarySha256 TEXT NOT NULL,
-                strategyJson TEXT NOT NULL,
-                FOREIGN KEY (fileId) REFERENCES termContentStorageFiles(fileId)
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentOptimizationJobs (
-                jobId TEXT PRIMARY KEY,
-                dictionaryTitle TEXT NOT NULL,
-                dictionaryGeneration TEXT NOT NULL,
-                strategyVersion TEXT NOT NULL,
-                phase TEXT NOT NULL CHECK (phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim', 'completed', 'no-gain', 'deferred', 'failed')),
-                cursorJson TEXT NOT NULL,
-                checkpointJson TEXT NOT NULL,
-                checkpointVersion INTEGER NOT NULL DEFAULT 0,
-                retryAfter INTEGER,
-                updatedAt INTEGER NOT NULL,
-                allocationPages INTEGER,
-                UNIQUE (dictionaryGeneration, strategyVersion)
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_term_content_single_active_job
-                ON termContentOptimizationJobs ((1))
-                WHERE phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim');
-
-            CREATE TABLE IF NOT EXISTS termContentOptimizationCheckpoints (
-                jobId TEXT NOT NULL,
-                sequence INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                fileId TEXT,
-                byteOffset INTEGER NOT NULL,
-                byteLength INTEGER NOT NULL,
-                sha256 TEXT,
-                metadataJson TEXT NOT NULL,
-                PRIMARY KEY (jobId, sequence),
-                FOREIGN KEY (jobId) REFERENCES termContentOptimizationJobs(jobId)
-            ) WITHOUT ROWID;
-
-        `);
+        db.exec(ONLINE_CONTENT_SCHEMA_SQL);
         const columns = db.selectObjects('PRAGMA table_info(termContentOptimizationJobs)');
         if (!columns.some((column) => column.name === 'checkpointVersion')) {
             db.exec('ALTER TABLE termContentOptimizationJobs ADD COLUMN checkpointVersion INTEGER NOT NULL DEFAULT 0');
@@ -14695,51 +14151,14 @@ null :
      * @returns {string[]}
      */
     _createIndexesSql() {
-        if (!this._enableSqliteSecondaryIndexes) {
-            return [];
-        }
-        return [
-            'CREATE INDEX IF NOT EXISTS idx_dictionaries_title ON dictionaries(title)',
-            'CREATE INDEX IF NOT EXISTS idx_dictionaries_version ON dictionaries(version)',
-            'CREATE INDEX IF NOT EXISTS idx_term_entry_content_hash ON termEntryContent(contentHash)',
-            'CREATE INDEX IF NOT EXISTS idx_term_meta_expression_dictionary ON termMeta(expression, dictionary)',
-            'CREATE INDEX IF NOT EXISTS idx_kanji_character_dictionary ON kanji(character, dictionary)',
-            'CREATE INDEX IF NOT EXISTS idx_kanji_meta_character_dictionary ON kanjiMeta(character, dictionary)',
-            'CREATE INDEX IF NOT EXISTS idx_tag_meta_dictionary_name ON tagMeta(dictionary, name)',
-            'CREATE INDEX IF NOT EXISTS idx_media_dictionary_path ON media(dictionary, path)',
-        ];
+        return createDictionaryIndexesSql(this._enableSqliteSecondaryIndexes);
     }
 
     /**
      * @returns {string[]}
      */
     _createDropIndexesSql() {
-        return [
-            'DROP INDEX IF EXISTS idx_dictionaries_title',
-            'DROP INDEX IF EXISTS idx_dictionaries_version',
-            'DROP INDEX IF EXISTS idx_term_entry_content_hash',
-            'DROP INDEX IF EXISTS idx_term_meta_expression_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_character_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_meta_character_dictionary',
-            'DROP INDEX IF EXISTS idx_tag_meta_dictionary_name',
-            'DROP INDEX IF EXISTS idx_media_dictionary_path',
-            // Legacy index names from pre-optimization schema revisions.
-            'DROP INDEX IF EXISTS idx_terms_expression',
-            'DROP INDEX IF EXISTS idx_terms_reading',
-            'DROP INDEX IF EXISTS idx_terms_sequence',
-            'DROP INDEX IF EXISTS idx_terms_expression_reverse',
-            'DROP INDEX IF EXISTS idx_terms_reading_reverse',
-            'DROP INDEX IF EXISTS idx_term_meta_dictionary',
-            'DROP INDEX IF EXISTS idx_term_meta_expression',
-            'DROP INDEX IF EXISTS idx_kanji_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_character',
-            'DROP INDEX IF EXISTS idx_kanji_meta_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_meta_character',
-            'DROP INDEX IF EXISTS idx_tag_meta_dictionary',
-            'DROP INDEX IF EXISTS idx_tag_meta_name',
-            'DROP INDEX IF EXISTS idx_media_dictionary',
-            'DROP INDEX IF EXISTS idx_media_path',
-        ];
+        return createDropDictionaryIndexesSql();
     }
 
     /**
