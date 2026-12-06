@@ -178,6 +178,14 @@ export class TermContentOpfsStore {
         this._logicalBase = 0;
         /** @type {Set<string>} */
         this._publishedArenas = new Set();
+        /** @type {number} */
+        this._directReadSessionCount = 0;
+        /** @type {number} */
+        this._directReadGeneration = 0;
+        /** @type {Map<number, {state: {index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}, access: FileSystemSyncAccessHandle}>} */
+        this._directReadHandles = new Map();
+        /** @type {Map<number, Promise<FileSystemSyncAccessHandle|null>>} */
+        this._directReadOpenPromises = new Map();
     }
 
     /**
@@ -453,6 +461,7 @@ export class TermContentOpfsStore {
             release = resolve;
         });
         await previous;
+        this._closeDirectReadHandles();
         try {
             return await callback();
         } finally {
@@ -2260,6 +2269,181 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Opens a scoped read-only sync access session for a batch of lookup reads
+     * when the runtime supports read-only OPFS sync handles. The caller must
+     * invoke the returned release callback in a finally block; mutations also
+     * deterministically close any open direct handles before writing.
+     * @returns {Promise<(() => void)|null>}
+     */
+    async beginDirectReadSession() {
+        if (
+            this._committedRoot !== null ||
+            this._importSessionActive ||
+            !this._loadedForRead ||
+            this._fileHandle === null ||
+            this._writable !== null ||
+            this._firstLegacySyncWriter !== null ||
+            this._segmentStates.length === 0 ||
+            this._importReadOverlayChunks.length > 0
+        ) {
+            return null;
+        }
+        const firstState = this._segmentStates[0];
+        if (typeof firstState.fileHandle.createSyncAccessHandle !== 'function') {
+            return null;
+        }
+        const expectedGeneration = this._readStateGeneration;
+        ++this._directReadSessionCount;
+        let released = false;
+        const release = () => {
+            if (released) { return; }
+            released = true;
+            this._directReadSessionCount = Math.max(0, this._directReadSessionCount - 1);
+            if (this._directReadSessionCount === 0) {
+                this._closeDirectReadHandles();
+            }
+        };
+        if (this._segmentStates.length === 1) {
+            const access = await this._getOrOpenDirectReadHandle(firstState, expectedGeneration);
+            if (access === null) {
+                release();
+                return null;
+            }
+        }
+        return release;
+    }
+
+    /**
+     * Closes any open read-only sync access handles used by scoped lookup waves.
+     */
+    _closeDirectReadHandles() {
+        ++this._directReadGeneration;
+        this._directReadOpenPromises.clear();
+        if (this._directReadHandles.size === 0) { return; }
+        const handles = [...this._directReadHandles.values()];
+        this._directReadHandles.clear();
+        for (const {access} of handles) {
+            try { access.close(); } catch (_) { /* Ignore close errors on torn-down handles. */ }
+        }
+    }
+
+    /**
+     * @param {{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}} state
+     * @param {number} expectedGeneration
+     * @returns {Promise<FileSystemSyncAccessHandle|null>}
+     */
+    async _getOrOpenDirectReadHandle(state, expectedGeneration) {
+        if (
+            this._directReadSessionCount <= 0 ||
+            this._committedRoot !== null ||
+            this._importSessionActive ||
+            this._writable !== null ||
+            this._firstLegacySyncWriter !== null ||
+            expectedGeneration !== this._readStateGeneration ||
+            typeof state.fileHandle.createSyncAccessHandle !== 'function'
+        ) {
+            return null;
+        }
+        const existing = this._directReadHandles.get(state.index);
+        if (typeof existing !== 'undefined') {
+            if (existing.state === state) { return existing.access; }
+            this._directReadHandles.delete(state.index);
+            try { existing.access.close(); } catch (_) { /* Ignore close errors on replaced handles. */ }
+        }
+        const pending = this._directReadOpenPromises.get(state.index);
+        if (typeof pending !== 'undefined') {
+            return await pending;
+        }
+        const openGeneration = this._directReadGeneration;
+        const promise = (async () => {
+            /** @type {FileSystemSyncAccessHandle|null} */
+            let access = null;
+            try {
+                const readOnlyHandle = /** @type {{createSyncAccessHandle: (options: {mode: 'read-only'}) => Promise<FileSystemSyncAccessHandle>}} */ (state.fileHandle);
+                access = await readOnlyHandle.createSyncAccessHandle({mode: 'read-only'});
+                if (
+                    access === null ||
+                    typeof access.read !== 'function' ||
+                    typeof access.getSize !== 'function' ||
+                    typeof access.close !== 'function' ||
+                    openGeneration !== this._directReadGeneration ||
+                    expectedGeneration !== this._readStateGeneration ||
+                    this._directReadSessionCount <= 0 ||
+                    this._committedRoot !== null ||
+                    this._importSessionActive ||
+                    this._writable !== null ||
+                    this._firstLegacySyncWriter !== null ||
+                    !this._segmentStates.includes(state) ||
+                    access.getSize() !== state.fileLength
+                ) {
+                    try { access?.close(); } catch (_) { /* Ignore close errors on discarded handles. */ }
+                    return null;
+                }
+                this._directReadHandles.set(state.index, {state, access});
+                return access;
+            } catch (_) {
+                try { access?.close(); } catch { /* Fall back to File snapshot reads. */ }
+                return null;
+            }
+        })();
+        this._directReadOpenPromises.set(state.index, promise);
+        try {
+            return await promise;
+        } finally {
+            if (this._directReadOpenPromises.get(state.index) === promise) {
+                this._directReadOpenPromises.delete(state.index);
+            }
+        }
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @param {number} generation
+     * @returns {Promise<Uint8Array|null>}
+     */
+    async _tryReadSliceFromDirectHandle(offset, length, generation) {
+        if (
+            this._directReadSessionCount <= 0 ||
+            this._importSessionActive ||
+            this._committedRoot !== null ||
+            generation !== this._readStateGeneration
+        ) {
+            return null;
+        }
+        const state = this._findSegmentStateForOffset(offset);
+        if (state === null) { return null; }
+        const localOffset = offset - state.startOffset;
+        if (localOffset < 0 || localOffset + length > state.fileLength) {
+            return null;
+        }
+        let access = this._directReadHandles.get(state.index)?.state === state ?
+            this._directReadHandles.get(state.index)?.access ?? null :
+            null;
+        if (access === null) {
+            access = await this._getOrOpenDirectReadHandle(state, generation);
+            if (access === null || generation !== this._readStateGeneration) {
+                return null;
+            }
+        }
+        try {
+            const output = new Uint8Array(length);
+            const bytesRead = access.read(output, {at: localOffset});
+            if (bytesRead === length) {
+                return output;
+            }
+        } catch (_) {
+            // Fall back to the File snapshot path and discard this direct handle.
+        }
+        const current = this._directReadHandles.get(state.index);
+        if (current?.access === access) {
+            this._directReadHandles.delete(state.index);
+        }
+        try { access.close(); } catch (_) { /* Ignore close errors on failed direct read. */ }
+        return null;
+    }
+
+    /**
      * @param {number} offset
      * @param {number} length
      * @param {boolean} [preferExactFrame] Whether a validated compressed block will be cached above this reader.
@@ -2268,6 +2452,13 @@ export class TermContentOpfsStore {
     async _readSliceFromFile(offset, length, preferExactFrame = false) {
         if (this._segmentStates.length === 0) {
             return null;
+        }
+        if (this._directReadSessionCount > 0 && !this._importSessionActive) {
+            const directGeneration = this._readStateGeneration;
+            const directBytes = await this._tryReadSliceFromDirectHandle(offset, length, directGeneration);
+            if (directBytes !== null && directGeneration === this._readStateGeneration) {
+                return directBytes;
+            }
         }
         for (let attempt = 0; attempt < 2; ++attempt) {
             const generation = this._readStateGeneration;
@@ -2449,6 +2640,7 @@ export class TermContentOpfsStore {
     /** */
     _invalidateReadState() {
         ++this._readStateGeneration;
+        this._closeDirectReadHandles();
         this._loadedForRead = false;
         for (const state of this._segmentStates) {
             state.readFile = null;
