@@ -214,6 +214,27 @@ describe('zstd wasm wrapper', () => {
         expect(compressUsingDict(31, new Uint8Array(2), new Uint8Array([1]), 1)).toHaveLength(3);
         expect(module._malloc).toHaveBeenCalledTimes(5);
     });
+
+    test('reuses decompression context buffers across repeated decompressUsingDict calls', async () => {
+        const module = createMockModule({frameContentSize: 3});
+        module._ZSTD_decompress_usingDict.mockImplementation((/** @type {number} */ _context, /** @type {number} */ destination) => {
+            module.HEAPU8.set([9, 10, 11], destination);
+            return 3;
+        });
+        mockState.createModule.mockResolvedValue(module);
+        const {decompressUsingDict, freeDCtx, init} = await import('../dev/lib/zstd-wasm.js');
+        await init();
+
+        const first = decompressUsingDict(37, new Uint8Array([1, 2]), new Uint8Array([3, 4]));
+        const second = decompressUsingDict(37, new Uint8Array([5, 6]), new Uint8Array([7, 8]));
+        expect(first).toEqual(new Uint8Array([9, 10, 11]));
+        expect(second).toEqual(new Uint8Array([9, 10, 11]));
+        expect(module._malloc).toHaveBeenCalledTimes(3);
+        expect(module._free).not.toHaveBeenCalled();
+
+        freeDCtx(37);
+        expect(module._free).toHaveBeenCalledTimes(3);
+    });
 });
 
 /**

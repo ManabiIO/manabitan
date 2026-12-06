@@ -549,6 +549,8 @@ export class DictionaryDatabase {
         /** @type {string|null} */
         this._onlineContentSnapshotsRootId = null;
         /** @type {boolean} */
+        this._onlineContentKnownLegacyRoot = false;
+        /** @type {boolean} */
         this._onlineContentPublicationRecoveryRequired = false;
         /** @type {ReturnType<DictionaryDatabase['createOnlineContentOptimizationRunner']>|null} */
         this._onlineContentOptimizationRunner = null;
@@ -1973,6 +1975,7 @@ export class DictionaryDatabase {
             }
             this._onlineContentSnapshots = null;
             this._onlineContentSnapshotsRootId = null;
+            this._onlineContentKnownLegacyRoot = false;
             this._onlineContentLayoutWindowCache.clear();
             this._onlineContentLayoutManifestCache.clear();
             this._onlineContentDictionaryCache.clear();
@@ -4725,6 +4728,7 @@ void 0 :
             $expectedRootId: expected.rootId,
             $expectedEpoch: expected.epoch}});
         if (this._asNumber(db.selectValue('SELECT changes()'), 0) !== 1) { throw new Error('Content identity root compare-and-swap failed'); }
+        this._onlineContentKnownLegacyRoot = false;
         this._raiseDictionaryStorageVersion(ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION);
         return {rootId, epoch, logicalHighWater};
     }
@@ -5852,7 +5856,11 @@ null :
                 this._asNumber(state.logicalHighWater, -1),
             ),
         };
-        if (result.epoch === 0) { return result; }
+        if (result.epoch === 0) {
+            this._onlineContentKnownLegacyRoot = !this._onlineContentPublicationRecoveryRequired;
+            return result;
+        }
+        this._onlineContentKnownLegacyRoot = false;
         const snapshotRoot = {
             epoch: result.epoch,
             logicalHighWater: result.logicalHighWater,
@@ -6140,6 +6148,9 @@ db.selectObjects(
      */
     async _resolveOnlineContentFrame(identity, allowRetry = true) {
         if (this._onlineContentSnapshots === null) {
+            if (this._onlineContentKnownLegacyRoot && !this._onlineContentPublicationRecoveryRequired) {
+                return null;
+            }
             const state = this.getOnlineContentStorageState();
             if (state.epoch === 0 || this._onlineContentSnapshots === null) { return null; }
         }
@@ -14448,77 +14459,99 @@ null :
             recordsById = this._termRecordStore.getByIds(uncachedIds);
             this._assertTermLookupGeneration(generation);
         }
-        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
-        const groupedForSchedule = view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
-            this._groupTermRecordEntriesByContentCacheKey(recordsById) :
-            null;
-        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
-        const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
-        const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
-        if (groupSchedule === null && typeof warmSlices === 'function') {
-            try {
-                await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
-                    this._termContentStore,
-                    this._iterateTermRecordContentSpans(recordsById.values()),
-                );
-            } catch (error) {
-                if (!(error instanceof TermContentIntegrityError)) { throw error; }
-                this._clearContentCachesAfterIntegrityFailure(generation);
+        const beginDirectReadSession = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'beginDirectReadSession'));
+        /** @type {(() => void)|null} */
+        let releaseDirectReadSession = null;
+        if (
+            this._onlineContentSnapshots === null &&
+            !this._onlineContentPublicationRecoveryRequired &&
+            typeof beginDirectReadSession === 'function'
+        ) {
+            releaseDirectReadSession = await /** @type {() => Promise<(() => void)|null>} */ (beginDirectReadSession).call(this._termContentStore);
+            if (releaseDirectReadSession !== null) {
+                try {
+                    this._assertTermLookupGeneration(generation);
+                } catch (error) {
+                    releaseDirectReadSession();
+                    throw error;
+                }
             }
-            this._assertTermLookupGeneration(generation);
         }
-        /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} */
-        const entryGroups = groupSchedule ?? groupedForSchedule ?? this._groupTermRecordEntriesByContentCacheKey(recordsById);
-        const concurrency = Math.min(8, Math.max(1, entryGroups.length));
-        let nextIndex = 0;
-        let failed = false;
-        /** @type {unknown} */
-        let firstError;
-        const deserializeNext = async () => {
-            try {
-                while (!failed) {
-                    const entryIndex = nextIndex++;
-                    if (entryIndex >= entryGroups.length) { return; }
-                    for (const [id, record] of entryGroups[entryIndex]) {
-                        if (failed) { return; }
-                        const row = await this._deserializeTermRow({
-                            id,
-                            dictionary: this._getDictionaryNameForTermRecordStorage(record.dictionary),
-                            expression: record.expression,
-                            reading: record.reading,
-                            expressionReverse: record.expressionReverse,
-                            readingReverse: record.readingReverse,
-                            entryContentId: null,
-                            entryContentOffset: record.entryContentOffset,
-                            entryContentLength: record.entryContentLength,
-                            entryContentDictName: record.entryContentDictName,
-                            definitionTags: '',
-                            termTags: '',
-                            rules: '',
-                            score: record.score,
-                            glossaryJson: '[]',
-                            sequence: record.sequence,
-                        });
-                        if (failed) { return; }
-                        this._assertTermLookupGeneration(generation, row.dictionary);
-                        rowsById.set(id, row);
-                        if (view === null) { this._setCachedTermRow(id, row); }
+        try {
+            /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
+            const groupedForSchedule = releaseDirectReadSession === null && view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
+                this._groupTermRecordEntriesByContentCacheKey(recordsById) :
+                null;
+            /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
+            const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
+            const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
+            if (releaseDirectReadSession === null && groupSchedule === null && typeof warmSlices === 'function') {
+                try {
+                    await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
+                        this._termContentStore,
+                        this._iterateTermRecordContentSpans(recordsById.values()),
+                    );
+                } catch (error) {
+                    if (!(error instanceof TermContentIntegrityError)) { throw error; }
+                    this._clearContentCachesAfterIntegrityFailure(generation);
+                }
+                this._assertTermLookupGeneration(generation);
+            }
+            /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} */
+            const entryGroups = groupSchedule ?? groupedForSchedule ?? this._groupTermRecordEntriesByContentCacheKey(recordsById);
+            const concurrency = Math.min(8, Math.max(1, entryGroups.length));
+            let nextIndex = 0;
+            let failed = false;
+            /** @type {unknown} */
+            let firstError;
+            const deserializeNext = async () => {
+                try {
+                    while (!failed) {
+                        const entryIndex = nextIndex++;
+                        if (entryIndex >= entryGroups.length) { return; }
+                        for (const [id, record] of entryGroups[entryIndex]) {
+                            if (failed) { return; }
+                            const row = await this._deserializeTermRow({
+                                id,
+                                dictionary: this._getDictionaryNameForTermRecordStorage(record.dictionary),
+                                expression: record.expression,
+                                reading: record.reading,
+                                expressionReverse: record.expressionReverse,
+                                readingReverse: record.readingReverse,
+                                entryContentId: null,
+                                entryContentOffset: record.entryContentOffset,
+                                entryContentLength: record.entryContentLength,
+                                entryContentDictName: record.entryContentDictName,
+                                definitionTags: '',
+                                termTags: '',
+                                rules: '',
+                                score: record.score,
+                                glossaryJson: '[]',
+                                sequence: record.sequence,
+                            });
+                            if (failed) { return; }
+                            this._assertTermLookupGeneration(generation, row.dictionary);
+                            rowsById.set(id, row);
+                            if (view === null) { this._setCachedTermRow(id, row); }
+                        }
+                    }
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
                     }
                 }
-            } catch (error) {
-                if (!failed) {
-                    failed = true;
-                    firstError = error;
-                }
-            }
-        };
-        // Workers catch their own failures so the scheduler retains this read
-        // until every active hydration settles. Do not admit more groups after
-        // a peer fails, and preserve the first failure (including undefined).
-        await Promise.all(Array.from({length: concurrency}, () => deserializeNext()));
-        if (failed) { throw firstError; }
-        this._assertTermLookupGeneration(generation);
-        return rowsById;
+            };
+            // Workers catch their own failures so the scheduler retains this read
+            // until every active hydration settles. Do not admit more groups after
+            // a peer fails, and preserve the first failure (including undefined).
+            await Promise.all(Array.from({length: concurrency}, () => deserializeNext()));
+            if (failed) { throw firstError; }
+            this._assertTermLookupGeneration(generation);
+            return rowsById;
+        } finally {
+            releaseDirectReadSession?.();
+        }
     }
 
     /**

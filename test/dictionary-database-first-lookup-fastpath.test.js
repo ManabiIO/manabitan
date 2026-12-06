@@ -18,7 +18,7 @@
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import {afterEach, beforeAll, describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
-import {TermContentIntegrityError} from '../ext/js/dictionary/term-content-opfs-store.js';
+import {TermContentIntegrityError, TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
 import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
 
 /** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static} */
@@ -213,5 +213,154 @@ describe('First-lookup fast paths', () => {
             store._readPersistentDictionaryIndex(/** @type {any} */ ({}), 'TestDict', [shard0, shard1], () => true, selection),
         ).rejects.toThrow('expected-stop-after-prefetch');
         expect(shard1GetFileStartedWhileShard0Pending).toBe(true);
+    });
+
+    test('TermContentOpfsStore direct read session serves slices via read-only sync handle and closes on release or mutation', async () => {
+        const store = new TermContentOpfsStore();
+        const fileBytes = Uint8Array.from({length: 256}, (_, i) => (i * 7) & 0xff);
+        const close = vi.fn();
+        const read = vi.fn((/** @type {Uint8Array} */ output, /** @type {{at: number}} */ options) => {
+            const slice = fileBytes.subarray(options.at, options.at + output.byteLength);
+            output.set(slice);
+            return slice.byteLength;
+        });
+        const createSyncAccessHandle = vi.fn(async () => ({
+            getSize: () => fileBytes.byteLength,
+            read,
+            close,
+        }));
+        const fileSlice = vi.fn(() => ({
+            arrayBuffer: async () => new Uint8Array(fileBytes).buffer,
+        }));
+        const fileHandle = /** @type {any} */ ({
+            createSyncAccessHandle,
+            getFile: async () => ({size: fileBytes.byteLength, slice: fileSlice}),
+        });
+        const readFile = /** @type {any} */ ({size: fileBytes.byteLength, slice: fileSlice});
+
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', fileBytes.byteLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: fileBytes.byteLength,
+            startOffset: 0,
+            readFile,
+        }]);
+
+        const release1 = await store.beginDirectReadSession();
+        expect(release1).not.toBeNull();
+        const release2 = await store.beginDirectReadSession();
+        expect(release2).not.toBeNull();
+        expect(createSyncAccessHandle).toHaveBeenCalledExactlyOnceWith({mode: 'read-only'});
+
+        const slice = await store.readSlice(16, 20, true);
+        expect(slice).toEqual(fileBytes.subarray(16, 36));
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(fileSlice).not.toHaveBeenCalled();
+
+        // Ref-counted: releasing one overlapping session keeps the handle open.
+        release1?.();
+        expect(close).not.toHaveBeenCalled();
+        release2?.();
+        expect(close).toHaveBeenCalledTimes(1);
+
+        // Mutations deterministically close any open direct read handle.
+        const release3 = await store.beginDirectReadSession();
+        expect(release3).not.toBeNull();
+        await store._runMutationExclusive(async () => {});
+        expect(close).toHaveBeenCalledTimes(2);
+        release3?.();
+    });
+
+    test('TermContentOpfsStore direct read session falls back cleanly when read-only handle fails or short-reads', async () => {
+        const store = new TermContentOpfsStore();
+        const fileBytes = Uint8Array.from({length: 128}, (_, i) => i);
+        const close = vi.fn();
+        const read = vi.fn(() => 2);
+        const createSyncAccessHandle = vi.fn(async () => ({
+            getSize: () => fileBytes.byteLength,
+            read,
+            close,
+        }));
+        const fileSlice = vi.fn((/** @type {number} */ start, /** @type {number} */ end) => ({
+            arrayBuffer: async () => fileBytes.slice(start, end).buffer,
+        }));
+        const fileHandle = /** @type {any} */ ({
+            createSyncAccessHandle,
+            getFile: async () => ({size: fileBytes.byteLength, slice: fileSlice}),
+        });
+        const readFile = /** @type {any} */ ({size: fileBytes.byteLength, slice: fileSlice});
+
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', fileBytes.byteLength);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: fileBytes.byteLength,
+            startOffset: 0,
+            readFile,
+        }]);
+
+        const release = await store.beginDirectReadSession();
+        expect(release).not.toBeNull();
+        try {
+            const slice = await store.readSlice(8, 12, true);
+            expect(slice).toEqual(fileBytes.subarray(8, 20));
+            expect(close).toHaveBeenCalledTimes(1);
+            expect(fileSlice).toHaveBeenCalled();
+        } finally {
+            release?.();
+        }
+    });
+
+    test('_fetchTermRowsByIds acquires direct read session, skips warmSlices, and releases on error', async () => {
+        const database = new DictionaryDatabase();
+        const release = vi.fn();
+        const beginDirectReadSession = vi.fn(async () => release);
+        const warmSlices = vi.fn(async () => {});
+        Reflect.set(database, '_termContentStore', {
+            ensureLoadedForRead: vi.fn(async () => {}),
+            beginDirectReadSession,
+            warmSlices,
+        });
+        Reflect.set(database, '_termRecordStore', {
+            getByIdsAsync: vi.fn(async () => new Map([[1, {
+                dictionary: 'JMdict',
+                expression: '日本',
+                reading: 'にほん',
+                expressionReverse: '本日',
+                readingReverse: 'んほに',
+                entryContentOffset: 0,
+                entryContentLength: 12,
+                entryContentDictName: 'raw',
+                score: 0,
+                sequence: 1,
+            }]])),
+        });
+        vi.spyOn(database, '_deserializeTermRow').mockRejectedValueOnce(new Error('decode-boom'));
+
+        await expect(database._fetchTermRowsByIds([1])).rejects.toThrow('decode-boom');
+        expect(beginDirectReadSession).toHaveBeenCalledTimes(1);
+        expect(warmSlices).not.toHaveBeenCalled();
+        expect(release).toHaveBeenCalledTimes(1);
+    });
+
+    test('_resolveOnlineContentFrame caches legacy epoch-0 storage state across cold block loads', async () => {
+        const database = new DictionaryDatabase();
+        const getState = vi.spyOn(database, 'getOnlineContentStorageState').mockImplementation(() => {
+            Reflect.set(database, '_onlineContentKnownLegacyRoot', true);
+            return /** @type {any} */ ({epoch: 0, logicalHighWater: 0, rootId: 'legacy', manifest: {regions: []}});
+        });
+        const identity = /** @type {any} */ ({kind: 'block', logicalOffset: 0, recordLength: 100});
+
+        expect(await database._resolveOnlineContentFrame(identity)).toBeNull();
+        expect(await database._resolveOnlineContentFrame(identity)).toBeNull();
+        expect(await database._resolveOnlineContentFrame(identity)).toBeNull();
+        expect(getState).toHaveBeenCalledTimes(1);
     });
 });

@@ -168,9 +168,9 @@ function releaseContextBuffers(context) {
     if (typeof buffers === 'undefined') { return; }
     buffers.prepared = null;
     const module = getModule();
-    if (buffers.source !== 0) { module._free(buffers.source); }
-    if (buffers.destination !== 0) { module._free(buffers.destination); }
     if (buffers.dictionary !== 0) { module._free(buffers.dictionary); }
+    if (buffers.destination !== 0) { module._free(buffers.destination); }
+    if (buffers.source !== 0) { module._free(buffers.source); }
     contextBuffers.delete(context);
 }
 
@@ -504,6 +504,8 @@ export function decompressUsingDict(context, content, dictionary, options = {}) 
     );
 }
 
+const MAX_RETAINED_DECOMPRESS_OUTPUT_BYTES = 4 * 1024 * 1024;
+
 /**
  * @param {number} context
  * @param {Uint8Array} content
@@ -515,6 +517,52 @@ export function decompressUsingDict(context, content, dictionary, options = {}) 
  */
 function decompressUsingContext(context, content, dictionary, defaultHeapSize, maxOutputSize) {
     const module = getModule();
+    if (context !== 0 && content.byteLength <= MAX_RETAINED_DECOMPRESS_OUTPUT_BYTES) {
+        const sourceBuffers = ensureContextBuffers(context, content.byteLength, 0, 0);
+        module.HEAPU8.set(content, sourceBuffers.source);
+        const frameSizeValue = module._ZSTD_getFrameContentSize(sourceBuffers.source, content.byteLength);
+        const frameSize = typeof frameSizeValue === 'bigint' ? Number(frameSizeValue) : frameSizeValue;
+        const outputSize = frameSize < 0 ? defaultHeapSize : frameSize;
+        if (!Number.isSafeInteger(outputSize) || outputSize <= 0) {
+            throw new Error(`Invalid Zstd frame content size: ${frameSizeValue}`);
+        }
+        if (
+            maxOutputSize !== null &&
+            (
+                !Number.isSafeInteger(maxOutputSize) ||
+                maxOutputSize <= 0
+            )
+        ) {
+            throw new RangeError(`Invalid Zstd output limit: ${String(maxOutputSize)}`);
+        }
+        if (maxOutputSize !== null && outputSize > maxOutputSize) {
+            throw new RangeError(
+                `Zstd frame output size ${outputSize} exceeds configured output limit ${maxOutputSize}`,
+            );
+        }
+        if (outputSize <= MAX_RETAINED_DECOMPRESS_OUTPUT_BYTES) {
+            const dictionarySize = dictionary === null ? 0 : dictionary.byteLength;
+            let buffers;
+            try {
+                buffers = ensureContextBuffers(context, content.byteLength, outputSize, dictionarySize);
+            } catch (error) {
+                releaseContextBuffers(context);
+                throw error;
+            }
+            if (dictionary !== null) { module.HEAPU8.set(dictionary, buffers.dictionary); }
+            const size = module._ZSTD_decompress_usingDict(
+                context,
+                buffers.destination,
+                outputSize,
+                buffers.source,
+                content.byteLength,
+                dictionary === null ? 0 : buffers.dictionary,
+                dictionarySize,
+            );
+            checkResult(size);
+            return module.HEAPU8.slice(buffers.destination, buffers.destination + size);
+        }
+    }
     const source = module._malloc(content.byteLength);
     if (source === 0) { throw new Error('Failed to allocate Zstd input buffer'); }
     try {
@@ -548,7 +596,7 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
                 throw new Error('Failed to allocate Zstd dictionary buffer');
             }
             if (dictionary !== null) { module.HEAPU8.set(dictionary, dictionaryPointer); }
-            const size = dictionary === null && context === 0 ?
+            const size = dictionary === null ?
                 module._ZSTD_decompress(destination, outputSize, source, content.byteLength) :
                 module._ZSTD_decompress_usingDict(
                     context,
@@ -557,7 +605,7 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
                     source,
                     content.byteLength,
                     dictionaryPointer,
-                    dictionary === null ? 0 : dictionary.byteLength,
+                    dictionary.byteLength,
                 );
             checkResult(size);
             return module.HEAPU8.slice(destination, destination + size);
