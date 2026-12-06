@@ -1532,6 +1532,12 @@ export class TermRecordOpfsStore {
             await this.verifyIntegrity();
             this._allShardContentsLoaded = true;
         }
+        // Pre-warm the native compact index validator/checksum module while the
+        // browser is idle after startup so the first exact lookup avoids a cold
+        // dynamic import and WASM compilation on the critical path.
+        if (typeof fetch === 'function' && typeof WebAssembly === 'object') {
+            void getNativeLookupChecks();
+        }
     }
 
     /**
@@ -4752,14 +4758,78 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
         const recordChunks = [];
         /** @type {Awaited<ReturnType<TermRecordOpfsStore['_openRangedLookupIndexReader']>>} */
         let rangedReader = null;
+        // For multi-shard scoped exact lookups, open shard snapshots and read
+        // their fixed file headers concurrently instead of serializing OPFS
+        // round-trips across shards. All validation still runs in shard order.
+        /** @type {Map<TermRecordShardState, {indexFileHandle?: FileSystemFileHandle, recordFile?: File, indexFile?: File, indexHeader?: Uint8Array, recordHeader?: Uint8Array, error?: unknown}>|null} */
+        let prefetchedShards = null;
+        if (selection !== null && states.length > 1) {
+            prefetchedShards = new Map();
+            await Promise.all(states.map(async (state) => {
+                const selectedShard = selection.get(state);
+                try {
+                    let indexFileHandle = selectedShard?.indexFileHandle ?? null;
+                    if (indexFileHandle === null) {
+                        try {
+                            indexFileHandle = await directory.getFileHandle(
+                                `${state.fileName}${LOOKUP_INDEX_FILE_SUFFIX}`,
+                                {create: false},
+                            );
+                        } catch (error) {
+                            if (isStorageEntryNotFoundError(error)) {
+                                throw new PersistentLookupIndexError('missing', `Lookup index is missing for ${state.fileName}`, error);
+                            }
+                            throw error;
+                        }
+                    }
+                    let recordFile;
+                    let indexFile;
+                    try {
+                        [recordFile, indexFile] = await Promise.all([
+                            state.fileHandle.getFile(),
+                            indexFileHandle.getFile(),
+                        ]);
+                    } catch (error) {
+                        if (isStorageEntryNotFoundError(error)) {
+                            throw new PersistentLookupIndexError(
+                                'invalid',
+                                `Term-record shard or lookup index disappeared for ${state.fileName}`,
+                                error,
+                            );
+                        }
+                        throw error;
+                    }
+                    if (
+                        recordFile.size >= (BINARY_HEADER_PREFIX_BYTES + 2) &&
+                        indexFile.size >= LOOKUP_INDEX_FILE_HEADER_BYTES &&
+                        typeof selectedShard !== 'undefined' &&
+                        selectedShard.end === indexFile.size
+                    ) {
+                        const [indexHeader, recordHeader] = await Promise.all([
+                            this._readFileRange(indexFile, 0, LOOKUP_INDEX_FILE_HEADER_BYTES),
+                            this._readFileRange(recordFile, 0, BINARY_HEADER_PREFIX_BYTES),
+                        ]);
+                        prefetchedShards?.set(state, {indexFileHandle, recordFile, indexFile, indexHeader, recordHeader});
+                    } else {
+                        prefetchedShards?.set(state, {indexFileHandle, recordFile, indexFile});
+                    }
+                } catch (error) {
+                    prefetchedShards?.set(state, {error});
+                }
+            }));
+        }
         try {
             for (const state of states) {
                 rangedReader?.close();
                 rangedReader = null;
                 const selectedShard = selection?.get(state);
+                const prefetched = prefetchedShards?.get(state);
+                if (typeof prefetched !== 'undefined' && 'error' in prefetched) {
+                    throw prefetched.error;
+                }
                 // Retain a finalized file handle with the in-memory import route.
                 // Both snapshots and all generation and integrity checks still run.
-                let indexFileHandle = selectedShard?.indexFileHandle ?? null;
+                let indexFileHandle = prefetched?.indexFileHandle ?? selectedShard?.indexFileHandle ?? null;
                 if (indexFileHandle === null) {
                     try {
                         indexFileHandle = await directory.getFileHandle(
@@ -4773,22 +4843,24 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                         throw error;
                     }
                 }
-                let recordFile;
-                let indexFile;
-                try {
-                    [recordFile, indexFile] = await Promise.all([
-                        state.fileHandle.getFile(),
-                        indexFileHandle.getFile(),
-                    ]);
-                } catch (error) {
-                    if (isStorageEntryNotFoundError(error)) {
-                        throw new PersistentLookupIndexError(
-                            'invalid',
-                            `Term-record shard or lookup index disappeared for ${state.fileName}`,
-                            error,
-                        );
+                let recordFile = prefetched?.recordFile;
+                let indexFile = prefetched?.indexFile;
+                if (typeof recordFile === 'undefined' || typeof indexFile === 'undefined') {
+                    try {
+                        [recordFile, indexFile] = await Promise.all([
+                            state.fileHandle.getFile(),
+                            indexFileHandle.getFile(),
+                        ]);
+                    } catch (error) {
+                        if (isStorageEntryNotFoundError(error)) {
+                            throw new PersistentLookupIndexError(
+                                'invalid',
+                                `Term-record shard or lookup index disappeared for ${state.fileName}`,
+                                error,
+                            );
+                        }
+                        throw error;
                     }
-                    throw error;
                 }
                 if (recordFile.size < (BINARY_HEADER_PREFIX_BYTES + 2) || indexFile.size < LOOKUP_INDEX_FILE_HEADER_BYTES) {
                     throw new PersistentLookupIndexError('invalid', `Lookup index is truncated for ${state.fileName}`);
@@ -4830,12 +4902,18 @@ COMPACT_RECORD_FIELDS_HEADER_BYTES);
                     }
                     return rangedReader?.read(start, end) ?? this._readFileRange(indexFile, start, end);
                 };
-                const [indexRead, recordHeader] = await Promise.all([
-                    shouldReadWholeIndex ?
-                        this._readWholeLookupIndex(indexFileHandle, indexFile) :
-                        readIndexBytes(0, initialReadLength),
-                    this._readFileRange(recordFile, 0, BINARY_HEADER_PREFIX_BYTES),
-                ]);
+                const [indexRead, recordHeader] = (
+                    typeof prefetched?.indexHeader !== 'undefined' &&
+                    typeof prefetched?.recordHeader !== 'undefined' &&
+                    !shouldReadWholeIndex
+                ) ?
+                    [prefetched.indexHeader, prefetched.recordHeader] :
+                    await Promise.all([
+                        shouldReadWholeIndex ?
+                            this._readWholeLookupIndex(indexFileHandle, indexFile) :
+                            readIndexBytes(0, initialReadLength),
+                        this._readFileRange(recordFile, 0, BINARY_HEADER_PREFIX_BYTES),
+                    ]);
                 if (indexRead.byteLength !== initialReadLength) {
                     throw new PersistentLookupIndexError('transient', `Short lookup index read for ${state.fileName}`);
                 }

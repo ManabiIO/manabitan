@@ -1,0 +1,217 @@
+/*
+ * Copyright (C) 2026  Manabitan authors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
+import {afterEach, beforeAll, describe, expect, test, vi} from 'vitest';
+import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
+import {TermContentIntegrityError} from '../ext/js/dictionary/term-content-opfs-store.js';
+import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
+
+/** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static} */
+let sqlite3;
+
+/** @type {import('@sqlite.org/sqlite-wasm').Database[]} */
+const openDatabases = [];
+
+beforeAll(async () => {
+    sqlite3 = await sqlite3InitModule();
+});
+
+afterEach(() => {
+    while (openDatabases.length > 0) {
+        openDatabases.pop()?.close();
+    }
+    vi.restoreAllMocks();
+});
+
+/**
+ * @returns {{database: DictionaryDatabase, sql: import('@sqlite.org/sqlite-wasm').Database}}
+ */
+function createMetadataFixture() {
+    const sql = new sqlite3.oo1.DB(':memory:', 'c');
+    openDatabases.push(sql);
+    sql.exec(`
+        CREATE TABLE termMeta (
+            dictionary TEXT NOT NULL,
+            expression TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            dataJson TEXT NOT NULL
+        );
+        CREATE TABLE tagMeta (
+            dictionary TEXT NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            ord INTEGER NOT NULL,
+            notes TEXT NOT NULL,
+            score INTEGER NOT NULL
+        );
+    `);
+    const database = new DictionaryDatabase();
+    Reflect.set(database, '_db', sql);
+    return {database, sql};
+}
+
+describe('First-lookup fast paths', () => {
+    test('findTermMetaBulk skips SQLite for dictionaries without termMeta and tracks bulkAdd updates', async () => {
+        const {database} = createMetadataFixture();
+        database._syncMetadataLookupCaches();
+        const getStatement = vi.spyOn(database, '_getCachedStatement');
+        const dictionaries = new Map([['JMdict', {}]]);
+
+        expect(await database.findTermMetaBulk(['日本', '日'], dictionaries)).toEqual([]);
+        expect(getStatement).not.toHaveBeenCalled();
+
+        await database.bulkAdd('termMeta', [{
+            dictionary: 'JMdict',
+            expression: '日本',
+            mode: 'freq',
+            data: {value: 1, displayValue: '1'},
+        }], 0, 1);
+        getStatement.mockClear();
+
+        const rows = await database.findTermMetaBulk(['日本'], dictionaries);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({term: '日本', dictionary: 'JMdict', mode: 'freq', data: {value: 1, displayValue: '1'}});
+        expect(getStatement).toHaveBeenCalledTimes(1);
+
+        // Invalidating resets tracking cleanly to SQLite fallback.
+        database._invalidateMetadataLookupCaches();
+        expect(await database.findTermMetaBulk(['日本'], dictionaries)).toHaveLength(1);
+    });
+
+    test('findTagMetaBulk and findTagForTitle skip empty dictionaries and cache per-dictionary tag maps', async () => {
+        const {database} = createMetadataFixture();
+        database._syncMetadataLookupCaches();
+        const getStatement = vi.spyOn(database, '_getCachedStatement');
+
+        expect(await database.findTagMetaBulk([{dictionary: 'VNDB', query: 'n'}])).toEqual([void 0]);
+        expect(await database.findTagForTitle('n', 'VNDB')).toBeNull();
+        expect(getStatement).not.toHaveBeenCalled();
+
+        await database.bulkAdd('tagMeta', [
+            {dictionary: 'JMdict', name: 'n', category: 'partOfSpeech', order: 0, notes: 'noun', score: 0},
+            {dictionary: 'JMdict', name: 'v1', category: 'partOfSpeech', order: 1, notes: 'Ichidan verb', score: 0},
+        ], 0, 2);
+        getStatement.mockClear();
+
+        const first = await database.findTagMetaBulk([
+            {dictionary: 'JMdict', query: 'n'},
+            {dictionary: 'JMdict', query: 'missing'},
+            {dictionary: 'VNDB', query: 'n'},
+        ]);
+        expect(first[0]).toMatchObject({name: 'n', notes: 'noun', dictionary: 'JMdict'});
+        expect(first[1]).toBeUndefined();
+        expect(first[2]).toBeUndefined();
+        expect(getStatement).toHaveBeenCalledTimes(1);
+
+        // Second lookup and findTagForTitle hit the per-dictionary cache with 0 SQL queries.
+        const second = await database.findTagMetaBulk([{dictionary: 'JMdict', query: 'v1'}]);
+        expect(second[0]).toMatchObject({name: 'v1', notes: 'Ichidan verb', dictionary: 'JMdict'});
+        expect(await database.findTagForTitle('n', 'JMdict')).toMatchObject({name: 'n', notes: 'noun'});
+        expect(getStatement).toHaveBeenCalledTimes(1);
+
+        // Adding another tag invalidates that dictionary's tag map cleanly.
+        await database.bulkAdd('tagMeta', [
+            {dictionary: 'JMdict', name: 'adj-i', category: 'partOfSpeech', order: 2, notes: 'i-adjective', score: 0},
+        ], 0, 1);
+        getStatement.mockClear();
+        expect(await database.findTagForTitle('adj-i', 'JMdict')).toMatchObject({name: 'adj-i', notes: 'i-adjective'});
+        expect(getStatement).toHaveBeenCalledTimes(1);
+    });
+
+    test('_fetchTermRowsByIds overlaps ensureLoadedForRead with getByIdsAsync', async () => {
+        const database = new DictionaryDatabase();
+        /** @type {() => void} */
+        let resolveContentReady = () => {};
+        let getByIdsStartedBeforeContentReady = false;
+        let contentReadyResolved = false;
+
+        Reflect.set(database, '_termContentStore', {
+            ensureLoadedForRead: vi.fn(() => new Promise((resolve) => {
+                resolveContentReady = () => {
+                    contentReadyResolved = true;
+                    resolve(void 0);
+                };
+            })),
+        });
+        Reflect.set(database, '_termRecordStore', {
+            getByIdsAsync: vi.fn(async () => {
+                getByIdsStartedBeforeContentReady = !contentReadyResolved;
+                resolveContentReady();
+                return new Map();
+            }),
+        });
+
+        const rows = await database._fetchTermRowsByIds([1, 2]);
+        expect(rows.size).toBe(0);
+        expect(getByIdsStartedBeforeContentReady).toBe(true);
+    });
+
+    test('_fetchTermRowsByIds clears content caches on TermContentIntegrityError while overlapping reads', async () => {
+        const database = new DictionaryDatabase();
+        const clearCaches = vi.spyOn(database, '_clearContentCachesAfterIntegrityFailure').mockImplementation(() => {});
+        Reflect.set(database, '_termContentStore', {
+            ensureLoadedForRead: vi.fn(async () => {
+                throw new TermContentIntegrityError('corrupted header');
+            }),
+        });
+        Reflect.set(database, '_termRecordStore', {
+            getByIdsAsync: vi.fn(async () => new Map()),
+        });
+
+        const rows = await database._fetchTermRowsByIds([42]);
+        expect(rows.size).toBe(0);
+        expect(clearCaches).toHaveBeenCalledTimes(1);
+    });
+
+    test('_readPersistentDictionaryIndex prefetches multi-shard exact selection snapshots concurrently', async () => {
+        const store = new TermRecordOpfsStore();
+        let shard0GetFilePending = true;
+        let shard1GetFileStartedWhileShard0Pending = false;
+        /** @type {() => void} */
+        let releaseShard0 = () => {};
+
+        const makeHandle = (/** @type {boolean} */ delay) => ({
+            getFile: vi.fn(() => new Promise((resolve, reject) => {
+                if (delay) {
+                    releaseShard0 = () => {
+                        shard0GetFilePending = false;
+                        reject(new Error('expected-stop-after-prefetch'));
+                    };
+                } else {
+                    shard1GetFileStartedWhileShard0Pending = shard0GetFilePending;
+                    releaseShard0();
+                    resolve({size: 0});
+                }
+            })),
+        });
+
+        const shard0 = /** @type {any} */ ({fileName: 'shard-0', fileHandle: makeHandle(true)});
+        const shard1 = /** @type {any} */ ({fileName: 'shard-1', fileHandle: makeHandle(false)});
+        const indexHandle0 = /** @type {any} */ ({getFile: vi.fn(async () => ({size: 0}))});
+        const indexHandle1 = /** @type {any} */ ({getFile: vi.fn(async () => ({size: 0}))});
+        const selection = new Map([
+            [shard0, /** @type {any} */ ({end: 0, generationId: new Uint8Array(16), recordCount: 0, chunkCount: 0, chunks: [], indexFileHandle: indexHandle0})],
+            [shard1, /** @type {any} */ ({end: 0, generationId: new Uint8Array(16), recordCount: 0, chunkCount: 0, chunks: [], indexFileHandle: indexHandle1})],
+        ]);
+
+        await expect(
+            store._readPersistentDictionaryIndex(/** @type {any} */ ({}), 'TestDict', [shard0, shard1], () => true, selection),
+        ).rejects.toThrow('expected-stop-after-prefetch');
+        expect(shard1GetFileStartedWhileShard0Pending).toBe(true);
+    });
+});

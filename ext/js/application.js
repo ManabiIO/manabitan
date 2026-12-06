@@ -29,6 +29,7 @@ import {WebExtension} from './extension/web-extension.js';
 const backendStartupFailureStorageKey = 'manabitanLastBackendStartupError';
 const backendReadyTimeoutMs = 15_000;
 const startupMessageRetryDelayMs = 100;
+const startupMessageMaxRetryDelayMs = 500;
 const mediaDrawingWorkerRestartWindowMs = 30_000;
 const mediaDrawingWorkerMaxRestartsPerWindow = 3;
 
@@ -134,8 +135,12 @@ async function sendExtensionMessageWithRetry(webExtension, message, attempts = 2
  */
 async function waitForBackendReady(webExtension) {
     const {promise, resolve} = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());
+    let readyBroadcastReceived = false;
     /** @type {import('application').ApiMap} */
-    const apiMap = createApiMap([['applicationBackendReady', () => { resolve(); }]]);
+    const apiMap = createApiMap([['applicationBackendReady', () => {
+        readyBroadcastReceived = true;
+        resolve();
+    }]]);
     /** @type {import('extension').ChromeRuntimeOnMessageCallback<import('application').ApiMessageAny>} */
     const onMessage = ({action, params}, _sender, callback) => invokeApiMapHandler(apiMap, action, params, [], callback);
     const onUnloaded = () => {
@@ -144,12 +149,71 @@ async function waitForBackendReady(webExtension) {
     chrome.runtime.onMessage.addListener(onMessage);
     webExtension.on('unloaded', onUnloaded);
     let timeoutId = null;
+    /** @type {ReturnType<typeof globalThis.setTimeout>|null} */
+    let retryTimeoutId = null;
+    let handshakeStopped = false;
     let unloaded = false;
+    /**
+     * @param {number} delayMs
+     * @returns {Promise<void>}
+     */
+    const waitForRetryOrReady = (delayMs) => new Promise((resolveWait) => {
+        if (handshakeStopped || readyBroadcastReceived || webExtension.unloaded) {
+            resolveWait();
+            return;
+        }
+        let settled = false;
+        const finish = () => {
+            if (settled) { return; }
+            settled = true;
+            if (retryTimeoutId !== null) {
+                globalThis.clearTimeout(retryTimeoutId);
+                retryTimeoutId = null;
+            }
+            resolveWait();
+        };
+        retryTimeoutId = globalThis.setTimeout(finish, delayMs);
+        void promise.then(finish);
+    });
+    const requestBackendReady = async () => {
+        let retryDelayMs = startupMessageRetryDelayMs;
+        for (;;) {
+            if (webExtension.unloaded) {
+                throw new Error('Lost connection to the extension runtime. Refresh this page to reconnect.');
+            }
+            if (handshakeStopped || readyBroadcastReceived) {
+                return void 0;
+            }
+            try {
+                return await webExtension.sendMessagePromise({action: 'requestBackendReadySignal'});
+            } catch (error) {
+                if (
+                    handshakeStopped ||
+                    readyBroadcastReceived ||
+                    webExtension.unloaded ||
+                    !(error instanceof Error) ||
+                    !isRetryableRuntimeDisconnectError(error)
+                ) {
+                    if (readyBroadcastReceived && !webExtension.unloaded) {
+                        return void 0;
+                    }
+                    throw error;
+                }
+                await waitForRetryOrReady(retryDelayMs);
+                retryDelayMs = Math.min(startupMessageMaxRetryDelayMs, retryDelayMs * 2);
+            }
+        }
+    };
     try {
         // Start the deadline before the handshake itself: a stalled runtime
         // message must not make the page wait indefinitely for startup.
         const timeoutPromise = new Promise((_, reject) => {
             timeoutId = setTimeout(() => {
+                handshakeStopped = true;
+                if (retryTimeoutId !== null) {
+                    globalThis.clearTimeout(retryTimeoutId);
+                    retryTimeoutId = null;
+                }
                 const timeoutMessage = `Timed out waiting for backend ready signal after ${String(backendReadyTimeoutMs)}ms.`;
                 reject(new Error(timeoutMessage));
 
@@ -163,11 +227,21 @@ async function waitForBackendReady(webExtension) {
             }, backendReadyTimeoutMs);
         });
         const response = /** @type {unknown} */ (await Promise.race([
-            sendExtensionMessageWithRetry(webExtension, {action: 'requestBackendReadySignal'}),
+            requestBackendReady(),
             timeoutPromise,
         ]));
         if (typeof response === 'object' && response !== null && 'error' in response && typeof response.error !== 'undefined') {
             throw ExtensionError.deserialize(/** @type {import('core').SerializedError} */ (response.error));
+        }
+        // A direct boolean result from requestBackendReadySignal only arrives
+        // after backend.prepare() completes and the Firefox SharedWorker bridge
+        // is verified. Accept it directly so dropped tabs.sendMessage broadcasts
+        // on extension pages cannot stall startup until the 15s deadline.
+        if (typeof response === 'object' && response !== null && 'result' in response && typeof response.result === 'boolean') {
+            if (webExtension.unloaded) {
+                throw new Error('Lost connection to the extension runtime while waiting for backend startup. Refresh this page to reconnect.');
+            }
+            return;
         }
         await Promise.race([
             promise.then(() => {
@@ -179,8 +253,13 @@ async function waitForBackendReady(webExtension) {
             throw new Error('Lost connection to the extension runtime while waiting for backend startup. Refresh this page to reconnect.');
         }
     } finally {
+        handshakeStopped = true;
         if (timeoutId !== null) {
             clearTimeout(timeoutId);
+        }
+        if (retryTimeoutId !== null) {
+            globalThis.clearTimeout(retryTimeoutId);
+            retryTimeoutId = null;
         }
         chrome.runtime.onMessage.removeListener(onMessage);
         webExtension.off('unloaded', onUnloaded);

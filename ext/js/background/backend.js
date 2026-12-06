@@ -1298,7 +1298,17 @@ export class Backend {
 
         this._prepareCompletePromise.then(
             () => { this._onMessage(message, sender, sendResponse); },
-            () => { sendResponse(); },
+            (error) => {
+                try {
+                    if (message?.action === 'requestBackendReadySignal') {
+                        sendResponse({error: ExtensionError.serialize(toError(error))});
+                        return;
+                    }
+                    sendResponse();
+                } catch (_) {
+                    // NOP
+                }
+            },
         );
         return true;
     }
@@ -1519,6 +1529,9 @@ export class Backend {
             const {id} = sender.tab;
             if (typeof id === 'number') {
                 this._sendMessageTabIgnoreResponse(id, data, {});
+            }
+            if (typeof sender.url === 'string' && this._webExtension?.isExtensionUrl(sender.url)) {
+                this._sendMessageIgnoreResponse(data);
             }
             return true;
         }

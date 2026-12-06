@@ -208,3 +208,72 @@ test('the backend deadline rejects even if reading the stored startup failure ha
     expect(window.document.querySelector('#startup-error-message')?.textContent).toContain('Timed out waiting');
     expect(vi.getTimerCount()).toBe(0);
 });
+
+for (const result of [true, false]) {
+    test(`direct requestBackendReadySignal {result: ${String(result)}} completes startup without waiting for a separate broadcast`, async ({window}) => {
+        const {shutdown} = setupApplication(window);
+        vi.mocked(WebExtension.prototype.sendMessagePromise).mockResolvedValue({result});
+        const main = vi.fn(async () => {});
+        await Application.main(false, main);
+        expect(main).toHaveBeenCalledOnce();
+        expect(shutdown).not.toHaveBeenCalled();
+        expect(window.document.querySelector('#startup-error-message')).toBeNull();
+    });
+}
+
+test('backend readiness retries past transient cold-start disconnect errors until the backend responds', async ({window}) => {
+    setupApplication(window);
+    let attempts = 0;
+    vi.mocked(WebExtension.prototype.sendMessagePromise).mockImplementation(async () => {
+        attempts += 1;
+        if (attempts < 4) {
+            throw new Error('Could not establish connection. Receiving end does not exist.');
+        }
+        return {result: true};
+    });
+    const main = vi.fn(async () => {});
+    const pending = Application.main(false, main);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await pending;
+    expect(attempts).toBe(4);
+    expect(main).toHaveBeenCalledOnce();
+});
+
+test('continuous cold-start disconnect errors time out at the backend deadline with no leaked timers', async ({window}) => {
+    const {shutdown} = setupApplication(window);
+    vi.mocked(WebExtension.prototype.sendMessagePromise).mockRejectedValue(
+        new Error('Could not establish connection. Receiving end does not exist.'),
+    );
+    const main = vi.fn(async () => {});
+    const pending = Application.main(false, main);
+    const rejection = expect(pending).rejects.toThrow('Timed out waiting for backend ready signal after 15000ms.');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await rejection;
+    expect(shutdown).toHaveBeenCalledOnce();
+    expect(main).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+});
+
+test('a ready broadcast received during disconnect retry backoff completes startup immediately', async ({window}) => {
+    setupApplication(window);
+    /** @type {Array<(message: {action: string, params: undefined}, sender: object, callback: () => void) => unknown>} */
+    const listeners = [];
+    vi.mocked(chrome.runtime.onMessage.addListener).mockImplementation((listener) => {
+        listeners.push(/** @type {any} */ (listener));
+    });
+    let attempts = 0;
+    vi.mocked(WebExtension.prototype.sendMessagePromise).mockImplementation(async () => {
+        attempts += 1;
+        throw new Error('Could not establish connection. Receiving end does not exist.');
+    });
+    const main = vi.fn(async () => {});
+    const pending = Application.main(false, main);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts).toBe(1);
+    for (const listener of listeners) {
+        listener({action: 'applicationBackendReady', params: undefined}, {}, () => {});
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    await pending;
+    expect(main).toHaveBeenCalledOnce();
+});

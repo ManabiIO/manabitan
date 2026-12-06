@@ -84,22 +84,47 @@ import {hashPairToHex, hashTermEntryContentBytes, hashTermEntryContentBytesPair}
 import {copyContentReferenceCursor, createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from './term-record-opfs-store.js';
 import {hasCompletePreparedTermLookupIndexes} from './term-lookup-index-preparation.js';
 import {
-    createGlossarySearchQuery,
-    glossaryPrefixUpperBound,
-    glossarySearchTokens,
-    scoreGlossarySearchMatch,
-} from '../search/glossary-search.js';
+    GLOSSARY_SEARCH_RESULT_LIMIT,
+    ensureGlossarySearchIndex as ensureGlossarySearchIndexImpl,
+    ensureGlossarySearchIndexForDictionary as ensureGlossarySearchIndexForDictionaryImpl,
+    findTermsByGlossary as findTermsByGlossaryImpl,
+    invalidateGlossarySearchIndex as invalidateGlossarySearchIndexImpl,
+} from './dictionary-glossary-search-index.js';
+import {registerTermsVirtualTableModule} from './dictionary-terms-virtual-table.js';
 import {getTermRecordPreinternedPlan, sliceTermRecordPreinternedPlan} from './term-record-preinterned-plan.js';
 import {takeOwnedTermContent, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES} from './term-content-ownership.js';
 import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
 import {GroupLocalContentDedupPolicy} from './group-local-content-dedup-policy.js';
+import {
+    ZIP_COMPRESSION_METHOD_STORE,
+    OnlineContentRepackNoGainError,
+    TermContentLookupReadError,
+    estimateCachedTermEntryContentBytes,
+    expandUniformContentDictNames,
+    getOrCreateTermContentPlanScratch,
+    getResolvedTermContentPlanDictName,
+    inflateZipMediaContent,
+    lowerBoundUint32,
+    packContentChunksIntoSlabs,
+    packFixedSizeContentChunksIntoSlabs,
+    parseContentHashHexPair,
+    parseOnlineContentRootManifest,
+    resolveArtifactTermContentPlanDictNames,
+    setResolvedTermContentPlanDictName,
+} from './dictionary-database-content-helpers.js';
+import {
+    BASE_DICTIONARY_SCHEMA_SQL,
+    CURRENT_DICTIONARY_SCHEMA_VERSION,
+    MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION,
+    ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION,
+    ONLINE_CONTENT_SCHEMA_SQL,
+    PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION,
+    REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION,
+    createDictionaryIndexesSql,
+    createDropDictionaryIndexesSql,
+} from './dictionary-database-schema.js';
 
-const CURRENT_DICTIONARY_SCHEMA_VERSION = 10;
-const PACKED_MEDIA_DICTIONARY_SCHEMA_VERSION = 11;
-const ONLINE_CONTENT_DICTIONARY_SCHEMA_VERSION = 12;
 const ONLINE_CONTENT_OPTIMIZATION_STRATEGY_VERSION = 'fastcover-f18-level3-16k-w64k-v3-raw-entry';
-const REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION = 13;
-const MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION = REFERENCE_TABLE_DICTIONARY_SCHEMA_VERSION;
 const DICTIONARY_PURGE_MARKER = 'manabitan-dictionary-purge-pending';
 const DICTIONARY_STORAGE_UPGRADE_REASON = 'Dictionary storage was upgraded. Download or import this dictionary again.';
 const TERM_ENTRY_CONTENT_CACHE_MAX_ENTRIES = 4096;
@@ -112,12 +137,8 @@ const LOW_MEMORY_TERM_EXACT_PRESENCE_CACHE_MAX_ENTRIES = 8000;
 const TERM_EXACT_MATCH_CACHE_MAX_ENTRIES = 4096;
 const TERM_EXACT_MATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const TERM_EXACT_MATCH_CACHE_MAX_IDS_PER_TERM = 256;
-const GLOSSARY_SEARCH_INDEX_VERSION = 2;
-const GLOSSARY_SEARCH_BUILD_BATCH_SIZE = 192;
 // SQLite 3.51.2 in ext/lib/sqlite is built with MAX_VARIABLE_NUMBER=32766.
 const SQLITE_MAX_VARIABLE_NUMBER = 32766;
-const GLOSSARY_SEARCH_CANDIDATE_LIMIT = 400;
-const GLOSSARY_SEARCH_RESULT_LIMIT = 100;
 const TERM_BULK_ADD_STAGING_MAX_ROWS = 3000;
 const DEFAULT_TERM_BULK_ADD_STAGING_MAX_ROWS = 4096;
 const HIGH_MEMORY_TERM_BULK_ADD_STAGING_MAX_ROWS = 10240;
@@ -129,8 +150,6 @@ const DEFAULT_ARTIFACT_FIXED_PACK_MIN_TOTAL_ROWS = 0;
 const EXTERNAL_MEDIA_BULK_INSERT_BATCH_SIZE = 512;
 const MEDIA_BULK_INSERT_BATCH_SIZE = 64;
 const MEDIA_BULK_INSERT_BATCH_MAX_BYTES = 4 * 1024 * 1024;
-const ZIP_COMPRESSION_METHOD_STORE = 0;
-const ZIP_COMPRESSION_METHOD_DEFLATE = 8;
 const TERM_CONTENT_META_U32_NULL = 0xffffffff;
 const TERM_CONTENT_META_SLOT_EMPTY = 0;
 const TERM_CONTENT_META_SLOT_PUBLISHED = 1;
@@ -255,373 +274,10 @@ const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
  * @property {boolean} [recentSourceHit]
  */
 
-/**
- * @param {string|(string|null)[]} names
- * @param {number} count
- * @param {number} fillUntil
- * @returns {(string|null)[]}
- */
-function expandUniformContentDictNames(names, count, fillUntil) {
-    if (Array.isArray(names)) { return names; }
-    /** @type {(string|null)[]} */
-    const values = new Array(count);
-    if (fillUntil > 0) { values.fill(names, 0, fillUntil); }
-    return values;
-}
-
-class OnlineContentRepackNoGainError extends Error {
-    /** */
-    constructor() {
-        super('Dictionary database allocation consumes content repack savings');
-        /** @type {string} */
-        this.name = 'OnlineContentRepackNoGainError';
-    }
-}
-
-class TermContentLookupReadError extends Error {
-    /**
-     * @param {'temporarilyUnavailable'|'corrupt'} status
-     * @param {string} message
-     * @param {{cause?: unknown}} [options]
-     */
-    constructor(status, message, options) {
-        super(message, options);
-        /** @type {string} */
-        this.name = 'TermContentLookupReadError';
-        /** @type {'temporarilyUnavailable'|'corrupt'} */
-        this.status = status;
-    }
-}
-
-/**
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {'pendingSpanOffsetsScratch'|'pendingSpanLengthsScratch'} property
- * @param {number} count
- * @returns {Uint32Array}
- */
-function getOrCreateTermContentPlanScratch(plan, property, count) {
-    const existing = plan[property];
-    if (existing instanceof Uint32Array && existing.length >= count) {
-        return existing;
-    }
-    const scratch = new Uint32Array(count);
-    plan[property] = scratch;
-    return scratch;
-}
-
-/**
- * @param {Uint32Array} values
- * @param {number} target
- * @returns {number}
- */
-function lowerBoundUint32(values, target) {
-    let low = 0;
-    let high = values.length;
-    while (low < high) {
-        const middle = low + ((high - low) >>> 1);
-        if (values[middle] < target) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    return low;
-}
-
-/**
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {number} uniqueIndex
- * @returns {string}
- */
-function getResolvedTermContentPlanDictName(plan, uniqueIndex) {
-    const names = plan.resolvedDictNames;
-    if (Array.isArray(names)) {
-        return names[uniqueIndex] ?? plan.resolvedUniformDictName ?? 'raw';
-    }
-    return typeof plan.resolvedUniformDictName === 'string' ? plan.resolvedUniformDictName : 'raw';
-}
-
-/**
- * Keeps the common single-codec import allocation-free and promotes to a
- * per-unique array only if a later block actually uses another codec.
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {number} uniqueIndex
- * @param {string} value
- */
-function setResolvedTermContentPlanDictName(plan, uniqueIndex, value) {
-    const names = plan.resolvedDictNames;
-    if (Array.isArray(names)) {
-        names[uniqueIndex] = value;
-        return;
-    }
-    const uniform = plan.resolvedUniformDictName;
-    if (typeof uniform !== 'string' || uniform === value) {
-        plan.resolvedUniformDictName = value;
-        return;
-    }
-    const promotedNames = new Array(plan.resolvedFlags.length).fill(uniform);
-    promotedNames[uniqueIndex] = value;
-    plan.resolvedDictNames = promotedNames;
-}
-
-/**
- * Returns a scalar for the common single-codec case and projects only names
- * when persisted content genuinely spans multiple codecs.
- * @param {ArtifactTermContentDedupPlan} plan
- * @param {Uint32Array} uniqueIndexList
- * @param {number} count
- * @returns {string|string[]}
- * @throws {Error} If a referenced unique row has not been published.
- */
-function resolveArtifactTermContentPlanDictNames(plan, uniqueIndexList, count) {
-    if (!Array.isArray(plan.resolvedDictNames)) {
-        return plan.resolvedUniformDictName ?? 'raw';
-    }
-    const result = new Array(count);
-    for (let i = 0; i < count; ++i) {
-        const uniqueIndex = uniqueIndexList[i];
-        if (uniqueIndex >= plan.resolvedFlags.length || plan.resolvedFlags[uniqueIndex] !== 1) {
-            throw new Error(`Artifact term content unique index ${uniqueIndex} was not published`);
-        }
-        result[i] = getResolvedTermContentPlanDictName(plan, uniqueIndex);
-    }
-    return result;
-}
-
-/**
- * @param {unknown} value
- * @returns {number}
- */
-function estimateCachedTermEntryContentBytes(value) {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) { return 0; }
-    const content = /** @type {{definitionTags?: unknown, termTags?: unknown, rules?: unknown, glossaryJson?: unknown}} */ (value);
-    let stringCodeUnits = 0;
-    for (const item of [content.definitionTags, content.termTags, content.rules]) {
-        if (typeof item === 'string') { stringCodeUnits += item.length; }
-    }
-    // Parsed glossary objects generally occupy several times their JSON text.
-    const glossaryCodeUnits = typeof content.glossaryJson === 'string' ? content.glossaryJson.length : 0;
-    return 128 + stringCodeUnits * 2 + glossaryCodeUnits * 4;
-}
-
-/**
- * @param {Uint8Array} bytes
- * @param {number} compressionMethod
- * @param {number} uncompressedLength
- * @returns {Promise<Uint8Array>}
- */
-async function inflateZipMediaContent(bytes, compressionMethod, uncompressedLength) {
-    switch (compressionMethod) {
-        case ZIP_COMPRESSION_METHOD_STORE:
-            return bytes;
-        case ZIP_COMPRESSION_METHOD_DEFLATE: {
-            if (typeof DecompressionStream === 'undefined') {
-                throw new Error('DecompressionStream is unavailable for compressed media content');
-            }
-            if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
-                throw new RangeError(`Invalid compressed media output length: ${String(uncompressedLength)}`);
-            }
-            const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-            const reader = stream.getReader();
-            /** @type {Uint8Array[]} */
-            const chunks = [];
-            let totalLength = 0;
-            try {
-                while (true) {
-                    const {done, value} = await reader.read();
-                    if (done) { break; }
-                    if (!(value instanceof Uint8Array)) {
-                        throw new TypeError('Compressed media decompressor returned non-byte data');
-                    }
-                    if (value.byteLength > uncompressedLength - totalLength) {
-                        throw new RangeError(
-                            `Compressed media output exceeds declared length: expected ${uncompressedLength}`,
-                        );
-                    }
-                    if (value.byteLength > 0) { chunks.push(value); }
-                    totalLength += value.byteLength;
-                }
-            } catch (error) {
-                void reader.cancel(error).catch(() => {});
-                throw error;
-            } finally {
-                reader.releaseLock();
-            }
-            if (totalLength !== uncompressedLength) {
-                throw new Error(`Compressed media length mismatch: expected ${uncompressedLength}, got ${totalLength}`);
-            }
-            if (chunks.length === 1) {
-                return Uint8Array.from(chunks[0]);
-            }
-            const inflated = new Uint8Array(totalLength);
-            let offset = 0;
-            for (const chunk of chunks) {
-                inflated.set(chunk, offset);
-                offset += chunk.byteLength;
-            }
-            return inflated;
-        }
-        default:
-            throw new Error(`Unsupported zip media compression method: ${compressionMethod}`);
-    }
-}
-
-/**
- * @param {string} value
- * @returns {[number, number]|null}
- */
-function parseContentHashHexPair(value) {
-    if (value.length !== 16) { return null; }
-    let hash1 = 0;
-    let hash2 = 0;
-    for (let i = 0; i < 16; ++i) {
-        const code = value.charCodeAt(i);
-        let nibble;
-        if (code >= 0x30 && code <= 0x39) {
-            nibble = code - 0x30;
-        } else {
-            const lower = code | 0x20;
-            if (lower < 0x61 || lower > 0x66) { return null; }
-            nibble = lower - 0x57;
-        }
-        if (i < 8) {
-            hash1 = ((hash1 * 16) + nibble) >>> 0;
-        } else {
-            hash2 = ((hash2 * 16) + nibble) >>> 0;
-        }
-    }
-    return [hash1, hash2];
-}
-
-/**
- * @param {Uint8Array[]} chunks
- * @param {number} targetBytes
- * @returns {{packedChunks: Uint8Array[], sourceChunkIndices: Uint32Array, sourceChunkLocalOffsets: Uint32Array}}
- */
-function packContentChunksIntoSlabs(chunks, targetBytes) {
-    /** @type {Uint8Array[]} */
-    const packedChunks = [];
-    const sourceChunkIndices = new Uint32Array(chunks.length);
-    const sourceChunkLocalOffsets = new Uint32Array(chunks.length);
-    let startIndex = 0;
-    while (startIndex < chunks.length) {
-        let totalBytes = 0;
-        let endIndex = startIndex;
-        while (endIndex < chunks.length) {
-            const nextBytes = chunks[endIndex].byteLength;
-            if (totalBytes > 0 && (totalBytes + nextBytes) > targetBytes) {
-                break;
-            }
-            totalBytes += nextBytes;
-            ++endIndex;
-        }
-        if (totalBytes <= 0) {
-            sourceChunkIndices[startIndex] = packedChunks.length;
-            sourceChunkLocalOffsets[startIndex] = 0;
-            packedChunks.push(chunks[startIndex]);
-            ++startIndex;
-            continue;
-        }
-        const packedIndex = packedChunks.length;
-        const packed = new Uint8Array(totalBytes);
-        let offset = 0;
-        for (let i = startIndex; i < endIndex; ++i) {
-            const chunk = chunks[i];
-            sourceChunkIndices[i] = packedIndex;
-            sourceChunkLocalOffsets[i] = offset;
-            packed.set(chunk, offset);
-            offset += chunk.byteLength;
-        }
-        packedChunks.push(packed);
-        startIndex = endIndex;
-    }
-    return {packedChunks, sourceChunkIndices, sourceChunkLocalOffsets};
-}
-
-
-/**
- * @param {Uint8Array[]} chunks
- * @param {number} targetBytes
- * @param {number} fixedChunkBytes
- * @returns {{packedChunks: Uint8Array[], packedRowStarts: Uint32Array, packedRowCounts: Uint32Array}}
- */
-function packFixedSizeContentChunksIntoSlabs(chunks, targetBytes, fixedChunkBytes) {
-    /** @type {Uint8Array[]} */
-    const packedChunks = [];
-    if (chunks.length === 0 || fixedChunkBytes <= 0) {
-        return {
-            packedChunks,
-            packedRowStarts: new Uint32Array(0),
-            packedRowCounts: new Uint32Array(0),
-        };
-    }
-    const rowsPerPackedChunk = Math.max(1, Math.floor(targetBytes / fixedChunkBytes));
-    const packedChunkCount = Math.ceil(chunks.length / rowsPerPackedChunk);
-    const packedRowStarts = new Uint32Array(packedChunkCount);
-    const packedRowCounts = new Uint32Array(packedChunkCount);
-    for (let startIndex = 0, packedIndex = 0; startIndex < chunks.length; ++packedIndex) {
-        const endIndex = Math.min(chunks.length, startIndex + rowsPerPackedChunk);
-        const rowCount = endIndex - startIndex;
-        const packed = new Uint8Array(rowCount * fixedChunkBytes);
-        let offset = 0;
-        for (let i = startIndex; i < endIndex; ++i) {
-            packed.set(chunks[i], offset);
-            offset += fixedChunkBytes;
-        }
-        packedChunks.push(packed);
-        packedRowStarts[packedIndex] = startIndex;
-        packedRowCounts[packedIndex] = rowCount;
-        startIndex = endIndex;
-    }
-    return {packedChunks, packedRowStarts, packedRowCounts};
-}
-
-/** @typedef {{version: 1, legacy?: true, regions: import('./term-content-storage-snapshots.js').ContentRootRegion[]}} OnlineContentRootManifest */
+/** @typedef {import('./dictionary-database-content-helpers.js').ArtifactTermContentDedupPlan} ArtifactTermContentDedupPlan */
+/** @typedef {import('./dictionary-database-content-helpers.js').OnlineContentRootManifest} OnlineContentRootManifest */
 /** @typedef {OnlineContentRootSnapshot & {manifest: OnlineContentRootManifest}} OnlineContentStorageState */
 /** @typedef {Omit<ReturnType<typeof planContentIdentityLayouts>, 'layouts'> & {layouts: Array<ReturnType<typeof planContentIdentityLayouts>['layouts'][number] & {manifestSha256: string}>}} OnlineContentIdentityPlan */
-
-/**
- * Validates compact root metadata once, preserving safe large logical offsets.
- * @param {unknown} value
- * @param {number} epoch
- * @param {number} highWater
- * @returns {OnlineContentRootManifest}
- * @throws {TermContentIntegrityError} If the persisted directory is inconsistent.
- */
-function parseOnlineContentRootManifest(value, epoch, highWater) {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || Reflect.get(value, 'version') !== 1 ||
-    !Number.isSafeInteger(epoch) || epoch < 0 || !Number.isSafeInteger(highWater) || highWater < 0) {
-        throw new TermContentIntegrityError('Online content root metadata has an unsupported or invalid manifest version');
-    }
-    if (epoch === 0 && Reflect.get(value, 'legacy') === true) { return {version: 1, legacy: true, regions: []}; }
-    const directory = /** @type {unknown} */ (Reflect.get(value, 'regions'));
-    if (epoch === 0 || Reflect.get(value, 'legacy') === true || !Array.isArray(directory) || directory.length > 32768) {
-        throw new TermContentIntegrityError('Online content root directory is missing or unsupported');
-    }
-    const regionIds = new Set();
-    const layoutIds = new Set();
-    let end = 0;
-    const regions = directory.map((/** @type {unknown} */ entry) => {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { throw new TermContentIntegrityError('Online content region is invalid'); }
-        const regionId = /** @type {unknown} */ (Reflect.get(entry, 'regionId'));
-        const layoutId = /** @type {unknown} */ (Reflect.get(entry, 'layoutId'));
-        const logicalStart = /** @type {unknown} */ (Reflect.get(entry, 'logicalStart'));
-        const logicalLength = /** @type {unknown} */ (Reflect.get(entry, 'logicalLength'));
-        if (typeof regionId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(regionId) ||
-        typeof layoutId !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(layoutId) || regionIds.has(regionId) || layoutIds.has(layoutId) ||
-        typeof logicalStart !== 'number' || logicalStart !== end || typeof logicalLength !== 'number' ||
-        !Number.isSafeInteger(logicalLength) || logicalLength <= 0 || logicalLength > 128 * 1024 * 1024 || end > Number.MAX_SAFE_INTEGER - logicalLength) {
-            throw new TermContentIntegrityError('Online content root intervals are invalid');
-        }
-        regionIds.add(regionId);
-        layoutIds.add(layoutId);
-        end += logicalLength;
-        return {regionId, layoutId, logicalStart, logicalLength};
-    });
-    if (end !== highWater) { throw new TermContentIntegrityError('Online content root does not reach its logical high-water'); }
-    return {version: 1, regions};
-}
-
 /** @typedef {{rootId: string, epoch: number, logicalHighWater: number}} OnlineContentRootSnapshot */
 /** @typedef {{rootId: string, epoch: number, fileLocators: Map<string, import('./term-content-physical-file-store.js').ContentPhysicalLocator>, resolverData: {manifests: import('./term-content-layout.js').Manifest[], externalFrames: import('./term-content-layout.js').Frame[], files: import('./term-content-layout.js').PhysicalFile[], physicalFiles: import('./term-content-layout.js').PhysicalFile[], codecs: import('./term-content-layout.js').Codec[]}}} OnlineContentLayoutWindow */
 /** @typedef {{physicalFiles: TermContentPhysicalFileStore, windows: Map<string, OnlineContentLayoutWindow>, manifests: Map<string, {sha256: string, manifest: import('./term-content-layout.js').Manifest}>}} OnlineContentReadResources */
@@ -763,6 +419,12 @@ export class DictionaryDatabase {
         this._sharedGlossaryArtifactInflatedByDictionary = new Map();
         /** @type {Map<string, Promise<Uint8Array>>} */
         this._sharedGlossaryArtifactInflatePromiseByDictionary = new Map();
+        /** @type {Set<string>|null} */
+        this._dictionariesWithTermMeta = null;
+        /** @type {Set<string>|null} */
+        this._dictionariesWithTagMeta = null;
+        /** @type {Map<string, Map<string, import('dictionary-database').Tag>>} */
+        this._tagMetaByDictionaryCache = new Map();
         /** @type {number} */
         this._sharedGlossaryArtifactGeneration = 0;
         /** @type {Record<string, unknown>|null} */
@@ -1008,6 +670,7 @@ export class DictionaryDatabase {
                 await this._checkStartupGenerationMediaHealth();
 
                 this._confirmOnlineContentConnectionRecovery();
+                this._syncMetadataLookupCaches();
 
                 // keep existing draw worker split behaviour.
                 const isWorker = self.constructor.name !== 'Window';
@@ -1366,6 +1029,7 @@ export class DictionaryDatabase {
         this._clearTermEntryContentMetaCaches();
         this._termEntryContentCache.clear();
         this._invalidateTermLookupCaches();
+        this._invalidateMetadataLookupCaches();
     }
 
     /**
@@ -2877,6 +2541,66 @@ null;
         this._termRowCache.clear();
         this._clearTermEntryContentMetaCaches();
         this._invalidateTermLookupCaches();
+        this._invalidateMetadataLookupCaches();
+    }
+
+    /** */
+    _invalidateMetadataLookupCaches() {
+        this._dictionariesWithTermMeta = null;
+        this._dictionariesWithTagMeta = null;
+        this._tagMetaByDictionaryCache.clear();
+    }
+
+    /** */
+    _syncMetadataLookupCaches() {
+        const db = this._db;
+        this._tagMetaByDictionaryCache.clear();
+        if (db === null || typeof db.selectObjects !== 'function') {
+            this._dictionariesWithTermMeta = null;
+            this._dictionariesWithTagMeta = null;
+            return;
+        }
+        const termMetaDicts = new Set();
+        const tagMetaDicts = new Set();
+        for (const row of db.selectObjects('SELECT DISTINCT dictionary FROM termMeta')) {
+            termMetaDicts.add(this._asString(row.dictionary));
+        }
+        for (const row of db.selectObjects('SELECT DISTINCT dictionary FROM tagMeta')) {
+            tagMetaDicts.add(this._asString(row.dictionary));
+        }
+        this._dictionariesWithTermMeta = termMetaDicts;
+        this._dictionariesWithTagMeta = tagMetaDicts;
+    }
+
+    /**
+     * @param {string} dictionary
+     * @returns {Map<string, import('dictionary-database').Tag>|null}
+     */
+    _getCachedTagMetaMap(dictionary) {
+        const existing = this._tagMetaByDictionaryCache.get(dictionary);
+        if (typeof existing !== 'undefined') {
+            return existing;
+        }
+        const stmt = this._getCachedStatement(
+            'SELECT name, category, ord as "order", notes, score, dictionary FROM tagMeta WHERE dictionary = $dictionary',
+        );
+        stmt.reset(true);
+        stmt.bind({$dictionary: dictionary});
+        /** @type {Map<string, import('dictionary-database').Tag>} */
+        const map = new Map();
+        while (stmt.step()) {
+            const row = /** @type {import('core').SafeAny} */ (stmt.get({}));
+            const tag = this._deserializeTagRow(row);
+            if (!map.has(tag.name)) {
+                map.set(tag.name, tag);
+            }
+            if (map.size > 4096) {
+                stmt.reset(true);
+                return null;
+            }
+        }
+        this._tagMetaByDictionaryCache.set(dictionary, map);
+        return map;
     }
 
     /**
@@ -3874,15 +3598,39 @@ void 0 :
     }
 
     /**
+     * @returns {import('./dictionary-glossary-search-index.js').GlossarySearchIndexHost}
+     */
+    _createGlossarySearchIndexHost() {
+        return {
+            getGeneration: () => this._directTermIndexGeneration,
+            getDb: () => this._db,
+            requireDb: () => this._requireDb(),
+            buildPromises: this._glossarySearchBuildPromiseByDictionary,
+            ensureDirectTermIndexesLoaded: (dictionaryNames) => this._ensureDirectTermIndexesLoaded(dictionaryNames),
+            assertTermLookupGeneration: (generation, dictionaryNames) => this._assertTermLookupGeneration(generation, dictionaryNames),
+            assertTermLookupAvailability: (generation, dictionaryNames) => this._assertTermLookupAvailability(generation, dictionaryNames),
+            getTermRecordStorageName: (dictionaryName) => this._getTermRecordStorageName(dictionaryName),
+            getDictionaryRecordCount: (storageName) => this._termRecordStore.getDictionaryRecordCount(storageName),
+            getDictionaryIdBatch: (storageName, start, count) => this._termRecordStore.getDictionaryIdBatch(storageName, start, count),
+            fetchTermRowsByIds: (ids) => this._fetchTermRowsByIds(ids),
+            getCachedStatement: (sql) => this._getCachedStatement(sql),
+            quarantineBulkImportConnection: (errors) => this._quarantineBulkImportConnection(errors),
+            getDictionaryNames: (dictionaries) => this._getDictionaryNames(dictionaries),
+            getUnquarantinedTermDictionaryNames: (dictionaryNames) => this._getUnquarantinedTermDictionaryNames(dictionaryNames),
+            buildTextInClause: (values, prefix) => this._buildTextInClause(values, prefix),
+            createTerm: (matchSource, matchType, row, index) => this._createTerm(matchSource, matchType, row, index),
+            ensureGlossarySearchIndexForDictionary: (dictionaryName, onProgress, isCancelled) => this._ensureGlossarySearchIndexForDictionary(dictionaryName, onProgress, isCancelled),
+            ensureGlossarySearchIndex: (dictionaries, onProgress, isCancelled) => this.ensureGlossarySearchIndex(dictionaries, onProgress, isCancelled),
+            invalidateGlossarySearchIndex: (dictionaryName) => this._invalidateGlossarySearchIndex(dictionaryName),
+            asNumber: (value, fallback) => this._asNumber(value, fallback),
+        };
+    }
+
+    /**
      * @param {string} dictionaryName
      */
     _invalidateGlossarySearchIndex(dictionaryName) {
-        if (dictionaryName.length === 0 || this._db === null) { return; }
-        const db = this._requireDb();
-        const bind = {$dictionary: dictionaryName};
-        db.exec({sql: 'DELETE FROM termGlossaryTokens WHERE dictionary = $dictionary', bind});
-        db.exec({sql: 'DELETE FROM termGlossarySearchTerms WHERE dictionary = $dictionary', bind});
-        db.exec({sql: 'DELETE FROM dictionaryGlossarySearchIndex WHERE dictionary = $dictionary', bind});
+        invalidateGlossarySearchIndexImpl(this._createGlossarySearchIndexHost(), dictionaryName);
     }
 
     /**
@@ -3892,139 +3640,7 @@ void 0 :
      * @returns {Promise<void>}
      */
     async _ensureGlossarySearchIndexForDictionary(dictionaryName, onProgress = () => {}, isCancelled = () => false) {
-        const existing = this._glossarySearchBuildPromiseByDictionary.get(dictionaryName);
-        if (typeof existing !== 'undefined') {
-            const generation = this._directTermIndexGeneration;
-            try {
-                await existing;
-            } catch (error) {
-                // Cancellation belongs to the initiating search. A live waiter
-                // may restart its build, but never after dictionary replacement.
-                if (!(error instanceof DOMException) || error.name !== 'AbortError' || isCancelled()) {
-                    throw error;
-                }
-                this._assertTermLookupGeneration(generation, dictionaryName);
-                return this._ensureGlossarySearchIndexForDictionary(dictionaryName, onProgress, isCancelled);
-            }
-            this._assertTermLookupGeneration(generation, dictionaryName);
-            if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-            this._assertTermLookupAvailability(generation, [dictionaryName]);
-            return;
-        }
-        const build = (async () => {
-            const generation = this._directTermIndexGeneration;
-            await this._ensureDirectTermIndexesLoaded([dictionaryName]);
-            this._assertTermLookupGeneration(generation, dictionaryName);
-            if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-            // Direct-index loading may finish in the background with an
-            // unavailable owner. Do not treat its incomplete record count as
-            // authoritative or delete a previously complete glossary index.
-            this._assertTermLookupAvailability(generation, [dictionaryName]);
-            const storageName = this._getTermRecordStorageName(dictionaryName);
-            const count = this._termRecordStore.getDictionaryRecordCount(storageName);
-            const db = this._requireDb();
-            const current = db.selectObjects(
-                'SELECT version, termCount FROM dictionaryGlossarySearchIndex WHERE dictionary = $dictionary LIMIT 1',
-                {$dictionary: dictionaryName},
-            )[0];
-            if (
-                typeof current !== 'undefined' &&
-                this._asNumber(current.version, -1) === GLOSSARY_SEARCH_INDEX_VERSION &&
-                this._asNumber(current.termCount, -1) === count
-            ) {
-                return;
-            }
-
-            this._invalidateGlossarySearchIndex(dictionaryName);
-            for (let start = 0; start < count; start += GLOSSARY_SEARCH_BUILD_BATCH_SIZE) {
-                if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-                const expected = Math.min(GLOSSARY_SEARCH_BUILD_BATCH_SIZE, count - start);
-                const batch = this._termRecordStore.getDictionaryIdBatch(storageName, start, expected);
-                if (batch.length !== expected) {
-                    throw new Error(`Cannot build glossary search index for ${dictionaryName}: term count mismatch`);
-                }
-                const rows = await this._fetchTermRowsByIds(batch);
-                this._assertTermLookupGeneration(generation, dictionaryName);
-                if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-                this._assertTermLookupAvailability(generation, [dictionaryName]);
-                // Other queries can evict cached statements while hydration or
-                // the previous batch yields. Acquire them only for this
-                // synchronous transaction, after the last asynchronous step.
-                const insertTerm = this._getCachedStatement(
-                    'INSERT OR REPLACE INTO termGlossarySearchTerms(dictionary, termId, score) VALUES ($dictionary, $termId, $score)',
-                );
-                const insertToken = this._getCachedStatement(
-                    'INSERT OR IGNORE INTO termGlossaryTokens(dictionary, token, termId) VALUES ($dictionary, $token, $termId)',
-                );
-                db.exec('BEGIN IMMEDIATE');
-                try {
-                    for (const id of batch) {
-                        const row = rows.get(id);
-                        if (typeof row === 'undefined' || row.dictionary !== dictionaryName) {
-                            throw new Error(`Cannot build glossary search index for ${dictionaryName}: missing authoritative term ${id}`);
-                        }
-                        insertTerm.reset(true);
-                        insertTerm.bind({
-                            $dictionary: dictionaryName,
-                            $termId: id,
-                            $score: row.score,
-                        });
-                        insertTerm.step();
-                        for (const token of glossarySearchTokens(row.glossary)) {
-                            insertToken.reset(true);
-                            insertToken.bind({
-                                $dictionary: dictionaryName,
-                                $token: token,
-                                $termId: id,
-                            });
-                            insertToken.step();
-                        }
-                    }
-                    db.exec('COMMIT');
-                } catch (error) {
-                    try {
-                        db.exec('ROLLBACK');
-                    } catch (rollbackError) {
-                        // Derived index writes must not leave a failed
-                        // transaction attached to the shared lookup connection.
-                        const errors = [toError(error), toError(rollbackError)];
-                        this._quarantineBulkImportConnection(errors);
-                        throw new AggregateError(errors, 'Glossary search indexing and rollback failed');
-                    }
-                    throw error;
-                }
-                const processed = start + batch.length;
-                try { onProgress({dictionary: dictionaryName, processed, total: count}); } catch (_) { /* NOP */ }
-                await new Promise((resolve) => { setTimeout(resolve, 0); });
-                this._assertTermLookupGeneration(generation, dictionaryName);
-                if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-                this._assertTermLookupAvailability(generation, [dictionaryName]);
-            }
-
-            if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-            this._assertTermLookupGeneration(generation, dictionaryName);
-            this._assertTermLookupAvailability(generation, [dictionaryName]);
-            db.exec({
-                sql: `
-                    INSERT OR REPLACE INTO dictionaryGlossarySearchIndex(dictionary, version, termCount, completedAt)
-                    VALUES ($dictionary, $version, $termCount, $completedAt)
-                `,
-                bind: {
-                    $dictionary: dictionaryName,
-                    $version: GLOSSARY_SEARCH_INDEX_VERSION,
-                    $termCount: count,
-                    $completedAt: Date.now(),
-                },
-            });
-        })();
-        this._glossarySearchBuildPromiseByDictionary.set(dictionaryName, build);
-        try {
-            await build;
-        } finally {
-            if (this._glossarySearchBuildPromiseByDictionary.get(dictionaryName) === build) {
-                this._glossarySearchBuildPromiseByDictionary.delete(dictionaryName);
-            }
-        }
+        await ensureGlossarySearchIndexForDictionaryImpl(this._createGlossarySearchIndexHost(), dictionaryName, onProgress, isCancelled);
     }
 
     /**
@@ -4034,21 +3650,7 @@ void 0 :
      * @returns {Promise<void>}
      */
     async ensureGlossarySearchIndex(dictionaries, onProgress = () => {}, isCancelled = () => false) {
-        const generation = this._directTermIndexGeneration;
-        for (const dictionaryName of this._getDictionaryNames(dictionaries)) {
-            if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-            if (this._getUnquarantinedTermDictionaryNames([dictionaryName]).length === 0) { continue; }
-            try {
-                await this._ensureGlossarySearchIndexForDictionary(dictionaryName, onProgress, isCancelled);
-            } catch (error) {
-                this._assertTermLookupGeneration(generation);
-                if (isCancelled()) { throw new DOMException('Glossary search indexing cancelled', 'AbortError'); }
-                // Discovery can quarantine authoritative storage while building
-                // its derived index. Keep healthy owners searchable, but never
-                // hide cancellation, mutation or a failure of a usable owner.
-                if (this._getUnquarantinedTermDictionaryNames([dictionaryName]).length > 0) { throw error; }
-            }
-        }
+        await ensureGlossarySearchIndexImpl(this._createGlossarySearchIndexHost(), dictionaries, onProgress, isCancelled);
     }
 
     /**
@@ -4062,102 +3664,7 @@ void 0 :
      * @returns {Promise<import('dictionary-database').TermEntry[]>}
      */
     async findTermsByGlossary(text, dictionaries, limit = GLOSSARY_SEARCH_RESULT_LIMIT, onProgress = () => {}, isCancelled = () => false) {
-        const query = createGlossarySearchQuery(text);
-        if (query === null || dictionaries.size === 0 || limit <= 0) { return []; }
-        const generation = this._directTermIndexGeneration;
-        const dictionaryNames = this._getDictionaryNames(dictionaries);
-        if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
-        let lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
-        // Let index construction perform its bounded direct-index load/repair
-        // first. It can recover transiently unavailable owners before search
-        // needs to decide whether their results are complete.
-        await this.ensureGlossarySearchIndex(new Set(lookupDictionaryNames), onProgress, isCancelled);
-        this._assertTermLookupGeneration(generation);
-        if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
-        lookupDictionaryNames = this._getUnquarantinedTermDictionaryNames(dictionaryNames);
-        this._assertTermLookupAvailability(generation, lookupDictionaryNames);
-        if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
-        if (lookupDictionaryNames.length === 0) { return []; }
-
-        // Stale postings from quarantined owners must not fill the bounded SQL
-        // candidate list before healthy matches can be hydrated.
-        const {clause: dictionaryClause, bind: dictionaryBind} = this._buildTextInClause(lookupDictionaryNames, 'glossaryDict');
-        const requiredTokens = query.tokens.slice(0, -1);
-        const upper = glossaryPrefixUpperBound(query.prefix);
-        const bind = {
-            ...dictionaryBind,
-            $prefix: query.prefix,
-            $candidateLimit: GLOSSARY_SEARCH_CANDIDATE_LIMIT,
-            ...(upper === null ? {} : {$prefixUpper: upper}),
-        };
-        let tokenCondition = upper === null ?
-            'p.token >= $prefix' :
-            '(p.token >= $prefix AND p.token < $prefixUpper)';
-        let requiredCountSql = '';
-        if (requiredTokens.length > 0) {
-            const {clause, bind: tokenBind} = this._buildTextInClause(requiredTokens, 'glossaryToken');
-            Object.assign(bind, tokenBind);
-            tokenCondition = `(p.token IN (${clause}) OR ${tokenCondition})`;
-            requiredCountSql = `
-                AND SUM(CASE WHEN p.token IN (${clause}) THEN 1 ELSE 0 END) = ${requiredTokens.length}
-            `;
-        }
-        const prefixCase = upper === null ?
-            'p.token >= $prefix' :
-            '(p.token >= $prefix AND p.token < $prefixUpper)';
-        const sql = `
-            SELECT p.termId
-            FROM termGlossaryTokens p
-            INNER JOIN termGlossarySearchTerms t
-                ON t.dictionary = p.dictionary AND t.termId = p.termId
-            WHERE p.dictionary IN (${dictionaryClause})
-              AND ${tokenCondition}
-            GROUP BY p.dictionary, p.termId
-            HAVING SUM(CASE WHEN ${prefixCase} THEN 1 ELSE 0 END) > 0
-              ${requiredCountSql}
-            ORDER BY MAX(CASE WHEN p.token = $prefix THEN 1 ELSE 0 END) DESC,
-                     MAX(t.score) DESC,
-                     p.termId ASC
-            LIMIT $candidateLimit
-        `;
-        const stmt = this._getCachedStatement(sql);
-        stmt.reset(true);
-        stmt.bind(bind);
-        const ids = [];
-        while (stmt.step()) {
-            const row = /** @type {import('core').SafeAny} */ (stmt.get({}));
-            const id = this._asNumber(row.termId, -1);
-            if (id > 0) { ids.push(id); }
-        }
-        if (ids.length === 0) { return []; }
-        const rows = await this._fetchTermRowsByIds(ids);
-        this._assertTermLookupGeneration(generation, lookupDictionaryNames);
-        if (isCancelled()) { throw new DOMException('Glossary search cancelled', 'AbortError'); }
-        this._assertTermLookupAvailability(generation, lookupDictionaryNames);
-
-        const dictionaryOrder = new Map(dictionaryNames.map((name, index) => [name, index]));
-        const ranked = [];
-        for (const id of ids) {
-            const row = rows.get(id);
-            if (typeof row === 'undefined') { continue; }
-            const match = scoreGlossarySearchMatch(row.glossary, query);
-            if (match === null) { continue; }
-            ranked.push({
-                row,
-                match,
-                dictionaryIndex: dictionaryOrder.get(row.dictionary) ?? Number.MAX_SAFE_INTEGER,
-            });
-        }
-        ranked.sort((a, b) => {
-            return (
-                a.match.tier - b.match.tier ||
-                a.match.phraseIndex - b.match.phraseIndex ||
-                b.row.score - a.row.score ||
-                a.dictionaryIndex - b.dictionaryIndex ||
-                a.row.id - b.row.id
-            );
-        });
-        return ranked.slice(0, limit).map(({row}, index) => this._createTerm('term', 'exact', row, index));
+        return await findTermsByGlossaryImpl(this._createGlossarySearchIndexHost(), text, dictionaries, limit, onProgress, isCancelled);
     }
 
     /**
@@ -4351,7 +3858,13 @@ void 0 :
         /** @type {import('dictionary-database').TermMeta[]} */
         const results = [];
         const termIndexMap = this._buildTermIndexMap(termList);
-        const dictionaryNames = this._getDictionaryNames(dictionaries);
+        let dictionaryNames = this._getDictionaryNames(dictionaries);
+        if (this._dictionariesWithTermMeta !== null) {
+            dictionaryNames = dictionaryNames.filter((name) => this._dictionariesWithTermMeta?.has(name));
+            if (dictionaryNames.length === 0) {
+                return results;
+            }
+        }
         const useJsonTerms = (termIndexMap.size + dictionaryNames.length) > SQLITE_MAX_VARIABLE_NUMBER;
         // Keep the common path's existing SQL and bindings. A JSON table keeps
         // large prefix metadata lookups in one statement, avoiding both the
@@ -4453,6 +3966,41 @@ void 0 :
             return [];
         }
         const results = new Array(items.length);
+        if (this._dictionariesWithTagMeta !== null) {
+            /** @type {Set<string>} */
+            const fallbackDictionaries = new Set();
+            /** @type {Map<string, Map<string, import('dictionary-database').Tag>>} */
+            const resolvedMaps = new Map();
+            let hasFallbackItems = false;
+            for (let i = 0; i < items.length; ++i) {
+                const item = items[i];
+                if (!this._dictionariesWithTagMeta.has(item.dictionary)) {
+                    continue;
+                }
+                if (fallbackDictionaries.has(item.dictionary)) {
+                    hasFallbackItems = true;
+                    continue;
+                }
+                let tagMap = resolvedMaps.get(item.dictionary);
+                if (typeof tagMap === 'undefined') {
+                    const loaded = this._getCachedTagMetaMap(item.dictionary);
+                    if (loaded === null) {
+                        fallbackDictionaries.add(item.dictionary);
+                        hasFallbackItems = true;
+                        continue;
+                    }
+                    tagMap = loaded;
+                    resolvedMaps.set(item.dictionary, tagMap);
+                }
+                const tag = tagMap.get(this._asString(item.query));
+                if (typeof tag !== 'undefined') {
+                    results[i] = tag;
+                }
+            }
+            if (!hasFallbackItems) {
+                return results;
+            }
+        }
         /** @type {Map<string, {dictionary: string, query: string, indexes: number[]}>} */
         const requestIndexes = new Map();
         for (let i = 0; i < items.length; ++i) {
@@ -4507,6 +4055,15 @@ void 0 :
      */
     async findTagForTitle(name, dictionary) {
         const db = this._requireDb();
+        if (this._dictionariesWithTagMeta !== null) {
+            if (!this._dictionariesWithTagMeta.has(dictionary)) {
+                return null;
+            }
+            const cachedMap = this._getCachedTagMetaMap(dictionary);
+            if (cachedMap !== null) {
+                return cachedMap.get(name) ?? null;
+            }
+        }
         const row = db.selectObject(
             'SELECT name, category, ord as "order", notes, score, dictionary FROM tagMeta WHERE name = $name AND dictionary = $dictionary LIMIT 1',
             {$name: name, $dictionary: dictionary},
@@ -8036,6 +7593,17 @@ db.selectObjects(`
             await this._bulkInsertWithDescriptor(descriptor, items, start, count);
             if (useLocalTransaction) {
                 db.exec('COMMIT');
+            }
+            if (objectStoreName === 'termMeta' && this._dictionariesWithTermMeta !== null) {
+                for (let i = start, end = start + count; i < end; ++i) {
+                    this._dictionariesWithTermMeta.add((/** @type {import('dictionary-database').DatabaseTermMeta} */ (items[i])).dictionary);
+                }
+            } else if (objectStoreName === 'tagMeta') {
+                for (let i = start, end = start + count; i < end; ++i) {
+                    const dict = (/** @type {import('dictionary-database').Tag} */ (items[i])).dictionary;
+                    this._dictionariesWithTagMeta?.add(dict);
+                    this._tagMetaByDictionaryCache.delete(dict);
+                }
             }
         } catch (e) {
             if (useLocalTransaction) {
@@ -14083,118 +13651,7 @@ null :
     /** */
     async _initializeSchema() {
         const db = this._requireDb();
-        db.exec(`
-            CREATE TABLE IF NOT EXISTS dictionaries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                summaryJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termEntryContent (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                contentHash TEXT NOT NULL,
-                contentZstd BLOB,
-                contentOffset INTEGER,
-                contentLength INTEGER,
-                contentDictName TEXT,
-                rules TEXT NOT NULL,
-                definitionTags TEXT NOT NULL,
-                termTags TEXT NOT NULL,
-                glossaryJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termMeta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                expression TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                dataJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS kanji (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                character TEXT NOT NULL,
-                onyomi TEXT,
-                kunyomi TEXT,
-                tags TEXT,
-                meaningsJson TEXT NOT NULL,
-                statsJson TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS kanjiMeta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                character TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                dataJson TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tagMeta (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                name TEXT NOT NULL,
-                category TEXT,
-                ord INTEGER,
-                notes TEXT,
-                score INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS media (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dictionary TEXT NOT NULL,
-                path TEXT NOT NULL,
-                mediaType TEXT NOT NULL,
-                width INTEGER NOT NULL,
-                height INTEGER NOT NULL,
-                content BLOB NOT NULL,
-                contentOffset INTEGER NOT NULL DEFAULT 0,
-                contentLength INTEGER NOT NULL DEFAULT 0,
-                contentCompressionMethod INTEGER NOT NULL DEFAULT 0,
-                contentUncompressedLength INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS sharedGlossaryArtifacts (
-                dictionary TEXT PRIMARY KEY,
-                contentOffset INTEGER NOT NULL,
-                contentLength INTEGER NOT NULL,
-                contentDictName TEXT NOT NULL,
-                uncompressedLength INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS dictionaryImportPublications (
-                sessionId TEXT PRIMARY KEY,
-                publishedAt INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS dictionaryStorageHealth (
-                title TEXT PRIMARY KEY,
-                generationId TEXT,
-                reason TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termGlossaryTokens (
-                dictionary TEXT NOT NULL,
-                token TEXT NOT NULL,
-                termId INTEGER NOT NULL,
-                PRIMARY KEY (dictionary, token, termId)
-            ) WITHOUT ROWID;
-
-            CREATE TABLE IF NOT EXISTS termGlossarySearchTerms (
-                dictionary TEXT NOT NULL,
-                termId INTEGER NOT NULL,
-                score INTEGER NOT NULL,
-                PRIMARY KEY (dictionary, termId)
-            ) WITHOUT ROWID;
-
-            CREATE TABLE IF NOT EXISTS dictionaryGlossarySearchIndex (
-                dictionary TEXT PRIMARY KEY,
-                version INTEGER NOT NULL,
-                termCount INTEGER NOT NULL,
-                completedAt INTEGER NOT NULL
-            ) WITHOUT ROWID;
-        `);
+        db.exec(BASE_DICTIONARY_SCHEMA_SQL);
         this._migrateDictionaryStorageHealthSchema();
         this._initializeOnlineContentSchema();
         this._seedTermContentStorageState();
@@ -14214,98 +13671,7 @@ null :
     /** Creates additive metadata independently of the base schema setup order. */
     _initializeOnlineContentSchema() {
         const db = this._requireDb();
-        db.exec(`
-            -- Additive online content-layout metadata. Existing stores remain
-            -- readable as the implicit epoch-0 legacy root until a validated
-            -- replacement root is published.
-            CREATE TABLE IF NOT EXISTS termContentStorageState (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                activeEpoch INTEGER NOT NULL,
-                logicalHighWater INTEGER NOT NULL,
-                activeRootId TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageRoots (
-                rootId TEXT PRIMARY KEY,
-                epoch INTEGER NOT NULL UNIQUE,
-                logicalHighWater INTEGER NOT NULL,
-                state TEXT NOT NULL CHECK (state IN ('staged', 'active', 'retired')),
-                manifestJson TEXT NOT NULL,
-                createdAt INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageLayouts (
-                layoutId TEXT PRIMARY KEY,
-                version INTEGER NOT NULL,
-                regionId TEXT NOT NULL,
-                manifestJson TEXT NOT NULL,
-                manifestSha256 TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageRootLayouts (
-                rootId TEXT NOT NULL,
-                regionId TEXT NOT NULL,
-                layoutId TEXT NOT NULL,
-                logicalStart INTEGER NOT NULL,
-                logicalLength INTEGER NOT NULL,
-                PRIMARY KEY (rootId, regionId),
-                UNIQUE (rootId, layoutId),
-                FOREIGN KEY (rootId) REFERENCES termContentStorageRoots(rootId),
-                FOREIGN KEY (layoutId) REFERENCES termContentStorageLayouts(layoutId)
-            ) WITHOUT ROWID;
-
-            CREATE TABLE IF NOT EXISTS termContentStorageFiles (
-                fileId TEXT PRIMARY KEY,
-                path TEXT NOT NULL UNIQUE,
-                byteLength INTEGER NOT NULL,
-                sha256 TEXT,
-                state TEXT NOT NULL CHECK (state IN ('intent', 'staged', 'active', 'retired', 'deleting')),
-                ownerJobId TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentStorageCodecs (
-                codecId TEXT PRIMARY KEY,
-                fileId TEXT NOT NULL,
-                formatVersion INTEGER NOT NULL,
-                dictionaryBytes INTEGER NOT NULL,
-                dictionarySha256 TEXT NOT NULL,
-                strategyJson TEXT NOT NULL,
-                FOREIGN KEY (fileId) REFERENCES termContentStorageFiles(fileId)
-            );
-
-            CREATE TABLE IF NOT EXISTS termContentOptimizationJobs (
-                jobId TEXT PRIMARY KEY,
-                dictionaryTitle TEXT NOT NULL,
-                dictionaryGeneration TEXT NOT NULL,
-                strategyVersion TEXT NOT NULL,
-                phase TEXT NOT NULL CHECK (phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim', 'completed', 'no-gain', 'deferred', 'failed')),
-                cursorJson TEXT NOT NULL,
-                checkpointJson TEXT NOT NULL,
-                checkpointVersion INTEGER NOT NULL DEFAULT 0,
-                retryAfter INTEGER,
-                updatedAt INTEGER NOT NULL,
-                allocationPages INTEGER,
-                UNIQUE (dictionaryGeneration, strategyVersion)
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_term_content_single_active_job
-                ON termContentOptimizationJobs ((1))
-                WHERE phase IN ('discover', 'sample', 'train', 'recompress', 'reclaim');
-
-            CREATE TABLE IF NOT EXISTS termContentOptimizationCheckpoints (
-                jobId TEXT NOT NULL,
-                sequence INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                fileId TEXT,
-                byteOffset INTEGER NOT NULL,
-                byteLength INTEGER NOT NULL,
-                sha256 TEXT,
-                metadataJson TEXT NOT NULL,
-                PRIMARY KEY (jobId, sequence),
-                FOREIGN KEY (jobId) REFERENCES termContentOptimizationJobs(jobId)
-            ) WITHOUT ROWID;
-
-        `);
+        db.exec(ONLINE_CONTENT_SCHEMA_SQL);
         const columns = db.selectObjects('PRAGMA table_info(termContentOptimizationJobs)');
         if (!columns.some((column) => column.name === 'checkpointVersion')) {
             db.exec('ALTER TABLE termContentOptimizationJobs ADD COLUMN checkpointVersion INTEGER NOT NULL DEFAULT 0');
@@ -14566,51 +13932,14 @@ null :
      * @returns {string[]}
      */
     _createIndexesSql() {
-        if (!this._enableSqliteSecondaryIndexes) {
-            return [];
-        }
-        return [
-            'CREATE INDEX IF NOT EXISTS idx_dictionaries_title ON dictionaries(title)',
-            'CREATE INDEX IF NOT EXISTS idx_dictionaries_version ON dictionaries(version)',
-            'CREATE INDEX IF NOT EXISTS idx_term_entry_content_hash ON termEntryContent(contentHash)',
-            'CREATE INDEX IF NOT EXISTS idx_term_meta_expression_dictionary ON termMeta(expression, dictionary)',
-            'CREATE INDEX IF NOT EXISTS idx_kanji_character_dictionary ON kanji(character, dictionary)',
-            'CREATE INDEX IF NOT EXISTS idx_kanji_meta_character_dictionary ON kanjiMeta(character, dictionary)',
-            'CREATE INDEX IF NOT EXISTS idx_tag_meta_dictionary_name ON tagMeta(dictionary, name)',
-            'CREATE INDEX IF NOT EXISTS idx_media_dictionary_path ON media(dictionary, path)',
-        ];
+        return createDictionaryIndexesSql(this._enableSqliteSecondaryIndexes);
     }
 
     /**
      * @returns {string[]}
      */
     _createDropIndexesSql() {
-        return [
-            'DROP INDEX IF EXISTS idx_dictionaries_title',
-            'DROP INDEX IF EXISTS idx_dictionaries_version',
-            'DROP INDEX IF EXISTS idx_term_entry_content_hash',
-            'DROP INDEX IF EXISTS idx_term_meta_expression_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_character_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_meta_character_dictionary',
-            'DROP INDEX IF EXISTS idx_tag_meta_dictionary_name',
-            'DROP INDEX IF EXISTS idx_media_dictionary_path',
-            // Legacy index names from pre-optimization schema revisions.
-            'DROP INDEX IF EXISTS idx_terms_expression',
-            'DROP INDEX IF EXISTS idx_terms_reading',
-            'DROP INDEX IF EXISTS idx_terms_sequence',
-            'DROP INDEX IF EXISTS idx_terms_expression_reverse',
-            'DROP INDEX IF EXISTS idx_terms_reading_reverse',
-            'DROP INDEX IF EXISTS idx_term_meta_dictionary',
-            'DROP INDEX IF EXISTS idx_term_meta_expression',
-            'DROP INDEX IF EXISTS idx_kanji_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_character',
-            'DROP INDEX IF EXISTS idx_kanji_meta_dictionary',
-            'DROP INDEX IF EXISTS idx_kanji_meta_character',
-            'DROP INDEX IF EXISTS idx_tag_meta_dictionary',
-            'DROP INDEX IF EXISTS idx_tag_meta_name',
-            'DROP INDEX IF EXISTS idx_media_dictionary',
-            'DROP INDEX IF EXISTS idx_media_path',
-        ];
+        return createDropDictionaryIndexesSql();
     }
 
     /**
@@ -14938,223 +14267,16 @@ null :
         if (this._termsVtabModuleRegistered) {
             return;
         }
-        const sqlite3 = this._requireSqlite3();
-        const db = this._requireDb();
-        const dbPointer = db.pointer;
-        if (typeof dbPointer !== 'number') {
-            throw new Error('sqlite database pointer is unavailable');
-        }
-        if (typeof sqlite3.vtab === 'undefined') {
-            throw new Error('sqlite vtab API is unavailable');
-        }
-        const {capi, vtab} = sqlite3;
-        const termsVtabIdxDictionaryEq = 1 << 0;
-        const termsVtabIdxExpressionEq = 1 << 1;
-        const termsVtabIdxReadingEq = 1 << 2;
-        const termsVtabIdxSequenceEq = 1 << 3;
-        const termsVtabIdxRowIdEq = 1 << 4;
-        const termRecordStore = this._termRecordStore;
-        const termsVtabCursorState = this._termsVtabCursorState;
-        const asNumber = this._asNumber.bind(this);
-        const asString = this._asString.bind(this);
-        const getTermRecordStorageName = this._getTermRecordStorageName.bind(this);
-        const getDictionaryNameForTermRecordStorage = this._getDictionaryNameForTermRecordStorage.bind(this);
-        const eqOp = typeof capi.SQLITE_INDEX_CONSTRAINT_EQ === 'number' ? capi.SQLITE_INDEX_CONSTRAINT_EQ : 2;
-        const toPtr = (value) => this._asNumber(value, 0);
-        const schema = `
-            CREATE TABLE x(
-                dictionary TEXT,
-                expression TEXT,
-                reading TEXT,
-                expressionReverse TEXT,
-                readingReverse TEXT,
-                entryContentId INTEGER,
-                entryContentOffset INTEGER,
-                entryContentLength INTEGER,
-                entryContentDictName TEXT,
-                definitionTags TEXT,
-                termTags TEXT,
-                rules TEXT,
-                score INTEGER,
-                glossaryJson TEXT,
-                sequence INTEGER
-            )
-        `;
-
-        // sqlite wasm vtab helpers expose dynamic struct wrappers that are not strongly typed in our jsdoc surface.
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        const module = vtab.setupModule({
-            catchExceptions: true,
-            methods: {
-                xCreate(pDb, _pAux, _argc, _argv, ppVtab) {
-                    const rc = capi.sqlite3_declare_vtab(toPtr(pDb), schema);
-                    if (rc !== 0) { return rc; }
-                    vtab.xVtab.create(toPtr(ppVtab));
-                    return 0;
-                },
-                xConnect(pDb, pAux, argc, argv, ppVtab) {
-                    const rc = capi.sqlite3_declare_vtab(toPtr(pDb), schema);
-                    if (rc !== 0) { return rc; }
-                    vtab.xVtab.create(toPtr(ppVtab));
-                    return 0;
-                },
-                xBestIndex(_pVtab, pIdxInfo) {
-                    const idxInfo = vtab.xIndexInfo(toPtr(pIdxInfo));
-                    let argvIndex = 1;
-                    let idxNum = 0;
-                    for (let i = 0; i < idxInfo.$nConstraint; ++i) {
-                        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-                        const constraint = idxInfo.nthConstraint(i);
-                        if (!constraint || constraint.$usable === 0 || constraint.$op !== eqOp) { continue; }
-                        const column = toPtr(constraint.$iColumn);
-                        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-                        const usage = idxInfo.nthConstraintUsage(i);
-                        if (!usage) { continue; }
-                        switch (column) {
-                            case -1:
-                                idxNum |= termsVtabIdxRowIdEq;
-                                break;
-                            case 0:
-                                idxNum |= termsVtabIdxDictionaryEq;
-                                break;
-                            case 1:
-                                idxNum |= termsVtabIdxExpressionEq;
-                                break;
-                            case 2:
-                                idxNum |= termsVtabIdxReadingEq;
-                                break;
-                            case 14:
-                                idxNum |= termsVtabIdxSequenceEq;
-                                break;
-                            default:
-                                continue;
-                        }
-                        usage.$argvIndex = argvIndex++;
-                        usage.$omit = 1;
-                    }
-                    idxInfo.$idxNum = idxNum;
-                    idxInfo.$estimatedRows = idxNum === 0 ? Math.max(1, termRecordStore.size) : 32;
-                    idxInfo.$estimatedCost = idxNum === 0 ? Math.max(1, termRecordStore.size) : 32;
-                    return 0;
-                },
-                xDisconnect(pVtab) {
-                    vtab.xVtab.dispose(toPtr(pVtab));
-                    return 0;
-                },
-                xDestroy(pVtab) {
-                    vtab.xVtab.dispose(toPtr(pVtab));
-                    return 0;
-                },
-                xOpen(_pVtab, ppCursor) {
-                    const cursor = vtab.xCursor.create(toPtr(ppCursor));
-                    termsVtabCursorState.set(cursor.pointer, {ids: [], index: 0});
-                    return 0;
-                },
-                xClose(pCursor) {
-                    const cursorPtr = toPtr(pCursor);
-                    termsVtabCursorState.delete(cursorPtr);
-                    vtab.xCursor.dispose(cursorPtr);
-                    return 0;
-                },
-                xFilter(pCursor, idxNum, _idxStr, argc, argv) {
-                    const cursorPtr = toPtr(pCursor);
-                    const state = termsVtabCursorState.get(cursorPtr);
-                    if (typeof state === 'undefined') { return 0; }
-                    const args = capi.sqlite3_values_to_js(toPtr(argc), toPtr(argv));
-                    let argIndex = 0;
-                    let rowId = null;
-                    let dictionary = null;
-                    let expression = null;
-                    let reading = null;
-                    let sequence = null;
-                    const idxBits = toPtr(idxNum);
-                    if ((idxBits & termsVtabIdxRowIdEq) !== 0) { rowId = asNumber(args[argIndex++], -1); }
-                    if ((idxBits & termsVtabIdxDictionaryEq) !== 0) {
-                        dictionary = getTermRecordStorageName(asString(args[argIndex++]));
-                    }
-                    if ((idxBits & termsVtabIdxExpressionEq) !== 0) { expression = asString(args[argIndex++]); }
-                    if ((idxBits & termsVtabIdxReadingEq) !== 0) { reading = asString(args[argIndex++]); }
-                    if ((idxBits & termsVtabIdxSequenceEq) !== 0) { sequence = asNumber(args[argIndex++], -1); }
-
-                    const baseIds = (typeof rowId === 'number' && rowId > 0) ? [rowId] : termRecordStore.getAllIds();
-                    const ids = [];
-                    for (const id of baseIds) {
-                        if (id <= 0) { continue; }
-                        const record = termRecordStore.getById(id);
-                        if (typeof record === 'undefined') { continue; }
-                        if (dictionary !== null && record.dictionary !== dictionary) { continue; }
-                        if (expression !== null && record.expression !== expression) { continue; }
-                        if (reading !== null && record.reading !== reading) { continue; }
-                        if (sequence !== null && (record.sequence ?? -1) !== sequence) { continue; }
-                        ids.push(id);
-                    }
-                    state.ids = ids;
-                    state.index = 0;
-                    return 0;
-                },
-                xNext(pCursor) {
-                    const state = termsVtabCursorState.get(toPtr(pCursor));
-                    if (typeof state !== 'undefined') {
-                        ++state.index;
-                    }
-                    return 0;
-                },
-                xEof(pCursor) {
-                    const state = termsVtabCursorState.get(toPtr(pCursor));
-                    return (typeof state === 'undefined' || state.index >= state.ids.length) ? 1 : 0;
-                },
-                xColumn(pCursor, pContext, column) {
-                    const state = termsVtabCursorState.get(toPtr(pCursor));
-                    if (typeof state === 'undefined' || state.index >= state.ids.length) {
-                        capi.sqlite3_result_null(toPtr(pContext));
-                        return 0;
-                    }
-                    const id = state.ids[state.index];
-                    const record = termRecordStore.getById(id);
-                    if (typeof record === 'undefined') {
-                        capi.sqlite3_result_null(toPtr(pContext));
-                        return 0;
-                    }
-                    let value = null;
-                    switch (toPtr(column)) {
-                        case 0: value = getDictionaryNameForTermRecordStorage(record.dictionary); break;
-                        case 1: value = record.expression; break;
-                        case 2: value = record.reading; break;
-                        case 3: value = record.expressionReverse; break;
-                        case 4: value = record.readingReverse; break;
-                        case 5: value = null; break;
-                        case 6: value = record.entryContentOffset; break;
-                        case 7: value = record.entryContentLength; break;
-                        case 8: value = record.entryContentDictName; break;
-                        case 9: value = ''; break;
-                        case 10: value = ''; break;
-                        case 11: value = ''; break;
-                        case 12: value = record.score; break;
-                        case 13: value = '[]'; break;
-                        case 14: value = record.sequence; break;
-                        default: value = null; break;
-                    }
-                    capi.sqlite3_result_js(toPtr(pContext), value);
-                    return 0;
-                },
-                xRowid(pCursor, ppRowId) {
-                    const state = termsVtabCursorState.get(toPtr(pCursor));
-                    const id = (typeof state === 'undefined' || state.index >= state.ids.length) ? 0 : state.ids[state.index];
-                    vtab.xRowid(toPtr(ppRowId), id);
-                    return 0;
-                },
-                xUpdate() {
-                    return capi.SQLITE_READONLY;
-                },
-            },
+        this._termsVtabModule = registerTermsVirtualTableModule({
+            sqlite3: this._requireSqlite3(),
+            db: this._requireDb(),
+            termRecordStore: this._termRecordStore,
+            cursorState: this._termsVtabCursorState,
+            asNumber: this._asNumber.bind(this),
+            asString: this._asString.bind(this),
+            getTermRecordStorageName: this._getTermRecordStorageName.bind(this),
+            getDictionaryNameForTermRecordStorage: this._getDictionaryNameForTermRecordStorage.bind(this),
         });
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        const typedModule = /** @type {import('@sqlite.org/sqlite-wasm').sqlite3_module} */ (module);
-        this._termsVtabModule = typedModule;
-        const rc = capi.sqlite3_create_module(dbPointer, 'manabitan_terms', typedModule, 0);
-        if (rc !== 0) {
-            throw new Error(`Failed to register manabitan_terms module: rc=${rc}`);
-        }
         this._termsVtabModuleRegistered = true;
     }
 
@@ -15266,20 +14388,12 @@ null :
      */
     async _fetchTermRowsByIds(ids, view = null) {
         const generation = this._directTermIndexGeneration;
-        try {
-            await this._termContentStore.ensureLoadedForRead();
-        } catch (error) {
-            // Required reads below attach confirmed content damage to its owning
-            // dictionary. A speculative preparation failure has no row identity.
-            if (!(error instanceof TermContentIntegrityError)) { throw error; }
-            this._clearContentCachesAfterIntegrityFailure(generation);
-        }
-        this._assertTermLookupGeneration(generation);
+        const idList = [...ids];
         /** @type {Map<number, import('dictionary-database').DatabaseTermEntryWithId>} */
         const rowsById = new Map();
         /** @type {number[]} */
-        const uncachedIds = [];
-        for (const id of ids) {
+        let uncachedIds = [];
+        for (const id of idList) {
             const cached = view === null ? this._getCachedTermRow(id) : void 0;
             if (typeof cached !== 'undefined') {
                 rowsById.set(id, cached);
@@ -15287,20 +14401,53 @@ null :
                 uncachedIds.push(id);
             }
         }
-        if (uncachedIds.length === 0) {
-            return rowsById;
-        }
         const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
+        let contentIntegrityFailed = false;
+        /** @type {Promise<void>} */
+        const contentReadyPromise = this._termContentStore.ensureLoadedForRead().catch((error) => {
+            // Required reads below attach confirmed content damage to its owning
+            // dictionary. A speculative preparation failure has no row identity.
+            if (!(error instanceof TermContentIntegrityError)) { throw error; }
+            contentIntegrityFailed = true;
+            this._clearContentCachesAfterIntegrityFailure(generation);
+        });
+        /** @type {Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>|null} */
+        let recordsPromise = null;
+        if (uncachedIds.length > 0) {
+            if (view !== null) {
+                recordsPromise = this._termRecordStore.getByIdsAsync(uncachedIds, view);
+            } else if (typeof getByIdsAsync === 'function') {
+                recordsPromise = /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+            }
+        }
         /** @type {Map<number, import('./term-record-opfs-store.js').TermRecord>} */
         let recordsById;
-        if (view !== null) {
-            recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
-        } else if (typeof getByIdsAsync === 'function') {
-            recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+        if (recordsPromise !== null) {
+            [, recordsById] = await Promise.all([contentReadyPromise, recordsPromise]);
         } else {
-            recordsById = this._termRecordStore.getByIds(uncachedIds);
+            await contentReadyPromise;
+            recordsById = new Map();
         }
         this._assertTermLookupGeneration(generation);
+        if (contentIntegrityFailed && rowsById.size > 0) {
+            // Content integrity failure cleared row caches; force re-read of
+            // every requested ID so damaged content is never hidden by stale rows.
+            rowsById.clear();
+            uncachedIds = idList;
+            if (view !== null) {
+                recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
+            } else if (typeof getByIdsAsync === 'function') {
+                recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+            } else {
+                recordsById = this._termRecordStore.getByIds(uncachedIds);
+            }
+            this._assertTermLookupGeneration(generation);
+        } else if (uncachedIds.length === 0) {
+            return rowsById;
+        } else if (recordsPromise === null) {
+            recordsById = this._termRecordStore.getByIds(uncachedIds);
+            this._assertTermLookupGeneration(generation);
+        }
         /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
         const groupedForSchedule = view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
             this._groupTermRecordEntriesByContentCacheKey(recordsById) :
