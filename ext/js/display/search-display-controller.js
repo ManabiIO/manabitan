@@ -25,6 +25,7 @@ import {readCodePointsForward} from '../data/string-util.js';
 import {querySelectorNotNull} from '../dom/query-selector.js';
 import {isComposing} from '../language/ime-utilities.js';
 import {convertToKana, convertToKanaIME} from '../language/ja/japanese-wanakana.js';
+import {isWithinSearchLengthLimit} from '../search/japanese-search.js';
 
 /**
  * @param {Record<string, unknown>} patch
@@ -331,7 +332,11 @@ export class SearchDisplayController {
             if (Reflect.get(this._display, '_setContentToken') !== contentToken) { return; }
             const currentType = Reflect.get(this._display, '_contentType');
             if (currentType === 'terms' || currentType === 'kanji') {
-                this._display.searchLast(false, true);
+                // A refresh can supersede navigation before the destination
+                // has ever populated the input. Preserve drafts only for an
+                // already displayed query or one submitted from this input.
+                const query = this._display.query;
+                this._display.searchLast(false, query === this._contentUpdateQuery || query === this._queryInput.value);
             }
         } catch (error) {
             if (!this._display.application.webExtension.unloaded) {
@@ -485,14 +490,7 @@ export class SearchDisplayController {
         this._searchDraftPending = true;
         this._display.invalidateSearchDraft();
         // Keep the established explicit-submit path for pasted blocks of text.
-        // Count Unicode code points, not UTF-16 code units, so supplementary
-        // Japanese characters do not disable live search at half the limit.
-        let characters = 0;
-        for (let index = 0; index < this._queryInput.value.length;) {
-            const codePoint = this._queryInput.value.codePointAt(index);
-            index += typeof codePoint === 'number' && codePoint > 0xffff ? 2 : 1;
-            if (++characters > 256) { return; }
-        }
+        if (!isWithinSearchLengthLimit(this._queryInput.value)) { return; }
         this._liveSearchTimer = setTimeout(() => {
             this._liveSearchTimer = null;
             this._search(false, 'overwrite', !!this._queryInput.value.trim(), null, true);

@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import {findJapaneseSearch} from '../search/japanese-search.js';
+import {findJapaneseSearch, isWithinSearchLengthLimit} from '../search/japanese-search.js';
 import {exactReaderEntries, readerEntriesWithSurface} from '../app/reader-lookup-bridge.js';
 import {ThemeController} from '../app/theme-controller.js';
 import {FrameEndpoint} from '../comm/frame-endpoint.js';
@@ -1594,22 +1594,26 @@ export class Display extends EventDispatcher {
                 ...(dictionaryAvailability?.length ? {dictionaryAvailability} : {}),
             };
         }
+        const token = this._setContentToken;
         const {findDetails, source: source2} = this._getFindDetails(source, primaryReading, wildcardsEnabled);
         if (isKanji) {
             const dictionaryEntries = await this._application.api.kanjiFind(source, optionsContext);
+            if (token !== this._setContentToken) { return {dictionaryEntries: []}; }
             if (dictionaryEntries.length > 0) { return {dictionaryEntries}; }
         }
-        const search = !isKanji && this._pageType === 'search' && source2.length <= 256 && this.getLanguageSummary().iso === 'ja';
+        const search = !isKanji && this._pageType === 'search' && isWithinSearchLengthLimit(source2) && this.getLanguageSummary().iso === 'ja';
         const found = search ?
             await findJapaneseSearch(
                 source2,
                 (query) => this._application.api.termsFind(query, findDetails, optionsContext),
+                () => token === this._setContentToken,
             ) :
             null;
         /** @type {Pick<import('translator').FindTermsResult, 'dictionaryEntries'|'dictionaryAvailability'>} */
         const result = search ?
             (found?.result ?? {dictionaryEntries: []}) :
             await this._application.api.termsFind(source2, findDetails, optionsContext);
+        if (token !== this._setContentToken) { return {dictionaryEntries: []}; }
         const {dictionaryEntries, dictionaryAvailability} = result;
         this._reportTermsFindSnapshot(source, found?.matchedQuery ?? source2, isKanji, findDetails, optionsContext, dictionaryEntries);
         if (isKanji || dictionaryEntries.length > 0 || dictionaryAvailability?.length) {

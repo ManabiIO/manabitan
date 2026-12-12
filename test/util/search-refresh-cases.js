@@ -149,6 +149,17 @@ function fixture(type = 'terms') {
 
 const refreshMethods = /** @type {const} */ (['_refreshAfterOptionsUpdate', '_refreshAfterDictionaryDatabaseUpdate']);
 for (const method of refreshMethods) {
+    test(`${method}: a refresh that overtakes navigation still publishes the destination query`, async () => {
+        const f = fixture();
+        // Display knows the destination before the content-start event updates the input.
+        f.display._query = 'ōkami';
+        f.optionsGate.resolve();
+        await f.controller[method]();
+        f.lookupGate.resolve({dictionaryEntries: []});
+        await f.rendered();
+        assert.equal(f.input.value, 'ōkami');
+    });
+
     test(`${method}: real searchLast leaves a clear page draft alone (baseline control)`, async () => {
         const f = fixture('clear');
         const refresh = f.controller[method]();

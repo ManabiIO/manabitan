@@ -300,6 +300,20 @@ describe('incomplete Japanese searches', () => {
         expect(found.matchType).toBe('prefix');
     });
 
+    test('a prefix warning preserves the earlier leading word and its matched spelling', async () => {
+        const leading = {dictionaryEntries: [healthyEntry], originalTextLength: 2};
+        const found = await findJapaneseSearch('東京大', async () => leading, () => {}, async () => ({
+            dictionaryEntries: [], originalTextLength: 0, dictionaryAvailability: degraded,
+        }));
+        expect(found).toEqual({
+            matchedQuery: '東京大',
+            matchType: 'exact',
+            result: {...leading, dictionaryAvailability: degraded},
+        });
+        expect(found.result?.dictionaryEntries).toBe(leading.dictionaryEntries);
+        expect(leading).not.toHaveProperty('dictionaryAvailability');
+    });
+
     test('still checks staleness before publishing an incomplete response', async () => {
         const gate = Promise.withResolvers();
         const abort = new AbortController();

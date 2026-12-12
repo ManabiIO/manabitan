@@ -755,6 +755,33 @@ test('search clipboard', async ({page, extensionId}) => {
     }).toPass({timeout: 15_000});
 });
 
+test('Japanese Search tries complete spellings before shorter MDX matches', async ({page, extensionId}) => {
+    const mdx = makeMdictFixture([
+        {key: 'おう', value: 'Short vowel match'},
+        {key: 'おおかみ', value: 'Wolf'},
+        {key: '日本', value: 'Japan'},
+        {key: '日本ご', value: 'Japanese language'},
+        {key: 'sushi', value: 'Literal spelling'},
+        {key: 'すし', value: 'Kana spelling'},
+    ], {title: 'Spelling alternatives'});
+    const base = `chrome-extension://${extensionId}`;
+    await page.goto(`${base}/settings.html`);
+    await waitForSettingsPageReady(page);
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-file-input').setInputFiles({
+        name: 'spellings.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes),
+    });
+    await expect(page.locator('#dictionary-install-count')).toHaveText('1', {timeout: 60_000});
+    await waitForTermsLookupReady(page, 'おおかみ');
+    for (const [query, definition] of [['ōkami', 'Wolf'], ['日本go', 'Japanese language'], ['日本ka', 'Japan'], ['sushi', 'Literal spelling']]) {
+        await page.goto(`${base}/search.html?query=${encodeURIComponent(query)}`);
+        await waitForSearchPageReady(page);
+        await expect(page.locator('#dictionary-entries .entry').first()).toContainText(definition);
+        await expect(page.locator('#search-textbox')).toHaveValue(query);
+    }
+});
+
 test('MDX image links navigate to the referenced entry without opening the icon', async ({page, extensionId}) => {
     const mdx = makeMdictFixture([
         {key: '日本', value: '<a href="entry://東京"><b><img src="map.png" alt="Tokyo map" width="48" height="48"></b></a>'},
