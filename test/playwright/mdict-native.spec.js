@@ -284,7 +284,7 @@ test('MDX audio-only resources survive import, reopening and a real media-link c
     wav.writeUInt32LE(wav.length - 44, 40);
     const mdx = makeMdictFixture([{
         key: '\u97f3\u58f0',
-        value: '<a class="audio" href="audio/ping%252Fname.WAV">play audio</a><a href="sound://disabled.wav">disabled sound</a>',
+        value: '<a class="audio" href="audio/ping%252Fname.WAV">play audio</a><a href="sound://disabled.wav">disabled sound</a><a href="entry://">empty reference</a>',
     }], {title});
     const mdd = makeMdictFixture([
         {key: '\\audio\\ping%2Fname.WAV', value: wav},
@@ -306,6 +306,10 @@ test('MDX audio-only resources survive import, reopening and a real media-link c
     await reopened.locator('#search-button').click();
     const link = reopened.locator('#dictionary-entries [data-sc-class~="audio"]').first();
     await expect(link).toHaveText('play audio', {timeout: 30_000});
+    const empty = reopened.locator('#dictionary-entries a').filter({hasText: 'empty reference'}).first();
+    await expect(empty).not.toHaveAttribute('href');
+    await empty.click();
+    await expect(link).toBeVisible();
     const opened = context.waitForEvent('page');
     await link.click();
     const mediaTab = await opened;

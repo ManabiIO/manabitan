@@ -58,9 +58,29 @@ export class DisplayContentManager {
      * Unloads all media that has been loaded.
      */
     unloadAll() {
+        this.invalidateMedia();
+        this._eventListeners.removeAllEventListeners();
+    }
+
+    /** Retire media as soon as the dictionary changes, even if rendering is deferred. */
+    invalidateMedia() {
         this._token = {};
         this._loadMediaRequests = [];
-        this._eventListeners.removeAllEventListeners();
+    }
+
+    /**
+     * Media paths and dictionary names may be reused by a replacement import.
+     * @param {HTMLElement} element
+     * @param {string} path
+     * @param {string} dictionary
+     * @param {Window} window
+     */
+    prepareMediaLink(element, path, dictionary, window) {
+        const token = this._token;
+        element.addEventListener('click', (event) => {
+            event.preventDefault();
+            if (token === this._token) { void this.openMediaInTab(path, dictionary, window); }
+        });
     }
 
     /**

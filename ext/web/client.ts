@@ -5,6 +5,7 @@ import type {Summary} from '../../types/ext/dictionary-importer';
 export interface CallOptions { signal?: AbortSignal, onProgress?: (progress: unknown) => void }
 interface Pending {
     operation: Operation;
+    deletionTitle?: string;
     timeout: number;
     cancellationRequested: boolean;
     resolve: (value: unknown) => void;
@@ -85,7 +86,7 @@ export class ManabiTanWebClient extends EventTarget {
             // A mutation can commit before its final status/preferences write
             // fails. Invalidate retained scans on terminal replies, not progress.
             if (entry.operation === 'import' || entry.operation === 'delete' || entry.operation === 'enable') {
-                this.dispatchEvent(new Event('dictionaryinvalidate'));
+                this.dispatchEvent(new CustomEvent('dictionaryinvalidate', {detail: {deletionTitle: entry.deletionTitle}}));
             }
             if (result.error) {
                 const error = new WebRuntimeError(result.error.code ?? 'operation_failed', result.error.message);
@@ -195,7 +196,8 @@ export class ManabiTanWebClient extends EventTarget {
             const cleanup = () => {
                 options.signal?.removeEventListener('abort', onAbort);
             };
-            this.pending.set(id, {operation, timeout, cancellationRequested: false, resolve: (v) => resolve(v as T), reject, cleanup, progress: options.onProgress});
+            const deletionTitle = operation === 'delete' && record(parameters) && typeof parameters.title === 'string' ? parameters.title : void 0;
+            this.pending.set(id, {operation, deletionTitle, timeout, cancellationRequested: false, resolve: (v) => resolve(v as T), reject, cleanup, progress: options.onProgress});
             this.updateWatchdog();
             options.signal?.addEventListener('abort', onAbort, {once: true});
             try {

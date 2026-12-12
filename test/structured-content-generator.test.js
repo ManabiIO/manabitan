@@ -176,6 +176,10 @@ describe('StructuredContentGenerator MDX rendering compatibility', () => {
             images[3].click();
             expect(open.mock.calls.map(([path]) => path)).toEqual(['voice 1.mp3', 'icon.png']);
             expect(node.querySelector('a a')).toBeNull();
+            manager.unloadAll();
+            images[0].click();
+            images[3].click();
+            expect(open).toHaveBeenCalledTimes(2);
         } finally {
             manager.unloadAll();
             if (typeof descriptor === 'undefined') {
@@ -284,6 +288,22 @@ describe('StructuredContentGenerator MDX rendering compatibility', () => {
 
 
 describe('StructuredContentGenerator image text', () => {
+    test('Reader shows plain alternative text if image bytes fail to decode', () => {
+        const {window} = testEnv;
+        const generator = new StructuredContentGenerator({
+            loadMediaUrl: (_path, _dictionary, loaded) => { loaded('blob:broken'); },
+            prepareLink() {},
+            async openMediaInTab() {},
+        }, window.document, /** @type {Window} */ (/** @type {unknown} */ (window)));
+        const node = generator.createStructuredContent({tag: 'img', path: 'bad.png', alt: '<image>', description: 'Caption'}, 'Images');
+        const image = node.querySelector('img');
+        expect(image?.getAttribute('src')).toBe('blob:broken');
+        image?.dispatchEvent(new window.Event('error'));
+        expect(node.querySelector('[data-image-load-state="load-error"]')?.textContent).toBe('<image>');
+        expect(node.querySelector('.gloss-image-description')?.textContent).toBe('Caption');
+        expect(node.querySelector('image')).toBeNull();
+    });
+
     test.each(['display', 'anki'])('preserves authored image text in %s mode', (mode) => {
         const {window} = testEnv;
         const mediaProvider = /** @type {import('../ext/js/templates/template-renderer-media-provider.js').TemplateRendererMediaProvider} */ (/** @type {unknown} */ ({getMedia: () => 'image.png'}));

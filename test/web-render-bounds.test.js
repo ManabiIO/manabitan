@@ -39,7 +39,7 @@ function render(entries, dictionaryAvailability = []) {
     const container = dom.window.document.getElementById('results');
     if (!container) { throw new Error('Missing render container'); }
     const result = /** @type {import('../ext/web/client.js').LookupResult} */ (/** @type {unknown} */ ({dictionaryEntries: entries, dictionaryAvailability}));
-    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: async () => null}));
+    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: async () => null})));
     const dispose = renderDictionaryResults(container, result, client, () => {});
     return {dom, container, dispose};
 }
@@ -57,6 +57,33 @@ test.each([false, true])('incomplete lookup warns without losing healthy results
         expect(container.textContent).toContain('Damaged');
         expect(container.textContent).toContain('Reimport');
         expect(container.querySelectorAll('.headword')).toHaveLength(hasEntry ? 1 : 0);
+    } finally {
+        dispose();
+        dom.window.close();
+    }
+});
+
+test('Reader retains image descriptions, pixel sizes and explicit em units', async () => {
+    const entries = [
+        {type: 'image', path: 'a.png', width: 64, height: 32, preferredWidth: 24, description: '<bridge> & river', alt: 'Bridge <alt>'},
+        {
+            type: 'structured-content',
+            content: [
+                {tag: 'img', path: 'b.png', width: 16, height: 12, description: 'second'},
+                {tag: 'img', path: 'c.png', preferredWidth: 2, sizeUnits: 'em'},
+            ],
+        },
+    ];
+    const {dom, container, dispose} = render([{headwords: [], definitions: [{dictionary: 'Images', entries}], frequencies: []}]);
+    try {
+        expect([...container.querySelectorAll('.gloss-image-description')].map((node) => node.textContent)).toEqual(['<bridge> & river', 'second']);
+        expect(container.querySelector('bridge')).toBeNull();
+        const images = container.querySelectorAll('.gloss-image-container');
+        expect([...images].map((node) => node.getAttribute('style'))).toEqual(['width: 24px;', 'width: 16px;', 'width: 2em;']);
+        await vi.waitFor(() => expect(container.querySelectorAll('[data-image-load-state="load-error"]')).toHaveLength(3));
+        expect(container.querySelector('.gloss-image-link')?.textContent).toBe('Bridge <alt>');
+        expect(container.querySelector('alt')).toBeNull();
+        expect(container.textContent).toContain('Image failed to load');
     } finally {
         dispose();
         dom.window.close();

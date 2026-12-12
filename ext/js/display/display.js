@@ -2655,6 +2655,7 @@ export class Display extends EventDispatcher {
     _onDatabaseUpdated({type}) {
         if (type !== 'dictionary') { return; }
         this._history.invalidateDictionaryEntries();
+        this._contentManager.invalidateMedia();
         this._queryParser?.invalidateText();
         this._dictionaryCssMediaResolver?.clear();
         const options = this._options;
