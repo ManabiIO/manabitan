@@ -37,6 +37,8 @@ import {
     createNativeDerivedBuilder,
     createNativeExactBaseQuerier,
     createNativeLz4Decompressor,
+    createNativePackedOffsetRecordFieldsEncoder,
+    createNativePackedRecordFieldsValidator,
 } from '../ext/js/dictionary/term-lookup-native-validation.js';
 
 const encoder = new TextEncoder();
@@ -287,4 +289,159 @@ test('accelerates v9 LZ4 decompression, derived rebuild, and exact base queries 
     } finally {
         registerNativeLookupIndexAccelerators(null);
     }
+});
+
+test('encodes and validates MRF5 packed offset record fields in WASM across score, run, and error edge cases', () => {
+    const encodePacked = createNativePackedOffsetRecordFieldsEncoder(instance);
+    const validatePacked = createNativePackedRecordFieldsValidator(instance);
+    if (encodePacked === null || validatePacked === null) {
+        throw new Error('Missing native MRF5 packed record-field exports');
+    }
+
+    const count = 600;
+    const refCount = 400;
+    const contentOffsetBase = 1024;
+    const resolvedOffsets = new Float64Array(refCount);
+    const resolvedLengths = new Uint32Array(refCount);
+    for (let u = 0; u < refCount; ++u) {
+        if (u === 0) {
+            resolvedOffsets[u] = -1;
+            resolvedLengths[u] = 0;
+        } else if (u < 20) {
+            // +4 stride run source
+            resolvedOffsets[u] = contentOffsetBase + (u - 1) * 4;
+            resolvedLengths[u] = 4;
+        } else {
+            resolvedOffsets[u] = contentOffsetBase + 1000 + u * 128;
+            resolvedLengths[u] = 100 + (u % 300);
+        }
+    }
+    const uniqueIndexList = new Uint32Array(count);
+    for (let i = 0; i < count; ++i) {
+        if (i < 10) {
+            uniqueIndexList[i] = 0; // repeat -1
+        } else if (i < 25) {
+            uniqueIndexList[i] = 1 + (i - 10); // +4 stride run
+        } else if (i < 50) {
+            uniqueIndexList[i] = 25; // repeat run
+        } else {
+            uniqueIndexList[i] = 25 + (Math.floor((i - 50) / 3) % (refCount - 25));
+        }
+    }
+
+    // 1. Uniform score + u16 lengths + borrowed vs owned output
+    const encodedUniform = encodePacked({
+        uniqueIndexList,
+        resolvedOffsets,
+        resolvedLengths,
+        count,
+        contentOffsetBase,
+        scoreList: null,
+        uniformScore: -42,
+        hasUniformScore: true,
+        maxPackedCap: 192 * 1024,
+    });
+    expect(encodedUniform).not.toBeNull();
+    const borrowedUniform = encodePacked({
+        uniqueIndexList,
+        resolvedOffsets,
+        resolvedLengths,
+        count,
+        contentOffsetBase,
+        scoreList: null,
+        uniformScore: -42,
+        hasUniformScore: true,
+        maxPackedCap: 192 * 1024,
+        borrowOutput: true,
+    });
+    expect(borrowedUniform).not.toBeNull();
+    expect(Uint8Array.from(/** @type {Uint8Array} */ (borrowedUniform))).toStrictEqual(encodedUniform);
+    const hdrUniform = new Uint32Array(
+        /** @type {Uint8Array} */ (encodedUniform).buffer,
+        /** @type {Uint8Array} */ (encodedUniform).byteOffset,
+        7,
+    );
+    expect(hdrUniform[0]).toBe(0x3546524d);
+    expect(hdrUniform[1]).toBe(count);
+    expect(hdrUniform[2]).toBe(1);
+    expect(hdrUniform[3]).toBe(5);
+    expect(hdrUniform[4] & 1).toBe(1); // MRF5_FLAG_UNIFORM_SCORE
+    expect(hdrUniform[4] & 8).toBe(8); // MRF5_FLAG_OFFSET_RUNS
+    const runEndsUniform = validatePacked(/** @type {Uint8Array} */ (encodedUniform), count, hdrUniform[6]);
+    expect(runEndsUniform).not.toBeNull();
+    expect(/** @type {Uint32Array} */ (runEndsUniform)[hdrUniform[6] - 1]).toBe(count);
+
+    // 2. Multi-score (u8 score keys) + u8 lengths
+    const smallLengths = new Uint32Array(refCount).fill(64);
+    const scoreList = new Int32Array(count);
+    for (let i = 0; i < count; ++i) { scoreList[i] = ((i % 7) - 3) * 10; }
+    const encodedMulti = encodePacked({
+        uniqueIndexList,
+        resolvedOffsets,
+        resolvedLengths: smallLengths,
+        count,
+        contentOffsetBase,
+        scoreList,
+        uniformScore: 0,
+        hasUniformScore: false,
+        maxPackedCap: 192 * 1024,
+    });
+    expect(encodedMulti).not.toBeNull();
+    const hdrMulti = new Uint32Array(
+        /** @type {Uint8Array} */ (encodedMulti).buffer,
+        /** @type {Uint8Array} */ (encodedMulti).byteOffset,
+        7,
+    );
+    expect(hdrMulti[2]).toBe(7);
+    expect(hdrMulti[4] & 2).toBe(2); // MRF5_FLAG_U8_SCORE_KEYS
+    expect(hdrMulti[4] & 16).toBe(16); // MRF5_FLAG_U8_LENGTHS
+    const runEndsMulti = validatePacked(/** @type {Uint8Array} */ (encodedMulti), count, hdrMulti[6]);
+    expect(runEndsMulti).not.toBeNull();
+    expect(/** @type {Uint32Array} */ (runEndsMulti)[hdrMulti[6] - 1]).toBe(count);
+
+    // 3. Rejects corrupted score key and corrupted magic in native validator
+    const badScoreKey = Uint8Array.from(/** @type {Uint8Array} */ (encodedMulti));
+    badScoreKey[badScoreKey.byteLength - 4] = 99;
+    expect(validatePacked(badScoreKey, count, hdrMulti[6])).toBeNull();
+    const badMagic = Uint8Array.from(/** @type {Uint8Array} */ (encodedMulti));
+    badMagic[0] = 0;
+    expect(validatePacked(badMagic, count, hdrMulti[6])).toBeNull();
+
+    // 4. Throws RangeError on out-of-range uniqueIndexList entry
+    const badUnique = Uint32Array.from(uniqueIndexList);
+    badUnique[count - 1] = refCount;
+    expect(() => encodePacked({
+        uniqueIndexList: badUnique,
+        resolvedOffsets,
+        resolvedLengths,
+        count,
+        contentOffsetBase,
+        scoreList: null,
+        uniformScore: 0,
+        hasUniformScore: true,
+        maxPackedCap: 192 * 1024,
+    })).toThrow(RangeError);
+
+    // 5. Falls back to null when distinct scores exceed 2048 hash table budget
+    const manyCount = 2100;
+    const manyUnique = new Uint32Array(manyCount);
+    const manyOffsets = new Float64Array(manyCount);
+    const manyLengths = new Uint32Array(manyCount).fill(32);
+    const manyScores = new Int32Array(manyCount);
+    for (let i = 0; i < manyCount; ++i) {
+        manyUnique[i] = i;
+        manyOffsets[i] = contentOffsetBase + i * 4;
+        manyScores[i] = i;
+    }
+    expect(encodePacked({
+        uniqueIndexList: manyUnique,
+        resolvedOffsets: manyOffsets,
+        resolvedLengths: manyLengths,
+        count: manyCount,
+        contentOffsetBase,
+        scoreList: manyScores,
+        uniformScore: 0,
+        hasUniformScore: false,
+        maxPackedCap: 192 * 1024,
+    })).toBeNull();
 });

@@ -1173,17 +1173,18 @@ export function isTermContentZstdInitialized() {
 /**
  * @param {Uint8Array} content
  * @param {string|null} dictName
+ * @param {number} [compressionLevel]
  * @returns {Uint8Array}
  * @throws {Error}
  */
-export function compressTermContentZstd(content, dictName) {
+export function compressTermContentZstd(content, dictName, compressionLevel) {
     if (!isInitialized || cctx === null) {
         throw new Error('Term content zstd not initialized');
     }
     if (dictName === 'jmdict' && jmdictDict !== null) {
-        return compressUsingDict(cctx, content, jmdictDict, JMDICT_COMPRESSION_LEVEL);
+        return compressUsingDict(cctx, content, jmdictDict, compressionLevel ?? JMDICT_COMPRESSION_LEVEL);
     }
-    return compressUsingDict(cctx, content, EMPTY_COMPRESSION_DICTIONARY, GENERIC_COMPRESSION_LEVEL);
+    return compressUsingDict(cctx, content, EMPTY_COMPRESSION_DICTIONARY, compressionLevel ?? GENERIC_COMPRESSION_LEVEL);
 }
 
 /**

@@ -2514,13 +2514,29 @@ export class DictionaryImportController {
                     importRunGeneration,
                 });
             }
+            /** @type {Promise<void>|null} */
+            let earlyImportModeExitPromise = null;
+            const startEarlyImportModeExit = () => {
+                if (!importModeEnabled || earlyImportModeExitPromise !== null) { return; }
+                // Overlap backend import-mode exit with options read-back and
+                // UI completion once database-updated notification has settled.
+                earlyImportModeExitPromise = Promise.resolve()
+                    .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true));
+                earlyImportModeExitPromise.catch(() => {
+                    // Handled when awaited below in the import-mode exit block.
+                });
+            };
             if (
                 deferredFinalizations !== null &&
                 deferredFinalizations.length > 0 &&
                 this._isImportRunCurrent(importRunGeneration)
             ) {
                 try {
-                    const deferredResult = await this._finalizeDeferredImportedDictionaries(deferredFinalizations, importRunGeneration);
+                    const deferredResult = await this._finalizeDeferredImportedDictionaries(
+                        deferredFinalizations,
+                        importRunGeneration,
+                        startEarlyImportModeExit,
+                    );
                     errors = [...errors, ...deferredResult.errors];
                     importedTitles.push(...deferredResult.importedTitles);
                 } catch (error) {
@@ -2560,7 +2576,7 @@ export class DictionaryImportController {
             // recheck ownership before touching a possibly newer import UI.
             if (importModeEnabled) {
                 try {
-                    await this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true);
+                    await (earlyImportModeExitPromise ?? this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true));
                 } catch (error) {
                     const importModeExitError = toError(error);
                     errors.push(importModeExitError);
@@ -3382,9 +3398,10 @@ export class DictionaryImportController {
     /**
      * @param {DeferredDictionaryFinalization[]} deferredFinalizations
      * @param {number} importRunGeneration
+     * @param {(() => void)|null} [onDatabaseUpdatedTriggered=null]
      * @returns {Promise<{errors: Error[], importedTitles: string[]}>}
      */
-    async _finalizeDeferredImportedDictionaries(deferredFinalizations, importRunGeneration) {
+    async _finalizeDeferredImportedDictionaries(deferredFinalizations, importRunGeneration, onDatabaseUpdatedTriggered = null) {
         const pending = deferredFinalizations.splice(0, deferredFinalizations.length);
         /** @type {Error[]} */
         const errors = [];
@@ -3429,6 +3446,7 @@ export class DictionaryImportController {
                 const triggerStartTime = safePerformance.now();
                 try {
                     await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import');
+                    onDatabaseUpdatedTriggered?.();
                     const triggerEndTime = safePerformance.now();
                     reportDiagnostics('dictionary-import-batch-database-updated', {
                         dictionaryCount: pending.length,

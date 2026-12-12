@@ -4789,4 +4789,86 @@ describe('term bank wide sequence parity', () => {
         }, 16, {mediaHintFastScan: true});
         expect(hints).toStrictEqual([true, true]);
     });
+
+    maybeTest('splits tail groups on large precompressed parallel imports while preserving exact bank order', async () => {
+        await disposeParallelTermBankParser();
+        const originalNavigator = globalThis.navigator;
+        vi.stubGlobal('navigator', {hardwareConcurrency: 12, deviceMemory: 8});
+        /** @type {Array<{groupIndex: number, filenames: string[]}>} */
+        const receivedGroups = [];
+        /** @implements {WorkerMock} */
+        class TailSplitWorker {
+            constructor() {
+                /** @type {Map<string, Set<(event: MessageEvent<unknown>) => void>>} */
+                this.listeners = new Map();
+            }
+
+            addEventListener(/** @type {string} */ type, /** @type {(event: MessageEvent<unknown>) => void} */ listener) {
+                this.listeners.set(type, (this.listeners.get(type) ?? new Set()).add(listener));
+            }
+
+            removeEventListener(/** @type {string} */ type, /** @type {(event: MessageEvent<unknown>) => void} */ listener) {
+                this.listeners.get(type)?.delete(listener);
+            }
+
+            postMessage(/** @type {WorkerMessage} */ message) {
+                if (message.type === 'initialize') {
+                    queueMicrotask(() => { emitWorkerMessage(this.listeners, {type: 'ready'}); });
+                    return;
+                }
+                const delivered = /** @type {{id: number, sourceMetadata?: Array<{filename?: string}>}} */ (/** @type {unknown} */ (message));
+                receivedGroups.push({
+                    groupIndex: delivered.id,
+                    filenames: (delivered.sourceMetadata ?? []).map(({filename}) => filename ?? ''),
+                });
+                queueMicrotask(() => {
+                    emitWorkerMessage(this.listeners, {
+                        type: 'result',
+                        id: delivered.id,
+                        rowCount: 1,
+                        resultSentEpochMs: Date.now(),
+                        chunk: {rowCount: 1},
+                        profile: {chunkDispatchMs: 0},
+                    });
+                });
+            }
+
+            terminate() {}
+        }
+
+        vi.stubGlobal('Worker', TailSplitWorker);
+        try {
+            const workerCount = getParallelTermBankParserWorkerCount();
+            const sourceCount = 160;
+            // ~320 MiB estimated total (> 256 MiB threshold) with smaller banks at the tail
+            const estimatedBytes = Array.from({length: sourceCount}, (_, index) => (
+                index < 120 ? 2_400_000 : 1_200_000
+            ));
+            await expect(parseTermBankWithWasmColumnChunksParallelCompressedLazy(
+                Array.from({length: sourceCount}, (_, index) => async () => ({
+                    ...createCompressedTermBankSource('[]', 0),
+                    filename: `term_bank_${index + 1}.json`,
+                })),
+                estimatedBytes,
+                3,
+                () => {},
+                {emitContentSlab: true, precompressTermContentBlocks: true},
+            )).resolves.toBe(true);
+
+            const profile = consumeLastTermBankWasmParseProfile();
+            const baseGroupCount = workerCount * 5 + 1;
+            expect(profile?.parallelGroupCount ?? 0).toBeGreaterThan(baseGroupCount);
+            receivedGroups.sort((a, b) => a.groupIndex - b.groupIndex);
+            const allFilenames = receivedGroups.flatMap(({filenames}) => filenames);
+            expect(allFilenames).toEqual(
+                Array.from({length: sourceCount}, (_, index) => `term_bank_${index + 1}.json`),
+            );
+            // Final tail group should be smaller than an unsplit 6-bank tail group.
+            expect(receivedGroups[receivedGroups.length - 1].filenames.length).toBeLessThanOrEqual(3);
+        } finally {
+            await disposeParallelTermBankParser();
+            vi.stubGlobal('navigator', originalNavigator);
+            vi.stubGlobal('Worker', void 0);
+        }
+    });
 });
