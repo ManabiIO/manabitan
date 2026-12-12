@@ -39,6 +39,26 @@ async function readIndex(index) {
 
 describe('DictionaryImporter index runtime validation', () => {
     test.each([
+        ['26.9.0.0', '26.10', false],
+        ['26.10.0.0', '26.9', true],
+        ['26.10', '026.010.0.0', true],
+        ['26.10', '26.10.0.1', false],
+        ['26.10', '26.10.0.0', true],
+        ['26.9007199254740992.0', '26.9007199254740993', false],
+        ['0.0.0.0', '99.0', true],
+    ])('checks extension version %s against minimum %s', async (yomitanVersion, minimumYomitanVersion, compatible) => {
+        const importer = new DictionaryImporter(new DictionaryImporterMediaLoader(), () => {});
+        const index = await readIndex({title: 'Book', revision: '1', format: 3, minimumYomitanVersion});
+        const details = /** @type {import('dictionary-importer').SummaryDetails} */ ({yomitanVersion});
+        const create = () => importer._createSummary('Book', 3, index, details);
+        if (compatible) {
+            expect(create().minimumYomitanVersion).toBe(minimumYomitanVersion);
+        } else {
+            expect(create).toThrow('Dictionary is incompatible');
+        }
+    });
+
+    test.each([
         [0, false],
         [64 * 1024, false],
         [64 * 1024 + 1, true],

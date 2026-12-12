@@ -49,7 +49,7 @@ import {
     logTermContentZstdError,
 } from './zstd-term-content.js';
 import {decompress as zstdDecompress} from '../../lib/zstd-wasm.js';
-import {compareRevisions} from './dictionary-data-util.js';
+import {isBelowMinimumVersion, isDictionaryUpdateUrl} from './dictionary-data-util.js';
 import {
     consumeLastParallelParserSkipReason,
     consumeLastTermBankWasmParseProfile,
@@ -3379,7 +3379,7 @@ export class DictionaryImporter {
         if (typeof minimumYomitanVersion === 'string') {
             if (details.yomitanVersion === '0.0.0.0') {
                 // Running a development version of Yomitan
-            } else if (compareRevisions(details.yomitanVersion, minimumYomitanVersion)) {
+            } else if (isBelowMinimumVersion(details.yomitanVersion, minimumYomitanVersion)) {
                 throw new Error(`Dictionary is incompatible with this version of Yomitan (${details.yomitanVersion}; minimum required: ${minimumYomitanVersion})`);
             }
             summary.minimumYomitanVersion = minimumYomitanVersion;
@@ -3393,7 +3393,7 @@ export class DictionaryImporter {
         if (typeof targetLanguage === 'string') { summary.targetLanguage = targetLanguage; }
         if (typeof isUpdatable === 'boolean') {
             const {indexUrl, downloadUrl} = index;
-            if (!isUpdatable || !this._validateUrl(indexUrl) || !this._validateUrl(downloadUrl)) {
+            if (!isUpdatable || !isDictionaryUpdateUrl(indexUrl) || !isDictionaryUpdateUrl(downloadUrl)) {
                 throw new Error('Invalid index data for updatable dictionary');
             }
             summary.isUpdatable = isUpdatable;
@@ -3401,25 +3401,6 @@ export class DictionaryImporter {
             summary.downloadUrl = downloadUrl;
         }
         return summary;
-    }
-
-    /**
-     * @param {string|undefined} string
-     * @returns {boolean}
-     */
-    _validateUrl(string) {
-        if (typeof string !== 'string') {
-            return false;
-        }
-
-        let url;
-        try {
-            url = new URL(string);
-        } catch (_) {
-            return false;
-        }
-
-        return url.protocol === 'http:' || url.protocol === 'https:';
     }
 
     /**
