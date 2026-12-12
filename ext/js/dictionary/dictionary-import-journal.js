@@ -22,6 +22,10 @@ const JOURNAL_VERSION = 1;
 const ARENA_IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const MAX_CHECKPOINT_FILES = 100000;
 
+// Shards include URI-encoded titles. One supplementary character takes
+// twelve ASCII characters, before the shard and lookup index suffixes.
+export const MAX_CHECKPOINT_SHARD_NAME_LENGTH = 4096;
+
 export class DictionaryImportJournal {
     /** Creates one serialized journal operation queue. */
     constructor() {
@@ -209,6 +213,7 @@ export class DictionaryImportJournal {
         const checkpoint = /** @type {Record<string, unknown>} */ (value);
         const files = checkpoint[key];
         if (!Array.isArray(files) || files.length > MAX_CHECKPOINT_FILES) { return false; }
+        const maxNameLength = key === 'shards' ? MAX_CHECKPOINT_SHARD_NAME_LENGTH : 512;
         const names = new Set();
         for (const file of files) {
             if (typeof file !== 'object' || file === null) { return false; }
@@ -220,7 +225,7 @@ export class DictionaryImportJournal {
             if (
                 typeof fileName !== 'string' ||
                 fileName.length === 0 ||
-                fileName.length > 512 ||
+                fileName.length > maxNameLength ||
                 fileName === '.' ||
                 fileName === '..' ||
                 /[/\\\0]/.test(fileName) ||

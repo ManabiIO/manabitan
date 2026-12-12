@@ -75,8 +75,19 @@ describe('DictionaryImportJournal', () => {
         expect(Reflect.get(journal, '_isRecord').call(journal, createRecord())).toBe(true);
     });
 
+    test('accepts encoded supplementary dictionary names and their lookup indexes', () => {
+        const journal = new DictionaryImportJournal();
+        const record = createRecord();
+        const name = `dict-${encodeURIComponent('𠮷'.repeat(256))}.mbtr`;
+        record.recordCheckpoint.shards[0].fileName = name;
+        record.recordCheckpoint.shards[1].fileName = name + '.mbti';
+        expect(journal._isRecord(record)).toBe(true);
+    });
+
     /** @type {Array<[string, (record: ReturnType<typeof createRecord>) => void]>} */
     const invalidRecords = [
+        ['oversized shard name', (record) => { record.recordCheckpoint.shards[0].fileName = 'a'.repeat(4097); }],
+        ['oversized segment name', (record) => { record.contentCheckpoint.segments[0].fileName = 'a'.repeat(513); }],
         ['unsafe length', (record) => { record.recordCheckpoint.shards[0].fileLength = Number.MAX_SAFE_INTEGER + 1; }],
         ['negative length', (record) => { record.contentCheckpoint.segments[0].fileLength = -1; }],
         ['duplicate file', (record) => { record.recordCheckpoint.shards.push({...record.recordCheckpoint.shards[0]}); }],
