@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Real upstream acceptance archives plus clearly named adversarial custom fixtures."""
-import base64,binascii,hashlib,json,pathlib,sys,urllib.request,zipfile
+import base64,binascii,hashlib,json,pathlib,struct,sys,urllib.request,zipfile,zlib
 root=pathlib.Path(sys.argv[1]);root.mkdir(parents=True,exist_ok=True)
 url='https://github.com/stephenmk/stephenmk.github.io/releases/download/2026.08.11.0/jitendex-yomitan.zip'
 p=root/'jitendex-yomitan.zip'
@@ -48,10 +48,24 @@ while offset<len(png):
     assert binascii.crc32(png[offset+4:end])==int.from_bytes(png[end:end+4],'big'),'Invalid PNG fixture checksum'
     offset=end+4
 assert offset==len(png)
-write('web-media.zip','Web Media',[[['画像検査','がぞうけんさ','','',0,[
+# Two opaque grayscale frames exercise the APNG path through import and Reader.
+def png_chunk(kind,data):
+    return struct.pack('>I',len(data))+kind+data+struct.pack('>I',binascii.crc32(kind+data))
+def frame_control(sequence):
+    return png_chunk(b'fcTL',struct.pack('>IIIIIHHBB',sequence,1,1,0,0,1,2,0,0))
+apng=b''.join([
+    png[:8],png_chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,0,0,0,0)),
+    png_chunk(b'acTL',struct.pack('>II',2,0)),
+    frame_control(0),png_chunk(b'IDAT',zlib.compress(b'\0\xff')),
+    frame_control(1),png_chunk(b'fdAT',struct.pack('>I',2)+zlib.compress(b'\0\0')),
+    png_chunk(b'IEND',b''),
+])
+write('web-media.zip','Web Media',[[
+    ['動画検査','どうがけんさ','','',0,[{'type':'image','path':'pixel.apng','width':1,'height':1}],2,''],
+    ['画像検査','がぞうけんさ','','',0,[
     '<img onerror=window.__dictionaryExecuted=true>',
     {'type':'structured-content','content':[
         {'tag':'span','style':{'background':'url(http://127.0.0.1:4180/dictionary-probe)'},'content':'安全な本文'},
         {'tag':'img','path':'pixel.png','width':1,'height':1},
         {'tag':'a','href':'javascript:alert(1)','content':'危険なリンク'},
-        {'tag':'a','href':'?query=学校','content':'学校を見る'}]}],1,'']]],{'pixel.png':png})
+        {'tag':'a','href':'?query=学校','content':'学校を見る'}]}],1,'']]],{'pixel.png':png,'pixel.apng':apng})
