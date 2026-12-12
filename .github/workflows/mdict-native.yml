@@ -10,6 +10,7 @@ on:
       - 'ext/js/pages/settings/dictionary-import-controller.js'
       - 'ext/js/display/display.js'
       - 'ext/js/display/search-display-controller.js'
+      - 'ext/js/display/structured-content-generator.js'
       - 'ext/templates-modals.html'
       - 'ext/templates-settings.html'
       - 'ext/css/settings.css'

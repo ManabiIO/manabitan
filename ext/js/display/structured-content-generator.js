@@ -20,6 +20,8 @@ import {DisplayContentManager} from '../display/display-content-manager.js';
 import {getLanguageFromText} from '../language/text-utilities.js';
 import {AnkiTemplateRendererContentManager} from '../templates/anki-template-renderer-content-manager.js';
 
+/** @typedef {{dictionary: string, insideLink: boolean}} RenderContext */
+
 const STRUCTURED_CONTENT_MEDIA_LINK_PREFIX = 'media:';
 
 /**
@@ -57,7 +59,7 @@ export class StructuredContentGenerator {
      */
     appendStructuredContent(node, content, dictionary) {
         node.classList.add('structured-content');
-        this._appendStructuredContent(node, content, dictionary, null);
+        this._appendStructuredContent(node, content, {dictionary, insideLink: false}, null);
     }
 
     /**
@@ -67,16 +69,17 @@ export class StructuredContentGenerator {
      */
     createStructuredContent(content, dictionary) {
         const node = this._createElement('span', 'structured-content');
-        this._appendStructuredContent(node, content, dictionary, null);
+        this._appendStructuredContent(node, content, {dictionary, insideLink: false}, null);
         return node;
     }
 
     /**
      * @param {import('structured-content').ImageElement|import('dictionary-data').TermGlossaryImage} data
      * @param {string} dictionary
-     * @returns {HTMLAnchorElement}
+     * @param {boolean} [insideLink]
+     * @returns {HTMLElement}
      */
-    createDefinitionImage(data, dictionary) {
+    createDefinitionImage(data, dictionary, insideLink = false) {
         const {
             data: elementData,
             path,
@@ -115,9 +118,13 @@ export class StructuredContentGenerator {
                 (hasPreferredHeight ? preferredHeight / invAspectRatio : intrinsicWidth)
         );
 
-        const node = /** @type {HTMLAnchorElement} */ (this._createElement('a', 'gloss-image-link'));
-        node.target = '_blank';
-        node.rel = 'noreferrer noopener';
+        // A speaker icon or linked illustration belongs to its enclosing link.
+        // Nested anchors also break the destination when Anki reparses the HTML.
+        const node = this._createElement(insideLink ? 'span' : 'a', 'gloss-image-link');
+        if (!insideLink) {
+            node.setAttribute('target', '_blank');
+            node.setAttribute('rel', 'noreferrer noopener');
+        }
         if (typeof alt === 'string') { node.setAttribute('aria-label', alt); }
         if (typeof elementData === 'object' && elementData !== null) {
             this._setElementDataset(node, elementData);
@@ -139,7 +146,7 @@ export class StructuredContentGenerator {
         linkText.textContent = 'Image';
         node.appendChild(linkText);
 
-        if (this._contentManager instanceof DisplayContentManager) {
+        if (!insideLink && this._contentManager instanceof DisplayContentManager) {
             node.addEventListener('click', () => {
                 if (this._contentManager instanceof DisplayContentManager) {
                     void this._contentManager.openMediaInTab(path, dictionary, this._window);
@@ -243,10 +250,10 @@ export class StructuredContentGenerator {
     /**
      * @param {HTMLElement} container
      * @param {import('structured-content').Content|undefined} content
-     * @param {string} dictionary
+     * @param {RenderContext} context
      * @param {?string} language
      */
-    _appendStructuredContent(container, content, dictionary, language) {
+    _appendStructuredContent(container, content, context, language) {
         if (typeof content === 'string') {
             if (content.length > 0) {
                 container.appendChild(this._createTextNode(content));
@@ -264,11 +271,11 @@ export class StructuredContentGenerator {
         }
         if (Array.isArray(content)) {
             for (const item of content) {
-                this._appendStructuredContent(container, item, dictionary, language);
+                this._appendStructuredContent(container, item, context, language);
             }
             return;
         }
-        const node = this._createStructuredContentGenericElement(content, dictionary, language);
+        const node = this._createStructuredContentGenericElement(content, context, language);
         if (node !== null) {
             container.appendChild(node);
         }
@@ -312,7 +319,7 @@ export class StructuredContentGenerator {
     }
 
     /**
-     * @param {HTMLAnchorElement} node
+     * @param {HTMLElement} node
      * @param {HTMLImageElement} image
      * @param {HTMLElement} imageBackground
      * @param {?string} url
@@ -321,7 +328,7 @@ export class StructuredContentGenerator {
     _setImageData(node, image, imageBackground, url, unloaded) {
         if (url !== null) {
             image.src = url;
-            node.href = url;
+            if (node.localName === 'a') { node.setAttribute('href', url); }
             node.dataset.imageLoadState = 'loaded';
             imageBackground.style.setProperty('--image', `url("${url}")`);
         } else {
@@ -334,29 +341,29 @@ export class StructuredContentGenerator {
 
     /**
      * @param {import('structured-content').Element} content
-     * @param {string} dictionary
+     * @param {RenderContext} context
      * @param {?string} language
      * @returns {?HTMLElement}
      */
-    _createStructuredContentGenericElement(content, dictionary, language) {
+    _createStructuredContentGenericElement(content, context, language) {
         const {tag} = content;
         switch (tag) {
             case 'br':
-                return this._createStructuredContentElement(tag, content, dictionary, language, 'simple', false, false);
+                return this._createStructuredContentElement(tag, content, context, language, 'simple', false, false);
             case 'ruby':
             case 'rt':
             case 'rp':
-                return this._createStructuredContentElement(tag, content, dictionary, language, 'simple', true, false);
+                return this._createStructuredContentElement(tag, content, context, language, 'simple', true, false);
             case 'table':
-                return this._createStructuredContentTableElement(tag, content, dictionary, language);
+                return this._createStructuredContentTableElement(tag, content, context, language);
             case 'thead':
             case 'tbody':
             case 'tfoot':
             case 'tr':
-                return this._createStructuredContentElement(tag, content, dictionary, language, 'table', true, false);
+                return this._createStructuredContentElement(tag, content, context, language, 'table', true, false);
             case 'th':
             case 'td':
-                return this._createStructuredContentElement(tag, content, dictionary, language, 'table-cell', true, true);
+                return this._createStructuredContentElement(tag, content, context, language, 'table-cell', true, true);
             case 'div':
             case 'span':
             case 'ol':
@@ -364,9 +371,9 @@ export class StructuredContentGenerator {
             case 'li':
             case 'details':
             case 'summary':
-                return this._createStructuredContentElement(tag, content, dictionary, language, 'simple', true, true);
+                return this._createStructuredContentElement(tag, content, context, language, 'simple', true, true);
             case 'img': {
-                const image = this.createDefinitionImage(content, dictionary);
+                const image = this.createDefinitionImage(content, context.dictionary, context.insideLink);
                 if (typeof content.description !== 'string') { return image; }
                 const container = this._createElement('span', 'gloss-sc-image');
                 container.appendChild(image);
@@ -376,7 +383,10 @@ export class StructuredContentGenerator {
                 return container;
             }
             case 'a':
-                return this._createLinkElement(content, dictionary, language);
+                if (context.insideLink) {
+                    return this._createStructuredContentElement('span', {...content, tag: 'span'}, context, language, 'simple', true, true);
+                }
+                return this._createLinkElement(content, context.dictionary, language);
         }
         return null;
     }
@@ -384,13 +394,13 @@ export class StructuredContentGenerator {
     /**
      * @param {string} tag
      * @param {import('structured-content').UnstyledElement} content
-     * @param {string} dictionary
+     * @param {RenderContext} context
      * @param {?string} language
      * @returns {HTMLElement}
      */
-    _createStructuredContentTableElement(tag, content, dictionary, language) {
+    _createStructuredContentTableElement(tag, content, context, language) {
         const container = this._createElement('div', 'gloss-sc-table-container');
-        const table = this._createStructuredContentElement(tag, content, dictionary, language, 'table', true, false);
+        const table = this._createStructuredContentElement(tag, content, context, language, 'table', true, false);
         container.appendChild(table);
         return container;
     }
@@ -398,14 +408,14 @@ export class StructuredContentGenerator {
     /**
      * @param {string} tag
      * @param {import('structured-content').StyledElement|import('structured-content').UnstyledElement|import('structured-content').TableElement|import('structured-content').LineBreak} content
-     * @param {string} dictionary
+     * @param {RenderContext} context
      * @param {?string} language
      * @param {'simple'|'table'|'table-cell'} type
      * @param {boolean} hasChildren
      * @param {boolean} hasStyle
      * @returns {HTMLElement}
      */
-    _createStructuredContentElement(tag, content, dictionary, language, type, hasChildren, hasStyle) {
+    _createStructuredContentElement(tag, content, context, language, type, hasChildren, hasStyle) {
         const node = this._createElement(tag, `gloss-sc-${tag}`);
         const {data, lang} = content;
         if (typeof data === 'object' && data !== null) { this._setElementDataset(node, data); }
@@ -432,7 +442,7 @@ export class StructuredContentGenerator {
             if (typeof open === 'boolean' && open) { node.setAttribute('open', ''); }
         }
         if (hasChildren) {
-            this._appendStructuredContent(node, content.content, dictionary, language);
+            this._appendStructuredContent(node, content.content, context, language);
         }
         return node;
     }
@@ -561,7 +571,7 @@ export class StructuredContentGenerator {
             node.title = title;
         }
 
-        this._appendStructuredContent(text, content.content, dictionary, language);
+        this._appendStructuredContent(text, content.content, {dictionary, insideLink: true}, language);
 
         // MDX conversion uses # for disabled audio and unsupported links.
         if (disabled) { return node; }
