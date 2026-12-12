@@ -1684,6 +1684,40 @@ describe('precompressed term content blocks', () => {
         expect(batch.map((item) => (item.status === 'ok' ? item.bytes : null))).toStrictEqual([e0, e2]);
     });
 
+    test('keeps raw-block-v3 consistent when a session falls back from precompressed blocks to span appends', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const e0 = new TextEncoder().encode('precompressed-entry-0'.repeat(8));
+        const b0 = wrapCompressedTermContentBlock(e0);
+        const first = await session.appendPrecompressedBlocks('JMnedict', {
+            compressionDictName: null,
+            blockBatches: [b0],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([b0.byteLength]),
+            blockUncompressedLengths: new Uint32Array([e0.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([e0.byteLength]),
+            uncompressedBytes: e0.byteLength,
+            compressedBytes: b0.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        });
+        expect(first?.contentDictName).toBe('raw-block-v3');
+        const e1 = new TextEncoder().encode('fallback-entry-1'.repeat(8));
+        const second = await session.appendSpans(
+            'JMnedict',
+            e1,
+            new Uint32Array([0]),
+            new Uint32Array([e1.byteLength]),
+            null,
+        );
+        expect(second?.contentDictName).toBe('raw-block-v3');
+        expect(await blockStore.read(/** @type {number} */ (second?.contentOffsets[0]), e1.byteLength, 'raw-block-v3')).toStrictEqual(e1);
+        session.close();
+    });
+
     test('returns null for small unforced inputs and rejects bad magic or length sums', async () => {
         const contentStore = new TermContentOpfsStore();
         const blockStore = new TermContentBlockStore(contentStore);

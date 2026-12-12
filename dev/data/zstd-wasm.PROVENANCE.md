@@ -1,7 +1,7 @@
 # Zstd WASM provenance
 
-`zstd-simd.wasm` and `zstd-simd-module.js` are generated from the Facebook Zstandard
-repository at commit `82d322c4973d9e2968d94047a40892bc6d9a9bdf`.
+`zstd-simd.wasm` and `zstd-simd-module.js` are generated from the [Facebook Zstandard
+repository](https://github.com/facebook/zstd) at commit `82d322c4973d9e2968d94047a40892bc6d9a9bdf`.
 The build also links Manabitan's `zstd-block-envelope.c` helper, which writes
 and verifies the checksummed term-content envelope inside the WASM buffer.
 

@@ -115,6 +115,8 @@ export class TermContentBlockImportSession {
         this._smallInputProbeDictionaries = allowSmallInput ? new Set() : null;
         /** @type {Set<string>} */
         this._blockEnabledDictionaries = new Set();
+        /** @type {Set<string>} */
+        this._packedBlockDictionaries = new Set();
         /** @type {boolean} */
         this._usedPackedBlockReferences = false;
         /** @type {boolean} */
@@ -142,12 +144,21 @@ export class TermContentBlockImportSession {
             !probes.has(dictionary) && contentBytesList.some(({byteLength}) => byteLength > 0)
         );
         if (allowSmallInput) { probes.add(dictionary); }
-        const result = await this._store.tryAppend(
-            contentBytesList,
-            compressionDictName,
-            this._blockEnabledDictionaries.has(dictionary),
-            allowSmallInput,
-        );
+        const usePacked = this._packedBlockDictionaries.has(dictionary);
+        const result = usePacked ?
+            await this._store.tryAppend(
+                contentBytesList,
+                compressionDictName,
+                this._blockEnabledDictionaries.has(dictionary),
+                allowSmallInput,
+                true,
+            ) :
+            await this._store.tryAppend(
+                contentBytesList,
+                compressionDictName,
+                this._blockEnabledDictionaries.has(dictionary),
+                allowSmallInput,
+            );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
         }
@@ -170,14 +181,25 @@ export class TermContentBlockImportSession {
             !probes.has(dictionary) && sourceLengths.some((length) => length > 0)
         );
         if (allowSmallInput) { probes.add(dictionary); }
-        const result = await this._store.tryAppendSpans(
-            sourceBytes,
-            sourceOffsets,
-            sourceLengths,
-            compressionDictName,
-            this._blockEnabledDictionaries.has(dictionary),
-            allowSmallInput,
-        );
+        const usePacked = this._packedBlockDictionaries.has(dictionary);
+        const result = usePacked ?
+            await this._store.tryAppendSpans(
+                sourceBytes,
+                sourceOffsets,
+                sourceLengths,
+                compressionDictName,
+                this._blockEnabledDictionaries.has(dictionary),
+                allowSmallInput,
+                true,
+            ) :
+            await this._store.tryAppendSpans(
+                sourceBytes,
+                sourceOffsets,
+                sourceLengths,
+                compressionDictName,
+                this._blockEnabledDictionaries.has(dictionary),
+                allowSmallInput,
+            );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
         }
@@ -207,6 +229,7 @@ export class TermContentBlockImportSession {
             this._blockEnabledDictionaries.add(dictionary);
             if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
                 this._usedPackedBlockReferences = true;
+                this._packedBlockDictionaries.add(dictionary);
             }
         }
         return result;
@@ -227,13 +250,23 @@ export class TermContentBlockImportSession {
     tryBeginAppendSpans(dictionary, sourceBytes, sourceOffsets, sourceLengths, compressionDictName) {
         if (this._closed) { throw new Error('Term content block import session is closed'); }
         const force = this._blockEnabledDictionaries.has(dictionary);
-        const operation = this._store.tryBeginAppendSpans(
-            sourceBytes,
-            sourceOffsets,
-            sourceLengths,
-            compressionDictName,
-            force,
-        );
+        const usePacked = this._packedBlockDictionaries.has(dictionary);
+        const operation = usePacked ?
+            this._store.tryBeginAppendSpans(
+                sourceBytes,
+                sourceOffsets,
+                sourceLengths,
+                compressionDictName,
+                force,
+                true,
+            ) :
+            this._store.tryBeginAppendSpans(
+                sourceBytes,
+                sourceOffsets,
+                sourceLengths,
+                compressionDictName,
+                force,
+            );
         if (operation !== null) {
             this._blockEnabledDictionaries.add(dictionary);
         }
@@ -244,6 +277,7 @@ export class TermContentBlockImportSession {
     close() {
         this._closed = true;
         this._blockEnabledDictionaries.clear();
+        this._packedBlockDictionaries.clear();
         this._smallInputProbeDictionaries?.clear();
     }
 }
@@ -1389,9 +1423,10 @@ await readContext.resolveFrame(identity) :
      * @param {string|null} compressionDictName
      * @param {boolean} force
      * @param {boolean} [allowSmallInput]
+     * @param {boolean} [usePackedReferences]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async tryAppend(contentBytesList, compressionDictName, force = false, allowSmallInput = false) {
+    async tryAppend(contentBytesList, compressionDictName, force = false, allowSmallInput = false, usePackedReferences = false) {
         if (contentBytesList.length === 0) { return null; }
         const sourceLengths = Uint32Array.from(contentBytesList, ({byteLength}) => byteLength);
         return await this._tryAppendPacked(
@@ -1401,6 +1436,7 @@ await readContext.resolveFrame(identity) :
             force,
             null,
             allowSmallInput,
+            usePackedReferences,
         );
     }
 
@@ -1413,9 +1449,10 @@ await readContext.resolveFrame(identity) :
      * @param {string|null} compressionDictName
      * @param {boolean} force
      * @param {boolean} [allowSmallInput]
+     * @param {boolean} [usePackedReferences]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, allowSmallInput = false) {
+    async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, allowSmallInput = false, usePackedReferences = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         if (uncompressedBytes === 0) { return null; }
@@ -1433,6 +1470,7 @@ await readContext.resolveFrame(identity) :
                 uncompressedBytes,
                 coalesceSpans,
                 allowSmallInput,
+                usePackedReferences,
             );
         }
         return await this._tryAppendPacked(
@@ -1456,6 +1494,7 @@ await readContext.resolveFrame(identity) :
                 };
             },
             allowSmallInput,
+            usePackedReferences,
         );
     }
 
@@ -1660,9 +1699,10 @@ await readContext.resolveFrame(identity) :
      * @param {Uint32Array} sourceLengths
      * @param {string|null} compressionDictName
      * @param {boolean} force
+     * @param {boolean} [usePackedReferences]
      * @returns {{storage: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string}>, sourceConsumed: Promise<void>, completion: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number, initialSelectionSavingsMiss: boolean}>}|null}
      */
-    tryBeginAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false) {
+    tryBeginAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, usePackedReferences = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         if (
@@ -1694,6 +1734,7 @@ await readContext.resolveFrame(identity) :
             uncompressedBytes,
             !force,
             coalesceSpans,
+            usePackedReferences,
         );
     }
 
@@ -1705,17 +1746,23 @@ await readContext.resolveFrame(identity) :
      * @param {number} uncompressedBytes
      * @param {boolean} initialSelection
      * @param {boolean} [coalesceSpans] Synchronous ordinary-view witness from the public entry point.
+     * @param {boolean} [usePackedReferences]
      * @returns {{storage: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string}>, sourceConsumed: Promise<void>, completion: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number, initialSelectionSavingsMiss: boolean}>}}
      */
-    _beginAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, uncompressedBytes, initialSelection, coalesceSpans = false) {
+    _beginAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, uncompressedBytes, initialSelection, coalesceSpans = false, usePackedReferences = false) {
         const compressionExperiments = this._compressionExperiments;
         const planStart = safePerformance.now();
         const packed = planContentSpansIntoSlabs(sourceLengths, this._blockTargetBytes, coalesceSpans ? sourceOffsets : null);
         let packMs = safePerformance.now() - planStart;
-        const referenceLayout = createTermContentReferenceLayout(
-            sourceLengths.length,
-            this._referencePackTargetBytes,
-        );
+        const packedPlan = usePackedReferences ?
+            planPackedBlockReferences(packed.blockStartIndexes, packed.packedChunkLengths, sourceLengths) :
+            null;
+        const referenceLayout = packedPlan === null ?
+            createTermContentReferenceLayout(
+                sourceLengths.length,
+                this._referencePackTargetBytes,
+            ) :
+            null;
         /** @type {(value?: void|PromiseLike<void>) => void} */
         let resolveSourceConsumed = () => {};
         /** @type {(reason?: unknown) => void} */
@@ -1800,17 +1847,26 @@ await readContext.resolveFrame(identity) :
         try {
             append = this._contentStore.beginAppendBatchWithDerivedPrefix(
                 primaryChunks,
-                referenceLayout.slabLengths,
+                packedPlan !== null ? new Uint32Array([packedPlan.totalBytes]) : /** @type {{slabLengths: Uint32Array}} */ (referenceLayout).slabLengths,
                 (blockOffsets, blockLengths) => {
                     const referenceStart = safePerformance.now();
-                    const references = createTermContentReferenceSlabs(
-                        packed,
-                        packed.packedChunkLengths,
-                        sourceLengths,
-                        blockOffsets,
-                        blockLengths,
-                        referenceLayout.entriesPerSlab,
-                    );
+                    const references = packedPlan !== null ?
+                        [createTermContentPackedReferenceSlab(
+                            packedPlan,
+                            packed.blockStartIndexes,
+                            packed.packedChunkLengths,
+                            sourceLengths,
+                            blockOffsets,
+                            blockLengths,
+                        )] :
+                        createTermContentReferenceSlabs(
+                            packed,
+                            packed.packedChunkLengths,
+                            sourceLengths,
+                            blockOffsets,
+                            blockLengths,
+                            /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+                        );
                     referenceMs += safePerformance.now() - referenceStart;
                     return references;
                 },
@@ -1825,14 +1881,18 @@ await readContext.resolveFrame(identity) :
             append = {reserved: failed, completion: failed};
         }
         const storage = append.reserved.then(({derivedOffsets}) => ({
-            contentOffsets: createTermContentReferenceOffsets(
-                sourceLengths.length,
-                derivedOffsets,
-                referenceLayout.entriesPerSlab,
-            ),
+            contentOffsets: packedPlan !== null ?
+                createTermContentPackedReferenceOffsets(sourceLengths.length, packed.blockStartIndexes, derivedOffsets[0]) :
+                createTermContentReferenceOffsets(
+                    sourceLengths.length,
+                    derivedOffsets,
+                    /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+                ),
             contentLengths: sourceLengths,
-            contentDictName: createRawTermContentCompactBlockDictName(compressionDictName),
-            singleReferenceSlab: sourceLengths.length <= referenceLayout.entriesPerSlab,
+            contentDictName: packedPlan !== null ?
+                createRawTermContentPackedBlockDictName(compressionDictName) :
+                createRawTermContentCompactBlockDictName(compressionDictName),
+            singleReferenceSlab: packedPlan !== null || sourceLengths.length <= /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
         }));
         void storage.catch(() => {});
         const completion = (async () => {
@@ -1852,7 +1912,9 @@ await readContext.resolveFrame(identity) :
                 0,
                 safePerformance.now() - compressionResult.completedAt - referenceMs,
             );
-            const referenceBytes = sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
+            const referenceBytes = packedPlan !== null ?
+                packedPlan.totalBytes :
+                sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
             const initialSelectionSavingsMiss = initialSelection && (
                 compressionResult.compressedBytes + referenceBytes >
                 uncompressedBytes * (1 - this._minSavingsRatio)
@@ -1891,9 +1953,10 @@ await readContext.resolveFrame(identity) :
      * @param {number} uncompressedBytes
      * @param {boolean} [coalesceSpans] Synchronous ordinary-view witness from the public entry point.
      * @param {boolean} [allowSmallInput]
+     * @param {boolean} [usePackedReferences]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async _tryAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force, uncompressedBytes, coalesceSpans = false, allowSmallInput = false) {
+    async _tryAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force, uncompressedBytes, coalesceSpans = false, allowSmallInput = false, usePackedReferences = false) {
         const compressionExperiments = this._compressionExperiments;
         if (!force && !allowSmallInput && uncompressedBytes < this._minInputBytes) { return null; }
 
@@ -1929,6 +1992,7 @@ await readContext.resolveFrame(identity) :
                 force,
                 null,
                 allowSmallInput,
+                usePackedReferences,
             );
         }
         const compressMs = Math.max(0, safePerformance.now() - phaseStart - envelopeMs);
@@ -1943,6 +2007,7 @@ await readContext.resolveFrame(identity) :
             packMs,
             compressMs,
             envelopeMs,
+            usePackedReferences,
         );
     }
 
@@ -1953,9 +2018,10 @@ await readContext.resolveFrame(identity) :
      * @param {boolean} force
      * @param {(() => {blockStartIndexes: Uint32Array, packedChunkLengths: Uint32Array, createBlock: (index: number) => Uint8Array})|null} [prepareBlocks]
      * @param {boolean} [allowSmallInput]
+     * @param {boolean} [usePackedReferences]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async _tryAppendPacked(pack, sourceLengths, compressionDictName, force, prepareBlocks = null, allowSmallInput = false) {
+    async _tryAppendPacked(pack, sourceLengths, compressionDictName, force, prepareBlocks = null, allowSmallInput = false, usePackedReferences = false) {
         const compressionExperiments = this._compressionExperiments;
         let uncompressedBytes = 0;
         for (const length of sourceLengths) { uncompressedBytes += length; }
@@ -2022,6 +2088,7 @@ await readContext.resolveFrame(identity) :
             packMs,
             compressMs,
             envelopeMs,
+            usePackedReferences,
         );
     }
 
@@ -2036,6 +2103,7 @@ await readContext.resolveFrame(identity) :
      * @param {number} packMs
      * @param {number} compressMs
      * @param {number} envelopeMs
+     * @param {boolean} [usePackedReferences]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
     async _appendCompressedBlocks(
@@ -2049,48 +2117,69 @@ await readContext.resolveFrame(identity) :
         packMs,
         compressMs,
         envelopeMs,
+        usePackedReferences = false,
     ) {
         let compressedBytes = 0;
         for (const compressed of compressedChunks) {
             compressedBytes += compressed.byteLength;
         }
-        const referenceBytes = sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
+        const packedPlan = usePackedReferences ?
+            planPackedBlockReferences(packed.blockStartIndexes, packedChunkLengths, sourceLengths) :
+            null;
+        const referenceBytes = packedPlan !== null ?
+            packedPlan.totalBytes :
+            sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
         if (!force && (compressedBytes + referenceBytes) > uncompressedBytes * (1 - this._minSavingsRatio)) {
             return null;
         }
 
-        const referenceLayout = createTermContentReferenceLayout(
-            sourceLengths.length,
-            this._referencePackTargetBytes,
-        );
+        const referenceLayout = packedPlan === null ?
+            createTermContentReferenceLayout(
+                sourceLengths.length,
+                this._referencePackTargetBytes,
+            ) :
+            null;
         let referenceMs = 0;
         const phaseStart = safePerformance.now();
         const appendResult = await this._contentStore.appendBatchWithDerivedChunks(
             compressedChunks,
             (blockOffsets, blockLengths) => {
                 const referenceStart = safePerformance.now();
-                const referenceSlabs = createTermContentReferenceSlabs(
-                    packed,
-                    packedChunkLengths,
-                    sourceLengths,
-                    blockOffsets,
-                    blockLengths,
-                    referenceLayout.entriesPerSlab,
-                );
+                const referenceSlabs = packedPlan !== null ?
+                    [createTermContentPackedReferenceSlab(
+                        packedPlan,
+                        packed.blockStartIndexes,
+                        packedChunkLengths,
+                        sourceLengths,
+                        blockOffsets,
+                        blockLengths,
+                    )] :
+                    createTermContentReferenceSlabs(
+                        packed,
+                        packedChunkLengths,
+                        sourceLengths,
+                        blockOffsets,
+                        blockLengths,
+                        /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+                    );
                 referenceMs += safePerformance.now() - referenceStart;
                 return referenceSlabs;
             },
         );
         const opfsAppendMs = safePerformance.now() - phaseStart - referenceMs;
-        const contentOffsets = createTermContentReferenceOffsets(
-            sourceLengths.length,
-            appendResult.derivedOffsets,
-            referenceLayout.entriesPerSlab,
-        );
+        const contentOffsets = packedPlan !== null ?
+            createTermContentPackedReferenceOffsets(sourceLengths.length, packed.blockStartIndexes, appendResult.derivedOffsets[0]) :
+            createTermContentReferenceOffsets(
+                sourceLengths.length,
+                appendResult.derivedOffsets,
+                /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+            );
         return {
             contentOffsets,
             contentLengths: sourceLengths,
-            contentDictName: createRawTermContentCompactBlockDictName(compressionDictName),
+            contentDictName: packedPlan !== null ?
+                createRawTermContentPackedBlockDictName(compressionDictName) :
+                createRawTermContentCompactBlockDictName(compressionDictName),
             compressedBytes,
             uncompressedBytes,
             packMs,
