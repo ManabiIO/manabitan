@@ -187,6 +187,29 @@ test('literal percent signs do not block adjacent path escapes in MDD resources 
     ]}});
 });
 
+test('empty resources preserve image alternatives and do not mask playable media sources', async () => {
+    const mdx = makeMdictFixture([{key: 'word',
+        value: [
+            '<img src="zero.png" alt="external"><img src="data:image/png;base64," alt="embedded">',
+            '<video><source src="zero.png"><source src="data:video/mp4,"><source src="clip.mp4">watch</video>',
+            '<a href="zero.png">unavailable</a>',
+        ].join('')}]);
+    const mdd = makeMdictFixture([
+        {key: 'clip.mp4', value: Uint8Array.of(1, 2, 3)},
+        {key: 'zero.png', value: new Uint8Array(0)},
+    ], {mdd: true});
+    const {files, phaseTimings} = await createMdxImportData('empty.mdx', {}, mdx.bytes, [{name: 'empty.mdd', bytes: mdd.bytes}]);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        'external',
+        'embedded',
+        {tag: 'a', href: 'media:mdict-media/clip.mp4', content: ['watch']},
+        {tag: 'a', href: '#', content: ['unavailable']},
+    ]}});
+    expect(files.get('mdict-media/clip.mp4')).toEqual(Uint8Array.of(1, 2, 3));
+    expect(files.has('mdict-media/zero.png')).toBe(false);
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(1);
+});
+
 test('media links skip missing alternatives, keep fallback labels and disable unavailable resources', async () => {
     const mdx = makeMdictFixture([{key: 'word',
         value: [

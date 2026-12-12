@@ -54,6 +54,11 @@ const MDX_UPLOAD_PROGRESS_RATIO = 0.45;
  */
 
 /**
+ * @typedef {{url: string, fileName: string}} MdictFileLink
+ * @typedef {{mdxLink: MdictFileLink, mddLinks: MdictFileLink[]}} MdictListing
+ */
+
+/**
  * @typedef {{phaseTimings?: Array<{phase: string, elapsedMs: number, details?: Record<string, string|number|boolean|null>}>|null}} ImporterDebugPayload
  */
 
@@ -2019,20 +2024,29 @@ export class DictionaryImportController {
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
      * @param {string} mdxFileName
+     * @param {MdictFileLink[]|null} [listedResources]
      * @returns {Promise<MdxImportSource>}
      */
-    async _downloadMdxImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, mdxFileName) {
+    async _downloadMdxImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, mdxFileName, listedResources = null) {
         const downloadInfo = {responseUrl: url};
         const downloadedFile = await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal, downloadInfo);
         // A direct MDX URL can redirect to a versioned dictionary in another
         // folder. Generic download endpoints retain the original MDX identity.
         const deliveredName = getDictionaryFileNameFromUrl(downloadInfo.responseUrl);
         if (deliveredName !== null && isMdxDictionaryFileName(deliveredName)) {
+            // A named redirect can move just the definitions to another set.
+            // Reuse a listing only for the same stem in the same directory.
+            if (
+                normalizeMdictImportPath(deliveredName) !== normalizeMdictImportPath(mdxFileName) ||
+                new URL('.', downloadInfo.responseUrl).href !== new URL('.', url).href
+            ) {
+                listedResources = null;
+            }
             url = downloadInfo.responseUrl;
             mdxFileName = deliveredName;
         }
         const mdxFile = downloadedFile.name === mdxFileName ? downloadedFile : new File([downloadedFile], mdxFileName, {type: downloadedFile.type});
-        return await this._attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal);
+        return await this._attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal, listedResources);
     }
 
     /**
@@ -2041,33 +2055,32 @@ export class DictionaryImportController {
      * @param {number} timeoutMs
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
+     * @param {MdictFileLink[]|null} [listedResources]
      * @returns {Promise<MdxImportSource>}
      */
-    async _attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal) {
-        const listing = await this._getMdxListingForUrl(url, mdxFile.name, abortSignal);
-        const mddFiles = listing === null ? [] : await this._downloadListingFiles(listing.mddLinks, timeoutMs, onProgress, abortSignal);
+    async _attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal, listedResources = null) {
+        const resources = listedResources ?? (await this._getMdxListingForUrl(url, mdxFile.name, abortSignal))?.mddLinks;
+        const mddFiles = resources ? await this._downloadListingFiles(resources, timeoutMs, onProgress, abortSignal) : [];
         return {type: 'mdx', mdxFile, mddFiles};
     }
 
     /**
-     * @param {{mdxLink: {url: string, fileName: string}, mddLinks: Array<{url: string, fileName: string}>}} listing
+     * @param {MdictListing} listing
      * @param {number} timeoutMs
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
      * @returns {Promise<MdxImportSource>}
      */
     async _downloadMdxImportSourceFromListing(listing, timeoutMs, onProgress, abortSignal) {
-        const downloadedFile = await this._downloadDictionaryFileViaXhr(listing.mdxLink.url, timeoutMs, onProgress, abortSignal);
-        const mdxFile = downloadedFile.name === listing.mdxLink.fileName ? downloadedFile : new File([downloadedFile], listing.mdxLink.fileName, {type: downloadedFile.type});
-        const mddFiles = await this._downloadListingFiles(listing.mddLinks, timeoutMs, onProgress, abortSignal);
-        return {type: 'mdx', mdxFile, mddFiles};
+        const {mdxLink, mddLinks} = listing;
+        return await this._downloadMdxImportSourceFromUrl(mdxLink.url, timeoutMs, onProgress, abortSignal, mdxLink.fileName, mddLinks);
     }
 
     /**
      * @param {string} url
      * @param {string} mdxFileName
      * @param {AbortSignal} abortSignal
-     * @returns {Promise<{mdxLink: {url: string, fileName: string}, mddLinks: Array<{url: string, fileName: string}>}|null>}
+     * @returns {Promise<MdictListing|null>}
      */
     async _getMdxListingForUrl(url, mdxFileName, abortSignal) {
         const {pathname} = new URL(url);
@@ -2088,11 +2101,11 @@ export class DictionaryImportController {
             if (abortSignal.aborted) { throw error; }
             return null;
         }
-        return this._parseMdxListingDocument(listingUrl, html, mdxFileName);
+        return this._parseMdxListingDocument(listingUrl, html, mdxFileName, url);
     }
 
     /**
-     * @param {Array<{url: string, fileName: string}>} listingFiles
+     * @param {MdictFileLink[]} listingFiles
      * @param {number} timeoutMs
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
@@ -2116,13 +2129,14 @@ export class DictionaryImportController {
      * @param {string} baseUrl
      * @param {string} html
      * @param {string|null} mdxFileName
-     * @returns {{mdxLink: {url: string, fileName: string}, mddLinks: Array<{url: string, fileName: string}>}|null}
+     * @param {string|null} [selectedUrl]
+     * @returns {MdictListing|null}
      * @throws {Error} If matching MDD links are ambiguous.
      */
-    _parseMdxListingDocument(baseUrl, html, mdxFileName) {
+    _parseMdxListingDocument(baseUrl, html, mdxFileName, selectedUrl = null) {
         if (typeof DOMParser === 'undefined') { return null; }
         const document = new DOMParser().parseFromString(html, 'text/html');
-        /** @type {Array<{url: string, fileName: string}>} */
+        /** @type {MdictFileLink[]} */
         const fileLinks = [];
         const directoryUrl = new URL('.', baseUrl).href;
         // Resolve links as the browser would, but keep the sibling boundary
@@ -2161,22 +2175,21 @@ export class DictionaryImportController {
             fileLinks.push({url: resolvedUrl, fileName});
         }
 
-        let mdxLink = null;
-        if (typeof mdxFileName === 'string' && mdxFileName.length > 0) {
-            const matchingMdx = fileLinks.filter(({fileName}) => normalizeMdictImportPath(fileName) === normalizeMdictImportPath(mdxFileName) && isMdxDictionaryFileName(fileName));
-            if (matchingMdx.length !== 1) { return null; }
-            [mdxLink] = matchingMdx;
-        } else {
-            const mdxLinks = fileLinks.filter(({fileName}) => isMdxDictionaryFileName(fileName));
-            if (mdxLinks.length !== 1) { return null; }
-            [mdxLink] = mdxLinks;
+        const mdxLinks = fileLinks.filter(({fileName}) => isMdxDictionaryFileName(fileName));
+        const selectedName = mdxFileName ? normalizeMdictImportPath(mdxFileName) : null;
+        const matches = selectedName === null ? mdxLinks : mdxLinks.filter(({fileName}) => normalizeMdictImportPath(fileName) === selectedName);
+        let mdxLink = matches.length === 1 ? matches[0] : void 0;
+        if (matches.length > 1 && selectedUrl !== null) {
+            // Fragments are local to the browser, but the query can select
+            // a specific download. Never guess between distinct URLs.
+            const selected = new URL(selectedUrl);
+            selected.hash = '';
+            mdxLink = matches.find(({url}) => url === selected.href);
         }
-        if (mdxLink === null) { return null; }
+        if (typeof mdxLink === 'undefined') { return null; }
 
         const mdxKey = normalizeMdictImportPath(mdxLink.fileName).slice(0, -4);
-        const mdxKeys = new Set(fileLinks
-            .filter(({fileName}) => isMdxDictionaryFileName(fileName))
-            .map(({fileName}) => normalizeMdictImportPath(fileName).slice(0, -4)));
+        const mdxKeys = new Set(mdxLinks.map(({fileName}) => normalizeMdictImportPath(fileName).slice(0, -4)));
         const mddLinks = fileLinks
             .filter(({fileName}) => resolveMddImportKey(fileName, mdxKeys) === mdxKey)
             .sort((a, b) => compareMddImportPaths(a.fileName, b.fileName, mdxKey));
