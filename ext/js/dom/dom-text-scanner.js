@@ -142,13 +142,18 @@ export class DOMTextScanner {
 
             if (nodeType === TEXT_NODE) {
                 lastNode = node;
-                const shouldContinueScanning = forward ?
-                    this._seekTextNodeForward(/** @type {Text} */ (node), resetOffset) :
-                    this._seekTextNodeBackward(/** @type {Text} */ (node), resetOffset);
-
-                if (!shouldContinueScanning) {
-                    // Length reached or reached a word boundary
-                    break;
+                const result = forward ?
+                    this._seekTextNodeForward(/** @type {Text} */ (node), resetOffset, scanRoot) :
+                    this._seekTextNodeBackward(/** @type {Text} */ (node), resetOffset, scanRoot);
+                // A later seek resumes at the consumed offset, even if this
+                // text node was reached by traversing from another one.
+                resetOffset = false;
+                if (result === false) { break; }
+                if (result !== true) {
+                    // The last code point ended in an adjacent text node.
+                    node = lastNode = result;
+                    if (this._remainder === 0) { break; }
+                    continue;
                 }
             } else if (nodeType === ELEMENT_NODE) {
                 if (this._stopAtWordBoundary && !forward) {
@@ -200,7 +205,7 @@ export class DOMTextScanner {
         }
 
         this._node = lastNode;
-        this._resetOffset = resetOffset;
+        this._resetOffset = lastNode.nodeType !== TEXT_NODE && resetOffset;
 
         return this;
     }
@@ -211,9 +216,10 @@ export class DOMTextScanner {
      * Seeks forward in a text node.
      * @param {Text} textNode The text node to use.
      * @param {boolean} resetOffset Whether or not the text offset should be reset.
-     * @returns {boolean} `true` if scanning should continue, or `false` if the scan length has been reached.
+     * @param {?Node} scanRoot
+     * @returns {boolean|Text} Continue traversal, stop, or resume inside a sibling after a split pair.
      */
-    _seekTextNodeForward(textNode, resetOffset) {
+    _seekTextNodeForward(textNode, resetOffset, scanRoot) {
         const nodeValue = /** @type {string} */ (textNode.nodeValue);
         const nodeValueLength = nodeValue.length;
         const {preserveNewlines, preserveWhitespace} = this._getWhitespaceSettings(textNode);
@@ -222,10 +228,19 @@ export class DOMTextScanner {
         this._offset = resetOffset ? 0 : Math.max(0, Math.min(this._offset, nodeValueLength));
 
         while (this._offset < nodeValueLength) {
-            const char = readCodePointsForward(nodeValue, this._offset, 1);
+            let char = readCodePointsForward(nodeValue, this._offset, 1);
+            const next = this._offset === nodeValueLength - 1 && textNode !== scanRoot && /[\ud800-\udbff]/u.test(char) ?
+                DOMTextScanner.getAdjacentTextNode(textNode, true) :
+                null;
+            if (next !== null && /^[\udc00-\udfff]/u.test(next.data)) { char += next.data[0]; }
             this._offset += char.length;
             const charAttributes = DOMTextScanner.getCharacterAttributes(char, preserveNewlines, preserveWhitespace);
-            if (this._checkCharacterForward(char, charAttributes)) { break; }
+            const stop = this._checkCharacterForward(char, charAttributes);
+            if (next !== null && this._offset > nodeValueLength) {
+                this._offset = 1;
+                return next;
+            }
+            if (stop) { break; }
         }
 
         return this._remainder > 0;
@@ -242,15 +257,20 @@ export class DOMTextScanner {
      * - content string is prepended instead of appended.
      * @param {Text} textNode The text node to use.
      * @param {boolean} resetOffset Whether or not the text offset should be reset.
-     * @returns {boolean} `true` if scanning should continue, or `false` if the scan length has been reached.
+     * @param {?Node} scanRoot
+     * @returns {boolean|Text} Continue traversal, stop, or resume inside a sibling after a split pair.
      */
-    _seekTextNodeBackward(textNode, resetOffset) {
+    _seekTextNodeBackward(textNode, resetOffset, scanRoot) {
         const nodeValue = /** @type {string} */ (textNode.nodeValue);
         const nodeValueLength = nodeValue.length;
         const {preserveNewlines, preserveWhitespace} = this._getWhitespaceSettings(textNode);
         this._offset = resetOffset ? nodeValueLength : Math.max(0, Math.min(this._offset, nodeValueLength));
         while (this._offset > 0) {
-            const char = readCodePointsBackward(nodeValue, this._offset - 1, 1);
+            let char = readCodePointsBackward(nodeValue, this._offset - 1, 1);
+            const previous = this._offset === 1 && textNode !== scanRoot && /[\udc00-\udfff]/u.test(char) ?
+                DOMTextScanner.getAdjacentTextNode(textNode, false) :
+                null;
+            if (previous !== null && /[\ud800-\udbff]$/u.test(previous.data)) { char = previous.data[previous.length - 1] + char; }
             if (this._stopAtWordBoundary && DOMTextScanner.isWordDelimiter(char)) {
                 if (DOMTextScanner.isSingleQuote(char) && this._offset > 1) {
                     // Check to see if char before single quote is a word character (e.g. "don't")
@@ -264,7 +284,12 @@ export class DOMTextScanner {
             }
             this._offset -= char.length;
             const charAttributes = DOMTextScanner.getCharacterAttributes(char, preserveNewlines, preserveWhitespace);
-            if (this._checkCharacterBackward(char, charAttributes)) { break; }
+            const stop = this._checkCharacterBackward(char, charAttributes);
+            if (previous !== null && this._offset < 0) {
+                this._offset = previous.length - 1;
+                return previous;
+            }
+            if (stop) { break; }
         }
 
         return this._remainder > 0;
@@ -399,6 +424,23 @@ export class DOMTextScanner {
     }
 
     // Static helpers
+
+    /**
+     * splitText can bisect a surrogate pair. Only join contiguous text
+     * siblings, without crossing elements or changing the page's DOM.
+     * @param {Text} node
+     * @param {boolean} forward
+     * @returns {?Text}
+     */
+    static getAdjacentTextNode(node, forward) {
+        let sibling = forward ? node.nextSibling : node.previousSibling;
+        while (sibling?.nodeType === Node.TEXT_NODE) {
+            const text = /** @type {Text} */ (sibling);
+            if (text.length > 0) { return text; }
+            sibling = forward ? sibling.nextSibling : sibling.previousSibling;
+        }
+        return null;
+    }
 
     /**
      * Gets the next node to process in the document for a specified scanning direction.

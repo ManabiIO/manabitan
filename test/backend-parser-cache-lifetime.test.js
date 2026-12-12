@@ -101,6 +101,18 @@ function readingOf(result) {
     return result[0].content.flat().map(({reading}) => reading).join('');
 }
 
+test.each([
+    {scanLength: 1, expected: ['𠮷', '野', '𠮟', 'る']},
+    {scanLength: 2, expected: ['𠮷野', '野𠮟', '𠮟る', 'る']},
+])('scanning parser passes complete code points at length $scanLength', async ({scanLength, expected}) => {
+    const {backend, findTerms} = createParserHarness();
+    findTerms.mockResolvedValue({dictionaryEntries: [], originalTextLength: 0});
+    const text = '𠮷野𠮟る';
+    const parsed = await backend._textParseScanning(text, scanLength, {index: 0}, false);
+    expect(parsed.flat().map(({text: part}) => part).join('')).toBe(text);
+    expect(findTerms.mock.calls).toEqual(expected.map((query) => ['simple', query, expect.any(Object)]));
+});
+
 describe('Backend parsed-reading cache lifetime', () => {
     test('a partial reading is retried after repair and only the healthy result is reused', async () => {
         const {findTerms, parse} = createParserHarness();
