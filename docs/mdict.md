@@ -29,6 +29,7 @@ Imported dictionaries use Manabitan's regular dictionary storage and lookup path
 
 - **Dictionary audio is disabled in the current settings import flow.** An audio MDD does not enable it. Separate pronunciation-audio settings are unchanged.
 - Some compression, encryption, and format variants are unsupported. Scripts and interactive widgets are not preserved, and layout or styling can differ. A successful import does not certify complete conversion.
+- Empty boxes in place of symbols can indicate a missing dictionary font. Search and popup definitions can use local WOFF, WOFF2, TTF, and OTF files referenced by the dictionary stylesheet. Reimport the complete set if you installed it before bundled font support.
 - Missing images and incomplete definitions are different problems. Check the original resource set and report specific known entries, exact filenames, and the full error message.
 - Truncation or integrity failures warrant a fresh copy of the original set. Renaming does not repair bytes. Do not use **Delete All** as troubleshooting.
 - The conversion client has a three-minute deadline covering file reads and worker conversion. Large sets may require a compatible external converter producing a Yomitan ZIP. This deadline is not a performance guarantee.

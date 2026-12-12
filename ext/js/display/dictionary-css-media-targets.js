@@ -37,10 +37,11 @@ const IMAGE_BEARING_PROPERTIES = [
  * @param {HTMLElement} container
  * @param {Array<{name: string, enabled: boolean, styles?: string}>} dictionaries
  * @param {string} baseUrl
+ * @param {Map<string, Set<string>>} [activeFamilies]
  * @returns {{targets: Array<{dictionary: string, path: string}>, activeBlobUrls: Set<string>, inlineStyleElements: Array<{element: HTMLElement, dictionary: string}>}}
  */
-export function collectDictionaryCssMediaTargets(container, dictionaries, baseUrl) {
-    /** @type {Map<string, {styles: string, pseudoElements: Array<string|null>}>} */
+export function collectDictionaryCssMediaTargets(container, dictionaries, baseUrl, activeFamilies) {
+    /** @type {Map<string, {styles: string, pseudoElements: Array<string|null>, families?: Set<string>}>} */
     const dictionariesWithMediaStyles = new Map();
     for (const {name, enabled, styles = ''} of dictionaries) {
         if (!enabled || !styles.includes('mdict-media/')) { continue; }
@@ -50,7 +51,10 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
         if (/::marker\b/iu.test(styles)) { pseudoElements.push('::marker'); }
         if (/:first-letter\b/iu.test(styles)) { pseudoElements.push('::first-letter'); }
         if (/:first-line\b/iu.test(styles)) { pseudoElements.push('::first-line'); }
-        dictionariesWithMediaStyles.set(name, {styles, pseudoElements});
+        /** @type {Set<string>|undefined} */
+        const families = activeFamilies && /@font-face\b/iu.test(styles) ? new Set() : void 0;
+        if (families) { activeFamilies?.set(name, families); }
+        dictionariesWithMediaStyles.set(name, {styles, pseudoElements, families});
     }
     /** @type {Map<string, Map<string, string[]>>} */
     const declaredMediaPaths = new Map();
@@ -84,6 +88,7 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
         if (typeof mediaStyles === 'undefined') { continue; }
         for (const pseudoElement of mediaStyles.pseudoElements) {
             const style = getComputedStyle(element, pseudoElement);
+            if (mediaStyles.families && style.fontFamily) { mediaStyles.families.add(style.fontFamily); }
             for (const property of IMAGE_BEARING_PROPERTIES) {
                 const value = style.getPropertyValue(property);
                 const hasPaths = value.includes('mdict-media/');

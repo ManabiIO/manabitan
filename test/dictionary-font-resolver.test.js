@@ -1,0 +1,138 @@
+/*
+ * Copyright (C) 2026 Manabitan authors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import {afterEach, expect, test, vi} from 'vitest';
+import {DictionaryCssMediaResolver} from '../ext/js/display/dictionary-css-media-resolver.js';
+import {getFontMediaTypeFromFileName} from '../ext/js/media/media-util.js';
+
+const path = 'mdict-media/icons.woff2';
+const styles = '@font-face { font-family: Icons; src: url("mdict-media/icons.woff2") }';
+const dictionaries = ['A', 'B'].map((name) => ({name, enabled: true, styles}));
+
+/**
+ * @param {string} dictionary
+ * @returns {{dictionary: string, path: string, mediaType: string, content: string}}
+ */
+function media(dictionary) {
+    return {dictionary, path, mediaType: 'font/woff2', content: 'AQID'};
+}
+
+// Exercise ownership independently from the browser's CSS and font parsers.
+// The extension test covers real CSSOM, WOFF decoding and glyph metrics.
+function setup() {
+    class FaceRule {
+        constructor() {
+            const properties = new Map([
+                ['font-family', '"Icons"'],
+                ['src', 'url("https://example.test/external.woff"),url("mdict-media/other.png"),url("' + path + '")'],
+            ]);
+            this.style = {getPropertyValue: (/** @type {string} */ name) => properties.get(name) ?? ''};
+        }
+    }
+    class StyleRule {
+        constructor() {
+            this.style = {
+                fontFamily: 'icons, sans-serif',
+                getPropertyPriority: () => '',
+                setProperty: (/** @type {string} */ _name, /** @type {string} */ value) => { this.style.fontFamily = value; },
+            };
+        }
+
+        get cssText() { return this.style.fontFamily; }
+    }
+    vi.stubGlobal('CSSStyleSheet', class {
+        constructor() { this.cssRules = [new StyleRule(), new FaceRule()]; }
+        replaceSync() {}
+    });
+    vi.stubGlobal('CSSFontFaceRule', FaceRule);
+    vi.stubGlobal('CSSGroupingRule', class {});
+    vi.stubGlobal('CSSStyleRule', StyleRule);
+    const load = vi.fn().mockResolvedValue(void 0);
+    const fonts = new Set();
+    vi.stubGlobal('document', {fonts});
+    vi.stubGlobal('FontFace', class {
+        /** @param {string} name */
+        constructor(name) {
+            this.family = name;
+            this.load = load;
+        }
+    });
+    /**
+     * @param {Array<{dictionary: string, path: string}>} targets
+     * @returns {Promise<ReturnType<typeof media>[]>}
+     */
+    async function read(targets) { return [media(targets[0].dictionary)]; }
+    const getMedia = vi.fn(read);
+    const resolver = new DictionaryCssMediaResolver({getMedia});
+    resolver.prune(dictionaries);
+    /**
+     * @param {string} name
+     * @returns {string}
+     */
+    const family = (name) => resolver.fonts.getStyles(name, styles).split(',')[0];
+    const active = new Map(dictionaries.map(({name}) => [name, new Set([family(name) + ', sans-serif'])]));
+    return {resolver, fonts, active, family, getMedia, load};
+}
+
+afterEach(() => { vi.unstubAllGlobals(); });
+
+test('equal family names resolve separately, reuse loaded fonts and retire only inactive dictionaries', async () => {
+    const {resolver, fonts, active, family, getMedia} = setup();
+    expect(family('A')).not.toBe(family('B'));
+    await resolver.fonts.resolve(active);
+    expect(getMedia.mock.calls).toEqual([[[{dictionary: 'A', path}]], [[{dictionary: 'B', path}]]]);
+    expect([...fonts]).toMatchObject([{family: family('A')}, {family: family('B')}]);
+    resolver.prune(dictionaries);
+    await resolver.fonts.resolve(active);
+    expect(getMedia).toHaveBeenCalledTimes(2);
+    resolver.prune([dictionaries[1]]);
+    expect([...fonts]).toMatchObject([{family: family('B')}]);
+    await resolver.fonts.resolve(new Map());
+    expect(fonts.size).toBe(0);
+});
+
+test.each(['retrieval', 'decode'])('late %s cannot publish after the same face is reloaded', async (stage) => {
+    const {resolver, fonts, active, getMedia, load} = setup();
+    active.delete('B');
+    /** @type {PromiseWithResolvers<ReturnType<typeof media>[]>} */
+    const stale = Promise.withResolvers();
+    if (stage === 'retrieval') {
+        getMedia.mockReturnValueOnce(stale.promise);
+    } else {
+        load.mockReturnValueOnce(stale.promise);
+    }
+    const obsolete = resolver.fonts.resolve(active);
+    await Promise.resolve();
+    if (stage === 'decode') { expect(load).toHaveBeenCalledOnce(); }
+    resolver.clear();
+    await resolver.fonts.resolve(active);
+    const current = [...fonts];
+    expect(current).toHaveLength(1);
+    stale.resolve([media('A')]);
+    await obsolete;
+    expect([...fonts]).toEqual(current);
+    resolver.clear();
+    expect(fonts.size).toBe(0);
+});
+
+test('a mismatched response and a failed font can be retried without affecting other entries', async () => {
+    const {resolver, fonts, active, getMedia, load} = setup();
+    active.delete('B');
+    getMedia.mockResolvedValueOnce([media('B')]);
+    load.mockRejectedValueOnce(new Error('Invalid font'));
+    await resolver.fonts.resolve(active);
+    expect(load).not.toHaveBeenCalled();
+    await resolver.fonts.resolve(active);
+    expect(fonts.size).toBe(0);
+    await resolver.fonts.resolve(active);
+    expect(fonts.size).toBe(1);
+    resolver.prune([{...dictionaries[0], styles: ''}]);
+    expect(fonts.size).toBe(0);
+});
+
+test('only local font file types are classified as fonts', () => {
+    expect(['font.WOFF', 'font.woff2', '字.TTF', 'font.otf', 'font.woff.png', 'font.woff/other'].map(getFontMediaTypeFromFileName))
+        .toEqual(['font/woff', 'font/woff2', 'font/ttf', 'font/otf', null, null]);
+});

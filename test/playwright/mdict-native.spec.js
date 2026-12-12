@@ -570,6 +570,44 @@ test('MDX disabled audio elements omit audio resources but preserve audio fallba
     await reopened.close();
 });
 
+test('MDX fonts render private glyphs from active local faces and retire them on navigation', async ({page, extensionId}) => {
+    const title = 'MDict glyphs';
+    const base = 'chrome-extension://' + extensionId;
+    // Original single-glyph WOFF fixture. U+E000 is a rectangle with a 1.5em advance.
+    const font = Buffer.from('d09GRgABAAAAAAJ4AAoAAAAAAuQAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAABPUy8yAAABYAAAAC0AAABgJOA1hGNtYXAAAAGYAAAAKgAAADQADOBTZ2x5ZgAAAcwAAAAYAAAAGCaLOhBoZWFkAAAA9AAAADYAAAA2M3k8oGhoZWEAAAEsAAAAHAAAACQI/gUXaG10eAAAAZAAAAAIAAAACAfQAABsb2NhAAABxAAAAAYAAAAGAAwAAG1heHAAAAFIAAAAFgAAACAABAAGbmFtZQAAAeQAAAB/AAAA0v3hvUtwb3N0AAACZAAAABQAAAAqcH4DYgABAAAAAQAAqTn3VV8PPPUAAwPoAAAAAOdDfIIAAAAA50N8ggAAAAAF3AK8AAAAAwACAAAAAAAAeJxjYGRgYFb4b8HAwHqHgQFMMjKgAiYAT4oDIXicY2BkYGBgYmBhANEgFhoAAAESAAsAAHicY2BmfsE4gYGVgYWBCCCAxLYHAgaGB0DIrPDfggFIMpxAU67AwAAAIA0GugAAAAH0AAAF3AAAeJxjYGBgYmBgYAZiESDJCKZZGBSANAsQAvkPGP7/h5AKjGB5BgBZigY9AAAAAAAAAAwAAAABAAAAAAXcArwAAwAAMREhEQXcArz9RHicVYpBCoMwEEVfTLDYQheldNWFZ+gJigsP4A1cBBEEIRjIyrN3EmdhZzG8/3jAlR1DPsOt/HwVF1kHW2keyu7U1MVbjGvEvHgrV9z5KFuefJXdqamz7+e0xeDbbk2Dn+IyBjUi6JlJbEQCnpaOVfYgPIlbGMX/N6X4Aaz9GNMAeJxjYGLAD4DyjEzMSfkVAAMmAVQ=', 'base64');
+    const mdx = makeMdictFixture([
+        {key: '猫', value: '<span class="glyph">&#xe000;</span><span class="inline" style="font-family: Glyphs">&#xe000;</span>'},
+        {key: '犬', value: 'plain entry'},
+    ], {title});
+    const css = [
+        '@font-face {font-family:"Glyphs"; src:url("../fonts/missing.woff2"),url("../fonts/字.woff") format("woff"); font-weight:700}',
+        '@font-face {font-family:Unused; src:url("../fonts/unused.woff")}',
+        '.glyph{font:700 20px Glyphs, monospace}',
+        '.inline{font-size:20px; font-weight:700}',
+    ].join('\n');
+    const mdd = makeMdictFixture([
+        {key: 'css/theme.css', value: css},
+        {key: 'fonts/字.woff', value: font},
+        {key: 'fonts/unused.woff', value: font},
+    ], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'font.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'font.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await assertStoredMedia(page, title, 'mdict-media/fonts/字.woff', font);
+    await page.goto(base + '/search.html?query=猫');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    const glyphs = page.locator('#dictionary-entries [data-sc-class="glyph"], #dictionary-entries [data-sc-class="inline"]');
+    await expect.poll(() => glyphs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().width))).toEqual([30, 30]);
+    const family = await glyphs.first().evaluate((node) => getComputedStyle(node).fontFamily.split(',')[0].trim().replaceAll('"', ''));
+    expect(family).not.toBe('Glyphs');
+    expect(await page.evaluate((name) => [...document.fonts].filter((face) => face.family === name).map((face) => face.weight), family)).toEqual(['700']);
+    await page.locator('#search-textbox').fill('犬');
+    await page.locator('#search-button').click();
+    await expect(page.locator('#dictionary-entries')).toContainText('plain entry');
+    await expect.poll(() => page.evaluate((name) => [...document.fonts].some((face) => face.family === name), family)).toBe(false);
+});
+
 test('MDX stylesheet media preserves special filename identities after import and reopening', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict CSS filename regression';
