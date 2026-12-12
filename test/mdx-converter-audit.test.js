@@ -44,6 +44,47 @@ test('empty redirects are reported once and cannot match a punctuation key under
     expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:encode-banks')?.details?.unresolvedRedirectCount).toBe(1);
 });
 
+test('punctuation-only redirects require exact keys even when StripKey erases the spelling', async () => {
+    const mdx = makeMdictFixture([
+        {key: '-', value: 'dash'},
+        {key: '!', value: 'bang'},
+        {key: 'exact', value: '@@@LINK=-'},
+        {key: 'missing', value: '@@@LINK=_'},
+        {key: 'chain', value: '@@@LINK=missing'},
+    ], {stripKey: 'Yes', keysPerBlock: 1});
+    const {files, phaseTimings} = await createMdxImportData('punctuation.mdx', {}, mdx.bytes, []);
+    const rows = readRows(files);
+    expect(rows.map(([term]) => term).sort()).toEqual(['!', '-', 'exact']);
+    expect(rows.find(([term]) => term === 'exact')?.[5]).toEqual(rows.find(([term]) => term === '-')?.[5]);
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:encode-banks')?.details?.unresolvedRedirectCount).toBe(2);
+});
+
+test('definition lists keep term and sense boundaries without showing document metadata or hidden text', async () => {
+    const mdx = makeMdictFixture([{key: 'word',
+        value: [
+            '<title>Document title</title><section><dl class="senses">',
+            '<dt><abbr title="noun">n.</abbr></dt><dd>first</dd><dd>second</dd>',
+            '</dl><hr><div hidden>hidden<img src="hidden.png"></div>example</section>',
+        ].join('')}]);
+    const {files, phaseTimings} = await createMdxImportData('list.mdx', {}, mdx.bytes, []);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {tag: 'div',
+            data: {tag: 'section'},
+            content: [
+                {tag: 'div',
+                    data: {tag: 'dl', class: 'senses'},
+                    content: [
+                        {tag: 'div', data: {tag: 'dt'}, content: [{tag: 'span', title: 'noun', content: ['n.']}]},
+                        {tag: 'div', data: {tag: 'dd'}, content: ['first']},
+                        {tag: 'div', data: {tag: 'dd'}, content: ['second']},
+                    ]},
+                {tag: 'br', data: {tag: 'hr'}},
+                'example',
+            ]},
+    ]}});
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(0);
+});
+
 test('mixed good, absent, unreadable and unsupported images leave importable rows and alternate text', async () => {
     const png = makeFixturePng([10, 20, 30, 255]);
     const mdx = makeMdictFixture([{key: 'word',
@@ -124,6 +165,61 @@ test('MDD directory segments normalize consistently for images, media links and 
     expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
         {tag: 'img', path: 'mdict-media/icons/a%20b.png'},
         {tag: 'a', href: 'media:mdict-media/icons/a%2520b.png'},
+    ]}});
+});
+
+test('literal percent signs do not block adjacent path escapes in MDD resources or cross-references', async () => {
+    const png = makeFixturePng([1, 2, 3, 255]);
+    const mdx = makeMdictFixture([{key: 'word',
+        value: [
+            '<img src="100%%20%E7%8C%AB%2F.png">',
+            '<a href="entry://100%%20%E7%8C%AB">cross-reference</a>',
+        ].join('')}]);
+    const mdd = makeMdictFixture([
+        {key: '100% 猫%2F.png', value: png},
+        {key: '100% 猫/.png', value: Uint8Array.of(1)},
+    ], {mdd: true});
+    const {files} = await createMdxImportData('paths.mdx', {}, mdx.bytes, [{name: 'paths.mdd', bytes: mdd.bytes}]);
+    expect(files.get('mdict-media/100% 猫%2F.png')).toEqual(png);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {tag: 'img', path: 'mdict-media/100% 猫%2F.png'},
+        {tag: 'a', href: '?query=100%25%20%E7%8C%AB&wildcards=off'},
+    ]}});
+});
+
+test('media links skip missing alternatives, keep fallback labels and disable unavailable resources', async () => {
+    const mdx = makeMdictFixture([{key: 'word',
+        value: [
+            '<audio>\n<source src="missing.mp3">\n<source src="sound://VOICE.wav">\n<source src="unused.wav">\n</audio>',
+            '<video src=" "><source src="absent.mp4"><source src="clip.mp4">watch</video>',
+            '<a href="missing.pdf">notes</a><a href="sound://missing.wav">listen</a>',
+        ].join('')}]);
+    const mdd = makeMdictFixture(['voice.wav', 'unused.wav', 'clip.mp4'].map((key) => ({key, value: Uint8Array.of(5)})), {mdd: true});
+    const {files, phaseTimings} = await createMdxImportData('media.mdx', {enableAudio: true}, mdx.bytes, [{name: 'media.mdd', bytes: mdd.bytes}]);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {tag: 'a', href: 'media:mdict-media/VOICE.wav', content: ['audio']},
+        {tag: 'a', href: 'media:mdict-media/clip.mp4', content: ['watch']},
+        {tag: 'a', href: '#', content: ['notes']},
+        {tag: 'a', href: '#', content: ['listen']},
+    ]}});
+    expect(files.get('mdict-media/VOICE.wav')).toEqual(Uint8Array.of(5));
+    expect(files.get('mdict-media/clip.mp4')).toEqual(Uint8Array.of(5));
+    expect(files.has('mdict-media/unused.wav')).toBe(false);
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(2);
+});
+
+test('embedded legacy MIME spellings produce media paths understood by the importer', async () => {
+    const mdx = makeMdictFixture([{key: 'word',
+        value: [
+            '<img src="data:image/jpg;base64,AQID"><img src="data:image/x-png;base64,AQID">',
+            '<img src="data:image/x-icon;base64,AQID"><audio src="data:audio/x-wav;base64,AQID"></audio>',
+        ].join('')}]);
+    const {files} = await createMdxImportData('legacy.mdx', {enableAudio: true}, mdx.bytes, []);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {tag: 'img', path: 'mdict-media/embedded/image/000001.jpg'},
+        {tag: 'img', path: 'mdict-media/embedded/image/000002.png'},
+        {tag: 'img', path: 'mdict-media/embedded/image/000003.ico'},
+        {tag: 'a', href: 'media:mdict-media/embedded/audio/000004.wav'},
     ]}});
 });
 

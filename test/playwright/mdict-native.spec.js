@@ -254,6 +254,41 @@ test('MDX audio-only resources survive import, reopening and a real media-link c
     await reopened.close();
 });
 
+test('MDX definition lists and alternate MDD links survive import and Search rendering', async ({page, extensionId}) => {
+    const title = 'MDict definition list';
+    const extensionBaseUrl = `chrome-extension://${extensionId}`;
+    const png = makeFixturePng([60, 140, 30, 255]);
+    const mdx = makeMdictFixture([{
+        key: '辞書',
+        value: [
+            '<title>metadata</title><dl><dt>日本語</dt><dd>dictionary</dd><dd>lexicon</dd></dl>',
+            '<section hidden>hidden entry</section><a href="absent.png">unavailable</a>',
+            '<video><source src="missing.mp4"><source src="100%%20%E7%8C%AB.mp4">clip</video>',
+            '<img src="100%%20%E7%8C%AB.png">',
+        ].join(''),
+    }], {title, recordBlockSize: 11});
+    const video = Buffer.from([1, 2, 3, 4]);
+    const mdd = makeMdictFixture([{key: '100% 猫.png', value: png}, {key: '100% 猫.mp4', value: video}], {mdd: true});
+    await importFiles(page, extensionBaseUrl, [
+        {name: 'senses.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'senses.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.goto(`${extensionBaseUrl}/search.html`);
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await assertStoredMedia(page, title, 'mdict-media/100% 猫.png', png);
+    await assertStoredMedia(page, title, 'mdict-media/100% 猫.mp4', video);
+    await page.locator('#search-textbox').fill('辞書');
+    await page.locator('#search-button').click();
+    const entries = page.locator('#dictionary-entries');
+    await expect(entries.locator('[data-sc-tag="dt"]')).toHaveText('日本語', {timeout: 30_000});
+    await expect(entries.locator('[data-sc-tag="dd"]')).toHaveText(['dictionary', 'lexicon']);
+    await expect(entries).not.toContainText(/metadata|hidden entry/);
+    const missing = entries.locator('a.gloss-link').filter({hasText: 'unavailable'});
+    await expect(missing).toHaveCount(1);
+    await expect(missing).not.toHaveAttribute('href');
+    await expect(entries.locator('[data-sc-tag="video"]')).toHaveAttribute('href', '#');
+});
+
 test('MDX disabled audio elements omit audio resources but preserve audio fallback and video media', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict disabled audio element regression';

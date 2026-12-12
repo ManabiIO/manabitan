@@ -36,7 +36,11 @@ for (const {name, href, ambiguous, expected} of [
         const result = await createMdxImportData('css-link.mdx', {}, mdx.bytes, [{name: 'css-link.mdd', bytes: mdd.bytes}]);
         const bank = result.files.get('term_bank_1.json');
         assert.ok(bank instanceof Uint8Array);
-        assert.ok(new TextDecoder().decode(bank).includes(`media:mdict-media/${href}`));
+        const [row] = JSON.parse(new TextDecoder().decode(bank));
+        const [link] = row[5][0].content.content;
+        assert.equal(link.tag, 'a');
+        assert.deepEqual(link.content, ['CSS resource']);
+        assert.equal(link.href, expected ? `media:mdict-media/${href}` : '#');
         const path = `mdict-media/${href}`;
         if (expected) {
             assert.deepEqual(result.files.get(path), css, 'the emitted media link must have matching resource bytes');
