@@ -10,6 +10,10 @@ Call [`search(text)`](../ext/web/client.ts) for a compact preview. When `preview
 
 ## Storage ownership and recovery
 
+Calling `open()` again returns a fresh status snapshot after previously queued operations. Concurrent calls share a request when nothing else was queued between them.
+
+If `deleteDictionary()` reports `preferences_pending`, the database has committed the deletion but the settings file still needs updating. Lookups remain available. Once storage is writable, call `status()` to finish saving the settings and refresh the dictionary list. The worker also retries this step before another import or settings change, so a reinstall cannot inherit the deleted dictionary's disabled state. A later request that reports `preferences_blocked` has not run and can be retried.
+
 A dedicated Worker holds an exclusive Web Lock for the complete dictionary database lifetime, including SQLite's SAH pool and record/content sidecars. A second independent owner gets `storage_busy`; it must show this to the user and retry after the first owner closes. There is no in-memory persistence fallback. The lock is not released merely because a database method returns: worker teardown releases all remaining handles. Abrupt termination leaves the existing import journal for the next owner to recover.
 
 Import completion reports the actual committed result, bounded warnings and cancellation-after-commit separately. Cancelling before publication rolls back. Cancelling after successful publication is not reported as though the persisted dictionary had disappeared. Operation watchdogs terminate a stalled worker and require reopening/recovery, rather than retaining an invisible permanent owner.

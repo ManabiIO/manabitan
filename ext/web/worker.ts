@@ -22,6 +22,7 @@ const pending: Request[] = [];
 const ids = new Set<number>();
 let preferenceDirectory: FileSystemDirectoryHandle | undefined;
 let preferences: Preferences = {version: 1, disabled: [], defaultChoice: 'unasked', defaultTitle: null};
+let pendingDeletionPreferences: Preferences | null = null;
 
 /**
  *
@@ -55,6 +56,26 @@ async function writePreferences(next: Preferences) {
     }
     preferences = next;
 }
+
+/**
+ * The database deletion has already committed. Keep this snapshot until
+ * OPFS accepts it so a same-title reinstall cannot revive stale settings.
+ * @param next
+ */
+async function saveDeletionPreferences(next: Preferences) {
+    const retry = pendingDeletionPreferences !== null;
+    pendingDeletionPreferences = next;
+    try {
+        await writePreferences(next);
+        pendingDeletionPreferences = null;
+    } catch {
+        if (retry) {
+            throw new WebRuntimeError('preferences_blocked', 'The previous deletion still has unsaved settings. Retry this request when storage is writable.');
+        }
+        throw new WebRuntimeError('preferences_pending', 'Dictionary deleted. Could not save the updated settings. Retry when storage is writable.');
+    }
+}
+
 /**
  *
  */
@@ -64,9 +85,13 @@ async function initializeStorage() {
     try {
         const file = await (await preferenceDirectory.getFileHandle('preferences.json')).getFile();
         if (file.size > MAX_PREFERENCE_BYTES) {throw new Error('Dictionary settings are too large');}
-        const value: unknown = parseJson(await file.text());
-        validatePreferences(value);
-        preferences = value;
+        // getFileHandle creates an empty file before the first writer closes.
+        // Only this exact state is equivalent to no committed preferences.
+        if (file.size > 0) {
+            const value: unknown = parseJson(await file.text());
+            validatePreferences(value);
+            preferences = value;
+        }
     } catch (error) {
         if (!(error instanceof DOMException && error.name === 'NotFoundError')) {throw error;}
     }
@@ -161,6 +186,11 @@ async function lookupOptions(): Promise<FindTermsOptions> {
 async function dispatch(request: Request): Promise<unknown> {
     if (request.operation === 'open') {return open();}
     if (!ready) {throw new WebRuntimeError('not_open', 'Open the persistent dictionary runtime first');}
+    // Keep lookups available while a previous deletion awaits a settings write.
+    if (pendingDeletionPreferences && !['lookup', 'search', 'media'].includes(request.operation)) {
+        await saveDeletionPreferences(pendingDeletionPreferences);
+        abortIfCancelled();
+    }
     const p = record(request.parameters) ? request.parameters : {};
     switch (request.operation) {
         case 'status': return status();
@@ -243,7 +273,8 @@ async function dispatch(request: Request): Promise<unknown> {
             // dictionary must not pay that cost unless the user searches definitions.
             // Cancellation during commit is not a rollback. Report the committed
             // result; the caller must not claim that this dictionary was removed.
-            return {summary: imported.result, warnings: imported.errors.map((error) => error.message).slice(0, 8), cancelledAfterCommit: !!current?.cancelled, status: await status()};
+            const committedStatus = await status();
+            return {summary: imported.result, warnings: imported.errors.map((error) => error.message).slice(0, 8), cancelledAfterCommit: !!current?.cancelled, status: committedStatus};
         }
         case 'delete': {
             // Imports may have longer titles than preferences allow. Never
@@ -258,7 +289,7 @@ async function dispatch(request: Request): Promise<unknown> {
             // Only change deletion preferences after storage commits. A
             // reinstall of the same title must not inherit a disabled flag.
             const next = preferencesAfterDeletion(preferences, title);
-            if (next !== preferences) {await writePreferences(next);}
+            if (next !== preferences) {await saveDeletionPreferences(next);}
             return status();
         }
         case 'enable': {

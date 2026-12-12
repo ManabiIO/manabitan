@@ -53,7 +53,8 @@ export class ManabiTanWebClient {
     /**
      *
      */
-    private opened?: Promise<Status>;
+    private opening?: {id: number, promise: Promise<Status>};
+    private ready = false;
     constructor() {
         /**
          *
@@ -206,18 +207,27 @@ export class ManabiTanWebClient {
      */
     open(): Promise<Status> {
         if (this.stopped) {return Promise.reject(new WebRuntimeError('closed', 'Dictionary runtime is closed'));}
-        this.opened ??= this.call<Status>('open', {}).catch((error: Error) => {
-            if (!this.stopped && error instanceof WebRuntimeError && error.code === 'storage_busy') {
-                // The lock was never acquired. Keep this worker available so
-                // the same client can retry after another Reader tab releases it.
-                delete this.opened;
-            } else {
-                // Failed initialization may still own storage resources.
+        // Adjacent opens share a request. After any intervening operation
+        // queue a fresh snapshot behind it, even during initialization.
+        if (this.opening?.id === this.nextId - 1) {return this.opening.promise;}
+        const id = this.nextId;
+        const initialize = !this.ready && !this.opening;
+        const request = initialize ? this.call<Status>('open', {}) : this.status();
+        const promise = request.then((status) => {
+            this.ready = true;
+            return status;
+        }, (error: Error) => {
+            // A busy worker can retry. During shutdown close owns teardown
+            // and must still receive its acknowledgement after an open error.
+            if (initialize && !this.stopped && !(error instanceof WebRuntimeError && error.code === 'storage_busy')) {
                 this.fail(error);
             }
             throw error;
+        }).finally(() => {
+            if (this.opening?.id === id) {delete this.opening;}
         });
-        return this.opened;
+        this.opening = {id, promise};
+        return promise;
     }
 
     /**
