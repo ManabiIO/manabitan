@@ -20,6 +20,8 @@ import {EventDispatcher} from '../../core/event-dispatcher.js';
 import {EventListenerCollection} from '../../core/event-listener-collection.js';
 import {log} from '../../core/log.js';
 import {ExtensionError} from '../../core/extension-error.js';
+import {isObjectNotArray} from '../../core/object-utilities.js';
+import {deepEqual} from '../../core/utilities.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {
     getDataTransmissionConsentStateFromOptionsFull,
@@ -27,20 +29,6 @@ import {
     normalizeDataTransmissionConsentState,
 } from '../../data/data-transmission-consent-util.js';
 import {AudioSystem} from '../../media/audio-system.js';
-
-/**
- * The settings API resolves with per-target errors as well as rejecting transport
- * failures. Both must reach the caller's rollback/reconciliation path.
- * @param {Promise<import('settings-controller').ModifyResult[]>} promise
- * @returns {Promise<void>}
- * @throws {Error}
- */
-async function requireSuccessfulSettingsChange(promise) {
-    const results = await promise;
-    for (const {error} of results) {
-        if (typeof error !== 'undefined') { throw ExtensionError.deserialize(error); }
-    }
-}
 
 /**
  * Keep optimistic edits ordered and roll a failed latest edit back to the last
@@ -89,6 +77,8 @@ export class AudioController extends EventDispatcher {
         this._audioSourceAddButton = querySelectorNotNull(document, '#audio-source-add');
         /** @type {AudioSourceEntry[]} */
         this._audioSourceEntries = [];
+        /** @type {import('settings').AudioSourceOptions[]} */
+        this._savedSources = [];
         /** @type {import('core').TokenObject} */
         this._audioSourcesToken = {};
         /** @type {?import('settings').OptionsContext} */
@@ -169,18 +159,9 @@ export class AudioController extends EventDispatcher {
             this._audioSourceEntries.splice(index, 1);
             entry.cleanup();
             this._updateSourceOrder();
-            try {
-                await requireSuccessfulSettingsChange(this._settingsController.modifyProfileSettings([{
-                    action: 'splice',
-                    path: 'audio.sources',
-                    start: index,
-                    deleteCount: 1,
-                    items: [],
-                }]));
-            } catch (error) {
-                await this._refreshAudioSources(true);
-                throw error;
-            }
+            const next = [...this._savedSources];
+            next.splice(index, 1);
+            await this._saveSources(next, true);
         });
     }
 
@@ -224,28 +205,70 @@ export class AudioController extends EventDispatcher {
         // Earlier field writes settle before this snapshot is read. Later
         // edits retire an unsent snapshot, or follow the optimistically
         // moved row after this write finishes. Never send indices in parallel.
-        await this._settingsController.getOptions();
+        const options = await this._settingsController.getOptions();
         if (!this._isAudioSourcesUpdateCurrent(token, optionsContext)) { return; }
-        const audio = {sources: this._audioSourceEntries.map((entry) => entry.getSourceOptions())};
+        if (!deepEqual(options.audio.sources, this._savedSources)) {
+            this._onOptionsChanged({options, optionsContext});
+            return;
+        }
+        const next = [...this._savedSources];
         const sourceIndex = source.index;
         const targetIndex2 = target.index;
-        if (sourceIndex >= audio.sources.length || targetIndex2 >= audio.sources.length) { return; }
-        const item = audio.sources.splice(sourceIndex, 1)[0];
-        audio.sources.splice(targetIndex2, 0, item);
+        const [item] = next.splice(sourceIndex, 1);
+        next.splice(targetIndex2, 0, item);
         this._audioSourceEntries.splice(sourceIndex, 1);
         this._audioSourceEntries.splice(targetIndex2, 0, source);
         this.invalidateSourceUpdates();
         this._closeSourceMoveModal();
         this._updateSourceOrder();
+        await this._saveSources(next, true);
+    }
+
+    /**
+     * Derive each write from acknowledged values. A row index alone cannot
+     * identify a source after another settings page edits the same list.
+     * @param {AudioSourceEntry} entry
+     * @param {'type'|'url'|'voice'} field
+     * @param {string} value
+     */
+    async saveSourceField(entry, field, value) {
+        await this.queueSourceMutation(async () => {
+            if (!this.isSourceCurrent(entry)) { return; }
+            const next = [...this._savedSources];
+            next[entry.index] = {...next[entry.index], [field]: value};
+            await this._saveSources(next, false);
+        });
+    }
+
+    /**
+     * @param {import('settings').AudioSourceOptions[]} next
+     * @param {boolean} structural
+     */
+    async _saveSources(next, structural) {
+        const context = this._audioSourcesOptionsContext;
         try {
-            await requireSuccessfulSettingsChange(this._settingsController.modifyProfileSettings([{
+            const [result] = await this._settingsController.modifyProfileSettings([{
                 action: 'set',
                 path: 'audio.sources',
-                value: audio.sources,
-            }]));
+                expectedValue: this._savedSources,
+                value: next,
+            }]);
+            if (!result) { throw new Error('Missing audio source save result'); }
+            if (result.error) { throw ExtensionError.deserialize(result.error); }
         } catch (error) {
-            await this._refreshAudioSources(true);
+            const stale = error instanceof ExtensionError && isObjectNotArray(error.data) && error.data.code === 'stale';
+            if ((structural || stale) && deepEqual(context, this._settingsController.getOptionsContext())) {
+                await this._refreshAudioSources(true);
+            }
             throw error;
+        }
+
+        if (this._audioSourcesOptionsContext === context) {
+            this._savedSources = next;
+        } else if (deepEqual(context, this._settingsController.getOptionsContext())) {
+            // A profile can be revisited before a save settles. Refresh the
+            // newly rendered rows before accepting any queued indices.
+            await this._refreshAudioSources(true);
         }
     }
 
@@ -256,19 +279,7 @@ export class AudioController extends EventDispatcher {
      * @returns {Promise<void>}
      */
     queueSourceMutation(callback) {
-        const promise = this._audioSourceMutationPromise.then(async () => {
-            const context = this._audioSourcesOptionsContext;
-            await callback();
-            // A profile can be revisited before an earlier in-flight save settles.
-            // Its newly loaded rows may predate that save, even though this queue
-            // serialized every write. Reconcile before admitting queued indices.
-            if (
-                context !== null && this._audioSourcesOptionsContext !== context &&
-                context.index === this._settingsController.getOptionsContext().index
-            ) {
-                await this._refreshAudioSources(true);
-            }
-        });
+        const promise = this._audioSourceMutationPromise.then(callback);
         this._audioSourceMutationPromise = promise.catch(() => {});
         return promise;
     }
@@ -280,7 +291,7 @@ export class AudioController extends EventDispatcher {
     isSourceCurrent(entry) {
         return this._audioSourceEntries[entry.index] === entry &&
         this._audioSourcesOptionsContext !== null &&
-        this._audioSourcesOptionsContext.index === this._settingsController.getOptionsContext().index;
+        deepEqual(this._audioSourcesOptionsContext, this._settingsController.getOptionsContext());
     }
 
     /** */
@@ -308,7 +319,7 @@ export class AudioController extends EventDispatcher {
      * @param {import('settings-controller').EventArgument<'optionsChanged'>} details
      */
     _onOptionsChanged({options, optionsContext}) {
-        if (optionsContext.index !== this._settingsController.getOptionsContext().index) { return; }
+        if (!deepEqual(optionsContext, this._settingsController.getOptionsContext())) { return; }
         this._audioSourcesToken = {};
         this._audioSourcesOptionsContext = {...optionsContext};
         this._closeSourceMoveModal();
@@ -318,6 +329,7 @@ export class AudioController extends EventDispatcher {
         } = options;
 
         this._language = language;
+        this._savedSources = sources.map((source) => ({...source}));
 
         for (const entry of this._audioSourceEntries) {
             entry.cleanup();
@@ -345,7 +357,7 @@ export class AudioController extends EventDispatcher {
      */
     _isAudioSourcesUpdateCurrent(token, optionsContext) {
         return this._audioSourcesToken === token &&
-        optionsContext.index === this._settingsController.getOptionsContext().index;
+        deepEqual(optionsContext, this._settingsController.getOptionsContext());
     }
 
     /** */
@@ -512,28 +524,17 @@ export class AudioController extends EventDispatcher {
     /** */
     async _addAudioSource() {
         const context = this._audioSourcesOptionsContext;
-        if (context === null || context.index !== this._settingsController.getOptionsContext().index) { return; }
+        if (context === null || !deepEqual(context, this._settingsController.getOptionsContext())) { return; }
         this.invalidateSourceUpdates();
         this._closeSourceMoveModal();
         await this.queueSourceMutation(async () => {
-            if (this._audioSourcesOptionsContext !== context || context.index !== this._settingsController.getOptionsContext().index) { return; }
+            if (this._audioSourcesOptionsContext !== context || !deepEqual(context, this._settingsController.getOptionsContext())) { return; }
             const type = this._getUnusedAudioSourceType();
             /** @type {import('settings').AudioSourceOptions} */
             const source = {type, url: '', voice: ''};
             const index = this._audioSourceEntries.length;
             this._createAudioSourceEntry(index, source);
-            try {
-                await requireSuccessfulSettingsChange(this._settingsController.modifyProfileSettings([{
-                    action: 'splice',
-                    path: 'audio.sources',
-                    start: index,
-                    deleteCount: 0,
-                    items: [source],
-                }]));
-            } catch (error) {
-                await this._refreshAudioSources(true);
-                throw error;
-            }
+            await this._saveSources([...this._savedSources, source], true);
         });
     }
 
@@ -565,7 +566,7 @@ export class AudioController extends EventDispatcher {
             this._isAudioSourcesUpdateCurrent(token, optionsContext) ||
             (
                 recoveringMutation && this._audioSourcesOptionsContext === sourcesContext &&
-                optionsContext.index === this._settingsController.getOptionsContext().index
+                deepEqual(optionsContext, this._settingsController.getOptionsContext())
             )
         ) {
             this._onOptionsChanged({options, optionsContext});
@@ -825,7 +826,7 @@ class AudioSourceEntry {
             this._type = value2;
             this._typeSelect.value = value2;
             this._updateTypeParameter();
-        }, () => this._saveSetting('type', value));
+        }, () => this._parent.saveSourceField(this, 'type', value));
     }
 
     /**
@@ -837,7 +838,7 @@ class AudioSourceEntry {
         await changeAudioSetting(this._urlChangeState, value, (value2) => {
             this._url = value2;
             this._urlInput.value = value2;
-        }, () => this._saveSetting('url', value));
+        }, () => this._parent.saveSourceField(this, 'url', value));
     }
 
     /**
@@ -849,20 +850,7 @@ class AudioSourceEntry {
         await changeAudioSetting(this._voiceChangeState, value, (value2) => {
             this._voice = value2;
             this._voiceSelect.value = value2;
-        }, () => this._saveSetting('voice', value));
-    }
-
-    /**
-     * @param {'type'|'url'|'voice'} field
-     * @param {string} value
-     */
-    async _saveSetting(field, value) {
-        await this._parent.queueSourceMutation(async () => {
-            // A queued edit may outlive its source row or profile. Resolve the
-            // index only after earlier structural writes have settled.
-            if (!this._parent.isSourceCurrent(this)) { return; }
-            await requireSuccessfulSettingsChange(this._parent.settingsController.setProfileSetting(`audio.sources[${this._index}].${field}`, value));
-        });
+        }, () => this._parent.saveSourceField(this, 'voice', value));
     }
 
     /** */

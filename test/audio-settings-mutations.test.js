@@ -209,6 +209,58 @@ for (const [method, property, input, value, previous] of [
     });
 }
 
+for (const action of ['move', 'remove', 'add', 'field']) {
+    test(`a concurrent source replacement survives a stale ${action} in another settings page`, async () => {
+        const {controller, state, entries, urls} = await setup();
+        // The other tab saves after our last read, before the backend admits
+        // the mutation. The notification has not reached this page yet.
+        state.save = async () => {
+            state.stored = options(['X', 'B', 'C']);
+            const [target] = /** @type {import('settings-modifications').ModificationSet[]} */ (state.writes[0].targets);
+            if (JSON.stringify(target.expectedValue) !== JSON.stringify(state.stored.audio.sources)) {
+                if (!Object.hasOwn(target, 'expectedValue')) { return [{result: true}]; }
+                return [{error: {name: 'ExtensionError', message: 'Setting value changed before update', stack: '', data: {code: 'stale'}}}];
+            }
+            return [{result: target.value}];
+        };
+        const entry = entries()[0];
+        const request = (() => {
+            switch (action) {
+                case 'move': return controller.moveAudioSourceOptions(0, 2);
+                case 'remove': return controller.removeSource(entry);
+                case 'add': return controller._addAudioSource();
+                default: return entry._setUrl('belongs-to-A');
+            }
+        })();
+        await expect(request).rejects.toThrow('Setting value changed before update');
+        expect(state.writes[0].targets).toMatchObject([{action: 'set', path: 'audio.sources', expectedValue: options().audio.sources}]);
+        expect(urls()).toEqual(['X', 'B', 'C']);
+        expect(state.writes).toHaveLength(1);
+    });
+}
+
+test('the move read must not overwrite an already changed list', async () => {
+    const {controller, state, urls} = await setup();
+    state.stored = options(['X', 'Y']);
+    const reads = state.reads;
+    await controller.moveAudioSourceOptions(0, 1);
+    expect(state.reads).toBe(reads + 1);
+    expect(state.writes).toEqual([]);
+    expect(urls()).toEqual(['X', 'Y']);
+});
+
+test('a stale profile with a recycled index cannot edit or refresh the new profile', async () => {
+    const {controller, state, entries, urls} = await setup();
+    const old = entries()[0];
+    const getOptionsContext = vi.spyOn(controller.settingsController, 'getOptionsContext').mockReturnValue({index: 0, profileId: 'new'});
+    await old._setUrl('wrong');
+    await controller._addAudioSource();
+    expect(state.writes).toEqual([]);
+    controller._onOptionsChanged({options: options(['current']), optionsContext: getOptionsContext()});
+    controller._onOptionsChanged({options: options(['obsolete']), optionsContext: {index: 0, profileId: 'old'}});
+    expect(urls()).toEqual(['current']);
+});
+
 test('a removed source cannot delete the next source through its obsolete numeric index', async () => {
     const {controller, state, entries, urls} = await setup();
     const removed = entries()[0];
@@ -388,7 +440,7 @@ test('healthy rapid field edits persist in order and retain the latest visible v
         return entry._setUrl(value);
     });
     await Promise.all(requests);
-    expect(state.writes.map(({targets}) => /** @type {{value: string}[]} */ (targets)[0].value)).toEqual(['first', 'second', 'third']);
+    expect(state.writes.map(({targets}) => /** @type {{value: import('settings').AudioSourceOptions[]}[]} */ (targets)[0].value[0].url)).toEqual(['first', 'second', 'third']);
     expect(Reflect.get(entry, '_urlInput').value).toBe('third');
 });
 
@@ -490,7 +542,10 @@ test('an edit during a sent reorder follows its row to the new persisted index',
     await Promise.all([move, edit]);
     expect(earlyWrites).toBe(1);
     expect(state.writes.length).toBe(2);
-    expect(state.writes[1].targets).toEqual([{action: 'set', path: 'audio.sources[0].url', value: 'updated-B'}]);
+    const expectedValue = options(['B', 'C', 'A']).audio.sources;
+    const value = structuredClone(expectedValue);
+    value[0].url = 'updated-B';
+    expect(state.writes[1].targets).toEqual([{action: 'set', path: 'audio.sources', expectedValue, value}]);
     expect(urls()).toEqual(['updated-B', 'C', 'A']);
 });
 
@@ -577,5 +632,8 @@ test('failed authoritative recovery prevents queued edits from using unverified 
     state.save = async () => [{result: true}];
     await entries()[1]._setUrl('recovered-B');
     expect(state.writes.length).toBe(2);
-    expect(state.writes[1].targets).toEqual([{action: 'set', path: 'audio.sources[1].url', value: 'recovered-B'}]);
+    const expectedValue = options(['A', 'B', 'C']).audio.sources;
+    const value = structuredClone(expectedValue);
+    value[1].url = 'recovered-B';
+    expect(state.writes[1].targets).toEqual([{action: 'set', path: 'audio.sources', expectedValue, value}]);
 });

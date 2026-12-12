@@ -98,8 +98,10 @@ async function setup(window, sources) {
             `;
             return /** @type {HTMLElement} */ (node.firstElementChild);
         }),
-        modifyProfileSettings: vi.fn().mockResolvedValue([]),
-        setProfileSetting: vi.fn().mockResolvedValue([]),
+        modifyProfileSettings: vi.fn(async ([target]) => {
+            sources = structuredClone(target.value);
+            return [{result: target.value}];
+        }),
         on: vi.fn(),
     });
     const modalController = /** @type {import('../ext/js/pages/settings/modal-controller.js').ModalController} */ (/** @type {unknown} */ ({
@@ -130,8 +132,8 @@ test('overlapping entry writes are serialized and the newest value survives an o
     ]);
     const first = deferred();
     const second = deferred();
-    const setProfileSetting = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.setProfileSetting);
-    setProfileSetting
+    const modifyProfileSettings = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.modifyProfileSettings);
+    modifyProfileSettings
         .mockImplementationOnce(() => first.promise)
         .mockImplementationOnce(() => second.promise);
 
@@ -142,16 +144,17 @@ test('overlapping entry writes are serialized and the newest value survives an o
     const secondWrite = entry._setUrl('https://second.example');
     await flush();
 
-    expect(setProfileSetting).toHaveBeenCalledTimes(1);
-    expect(setProfileSetting).toHaveBeenNthCalledWith(1, 'audio.sources[0].url', 'https://first.example');
+    expect(modifyProfileSettings).toHaveBeenCalledTimes(1);
+    expect(modifyProfileSettings.mock.calls[0][0][0].value[0].url).toBe('https://first.example');
 
     const failure = new Error('first save failed');
     first.reject(failure);
     await flush();
-    expect(setProfileSetting).toHaveBeenCalledTimes(2);
-    expect(setProfileSetting).toHaveBeenNthCalledWith(2, 'audio.sources[0].url', 'https://second.example');
+    expect(modifyProfileSettings).toHaveBeenCalledTimes(2);
+    expect(modifyProfileSettings.mock.calls[1][0][0].expectedValue[0].url).toBe('https://old.example');
+    expect(modifyProfileSettings.mock.calls[1][0][0].value[0].url).toBe('https://second.example');
 
-    second.resolve([]);
+    second.resolve([{result: true}]);
     expect(await firstWrite).toBe(failure);
     await secondWrite;
     expect(entry._url).toBe('https://second.example');
@@ -165,7 +168,6 @@ test('an edit of a surviving row waits for removal and uses its new index', asyn
     ]);
     const removal = deferred();
     const modifyProfileSettings = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.modifyProfileSettings);
-    const setProfileSetting = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.setProfileSetting);
     modifyProfileSettings.mockImplementationOnce(() => removal.promise);
 
     const removedEntry = controller._audioSourceEntries[0];
@@ -177,13 +179,14 @@ test('an edit of a surviving row waits for removal and uses its new index', asyn
     survivingEntry._urlInput.value = 'https://two-new.example';
     const editPromise = survivingEntry._setUrl('https://two-new.example');
     await flush();
-    expect(setProfileSetting).not.toHaveBeenCalled();
+    expect(modifyProfileSettings).toHaveBeenCalledOnce();
 
-    removal.resolve([]);
+    removal.resolve([{result: true}]);
     await removePromise;
     await editPromise;
-    expect(setProfileSetting).toHaveBeenCalledOnce();
-    expect(setProfileSetting).toHaveBeenCalledWith('audio.sources[0].url', 'https://two-new.example');
+    expect(modifyProfileSettings).toHaveBeenCalledTimes(2);
+    expect(modifyProfileSettings.mock.calls[1][0][0].expectedValue[0].url).toBe('https://two.example');
+    expect(modifyProfileSettings.mock.calls[1][0][0].value[0].url).toBe('https://two-new.example');
     expect(survivingEntry.index).toBe(0);
     expect(survivingEntry._url).toBe('https://two-new.example');
 });
@@ -195,7 +198,6 @@ test('an edit of a moved row waits for the reorder and follows that source to it
     ]);
     const move = deferred();
     const modifyProfileSettings = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.modifyProfileSettings);
-    const setProfileSetting = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.setProfileSetting);
     modifyProfileSettings.mockImplementationOnce(() => move.promise);
 
     const movedEntry = controller._audioSourceEntries[0];
@@ -207,14 +209,15 @@ test('an edit of a moved row waits for the reorder and follows that source to it
     movedEntry._urlInput.value = 'https://one-new.example';
     const editPromise = movedEntry._setUrl('https://one-new.example');
     await flush();
-    expect(setProfileSetting).not.toHaveBeenCalled();
+    expect(modifyProfileSettings).toHaveBeenCalledOnce();
 
-    move.resolve([]);
+    move.resolve([{result: true}]);
     await movePromise;
     await editPromise;
     expect(controller._audioSourceEntries).toEqual([otherEntry, movedEntry]);
     expect(movedEntry.index).toBe(1);
-    expect(setProfileSetting).toHaveBeenCalledWith('audio.sources[1].url', 'https://one-new.example');
+    expect(modifyProfileSettings.mock.calls[1][0][0].expectedValue[1].url).toBe('https://one.example');
+    expect(modifyProfileSettings.mock.calls[1][0][0].value[1].url).toBe('https://one-new.example');
     expect(controller._audioSourceContainer.children[1]).toBe(movedEntry.node);
 });
 
@@ -346,9 +349,8 @@ test('a successful edit refreshes after a same-profile options rebuild races its
         {type: 'custom', url: 'https://old.example', voice: ''},
     ]);
     const write = deferred();
-    const setProfileSetting = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.setProfileSetting);
     const getOptions = /** @type {ReturnType<typeof vi.fn>} */ (settingsController.getOptions);
-    setProfileSetting.mockImplementationOnce(() => write.promise);
+    settingsController.modifyProfileSettings.mockImplementationOnce(() => write.promise);
     getOptions.mockResolvedValue(profileOptions([{type: 'custom', url: 'https://new.example', voice: ''}]));
 
     const entry = controller._audioSourceEntries[0];
@@ -360,7 +362,7 @@ test('a successful edit refreshes after a same-profile options rebuild races its
     });
     expect(controller._audioSourceEntries[0]._url).toBe('https://old.example');
 
-    write.resolve([]);
+    write.resolve([{result: true}]);
     await edit;
 
     expect(controller._audioSourceEntries).toHaveLength(1);
@@ -387,7 +389,7 @@ test('a successful removal refreshes after a stale options rebuild reintroduces 
     });
     expect(controller._audioSourceEntries).toHaveLength(2);
 
-    write.resolve([]);
+    write.resolve([{result: true}]);
     await removal;
 
     expect(controller._audioSourceEntries).toHaveLength(1);
@@ -415,7 +417,7 @@ test('a successful add refreshes after a stale options rebuild drops the pending
     });
     expect(controller._audioSourceEntries).toHaveLength(1);
 
-    write.resolve([]);
+    write.resolve([{result: true}]);
     await addition;
 
     expect(controller._audioSourceEntries).toHaveLength(2);
@@ -446,7 +448,7 @@ test('a successful move refreshes after a stale options rebuild wins the DOM rac
         'https://two.example',
     ]);
 
-    write.resolve([]);
+    write.resolve([{result: true}]);
     await move;
 
     expect(controller._audioSourceEntries.map((entry) => entry._url)).toEqual([
