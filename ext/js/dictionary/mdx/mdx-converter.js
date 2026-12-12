@@ -22,6 +22,7 @@ import {
 } from '../../../lib/zip.js';
 import * as parse5 from '../../../lib/parse5.js';
 import {base64ToArrayBuffer} from '../../data/array-buffer-util.js';
+import {getImageMediaTypeFromFileName} from '../../media/media-util.js';
 import {MDX} from './vendor/js-mdict/mdx.js';
 import {MDD} from './vendor/js-mdict/mdd.js';
 import mdictCommon from './vendor/js-mdict/utils.js';
@@ -62,6 +63,10 @@ const ZipWriter = /** @type {typeof import('@zip.js/zip.js').ZipWriter} */ (/** 
  */
 
 /**
+ * @typedef {{dictionaryIndex: number, item: MdictKeyword, bytes?: Uint8Array|null}} MddAssetRecord
+ */
+
+/**
  * @typedef {{attrs?: Array<{name: string, value: string}>, childNodes?: unknown[], tagName: string}} Parse5ElementNode
  */
 
@@ -76,7 +81,7 @@ const ZipWriter = /** @type {typeof import('@zip.js/zip.js').ZipWriter} */ (/** 
 const MDX_GLOSSARY_ROOT_CLASS = 'mdict-yomitan-content';
 const MDX_GLOSSARY_ENTRY_CLASS_PREFIX = 'mdict-yomitan-entry-';
 // Conversion walks every definition, so cache decompressed MDX record blocks.
-// MDD resource lookup remains lazy and uncached.
+// MDD record blocks remain uncached. Only referenced assets and CSS are read.
 const MDX_IMPORT_RECORD_BLOCK_CACHE_BYTES = 8 * 1024 * 1024;
 // One separately bounded slot for a repeatedly requested oversized block.
 const MDX_IMPORT_OVERSIZED_RECORD_BLOCK_CACHE_BYTES = 16 * 1024 * 1024;
@@ -317,7 +322,8 @@ class EmbeddedAssetCollector {
         if (decoded === null) { return null; }
         const {mediaType, data} = decoded;
         const extension = EMBEDDED_ASSET_EXTENSION_MAP.get(mediaType.split(';', 1)[0].trim().toLowerCase()) ?? '.bin';
-        const category = (mediaType.split('/', 1)[0] || 'asset').trim().toLowerCase();
+        const type = mediaType.split('/', 1)[0].trim().toLowerCase();
+        const category = /^[a-z0-9][a-z0-9.+_-]*$/u.test(type) ? type : 'asset';
         // Source resources and generated assets share the archive media root.
         // Reserve both exact and case-folded source keys before assigning a path.
         let key;
@@ -346,9 +352,9 @@ class MddAssetResolver {
     constructor(mddSources) {
         /** @type {Array<MddDictionaryLike>} */
         this._dictionaries = [];
-        /** @type {Map<string, {dictionaryIndex: number, item: MdictKeyword}>} */
+        /** @type {Map<string, MddAssetRecord>} */
         this._records = new Map();
-        /** @type {Map<string, {dictionaryIndex: number, item: MdictKeyword}|null>} */
+        /** @type {Map<string, MddAssetRecord|null>} */
         this._recordsLowercase = new Map();
         /** @type {string[]} */
         this._cssKeys = [];
@@ -448,12 +454,16 @@ class MddAssetResolver {
             entry = this._recordsLowercase.get(key.toLowerCase()) ?? void 0;
         }
         if (typeof entry === 'undefined' || entry === null) { return null; }
+        // A term-bank image must be readable before its row is encoded. Reuse
+        // that exact result when writing files, including failed lookups.
+        if (typeof entry.bytes !== 'undefined') { return entry.bytes; }
         try {
-            return this._dictionaries[entry.dictionaryIndex]?.lookupRecordByKeyBlock(entry.item) ?? null;
+            entry.bytes = this._dictionaries[entry.dictionaryIndex]?.lookupRecordByKeyBlock(entry.item) ?? null;
         } catch (_error) {
             this._lookupErrorCount += 1;
-            return null;
+            entry.bytes = null;
         }
+        return entry.bytes;
     }
 
     /** */
@@ -478,23 +488,11 @@ function trimNullSuffix(value) {
 }
 
 /**
- * @param {string} value
- * @returns {string}
- */
-function escapeHtmlText(value) {
-    return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-}
-
-/**
  * @param {string} definition
  * @param {MdictHeader} header
  * @returns {string}
  */
 function prepareDefinitionMarkup(definition, header) {
-    const format = String(header.Format ?? '').trim().toLowerCase();
-    if (format === 'text') {
-        return `<pre>${escapeHtmlText(definition)}</pre>`;
-    }
     const styleSheet = header.StyleSheet;
     if (typeof styleSheet === 'object' && styleSheet !== null && !Array.isArray(styleSheet)) {
         return mdictCommon.substituteStylesheet(styleSheet, definition);
@@ -507,7 +505,9 @@ function prepareDefinitionMarkup(definition, header) {
  * @returns {string}
  */
 function normalizeAssetKey(rawKey) {
-    return rawKey.replaceAll('\\', '/').replace(/^\/+/u, '');
+    // MDD keys are filesystem paths, not URLs. Match the dot segments and
+    // directory separators used by references without decoding literal '%'.
+    return collapsePosixPath(rawKey);
 }
 
 /**
@@ -543,7 +543,9 @@ function collapsePosixPath(path) {
     for (const part of path.replaceAll('\\', '/').split('/')) {
         if (part === '' || part === '.') { continue; }
         if (part === '..') {
-            if (parts.length > 0) { parts.pop(); }
+            // Never let a path above the dictionary root shadow a real sibling.
+            if (parts.length === 0) { return ''; }
+            parts.pop();
             continue;
         }
         parts.push(part);
@@ -639,7 +641,8 @@ function decodeDataUrl(value) {
     const headerEnd = value.indexOf(',');
     if (headerEnd < 0) { return null; }
     const header = value.slice(5, headerEnd);
-    const payload = value.slice(headerEnd + 1);
+    const fragment = value.indexOf('#', headerEnd + 1);
+    const payload = value.slice(headerEnd + 1, fragment < 0 ? value.length : fragment);
     const parts = header.split(';').map((part) => part.trim());
     const mediaType = (parts.shift() || 'text/plain').toLowerCase();
     const isBase64 = parts.some((part) => part.toLowerCase() === 'base64');
@@ -1827,21 +1830,24 @@ function convertLinkHref(href, {assetPrefix, enableAudio, embeddedAssets, assetR
 
 /**
  * @param {Record<string, string>} attrs
- * @param {{assetPrefix: string, embeddedAssets: EmbeddedAssetCollector, assetReferences: Set<string>}} details
+ * @param {{assetPrefix: string, assetResolver: MddAssetResolver|null, embeddedAssets: EmbeddedAssetCollector, assetReferences: Set<string>}} details
  * @returns {Record<string, unknown>|null}
  */
-function createStructuredImage(attrs, {assetPrefix, embeddedAssets, assetReferences}) {
-    const src = attrs.src ?? '';
-    const lowerSrc = trimCssWhitespace(src).toLowerCase();
+function createStructuredImage(attrs, {assetPrefix, assetResolver, embeddedAssets, assetReferences}) {
+    const src = trimCssWhitespace(attrs.src ?? '');
     let path;
-    if (lowerSrc.startsWith('data:')) {
+    if (src.toLowerCase().startsWith('data:')) {
         path = embeddedAssets.registerDataUrl(src);
     } else {
         const assetKey = normalizeReferencedAssetKey(src, assetPrefix, null);
-        if (assetKey !== null) { assetReferences.add(assetKey); }
-        path = assetKey === null ? null : `${assetPrefix}${assetKey}`;
+        if (assetKey === null) { return null; }
+        assetReferences.add(assetKey);
+        // Keep missing keys for conversion notes. A dangling img would make
+        // the importer's mandatory image resolution fail the entire dictionary.
+        if (assetResolver === null || assetResolver.getBytes(assetKey) === null) { return null; }
+        path = `${assetPrefix}${assetKey}`;
     }
-    if (path === null) { return null; }
+    if (path === null || getImageMediaTypeFromFileName(path) === null) { return null; }
     /** @type {Record<string, unknown>} */
     const image = {tag: 'img', path, data: buildStructuredData(attrs, 'img')};
     const width = typeof attrs.width === 'string' && /^\d+$/u.test(attrs.width) ? Number.parseInt(attrs.width, 10) : Number.NaN;
@@ -1883,9 +1889,28 @@ function getDirectTextContent(parent) {
 }
 
 /**
+ * A structured link can represent one media source. An explicit src wins,
+ * followed by direct source children in document order.
+ * @param {Parse5ElementNode} element
+ * @param {Record<string, string>} attrs
+ * @returns {string}
+ */
+function getMediaSource(element, attrs) {
+    if (typeof attrs.src === 'string') { return attrs.src; }
+    for (const child of element.childNodes ?? []) {
+        if (!parse5.defaultTreeAdapter.isElementNode(child)) { continue; }
+        const source = /** @type {Parse5ElementNode} */ (child);
+        if (source.tagName !== 'source') { continue; }
+        const src = getElementAttributes(source).src;
+        if (typeof src === 'string' && trimCssWhitespace(src).length > 0) { return src; }
+    }
+    return '';
+}
+
+/**
  * @param {Parse5ParentNode} parent
  * @param {Array<unknown>} content
- * @param {{assetPrefix: string, enableAudio: boolean, embeddedAssets: EmbeddedAssetCollector, inlineStylesheets: Array<[string, string]>, assetReferences: Set<string>}} details
+ * @param {{assetPrefix: string, assetResolver: MddAssetResolver|null, enableAudio: boolean, embeddedAssets: EmbeddedAssetCollector, inlineStylesheets: Array<[string, string]>, assetReferences: Set<string>}} details
  */
 function appendStructuredContent(parent, content, details) {
     for (const child of parent.childNodes ?? []) {
@@ -1928,7 +1953,11 @@ function appendStructuredContent(parent, content, details) {
         }
         if (mappedTag === 'img') {
             const image = createStructuredImage(attrs, details);
-            if (image !== null) { content.push(image); }
+            if (image !== null) {
+                content.push(image);
+            } else if (typeof attrs.alt === 'string' && attrs.alt.length > 0) {
+                content.push(attrs.alt);
+            }
             continue;
         }
 
@@ -1952,7 +1981,9 @@ function appendStructuredContent(parent, content, details) {
         if (typeof attrs.title === 'string' && attrs.title.length > 0) { element.title = attrs.title; }
 
         if (mappedTag === 'a') {
-            const sourceHref = attrs.href ?? attrs.src ?? '';
+            const sourceHref = tagName === 'audio' || tagName === 'video' ?
+                getMediaSource(elementNode, attrs) :
+                attrs.href ?? attrs.src ?? '';
             element.href = tagName === 'audio' && !details.enableAudio ? '#' : convertLinkHref(sourceHref, details);
         } else if (mappedTag === 'td' || mappedTag === 'th') {
             const colSpan = typeof attrs.colspan === 'string' && /^\d+$/u.test(attrs.colspan) ? Number.parseInt(attrs.colspan, 10) : Number.NaN;
@@ -1997,26 +2028,33 @@ function appendStructuredContent(parent, content, details) {
 
 /**
  * @param {string} definition
+ * @param {MdictHeader} header
  * @param {{enableAudio: boolean, assetPrefix: string, assetResolver: MddAssetResolver|null, embeddedAssetCounter: {value: number}, embeddedAssetDataUrlCache: {entries: Array<{dataUrl: string, path: string, probe: number}>, retainedKeyBytes: number}, entryScopeClass: string}} options
  * @returns {{glossary: Record<string, unknown>, inlineStylesheets: Array<[string, string]>, embeddedAssets: Map<string, Uint8Array>, embeddedAssetDataUrlCacheEntries: Array<{dataUrl: string, path: string, probe: number}>, assetReferences: Set<string>}}
  */
-function convertDefinitionToStructuredContent(definition, options) {
+function convertDefinitionToStructuredContent(definition, header, options) {
     const embeddedAssets = new EmbeddedAssetCollector(options.assetPrefix, options.embeddedAssetCounter, options.embeddedAssetDataUrlCache, options.assetResolver);
     /** @type {Set<string>} */
     const assetReferences = new Set();
     /** @type {Array<[string, string]>} */
     const inlineStylesheets = [];
-    const fragmentResult = /** @type {unknown} */ (parse5.parseFragment(definition));
-    const fragment = /** @type {Parse5ParentNode} */ (fragmentResult);
     /** @type {unknown[]} */
     const content = [];
-    appendStructuredContent(fragment, content, {
-        assetPrefix: options.assetPrefix,
-        enableAudio: options.enableAudio,
-        embeddedAssets,
-        inlineStylesheets,
-        assetReferences,
-    });
+    if (String(header.Format ?? '').trim().toLowerCase() === 'text') {
+        // An HTML <pre> parser consumes the initial newline and normalizes
+        // carriage returns. Plain MDict records already contain literal text.
+        content.push({tag: 'div', data: {tag: 'pre'}, style: {whiteSpace: 'pre-wrap'}, content: [definition]});
+    } else {
+        const fragment = /** @type {Parse5ParentNode} */ (/** @type {unknown} */ (parse5.parseFragment(prepareDefinitionMarkup(definition, header))));
+        appendStructuredContent(fragment, content, {
+            assetPrefix: options.assetPrefix,
+            assetResolver: options.assetResolver,
+            enableAudio: options.enableAudio,
+            embeddedAssets,
+            inlineStylesheets,
+            assetReferences,
+        });
+    }
     const rootClass = inlineStylesheets.length > 0 ? `${MDX_GLOSSARY_ROOT_CLASS} ${options.entryScopeClass}` : MDX_GLOSSARY_ROOT_CLASS;
     return {
         glossary: {
@@ -2118,7 +2156,9 @@ function getFallbackRedirectTargets(redirects, keywords, normalizeRedirectKey) {
         if (redirects.has(term)) { exactTargets.add(term); }
     }
     for (const target of redirects.keys()) {
-        if (exactTargets.has(target)) { continue; }
+        // An empty redirect is unresolved, even when StripKey would otherwise
+        // match a punctuation-only headword.
+        if (target.length === 0 || exactTargets.has(target)) { continue; }
         const normalized = normalizeRedirectKey(target);
         const targets = fallbacks.get(normalized);
         if (typeof targets === 'undefined') {
@@ -2289,13 +2329,11 @@ export async function createMdxImportData(fileName, options, mdxBytes, mddSource
             const redirectDefinition = trimCssWhitespace(definition);
             if (redirectDefinition.startsWith('@@@LINK=')) {
                 const target = trimCssWhitespace(trimNullSuffix(redirectDefinition.slice(8)));
-                if (target.length > 0) {
-                    const aliases = redirects.get(target) ?? new Set();
-                    if (!aliases.has(term)) {
-                        aliases.add(term);
-                        redirects.set(target, aliases);
-                        redirectCount += 1;
-                    }
+                const aliases = redirects.get(target) ?? new Set();
+                if (!aliases.has(term)) {
+                    aliases.add(term);
+                    redirects.set(target, aliases);
+                    redirectCount += 1;
                 }
                 reportConvertProgress(processedEntries);
                 continue;
@@ -2303,8 +2341,7 @@ export async function createMdxImportData(fileName, options, mdxBytes, mddSource
 
             let converted;
             try {
-                const preparedDefinition = prepareDefinitionMarkup(definition, mdx.header);
-                converted = convertDefinitionToStructuredContent(preparedDefinition, {
+                converted = convertDefinitionToStructuredContent(definition, mdx.header, {
                     enableAudio,
                     assetPrefix,
                     assetResolver,

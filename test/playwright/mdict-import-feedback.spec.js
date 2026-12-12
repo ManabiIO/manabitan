@@ -46,7 +46,7 @@ test('MDX numeric sets retain resource precedence and show conversion notes sepa
     const red = makeFixturePng([255, 0, 0, 255]);
     const blue = makeFixturePng([0, 0, 255, 255]);
     const mdx = makeMdictFixture([
-        {key: 'cat', value: '<div>A complete definition<img src="shared.png"></div>'},
+        {key: 'cat', value: '<div>A complete definition<img src="shared.png"><img src="missing.png"></div>'},
         {key: 'orphan', value: '@@@LINK=absent'},
     ], {title, recordBlockSize: 7});
     const base = makeMdictFixture([{key: 'shared.png', value: red}], {mdd: true, recordBlockSize: 7});
@@ -81,6 +81,14 @@ test('MDX numeric sets retain resource precedence and show conversion notes sepa
     await expect(notes).toHaveAttribute('role', 'status');
     await expect(notes).toContainText('Book.2024.mdx');
     await expect(notes).toContainText('1 redirect alias could not be resolved');
+    await expect(notes).toContainText('1 referenced resource was not included');
+    const lookup = await api(page, 'termsFind', {
+        text: 'cat',
+        details: {matchType: 'exact', deinflect: false, primaryReading: ''},
+        optionsContext: {depth: 0, url: page.url()},
+    });
+    expect(JSON.stringify(lookup)).toContain('A complete definition');
+    expect(JSON.stringify(lookup)).not.toContain('missing.png');
     await expect(notes).toContainText('Installation status is shown separately');
     await expect(page.locator('#dictionary-error')).toBeHidden();
     const media = /** @type {Array<{content: string}>} */ (await api(page, 'getMedia', {
