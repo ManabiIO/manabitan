@@ -22,6 +22,75 @@ import {createDomTest} from './fixtures/dom-test.js';
 const test = createDomTest();
 
 describe('NestedPopupsController', () => {
+    /**
+     * @param {import('jsdom').DOMWindow} window
+     * @returns {{state: {profileId: string}, controller: NestedPopupsController, render: (depth: number) => void, setProfileSetting: ReturnType<typeof vi.fn>, getOptions: ReturnType<typeof vi.fn>}}
+     */
+    function setup(window) {
+        window.document.body.innerHTML = '<input id="nested-popups-enabled" type="checkbox"><input id="nested-popups-count" type="number"><div id="nested-popups-enabled-more-options"></div>';
+        const state = {index: 0, profileId: 'a'};
+        const getOptions = vi.fn().mockResolvedValue({scanning: {popupNestingMaxDepth: 2}});
+        const setProfileSetting = vi.fn().mockResolvedValue([{result: 1}]);
+        const settings = {getOptions, getOptionsContext: () => ({...state}), setProfileSetting, on: vi.fn()};
+        const controller = new NestedPopupsController(/** @type {import('../ext/js/pages/settings/settings-controller.js').SettingsController} */ (/** @type {unknown} */ (settings)));
+        const render = (/** @type {number} */ depth) => controller._onOptionsChanged({
+            options: /** @type {import('settings').ProfileOptions} */ ({scanning: {popupNestingMaxDepth: depth}}),
+            optionsContext: {...state},
+        });
+        return {state, controller, render, setProfileSetting, getOptions};
+    }
+
+    test('embedded save errors restore the last acknowledged depth', async ({window}) => {
+        const {controller, setProfileSetting} = setup(window);
+        await controller.prepare();
+        setProfileSetting.mockResolvedValueOnce([{error: {name: 'Error', message: 'Save denied', stack: ''}}]);
+        await expect(controller._setPopupNestingMaxDepth(0)).rejects.toThrow('Save denied');
+        expect(controller._nestedPopupsCount.value).toBe('2');
+        expect(controller._nestedPopupsEnabled.checked).toBe(true);
+    });
+
+    test('two rapid failed changes restore the saved value, never a failed optimistic edit', async ({window}) => {
+        const {controller, setProfileSetting} = setup(window);
+        await controller.prepare();
+        const gate = Promise.withResolvers();
+        setProfileSetting.mockReturnValueOnce(gate.promise).mockRejectedValueOnce(new Error('second'));
+        const first = controller._setPopupNestingMaxDepth(4).catch(() => {});
+        const next = controller._setPopupNestingMaxDepth(0).catch(() => {});
+        await Promise.resolve();
+        expect(setProfileSetting).toHaveBeenCalledOnce();
+        expect(controller._nestedPopupsEnabled.checked).toBe(false);
+        gate.reject(new Error('first'));
+        await Promise.all([first, next]);
+        expect(controller._nestedPopupsCount.value).toBe('2');
+    });
+
+    test('a profile replacement retires queued edits and protects the latest UI against rollback', async ({window}) => {
+        const {controller, setProfileSetting, render, state} = setup(window);
+        await controller.prepare();
+        const gate = Promise.withResolvers();
+        setProfileSetting.mockReturnValueOnce(gate.promise);
+        const first = controller._setPopupNestingMaxDepth(3).catch(() => {});
+        await Promise.resolve();
+        const second = controller._setPopupNestingMaxDepth(4);
+        state.profileId = 'b';
+        render(7);
+        gate.reject(new Error('old profile'));
+        await Promise.all([first, second]);
+        expect(controller._nestedPopupsCount.value).toBe('7');
+        expect(setProfileSetting).toHaveBeenCalledOnce();
+    });
+
+    test('a late startup read cannot replace a newer options event', async ({window}) => {
+        const {controller, getOptions, render} = setup(window);
+        const gate = Promise.withResolvers();
+        getOptions.mockReturnValueOnce(gate.promise);
+        const preparing = controller.prepare();
+        render(8);
+        gate.resolve({scanning: {popupNestingMaxDepth: 1}});
+        await preparing;
+        expect(controller._nestedPopupsCount.value).toBe('8');
+    });
+
     test('restores the previous nesting UI when saving fails', async ({window}) => {
         window.document.body.innerHTML = `
             <input id="nested-popups-enabled" type="checkbox">
