@@ -207,3 +207,28 @@ test('a resolved resume that leaves the context interrupted rejects instead of c
     assert.equal(stats.decodes, 1);
     audio.pause();
 });
+
+test('blocked autoplay settles without a gesture and a late resume cannot replay it', async () => {
+    vi.useFakeTimers();
+    try {
+        const {audio, context, stats} = setup('suspended');
+        await audio.prepare();
+        let settled = false;
+        const playback = assert.rejects(audio.play(), /timed out/).then(() => { settled = true; });
+        await vi.advanceTimersByTimeAsync(15_000);
+        assert.equal(settled, true);
+        await playback;
+        assert.equal(audio._playToken, null);
+        assert.equal(audio._playCleanup, null);
+        assert.equal(vi.getTimerCount(), 0);
+        context.state = 'running';
+        await audio.play();
+        context.resumes[0]?.resolve();
+        await flush();
+        assert.equal(stats.starts, 1);
+        assert.equal(stats.decodes, 1);
+        audio.pause();
+    } finally {
+        vi.useRealTimers();
+    }
+});
