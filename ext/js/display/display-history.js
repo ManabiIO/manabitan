@@ -55,6 +55,7 @@ export class DisplayHistory extends EventDispatcher {
         const stateObject = isObjectNotArray(state) ? state : null;
         /** @type {import('display-history').Entry} */
         this._current = this._createHistoryEntry(id, location.href, stateObject, dictionaryEntriesRestorable === true ? {dictionaryEntriesEvicted: true} : null, null);
+        this._historyMap.set(this._current.id, this._current);
     }
 
     /** @type {?import('display-history').EntryState} */
@@ -127,6 +128,11 @@ export class DisplayHistory extends EventDispatcher {
     pushState(state, content, url) {
         if (typeof url === 'undefined') { url = location.href; }
 
+        // Browser history can reject writes (for example, a rate limit or
+        // unserializable state). Keep the forward branch until the write succeeds.
+        const entry = this._createHistoryEntry(null, url, state, content, this._current);
+        this._writeHistoryEntry(entry, !this._useBrowserHistory);
+
         // A new branch also discards browser forward history. Release the
         // corresponding cached results instead of retaining unreachable entries.
         let abandoned = this._current.next;
@@ -138,26 +144,29 @@ export class DisplayHistory extends EventDispatcher {
             abandoned.next = null;
             abandoned = next;
         }
-        const entry = this._createHistoryEntry(null, url, state, content, this._current);
+        this._historyMap.set(entry.id, entry);
         this._current.next = entry;
         this._current = entry;
         this._pruneHistory();
-        this._updateHistoryFromCurrent(!this._useBrowserHistory);
+        this._triggerStateChanged(true);
     }
 
     /**
      * @param {?import('display-history').EntryState} state
      * @param {?import('display-history').EntryContent} content
      * @param {string} [url]
+     * @param {boolean} [clear] Clear navigable entries only once the browser accepts the replacement.
      */
-    replaceState(state, content, url) {
+    replaceState(state, content, url, clear = false) {
         if (typeof url === 'undefined') { url = location.href; }
 
+        this._writeHistoryEntry({...this._current, url, state, content}, true);
+        if (clear) { this.clear(); }
         this._current.url = url;
         this._current.state = state;
         this._current.content = content;
         this._pruneHistoryContent();
-        this._updateHistoryFromCurrent(true);
+        this._triggerStateChanged(true);
     }
 
     /** */
@@ -180,8 +189,9 @@ export class DisplayHistory extends EventDispatcher {
         } else {
             const target = forward ? this._current.next : this._current.previous;
             if (target === null) { return false; }
+            this._writeHistoryEntry(target, true);
             this._current = target;
-            this._updateHistoryFromCurrent(true);
+            this._triggerStateChanged(true);
         }
 
         return true;
@@ -195,10 +205,10 @@ export class DisplayHistory extends EventDispatcher {
     }
 
     /**
+     * @param {import('display-history').Entry} entry
      * @param {boolean} replace
      */
-    _updateHistoryFromCurrent(replace) {
-        const {id, state, content, url} = this._current;
+    _writeHistoryEntry({id, state, content, url}, replace) {
         // Keep the recovery intent, never the potentially large result set, in
         // browser history. Reloads and fully pruned entries lose memory caches.
         const dictionaryEntriesRestorable = Array.isArray(content?.dictionaryEntries) || content?.dictionaryEntriesEvicted === true;
@@ -207,7 +217,6 @@ export class DisplayHistory extends EventDispatcher {
         } else {
             history.pushState({id, state, dictionaryEntriesRestorable}, '', url);
         }
-        this._triggerStateChanged(true);
     }
 
     /** */
@@ -236,7 +245,7 @@ export class DisplayHistory extends EventDispatcher {
         // Fallback
         this._current.id = (typeof id === 'string' ? id : this._generateId());
         this._current.url = location.href;
-        this._current.state = /** @type {import('display-history').EntryState} */ (state);
+        this._current.state = isObjectNotArray(state) ? state : null;
         this._current.content = dictionaryEntriesRestorable ? {dictionaryEntriesEvicted: true} : null;
         this._clear();
     }
@@ -259,7 +268,6 @@ export class DisplayHistory extends EventDispatcher {
             state,
             content,
         };
-        this._historyMap.set(entry.id, entry);
         return entry;
     }
 
@@ -309,22 +317,26 @@ export class DisplayHistory extends EventDispatcher {
 
     /** */
     _pruneHistoryContent() {
-        let depth = 1;
-        /** @type {import('display-history').Entry|null} */
-        let entry = this._current;
-        while (entry !== null) {
-            if (depth > this._maxContentEntries && isObjectNotArray(entry.content)) {
-                const content = /** @type {Record<string, unknown>} */ (entry.content);
-                if (Array.isArray(content.dictionaryEntries)) {
-                    entry.content = {
-                        ...content,
-                        dictionaryEntries: void 0,
-                        dictionaryEntriesEvicted: true,
-                    };
+        // Replacing results after going back leaves forward entries reachable.
+        // Share one result budget across both directions, favoring recent back
+        // navigation and retaining recovery metadata for every evicted entry.
+        let remaining = this._maxContentEntries;
+        for (const forward of [false, true]) {
+            /** @type {import('display-history').Entry|null} */
+            let entry = forward ? this._current.next : this._current;
+            let depth = 0;
+            while (entry !== null) {
+                const {content} = entry;
+                if (Array.isArray(content?.dictionaryEntries)) {
+                    if (remaining > 0 && (forward || depth < this._maxContentEntries)) {
+                        --remaining;
+                    } else {
+                        entry.content = {...content, dictionaryEntries: void 0, dictionaryEntriesEvicted: true};
+                    }
                 }
+                entry = forward ? entry.next : entry.previous;
+                ++depth;
             }
-            entry = entry.previous;
-            ++depth;
         }
     }
 }

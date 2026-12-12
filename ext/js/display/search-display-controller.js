@@ -118,6 +118,8 @@ export class SearchDisplayController {
         this._clipboardUpdateSequence = 0;
         /** @type {number} */
         this._contentUpdateSequence = 0;
+        /** @type {boolean} */
+        this._hasContentUpdate = false;
         /** @type {string} */
         this._contentUpdateQuery = '';
         /** @type {ReturnType<typeof setTimeout>|null} */
@@ -226,6 +228,9 @@ export class SearchDisplayController {
             this._scheduleLiveSearch();
         });
         window.addEventListener('pagehide', () => this._cancelLiveSearch());
+        // Browser navigation starts before Display finishes the new lookup.
+        // Retire the previous draft before it can overwrite the visited entry.
+        window.addEventListener('popstate', this._onHistoryNavigation.bind(this), true);
 
         this._searchBackButton.addEventListener('click', this._onSearchBackButtonClick.bind(this), false);
         this._wanakanaEnableCheckbox.addEventListener('change', this._onWanakanaEnableChange.bind(this));
@@ -390,9 +395,10 @@ export class SearchDisplayController {
         // A fresh Search page can publish its initial clear state after the
         // textarea is already interactive. Preserve text typed before the first
         // submitted search; later clear/history events retain normal syncing.
-        if (type === 'clear' && this._searchRequestSequence === 0 && this._queryInput.value.length > 0) {
+        if (type === 'clear' && !this._hasContentUpdate && this._searchRequestSequence === 0 && this._queryInput.value.length > 0) {
             preserveSearchInput = true;
         }
+        this._hasContentUpdate = true;
         if (!preserveSearchInput) {
             ++this._clipboardUpdateSequence;
             this._cancelLiveSearch();
@@ -551,7 +557,16 @@ export class SearchDisplayController {
 
     /** */
     _onSearchBackButtonClick() {
+        this._onHistoryNavigation();
         this._display.history.back();
+    }
+
+    /** */
+    _onHistoryNavigation() {
+        this._hasContentUpdate = true;
+        ++this._clipboardUpdateSequence;
+        this._refreshRequest = null;
+        this._cancelLiveSearch();
     }
 
     /** */

@@ -136,6 +136,30 @@ test('initial rendering without a setContent waiter cannot acknowledge a later r
     expect(vi.getTimerCount()).toBe(0);
 });
 
+test('a rejected clear preserves back navigation until a successful replacement', async ({window}) => {
+    const {display} = createDisplay();
+    await display.setContent(content('first'));
+    await display.setContent(content('second'));
+    expect(display.history.hasPrevious()).toBe(true);
+    vi.spyOn(window.history, 'replaceState').mockImplementationOnce(() => { throw new Error('History unavailable'); });
+    expect(() => display.setContent(content('failed', 'clear'))).toThrow('History unavailable');
+    expect(display.history.hasPrevious()).toBe(true);
+    expect(display.history.back()).toBe(true);
+    expect(window.location.search).toContain('query=first');
+    expect(display.history.hasNext()).toBe(true);
+    await display.setContent(content('accepted', 'clear'));
+    expect(display.history.hasNext()).toBe(false);
+});
+
+test('a rejected history snapshot does not mutate the last accepted scroll and focus', async ({window}) => {
+    const {display} = createDisplay();
+    const state = {focusEntry: 3, scrollX: 5, scrollY: 8};
+    await display.setContent({...content('first'), state: {...state}});
+    vi.spyOn(window.history, 'replaceState').mockImplementationOnce(() => { throw new Error('History unavailable'); });
+    expect(() => display.setContent(content('second'))).toThrow('History unavailable');
+    expect(display.history.state).toEqual(state);
+});
+
 for (const failure of ['history', 'parameters']) {
     test(`synchronous ${failure} failure releases its completion waiter and timer`, async ({window: _window}) => {
         vi.useFakeTimers();

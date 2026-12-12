@@ -612,8 +612,7 @@ export class Display extends EventDispatcher {
 
             switch (historyMode) {
                 case 'clear':
-                    this._history.clear();
-                    this._history.replaceState(state, content, url);
+                    this._history.replaceState(state, content, url, true);
                     break;
                 case 'overwrite':
                     this._history.replaceState(state, content, url);
@@ -2255,10 +2254,12 @@ export class Display extends EventDispatcher {
         const {state, content} = this._history;
         if (!(typeof state === 'object' && state !== null)) { return; }
 
-        state.focusEntry = this._index;
-        state.scrollX = this._windowScroll.x;
-        state.scrollY = this._windowScroll.y;
-        this._replaceHistoryStateNoNavigate(state, content);
+        this._replaceHistoryStateNoNavigate({
+            ...state,
+            focusEntry: this._index,
+            scrollX: this._windowScroll.x,
+            scrollY: this._windowScroll.y,
+        }, content);
     }
 
     /**
