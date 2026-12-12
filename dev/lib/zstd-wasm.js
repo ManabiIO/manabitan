@@ -224,7 +224,7 @@ function getOrCreateDDict(module, dictionary) {
  */
 function configureFastDictlessContext(module, context, buffers, level) {
     if (
-        level > -4 ||
+        level > -1 ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
         typeof module._ZSTD_CCtx_setParameter !== 'function' ||
         typeof module._ZSTD_compress2 !== 'function'
