@@ -27,6 +27,7 @@ import {
     configure,
 } from '../../lib/zip.js';
 import {parseJson} from '../core/json.js';
+import {parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {toError} from '../core/to-error.js';
 import {stringReverse} from '../core/utilities.js';
 import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName} from '../media/media-util.js';
@@ -966,12 +967,15 @@ export class DictionaryImporter {
         const termContentBlockTargetBytes = Number.isFinite(details.termContentBlockTargetBytes) ?
             Math.max(64 * 1024, Math.min(16 * 1024 * 1024, Math.trunc(/** @type {number} */ (details.termContentBlockTargetBytes)))) :
             null;
-        const isStagedDictionaryUpdate = (
+        const dictionaryTitleOverride = (
             typeof details.dictionaryTitleOverride === 'string' &&
-            /\[update-staging [^\]]+\]$/.test(details.dictionaryTitleOverride) &&
-            typeof details.updateSessionToken === 'string' &&
-            details.updateSessionToken.trim().length > 0
-        );
+            details.dictionaryTitleOverride.trim().length > 0
+        ) ?
+            details.dictionaryTitleOverride.trim() :
+            null;
+        const stage = dictionaryTitleOverride === null ? null : parseTransientUpdateTitleInfo(dictionaryTitleOverride);
+        const updateToken = typeof details.updateSessionToken === 'string' ? details.updateSessionToken.trim() : '';
+        const isStagedDictionaryUpdate = stage?.stage === 'update-staging' && stage.token === updateToken;
         this._wasmPreallocateChunkRows = details.wasmPreallocateChunkRows !== false;
         this._pendingImageMediaByPath.clear();
         this._imageMetadataByPath.clear();
@@ -1096,6 +1100,14 @@ export class DictionaryImporter {
             ({fileMap, zipReader: archiveReader, catalog: archiveCatalog} = await this._getFilesFromArchive(archiveContent));
             archiveOwnership.own(archiveReader);
             index = await this._readAndValidateIndex(fileMap);
+            // A staging row cannot double as its final title or the old
+            // installation. Fail before creating a placeholder.
+            if (details.replacementDictionaryTitle && (
+                !isStagedDictionaryUpdate || dictionaryTitleOverride === index.title ||
+                dictionaryTitleOverride === details.replacementDictionaryTitle
+            )) {
+                throw new Error('Invalid dictionary replacement staging title or token');
+            }
         } catch (e) {
             recordPhaseTiming('archive-and-index', tArchiveStart, {ok: false});
             errors.push(toError(e));
@@ -1122,12 +1134,6 @@ export class DictionaryImporter {
         this._logImport(`archive+index ${Date.now() - tArchiveStart}ms files=${fileMap.size}`);
 
         const sourceDictionaryTitle = index.title;
-        const dictionaryTitleOverride = (
-            typeof details.dictionaryTitleOverride === 'string' &&
-            details.dictionaryTitleOverride.trim().length > 0
-        ) ?
-            details.dictionaryTitleOverride.trim() :
-            null;
         const dictionaryTitle = dictionaryTitleOverride ?? sourceDictionaryTitle;
         const version = /** @type {import('dictionary-data').IndexVersion} */ (index.version);
 
@@ -1509,7 +1515,7 @@ export class DictionaryImporter {
         }
         if (isStagedDictionaryUpdate) {
             summary.transientUpdateStage = 'update-staging';
-            summary.updateSessionToken = /** @type {string} */ (details.updateSessionToken).trim();
+            summary.updateSessionToken = updateToken;
         }
         const dictionarySummaryPrimaryKey = await dictionaryDatabase.addWithResult('dictionaries', summary);
         let styles = '';
@@ -2980,14 +2986,9 @@ export class DictionaryImporter {
             if (sourceDictionaryTitle !== dictionaryTitle) {
                 summary.sourceTitle = sourceDictionaryTitle;
             }
-            if (
-                typeof details.dictionaryTitleOverride === 'string' &&
-                /\[update-staging [^\]]+\]$/.test(details.dictionaryTitleOverride) &&
-                typeof details.updateSessionToken === 'string' &&
-                details.updateSessionToken.trim().length > 0
-            ) {
+            if (isStagedDictionaryUpdate) {
                 summary.transientUpdateStage = 'update-staging';
-                summary.updateSessionToken = details.updateSessionToken.trim();
+                summary.updateSessionToken = updateToken;
             }
         } catch (e) {
             importSession.recordFailure(e);

@@ -23,7 +23,7 @@ import {
 import * as parse5 from '../../../lib/parse5.js';
 import {base64ToArrayBuffer} from '../../data/array-buffer-util.js';
 import {getCssUrlTokens, readCssEscape} from '../../data/css-url.js';
-import {getImageMediaTypeFromFileName} from '../../media/media-util.js';
+import {getFileExtensionFromAudioMediaType, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName} from '../../media/media-util.js';
 import {MDX} from './vendor/js-mdict/mdx.js';
 import {MDD} from './vendor/js-mdict/mdd.js';
 import mdictCommon from './vendor/js-mdict/utils.js';
@@ -113,28 +113,44 @@ const SUPPORTED_STRUCTURED_TAGS = new Set([
     'ul',
 ]);
 const HTML_TAG_MAP = new Map([
+    ['abbr', 'span'],
+    ['address', 'div'],
+    ['article', 'div'],
+    ['aside', 'div'],
     ['b', 'span'],
     ['blockquote', 'div'],
     ['center', 'div'],
     ['cite', 'span'],
     ['code', 'span'],
+    ['dd', 'div'],
     ['del', 'span'],
+    ['dfn', 'span'],
+    ['dl', 'div'],
+    ['dt', 'div'],
     ['em', 'span'],
+    ['figcaption', 'div'],
+    ['figure', 'div'],
     ['font', 'span'],
+    ['footer', 'div'],
     ['h1', 'div'],
     ['h2', 'div'],
     ['h3', 'div'],
     ['h4', 'div'],
     ['h5', 'div'],
     ['h6', 'div'],
+    ['header', 'div'],
+    ['hr', 'br'],
     ['i', 'span'],
     ['ins', 'span'],
     ['kbd', 'span'],
+    ['main', 'div'],
     ['mark', 'span'],
+    ['nav', 'div'],
     ['p', 'div'],
     ['pre', 'div'],
     ['s', 'span'],
     ['samp', 'span'],
+    ['section', 'div'],
     ['small', 'span'],
     ['strike', 'span'],
     ['strong', 'span'],
@@ -150,7 +166,9 @@ const HTML_TAG_DEFAULT_STYLE_ENTRIES = [
     ['blockquote', {marginLeft: '1em'}],
     ['center', {textAlign: 'center'}],
     ['code', {fontFamily: 'monospace'}],
+    ['dd', {marginLeft: '1em'}],
     ['del', {textDecorationLine: 'line-through'}],
+    ['dfn', {fontStyle: 'italic'}],
     ['em', {fontStyle: 'italic'}],
     ['h1', {fontWeight: 'bold', fontSize: '2em'}],
     ['h2', {fontWeight: 'bold', fontSize: '1.5em'}],
@@ -210,23 +228,14 @@ const INLINE_STYLE_PROPERTY_MAP = new Map([
     ['white-space', 'whiteSpace'],
     ['word-break', 'wordBreak'],
 ]);
+// Preserve the converter's existing file names and common MDX MIME aliases.
 const EMBEDDED_ASSET_EXTENSION_MAP = new Map([
-    ['audio/aac', '.aac'],
-    ['audio/flac', '.flac'],
     ['audio/mp4', '.m4a'],
-    ['audio/mpeg', '.mp3'],
-    ['audio/ogg', '.ogg'],
-    ['audio/wav', '.wav'],
-    ['audio/webm', '.webm'],
-    ['image/apng', '.apng'],
-    ['image/avif', '.avif'],
-    ['image/bmp', '.bmp'],
-    ['image/gif', '.gif'],
     ['image/jpeg', '.jpg'],
-    ['image/png', '.png'],
-    ['image/svg+xml', '.svg'],
-    ['image/tiff', '.tiff'],
-    ['image/webp', '.webp'],
+    ['image/jpg', '.jpg'],
+    ['image/pjpeg', '.jpg'],
+    ['image/vnd.microsoft.icon', '.ico'],
+    ['image/x-png', '.png'],
 ]);
 const EMBEDDED_ASSET_DATA_URL_CACHE_MAX_ENTRIES = 64;
 const EMBEDDED_ASSET_DATA_URL_CACHE_MAX_KEY_BYTES = 256 * 1024;
@@ -322,7 +331,10 @@ class EmbeddedAssetCollector {
         const decoded = decodeDataUrl(dataUrl);
         if (decoded === null) { return null; }
         const {mediaType, data} = decoded;
-        const extension = EMBEDDED_ASSET_EXTENSION_MAP.get(mediaType.split(';', 1)[0].trim().toLowerCase()) ?? '.bin';
+        const extension = (
+            EMBEDDED_ASSET_EXTENSION_MAP.get(mediaType) ?? getFileExtensionFromImageMediaType(mediaType) ??
+            getFileExtensionFromAudioMediaType(mediaType) ?? '.bin'
+        );
         const type = mediaType.split('/', 1)[0].trim().toLowerCase();
         const category = /^[a-z0-9][a-z0-9.+_-]*$/u.test(type) ? type : 'asset';
         // Source resources and generated assets share the archive media root.
@@ -566,7 +578,9 @@ function decodePercentEncodedPathSegments(path, preserveEncodedSeparators = fals
             const encodedPart = preserveEncodedSeparators ?
                 part.replace(/%(?:2f|5c)/giu, (match) => `%25${match.slice(1)}`) :
                 part;
-            decodedParts.push(decodeURIComponent(encodedPart));
+            // A literal percent sign should not prevent decoding a valid
+            // escaped space or Unicode character in the same filename.
+            decodedParts.push(decodeURIComponent(encodedPart.replace(/%(?![\da-f]{2})/giu, '%25')));
         } catch (_error) {
             decodedParts.push(part);
         }
@@ -1673,22 +1687,15 @@ function convertLegacyFontSize(value) {
 
 /**
  * @param {string} href
- * @param {{assetPrefix: string, enableAudio: boolean, embeddedAssets: EmbeddedAssetCollector, assetReferences: Set<string>}} details
+ * @param {{assetPrefix: string, assetResolver: MddAssetResolver|null, enableAudio: boolean, embeddedAssets: EmbeddedAssetCollector, assetReferences: Set<string>}} details
  * @returns {string}
  */
-function convertLinkHref(href, {assetPrefix, enableAudio, embeddedAssets, assetReferences}) {
+function convertLinkHref(href, {assetPrefix, assetResolver, enableAudio, embeddedAssets, assetReferences}) {
     const value = trimCssWhitespace(href);
     const lowered = value.toLowerCase();
     if (lowered.startsWith('entry://')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(8))); }
     if (lowered.startsWith('bword://')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(8))); }
     if (lowered.startsWith('d:') || lowered.startsWith('x:')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(2))); }
-    if (lowered.startsWith('sound://')) {
-        if (!enableAudio) { return '#'; }
-        const assetKey = normalizeReferencedAssetKey(value.slice(8), assetPrefix, null);
-        if (assetKey !== null) { assetReferences.add(assetKey); }
-        const assetPath = assetKey === null ? null : `${assetPrefix}${assetKey}`;
-        return assetPath !== null ? `media:${encodeMediaPath(assetPath)}` : '#';
-    }
     if (lowered.startsWith('http://') || lowered.startsWith('https://') || lowered.startsWith('mailto:') || lowered.startsWith('tel:')) {
         return value;
     }
@@ -1699,10 +1706,13 @@ function convertLinkHref(href, {assetPrefix, enableAudio, embeddedAssets, assetR
     if (lowered.startsWith('javascript:') || lowered.startsWith('vbscript:') || lowered.startsWith('about:') || value.startsWith('#')) {
         return '#';
     }
-    const assetKey = normalizeReferencedAssetKey(value, assetPrefix, null);
-    if (assetKey !== null) { assetReferences.add(assetKey); }
-    const assetPath = assetKey === null ? null : `${assetPrefix}${assetKey}`;
-    return assetPath !== null ? `media:${encodeMediaPath(assetPath)}` : '#';
+    const sound = lowered.startsWith('sound://');
+    if (sound && !enableAudio) { return '#'; }
+    const assetKey = normalizeReferencedAssetKey(sound ? value.slice(8) : value, assetPrefix, null);
+    if (assetKey === null) { return '#'; }
+    assetReferences.add(assetKey);
+    if (assetResolver === null || assetResolver.getBytes(assetKey) === null) { return '#'; }
+    return `media:${encodeMediaPath(assetPrefix + assetKey)}`;
 }
 
 /**
@@ -1767,21 +1777,37 @@ function getDirectTextContent(parent) {
 
 /**
  * A structured link can represent one media source. An explicit src wins,
- * followed by direct source children in document order.
+ * followed by the first usable direct source child in document order.
  * @param {Parse5ElementNode} element
  * @param {Record<string, string>} attrs
+ * @param {Parameters<typeof convertLinkHref>[1]} details
  * @returns {string}
  */
-function getMediaSource(element, attrs) {
-    if (typeof attrs.src === 'string') { return attrs.src; }
+function convertMediaHref(element, attrs, details) {
+    if (element.tagName === 'audio' && !details.enableAudio) { return '#'; }
+    if (typeof attrs.src === 'string' && trimCssWhitespace(attrs.src).length > 0) { return convertLinkHref(attrs.src, details); }
+    /** @type {Set<string>} */
+    const missing = new Set();
     for (const child of element.childNodes ?? []) {
         if (!parse5.defaultTreeAdapter.isElementNode(child)) { continue; }
         const source = /** @type {Parse5ElementNode} */ (child);
         if (source.tagName !== 'source') { continue; }
         const src = getElementAttributes(source).src;
-        if (typeof src === 'string' && trimCssWhitespace(src).length > 0) { return src; }
+        if (typeof src !== 'string' || trimCssWhitespace(src).length === 0) { continue; }
+        /** @type {Set<string>} */
+        const assetReferences = new Set();
+        const href = convertLinkHref(src, {...details, assetReferences});
+        if (href === '#') {
+            for (const key of assetReferences) { missing.add(key); }
+            continue;
+        }
+        // Only materialize the selected resource. Missing alternate formats
+        // don't need a conversion warning when a later source works.
+        for (const key of assetReferences) { details.assetReferences.add(key); }
+        return href;
     }
-    return '';
+    for (const key of missing) { details.assetReferences.add(key); }
+    return '#';
 }
 
 /**
@@ -1806,7 +1832,7 @@ function appendStructuredContent(parent, content, details) {
         const elementNode = /** @type {Parse5ElementNode} */ (/** @type {unknown} */ (child));
         const tagName = elementNode.tagName.toLowerCase();
         const attrs = getElementAttributes(elementNode);
-        if (tagName === 'script' || tagName === 'noscript') { continue; }
+        if (tagName === 'script' || tagName === 'noscript' || tagName === 'title') { continue; }
         if (tagName === 'style') {
             const stylesheet = trimCssWhitespace(getDirectTextContent(elementNode));
             if (stylesheet.length > 0) {
@@ -1822,6 +1848,7 @@ function appendStructuredContent(parent, content, details) {
             continue;
         }
 
+        if (Object.hasOwn(attrs, 'hidden')) { continue; }
         let mappedTag = SUPPORTED_STRUCTURED_TAGS.has(tagName) ? tagName : (HTML_TAG_MAP.get(tagName) ?? null);
         if (tagName === 'audio' || tagName === 'video') { mappedTag = 'a'; }
         if (mappedTag === null) {
@@ -1858,10 +1885,9 @@ function appendStructuredContent(parent, content, details) {
         if (typeof attrs.title === 'string' && attrs.title.length > 0) { element.title = attrs.title; }
 
         if (mappedTag === 'a') {
-            const sourceHref = tagName === 'audio' || tagName === 'video' ?
-                getMediaSource(elementNode, attrs) :
-                attrs.href ?? attrs.src ?? '';
-            element.href = tagName === 'audio' && !details.enableAudio ? '#' : convertLinkHref(sourceHref, details);
+            element.href = tagName === 'audio' || tagName === 'video' ?
+                convertMediaHref(elementNode, attrs, details) :
+                convertLinkHref(attrs.href ?? attrs.src ?? '', details);
         } else if (mappedTag === 'td' || mappedTag === 'th') {
             const colSpan = typeof attrs.colspan === 'string' && /^\d+$/u.test(attrs.colspan) ? Number.parseInt(attrs.colspan, 10) : Number.NaN;
             if (Number.isFinite(colSpan) && colSpan >= 1) { element.colSpan = colSpan; }
@@ -1892,10 +1918,10 @@ function appendStructuredContent(parent, content, details) {
             /** @type {unknown[]} */
             const childContent = [];
             appendStructuredContent(elementNode, childContent, details);
-            if (childContent.length > 0) {
-                element.content = childContent;
-            } else if (tagName === 'audio' || tagName === 'video') {
+            if ((tagName === 'audio' || tagName === 'video') && childContent.every((item) => typeof item === 'string' && trimCssWhitespace(item).length === 0)) {
                 element.content = [tagName];
+            } else if (childContent.length > 0) {
+                element.content = childContent;
             }
         }
 
@@ -2037,6 +2063,9 @@ function getFallbackRedirectTargets(redirects, keywords, normalizeRedirectKey) {
         // match a punctuation-only headword.
         if (target.length === 0 || exactTargets.has(target)) { continue; }
         const normalized = normalizeRedirectKey(target);
+        // Distinct punctuation-only keys can all strip to the empty string.
+        // They still support exact aliases through redirects.get(expression).
+        if (normalized.length === 0) { continue; }
         const targets = fallbacks.get(normalized);
         if (typeof targets === 'undefined') {
             fallbacks.set(normalized, [target]);

@@ -543,16 +543,19 @@ describe('DictionaryImportController staged update profile rewrites', () => {
             _recordImportDebugSnapshot: vi.fn(),
             _tryImportDictionaryOffscreen: vi.fn().mockResolvedValue({result, errors: []}),
         });
-        await expect(importDictionaryFromZip.call(controller, new File([], 'book.zip'), {}, {
+        const operation = importDictionaryFromZip.call(controller, new File([], 'book.zip'), {}, {
             replacementDictionaryTitle: 'Book',
             expectedGenerationId: 'original',
             dictionaryTitleOverride: title,
             updateSessionToken: 'attempt',
-        }, false, false, vi.fn())).rejects.toBe(failure);
-        expect(replaceDictionaryTitle).toHaveBeenCalledWith(expect.objectContaining({expectedGenerationId: 'original'}));
+        }, false, false, vi.fn());
         if (scenario === 'owned' || scenario === 'cleanup-failed') {
+            await expect(operation).rejects.toBe(failure);
+            expect(replaceDictionaryTitle).toHaveBeenCalledWith(expect.objectContaining({expectedGenerationId: 'original'}));
             expect(deleteDictionaryByTitle).toHaveBeenCalledExactlyOnceWith(title, 'pending');
         } else {
+            await expect(operation).rejects.toThrow(/invalid dictionary replacement/i);
+            expect(replaceDictionaryTitle).not.toHaveBeenCalled();
             expect(deleteDictionaryByTitle).not.toHaveBeenCalled();
         }
     });

@@ -84,15 +84,51 @@ function levenshteinDistance(a, b) {
     return dp[m][n];
 }
 /**
+ * Skip declarations without expanding entities. Quoted values and internal
+ * DTD subsets can contain their own tags, comments and closing brackets.
+ * @param {string} text
+ * @returns {number}
+ */
+function findHeaderRoot(text) {
+    let doctype = false;
+    let subset = false;
+    for (let i = 0; i < text.length; ++i) {
+        const ch = text[i];
+        let delimiter;
+        if (text.startsWith('<!--', i)) { delimiter = '-->'; }
+        else if (text.startsWith('<?', i)) { delimiter = '?>'; }
+        else if (doctype) {
+            if (ch === '"' || ch === "'") { delimiter = ch; }
+            else if (ch === '[') { subset = true; }
+            else if (ch === ']') { subset = false; }
+            else if (ch === '>' && !subset) { doctype = false; }
+        }
+        else if (text.startsWith('<!DOCTYPE', i)) { doctype = true; }
+        else if (ch === '<') { return i; }
+        if (delimiter === undefined) { continue; }
+        const end = text.indexOf(delimiter, i + 1);
+        if (end < 0) { throw new Error('Unterminated MDict header prolog'); }
+        i = end + delimiter.length - 1;
+    }
+    if (doctype) { throw new Error('Unterminated MDict header prolog'); }
+    return -1;
+}
+/**
  * 解析 XML 格式的头部文本,提取属性。
  * @param {string} header_text - XML 格式的头部文本。
  * @returns {Object} 包含提取的属性的对象。
  */
 function parseHeader(header_text) {
     const headerAttr = {};
-    // XML permits either quote and whitespace around '='. Match whole names
-    // so an extension attribute cannot be mistaken for its unqualified suffix.
-    for (const tag of header_text.matchAll(/(?:^|[ \t\r\n])([A-Za-z_][A-Za-z0-9_.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)')/gu)) {
+    // Only the root start tag declares the archive's encoding and encryption.
+    const start = findHeaderRoot(header_text);
+    if (start < 0) { return headerAttr; }
+    // Consume the whole quoted value even for non-ASCII extension names.
+    // A '>' inside a description or stylesheet is not the end of the tag.
+    const attributes = /[ \t\r\n]([^ \t\r\n"'=<>/]+)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)')|>/gu;
+    attributes.lastIndex = start + 1;
+    for (const tag of header_text.matchAll(attributes)) {
+        if (tag[0] === '>') { break; }
         headerAttr[tag[1]] = unescapeEntities(tag[2] ?? tag[3]);
     }
     // Styles are encoded as strict triplets: id, opening markup, closing markup.

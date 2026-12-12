@@ -13,11 +13,65 @@ import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
 import {DictionaryWorkerHandler} from '../ext/js/dictionary/dictionary-worker-handler.js';
 
 describe('DictionaryWorkerHandler transient update cleanup', () => {
+    test.each(['before-import', 'new-owner', 'wrong-token', 'missing-source', 'owned', 'success'])('replacement uses only the generation returned by its own import (%s)', async (scenario) => {
+        const handler = new DictionaryWorkerHandler();
+        const title = 'Book [update-staging token]';
+        const sourceTitle = ' New book ';
+        const original = new Error('Import failed');
+        const details = {dictionaryTitleOverride: title, replacementDictionaryTitle: 'Book', updateSessionToken: 'token', expectedGenerationId: 'old'};
+        const result = /** @type {import('dictionary-importer').Summary} */ ({
+            title,
+            sourceTitle: scenario === 'missing-source' ? void 0 : sourceTitle,
+            transientUpdateStage: 'update-staging',
+            updateSessionToken: scenario === 'wrong-token' ? 'other' : 'token',
+            storageGenerationId: 'created',
+            importSuccess: true,
+        });
+        const database = {
+            isPrepared: () => true,
+            usesFallbackStorage: () => false,
+            getDictionaryInfo: async () => [{...result, storageGenerationId: scenario === 'new-owner' ? 'new' : 'created'}],
+            replaceDictionaryTitle: vi.fn(),
+            deleteDictionary: vi.fn(),
+            cleanupTransientTermRecordShards: vi.fn(),
+            close: vi.fn(),
+        };
+        if (scenario !== 'success') { database.replaceDictionaryTitle.mockRejectedValue(original); }
+        Reflect.set(handler, '_getPreparedDictionaryDatabase', async () => database);
+        const importer = vi.spyOn(DictionaryImporter.prototype, 'importDictionary');
+        try {
+            if (scenario === 'before-import') {
+                importer.mockRejectedValue(original);
+            } else {
+                importer.mockResolvedValue({result, errors: []});
+            }
+            const operation = handler._importDictionary({details, archiveContent: new ArrayBuffer(0)}, vi.fn());
+            if (scenario === 'success') {
+                const response = await operation;
+                const receipt = {title: sourceTitle, sourceTitle, replacedDictionaryTitle: 'Book', storageGenerationId: 'created', updateSessionToken: 'token', importSuccess: true};
+                expect(response.result).toEqual(receipt);
+                expect(database.replaceDictionaryTitle).toHaveBeenCalledExactlyOnceWith(title, sourceTitle, receipt, 'Book', 'old');
+            } else if (scenario === 'wrong-token' || scenario === 'missing-source') {
+                await expect(operation).rejects.toThrow(/invalid dictionary replacement/i);
+                expect(database.replaceDictionaryTitle).not.toHaveBeenCalled();
+            } else {
+                await expect(operation).rejects.toBe(original);
+            }
+            if (scenario === 'owned') {
+                expect(database.deleteDictionary).toHaveBeenCalledExactlyOnceWith(title, 1000, expect.any(Function), 'created');
+            } else {
+                expect(database.deleteDictionary).not.toHaveBeenCalled();
+                expect(database.cleanupTransientTermRecordShards).not.toHaveBeenCalled();
+            }
+            expect(database.close).toHaveBeenCalledOnce();
+        } finally {
+            importer.mockRestore();
+        }
+    });
+
     test('preserves an authoritative replaced generation for startup recovery', async () => {
         const handler = new DictionaryWorkerHandler();
         const title = 'JMdict [replaced update-token]';
-        /** @type {((dictionaryName: string) => boolean)|undefined} */
-        let shardPredicate;
         const database = {
             getDictionaryInfo: vi.fn(async () => [{
                 title,
@@ -25,20 +79,18 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
                 transientUpdateStage: 'replaced',
             }]),
             deleteDictionary: vi.fn(async () => {}),
-            cleanupTransientTermRecordShards: vi.fn(async (predicate) => {
-                shardPredicate = predicate;
-                return [];
-            }),
+            cleanupTransientTermRecordShards: vi.fn(),
         };
 
         await Reflect.get(handler, '_cleanupTransientReplacementTitles').call(
             handler,
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
             'JMdict [update-staging update-token]',
+            'absent',
         );
 
         expect(database.deleteDictionary).not.toHaveBeenCalled();
-        expect(shardPredicate?.(title)).toBe(false);
+        expect(database.cleanupTransientTermRecordShards).not.toHaveBeenCalled();
     });
 
     test('preserves record shards when deleting installed metadata fails', async () => {
@@ -53,6 +105,7 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
         await Reflect.get(handler, '_cleanupTransientReplacementTitles').call(
             handler,
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
+            title,
             title,
         );
 
@@ -77,6 +130,7 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
         await Reflect.get(handler, '_cleanupTransientReplacementTitles').call(
             handler,
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
+            title,
             title,
         );
 
@@ -311,6 +365,7 @@ describe('DictionaryWorkerHandler exact cleanup identity', () => {
         await handler._cleanupTransientReplacementTitles(
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
             title,
+            title,
         );
         expect(database.deleteDictionary).not.toHaveBeenCalled();
     });
@@ -325,6 +380,7 @@ describe('DictionaryWorkerHandler exact cleanup identity', () => {
         };
         await handler._cleanupTransientReplacementTitles(
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
+            title,
             title,
         );
         expect(database.deleteDictionary).not.toHaveBeenCalled();
@@ -346,6 +402,7 @@ describe('DictionaryWorkerHandler exact cleanup identity', () => {
         await handler._cleanupTransientReplacementTitles(
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
             title,
+            'staging-generation',
         );
         expect(database.deleteDictionary).toHaveBeenCalledExactlyOnceWith(title, 1000, expect.any(Function), 'staging-generation');
         expect(predicate(title)).toBe(true);

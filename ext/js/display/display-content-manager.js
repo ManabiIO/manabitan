@@ -59,10 +59,8 @@ export class DisplayContentManager {
      */
     unloadAll() {
         this._token = {};
-
-        this._eventListeners.removeAllEventListeners();
-
         this._loadMediaRequests = [];
+        this._eventListeners.removeAllEventListeners();
     }
 
     /**
@@ -84,8 +82,16 @@ export class DisplayContentManager {
      * Execute media requests
      */
     async executeMediaRequests() {
-        this._display.application.api.drawMedia(this._loadMediaRequests, this._loadMediaRequests.map(({canvas}) => canvas));
+        const requests = this._loadMediaRequests;
+        if (requests.length === 0) { return; }
+        // A canvas is transferable only once. Detach this batch before handing
+        // it off, so later entries never inherit a failed or reentrant draw.
         this._loadMediaRequests = [];
+        try {
+            this._display.application.api.drawMedia(requests, requests.map(({canvas}) => canvas));
+        } catch (error) {
+            this._display.onError(toError(error));
+        }
     }
 
     /**
@@ -109,6 +115,9 @@ export class DisplayContentManager {
                 // Noopener may return null even when navigation succeeds. Keep
                 // the URL alive across lookup changes so the new tab can load it.
                 window.open(blobUrl, '_blank', 'noopener,noreferrer');
+                // There is no reliable load event with noopener. Bound the
+                // lifetime in long-lived Search pages, including blocked tabs.
+                setTimeout(() => { URL.revokeObjectURL(blobUrl); }, 60000);
             } catch (error) {
                 URL.revokeObjectURL(blobUrl);
                 throw error;

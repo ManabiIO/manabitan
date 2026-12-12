@@ -18,7 +18,7 @@
 
 import {ExtensionError} from '../core/extension-error.js';
 import {log} from '../core/log.js';
-import {getInstalledGeneration, isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
+import {getInstalledGeneration, isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo, publishDictionaryReplacement} from '../data/dictionary-replacement.js';
 import {DictionaryDatabase} from './dictionary-database.js';
 import {DictionaryImporter} from './dictionary-importer.js';
 import {DictionaryWorkerMediaLoader} from './dictionary-worker-media-loader.js';
@@ -250,89 +250,23 @@ export class DictionaryWorkerHandler {
         let importOutcome = null;
         try {
             const dictionaryImporter = new DictionaryImporter(this._mediaLoader, onProgress);
-            const detailsRecord = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (details));
-            const dictionaryTitleOverride = (
-                typeof details === 'object' &&
-                details !== null &&
-                !Array.isArray(details) &&
-                typeof Reflect.get(detailsRecord, 'dictionaryTitleOverride') === 'string' &&
-                /** @type {string} */ (Reflect.get(detailsRecord, 'dictionaryTitleOverride')).trim().length > 0
-            ) ?
-                /** @type {string} */ (Reflect.get(detailsRecord, 'dictionaryTitleOverride')).trim() :
-                null;
-            const replacementDictionaryTitle = (
-                typeof details === 'object' &&
-                details !== null &&
-                !Array.isArray(details) &&
-                typeof Reflect.get(detailsRecord, 'replacementDictionaryTitle') === 'string' &&
-                /** @type {string} */ (Reflect.get(detailsRecord, 'replacementDictionaryTitle')).length > 0
-            ) ?
-                /** @type {string} */ (Reflect.get(detailsRecord, 'replacementDictionaryTitle')) :
-                null;
-            /**
-             * @param {import('./dictionary-database.js').DictionaryDatabase} activeDictionaryDatabase
-             * @returns {Promise<{result: import('dictionary-importer').Summary|null, errors: Error[], importerDebug: import('dictionary-importer').ImportDebug|null, outcome: import('dictionary-importer').ImportOutcome}>}
-             */
-            const importOnce = async (activeDictionaryDatabase) => {
-                const importPayload = await dictionaryImporter.importDictionary(activeDictionaryDatabase, archiveContent, details);
-                const {result, errors} = importPayload;
-                const outcome = importPayload.outcome ?? {status: result === null ? 'unknown' : 'published'};
-                const importerDebug = (typeof importPayload === 'object' && importPayload !== null && !Array.isArray(importPayload)) ?
-                    (/** @type {import('dictionary-importer').ImportDebug|null} */ (Reflect.get(importPayload, 'debug') ?? null)) :
-                    null;
-                const sourceDictionaryTitle = (
-                    result !== null &&
-                    typeof result === 'object' &&
-                    !Array.isArray(result) &&
-                    typeof Reflect.get(result, 'sourceTitle') === 'string' &&
-                    /** @type {string} */ (Reflect.get(result, 'sourceTitle')).length > 0
-                ) ?
-                    /** @type {string} */ (Reflect.get(result, 'sourceTitle')) :
-                    ((result !== null && typeof result?.title === 'string') ? result.title : '');
-                if (
-                    result !== null &&
-                    replacementDictionaryTitle !== null &&
-                    sourceDictionaryTitle.length > 0 &&
-                    result.title !== sourceDictionaryTitle
-                ) {
-                    await activeDictionaryDatabase.replaceDictionaryTitle(
-                        result.title,
-                        sourceDictionaryTitle,
-                        {...result, title: sourceDictionaryTitle},
-                        replacementDictionaryTitle,
-                        details.expectedGenerationId,
-                    );
-                    result.title = sourceDictionaryTitle;
-                    result.sourceTitle = sourceDictionaryTitle;
-                    result.replacedDictionaryTitle = replacementDictionaryTitle;
-                    delete result.transientUpdateStage;
-                }
-                return {result, errors, importerDebug, outcome};
-            };
-
-            let result;
-            let errors;
-            /** @type {import('dictionary-importer').ImportDebug|null} */
-            let importerDebug = null;
-            try {
-                ({result, errors, importerDebug, outcome: importOutcome} = await importOnce(dictionaryDatabase));
-            } catch (error) {
-                if (replacementDictionaryTitle !== null || dictionaryTitleOverride !== null) {
-                    try {
-                        await this._cleanupTransientReplacementTitles(
-                            dictionaryDatabase,
-                            dictionaryTitleOverride,
-                        );
-                    } catch (_) {
-                        // NOP - preserve the original failure.
-                    }
-                }
-                throw error;
+            const payload = await dictionaryImporter.importDictionary(dictionaryDatabase, archiveContent, details);
+            const {result, errors, debug: importerDebug = null} = payload;
+            if (result !== null && details.replacementDictionaryTitle) {
+                await publishDictionaryReplacement(
+                    result,
+                    details,
+                    async ({fromDictionaryTitle, toDictionaryTitle, summary, replacedDictionaryTitle, expectedGenerationId}) => {
+                        await dictionaryDatabase.replaceDictionaryTitle(fromDictionaryTitle, toDictionaryTitle, summary, replacedDictionaryTitle, expectedGenerationId);
+                    },
+                    (title, generation) => this._cleanupTransientReplacementTitles(dictionaryDatabase, title, generation),
+                );
             }
+            importOutcome = payload.outcome ?? {status: result === null ? 'unknown' : 'published'};
             return {
                 result,
                 errors: errors.map((error) => ExtensionError.serialize(error)),
-                outcome: importOutcome ?? {status: 'unknown'},
+                outcome: importOutcome,
                 debug: {
                     usesFallbackStorage,
                     openStorageDiagnostics,
@@ -396,28 +330,28 @@ export class DictionaryWorkerHandler {
      * Removes abandoned update dictionaries without deleting record shards for
      * a dictionary whose SQLite deletion failed.
      * @param {DictionaryDatabase} dictionaryDatabase
-     * @param {string|null} dictionaryTitleOverride
+     * @param {string} dictionaryTitleOverride
+     * @param {string} expectedGenerationId
      * @returns {Promise<void>}
      */
-    async _cleanupTransientReplacementTitles(dictionaryDatabase, dictionaryTitleOverride) {
-        if (dictionaryTitleOverride === null || parseTransientUpdateTitleInfo(dictionaryTitleOverride)?.stage !== 'update-staging') { return; }
+    async _cleanupTransientReplacementTitles(dictionaryDatabase, dictionaryTitleOverride, expectedGenerationId) {
+        if (parseTransientUpdateTitleInfo(dictionaryTitleOverride)?.stage !== 'update-staging') { return; }
         const dictionaryInfos = await dictionaryDatabase.getDictionaryInfo();
         const staged = dictionaryInfos.find(({title}) => title === dictionaryTitleOverride);
+        // A failed import cannot claim a different attempt's staging row or
+        // storage by re-reading the title after the failure.
+        if (!staged || getInstalledGeneration(staged) !== expectedGenerationId) { return; }
         // A completed rename retains its immutable physical storage name.
         if (dictionaryInfos.some((info) => info !== staged && info.termRecordStorageName === dictionaryTitleOverride)) { return; }
-        if (typeof staged !== 'undefined') {
-            // A literal title or a backup can be the only copy of a dictionary.
-            // Sharing a suffix with the failed operation is insufficient.
-            if (!isRecognizedTransientUpdateTitle(dictionaryTitleOverride, staged)) { return; }
-            try {
-                await dictionaryDatabase.deleteDictionary(dictionaryTitleOverride, 1000, () => {}, getInstalledGeneration(staged));
-            } catch (error) {
-                log.warn(new Error(
-                    'Could not remove transient dictionary ' + dictionaryTitleOverride + '; preserving its record shards',
-                    {cause: error},
-                ));
-                return;
-            }
+        if (!isRecognizedTransientUpdateTitle(dictionaryTitleOverride, staged)) { return; }
+        try {
+            await dictionaryDatabase.deleteDictionary(dictionaryTitleOverride, 1000, () => {}, expectedGenerationId);
+        } catch (error) {
+            log.warn(new Error(
+                'Could not remove transient dictionary ' + dictionaryTitleOverride + '; preserving its record shards',
+                {cause: error},
+            ));
+            return;
         }
         await dictionaryDatabase.cleanupTransientTermRecordShards((name) => name === dictionaryTitleOverride);
     }

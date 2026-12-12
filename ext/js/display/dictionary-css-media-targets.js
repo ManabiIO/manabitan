@@ -23,6 +23,8 @@ const IMAGE_BEARING_PROPERTIES = [
     'list-style-image',
     'mask-image',
     '-webkit-mask-image',
+    'mask-border-source',
+    '-webkit-mask-box-image-source',
     'content',
     'cursor',
     'filter',
@@ -38,10 +40,17 @@ const IMAGE_BEARING_PROPERTIES = [
  * @returns {{targets: Array<{dictionary: string, path: string}>, inlineStyleElements: Array<{element: HTMLElement, dictionary: string}>}}
  */
 export function collectDictionaryCssMediaTargets(container, dictionaries, baseUrl) {
-    /** @type {Map<string, string>} */
+    /** @type {Map<string, {styles: string, pseudoElements: Array<string|null>}>} */
     const dictionariesWithMediaStyles = new Map();
     for (const {name, enabled, styles = ''} of dictionaries) {
-        if (enabled && styles.includes('mdict-media/')) { dictionariesWithMediaStyles.set(name, styles); }
+        if (!enabled || !styles.includes('mdict-media/')) { continue; }
+        // Only request extra computed styles when the dictionary uses them.
+        // These pseudo-elements can provide their own image or background.
+        const pseudoElements = [null, '::before', '::after'];
+        if (/::marker\b/iu.test(styles)) { pseudoElements.push('::marker'); }
+        if (/:first-letter\b/iu.test(styles)) { pseudoElements.push('::first-letter'); }
+        if (/:first-line\b/iu.test(styles)) { pseudoElements.push('::first-line'); }
+        dictionariesWithMediaStyles.set(name, {styles, pseudoElements});
     }
     /** @type {Map<string, Map<string, string[]>>} */
     const declaredMediaPaths = new Map();
@@ -69,15 +78,16 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
             inlineStyleElements.push({element, dictionary});
             for (const path of getMdictMediaPathsFromCss(inlineCss)) { addTarget(dictionary, path); }
         }
-        if (!dictionariesWithMediaStyles.has(dictionary)) { continue; }
-        for (const pseudoElement of [null, '::before', '::after']) {
+        const mediaStyles = dictionariesWithMediaStyles.get(dictionary);
+        if (typeof mediaStyles === 'undefined') { continue; }
+        for (const pseudoElement of mediaStyles.pseudoElements) {
             const style = getComputedStyle(element, pseudoElement);
             for (const property of IMAGE_BEARING_PROPERTIES) {
                 const value = style.getPropertyValue(property);
                 if (!value.includes('url(') || !value.includes('mdict-media/')) { continue; }
                 let declaredPaths = declaredMediaPaths.get(dictionary);
                 if (typeof declaredPaths === 'undefined') {
-                    declaredPaths = getMdictMediaUrlPathMap(dictionariesWithMediaStyles.get(dictionary) ?? '', baseUrl);
+                    declaredPaths = getMdictMediaUrlPathMap(mediaStyles.styles, baseUrl);
                     declaredMediaPaths.set(dictionary, declaredPaths);
                 }
                 for (const path of getMdictMediaPathsFromComputedCss(value, baseUrl, declaredPaths)) { addTarget(dictionary, path); }
