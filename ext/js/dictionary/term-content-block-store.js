@@ -161,6 +161,9 @@ export class TermContentBlockImportSession {
             );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
+            if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
+                this._usedPackedBlockReferences = true;
+            }
         }
         return result;
     }
@@ -202,6 +205,9 @@ export class TermContentBlockImportSession {
             );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
+            if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
+                this._usedPackedBlockReferences = true;
+            }
         }
         return result;
     }
@@ -1892,7 +1898,7 @@ await readContext.resolveFrame(identity) :
             contentDictName: packedPlan !== null ?
                 createRawTermContentPackedBlockDictName(compressionDictName) :
                 createRawTermContentCompactBlockDictName(compressionDictName),
-            singleReferenceSlab: packedPlan !== null || sourceLengths.length <= /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+            singleReferenceSlab: packedPlan === null && sourceLengths.length <= /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
         }));
         void storage.catch(() => {});
         const completion = (async () => {

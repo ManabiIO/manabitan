@@ -24,8 +24,7 @@ let moduleInstance = null;
 /** @type {Promise<WebAssembly.Module|null>|null} */
 let initialization = null;
 /** @type {WebAssembly.Module|null} */
-// eslint-disable-next-line @stylistic/semi
-let compiledModule = null
+let compiledModule = null;
 /** @type {Map<number, {source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, envelopeHashes: number, prepared: object|null, configuredFastLevel: number}>} */
 const contextBuffers = new Map();
 /** @type {Array<{dictionary: Uint8Array, byteLength: number, level: number, pointer: number}>} */
@@ -43,21 +42,20 @@ const ZSTD_C_MIN_MATCH = 105;
 const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
 
-/* eslint-disable @stylistic/semi */
 /**
  * @param {string} path
  * @param {WebAssembly.Imports} imports
  * @returns {Promise<WebAssembly.WebAssemblyInstantiatedSource>}
  */
 async function instantiateZstdModule(path, imports) {
-    const response = await fetch(path, {credentials: 'same-origin'})
-    if (!response.ok) { throw new Error(`Failed to load Zstd WASM: ${response.status}`) }
+    const response = await fetch(path, {credentials: 'same-origin'});
+    if (!response.ok) { throw new Error(`Failed to load Zstd WASM: ${response.status}`); }
     if (typeof WebAssembly.instantiateStreaming === 'function') {
         try {
-            return await WebAssembly.instantiateStreaming(response.clone(), imports)
+            return await WebAssembly.instantiateStreaming(response.clone(), imports);
         } catch { /* Fall back for servers which do not use the WASM MIME type. */ }
     }
-    return await WebAssembly.instantiate(await response.arrayBuffer(), imports)
+    return await WebAssembly.instantiate(await response.arrayBuffer(), imports);
 }
 
 /**
@@ -69,47 +67,46 @@ async function instantiateZstdModule(path, imports) {
  * @throws {Error} If the module cannot be initialized.
  */
 export async function init(path = '/lib/zstd.wasm', suppliedModule) {
-    if (moduleInstance !== null) { return compiledModule }
-    if (initialization !== null) { return await initialization }
+    if (moduleInstance !== null) { return compiledModule; }
+    if (initialization !== null) { return await initialization; }
     initialization = (async () => {
         /** @type {WebAssembly.Module|null} */
-        let initializedModule = null
+        let initializedModule = null;
         /** @type {(reason: unknown) => void} */
-        let rejectInitializationFailure = () => {}
+        let rejectInitializationFailure = () => {};
         /** @type {Promise<never>} */
         const failure = new Promise((resolve, reject) => {
-            rejectInitializationFailure = reject
-        })
+            rejectInitializationFailure = reject;
+        });
         const loading = createZstdModule({
             locateFile(fileName) {
-                return fileName.endsWith('.wasm') ? path : fileName
+                return fileName.endsWith('.wasm') ? path : fileName;
             },
             instantiateWasm(imports, receiveInstance) {
                 const pending = typeof suppliedModule === 'undefined' ?
                     instantiateZstdModule(path, imports) :
-                    WebAssembly.instantiate(suppliedModule, imports).then((instance) => ({instance, module: suppliedModule}))
+                    WebAssembly.instantiate(suppliedModule, imports).then((instance) => ({instance, module: suppliedModule}));
                 void pending.then(({instance, module}) => {
-                    initializedModule = module
-                    receiveInstance(instance, module)
-                }).catch(rejectInitializationFailure)
-                return {}
+                    initializedModule = module;
+                    receiveInstance(instance, module);
+                }).catch(rejectInitializationFailure);
+                return {};
             },
-        })
+        });
         // Emscripten's callback hook has no asynchronous rejection channel.
         // Join its success promise with our load/instantiation failures so the
         // same retryable initializer also settles failures before the callback.
-        moduleInstance = await Promise.race([loading, failure])
-        compiledModule = initializedModule
-        return compiledModule
-    })()
+        moduleInstance = await Promise.race([loading, failure]);
+        compiledModule = initializedModule;
+        return compiledModule;
+    })();
     try {
-        return await initialization
+        return await initialization;
     } catch (error) {
-        initialization = null
-        throw error
+        initialization = null;
+        throw error;
     }
 }
-/* eslint-enable @stylistic/semi */
 
 /**
  * @returns {import('./zstd-simd-module.js').ZstdModule}
@@ -831,7 +828,7 @@ export function finishPreparedSpanCompression(prepared) {
             sourcePointer,
             contentBytes,
         );
-    } else if (useCompressCCtx && level <= -4) {
+    } else if (useCompressCCtx) {
         size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
             context,
             buffers.destination + prefixBytes,

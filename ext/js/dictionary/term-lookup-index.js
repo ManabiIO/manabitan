@@ -1231,9 +1231,11 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         decodedZstdKeyBytes ??= decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true);
         return decodedZstdKeyBytes;
     };
+    /** @type {Uint8Array|null} */
+    let decodedZstdBaseColumns = null;
     if (omitDerived && exactQueryKeys !== null && useCompressedBaseColumns && compressedBaseColumns !== null && typeof nativeLookupAccelerators?.queryBaseExact === 'function') {
         const nativeBaseColumns = useZstdBaseColumns ?
-            decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true) :
+            (decodedZstdBaseColumns = decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true)) :
             compressedBaseColumns;
         const nativeExact = nativeLookupAccelerators.queryBaseExact({
             storedKeyBytes: getNativeKeyBytes(),
@@ -1293,13 +1295,14 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     }
     const colsBuf = compressedBaseColumns !== null ?
         decodeV9BaseColumns(
-            compressedBaseColumns,
+            decodedZstdBaseColumns ?? compressedBaseColumns,
             rawColsByteLength,
             keyLengthsBytes,
             rowCount,
             noReadings,
             useUniformSequence,
             useZstdBaseColumns,
+            decodedZstdBaseColumns !== null,
         ) :
         bytes.subarray(baseOffset + colsStartRelative, baseOffset + baseLength);
     const {keyLengths, expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = sliceBaseColumns(colsBuf);
@@ -3151,6 +3154,7 @@ export function decodeLz4LookupKeys(src, uncompressedLength) {
  * @param {boolean} noReadings
  * @param {boolean} useUniformSequence
  * @param {boolean} [useZstd=false]
+ * @param {boolean} [alreadyDecompressed=false]
  * @returns {Uint8Array}
  * @throws {Error} If the compressed columns block is invalid or truncated.
  */
@@ -3162,14 +3166,17 @@ export function decodeV9BaseColumns(
     noReadings,
     useUniformSequence,
     useZstd = false,
+    alreadyDecompressed = false,
 ) {
     if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
         throw new Error('Invalid persisted term lookup compressed base columns length');
     }
+    const zstdDecoded = useZstd ?
+        (alreadyDecompressed ? src : decodeCompressedLookupKeys(src, uncompressedLength, true)) :
+        null;
     if (typeof nativeLookupAccelerators?.decodeBaseColumns === 'function') {
-        const nativeSrc = useZstd ? decodeCompressedLookupKeys(src, uncompressedLength, true) : src;
         const nativeResult = nativeLookupAccelerators.decodeBaseColumns(
-            nativeSrc,
+            zstdDecoded ?? src,
             uncompressedLength,
             keyLengthsBytes,
             rowCount,
@@ -3179,8 +3186,8 @@ export function decodeV9BaseColumns(
         );
         if (nativeResult !== null) { return nativeResult; }
     }
-    const decoded = useZstd ?
-        decodeCompressedLookupKeys(src, uncompressedLength, true) :
+    const decoded = zstdDecoded !== null ?
+        new Uint8Array(zstdDecoded) :
         lz4DecompressLookupKeysJs(src, uncompressedLength);
     if (decoded === null) {
         throw new Error('Invalid persisted term lookup compressed base columns block');

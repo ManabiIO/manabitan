@@ -85,7 +85,10 @@ function ensureZstdInitialized(zstdModule, zstdDictionary, allowFetchFallback) {
             zstdReady = true;
             return true;
         },
-        () => false,
+        () => {
+            zstdInitialization = null;
+            return false;
+        },
     );
     return zstdInitialization;
 }
