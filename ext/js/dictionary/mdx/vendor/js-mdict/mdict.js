@@ -96,6 +96,8 @@ export class Mdict extends MdictBase {
             if (this.strip(candidate.keyText) !== normalizedWord) { break }
             if (candidate.keyText === word) { return candidate }
         }
+        // As with redirects, an erased key cannot identify a different spelling.
+        if (normalizedWord.length === 0 && !isAssociate) { return undefined }
         return item
     }
     /**

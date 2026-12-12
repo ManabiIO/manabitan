@@ -346,10 +346,10 @@ function appendBuffer(buffer1, buffer2) {
  * @returns {boolean} 如果字符串表示真值则返回 true,否则返回 false。
  */
 function isTrue(v) {
-    if (!v)
-        return false;
-    v = v.toLowerCase();
-    return v === 'yes' || v === 'true';
+    if (!v) { return false; }
+    // Both direct lookup and redirect matching consume these XML flags.
+    v = v.trim().toLowerCase();
+    return v === 'yes' || v === 'true' || v === '1';
 }
 function wordCompare(word1, word2) {
     if (!word1 || !word2) {
