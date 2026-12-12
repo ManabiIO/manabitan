@@ -18,13 +18,16 @@
 /** @typedef {{type: 'zip', file: File}|{type: 'mdx', mdxFile: File, mddFiles: File[]}} DictionaryImportSource */
 
 /**
- * Preserve directory identity; never attach resources from another directory.
+ * Browser directory selections and entry drops use '/' between components.
+ * A backslash within a POSIX filename or folder is a literal character.
+ * Continue accepting Windows paths when the filename follows a backslash.
  * @param {File} file
+ * @param {string|undefined} dropPath
  * @returns {string}
  */
-function getFilePath(file) {
-    const path = typeof file.webkitRelativePath === 'string' && file.webkitRelativePath.length > 0 ? file.webkitRelativePath : file.name;
-    return normalizeMdictImportPath(path);
+function getFilePath(file, dropPath) {
+    const path = dropPath || file.webkitRelativePath || file.name;
+    return path === file.name || path.endsWith(`/${file.name}`) ? normalizeBasename(path) : normalizeMdictImportPath(path);
 }
 
 /**
@@ -34,9 +37,19 @@ function getFilePath(file) {
  */
 export function normalizeMdictImportPath(path) {
     // File names and relative paths are identities, not user-entered text.
-    const normalized = path.replaceAll('\\', '/');
-    const split = normalized.lastIndexOf('/') + 1;
-    return normalized.slice(0, split) + normalized.slice(split).toLowerCase();
+    return normalizeBasename(path.replaceAll('\\', '/'));
+}
+
+/**
+ * @param {string} path
+ * @returns {string}
+ */
+function normalizeBasename(path) {
+    const split = path.lastIndexOf('/') + 1;
+    // Lowercasing Greek sigma depends on the following letters. A numeric
+    // volume suffix can change that context even with an identical stem.
+    const basename = path.slice(split).toLowerCase().replaceAll('ς', 'σ');
+    return path.slice(0, split) + basename;
 }
 
 /**
@@ -47,7 +60,15 @@ export function normalizeMdictImportPath(path) {
  * @returns {string|null}
  */
 export function resolveMddImportKey(fileName, mdxKeys) {
-    const path = normalizeMdictImportPath(fileName);
+    return resolveNormalizedMddKey(normalizeMdictImportPath(fileName), mdxKeys);
+}
+
+/**
+ * @param {string} path
+ * @param {ReadonlySet<string>} mdxKeys
+ * @returns {string|null}
+ */
+function resolveNormalizedMddKey(path, mdxKeys) {
     if (!path.endsWith('.mdd')) { return null; }
     const stem = path.slice(0, -4);
     if (mdxKeys.has(stem)) { return stem; }
@@ -64,8 +85,16 @@ export function resolveMddImportKey(fileName, mdxKeys) {
  * @returns {number}
  */
 export function compareMddImportPaths(nameA, nameB, mdxKey) {
-    const a = normalizeMdictImportPath(nameA);
-    const b = normalizeMdictImportPath(nameB);
+    return compareNormalizedMddPaths(normalizeMdictImportPath(nameA), normalizeMdictImportPath(nameB), mdxKey);
+}
+
+/**
+ * @param {string} a
+ * @param {string} b
+ * @param {string} mdxKey
+ * @returns {number}
+ */
+function compareNormalizedMddPaths(a, b, mdxKey) {
     if (a === b) { return 0; }
     if (a === `${mdxKey}.mdd`) { return -1; }
     if (b === `${mdxKey}.mdd`) { return 1; }
@@ -85,23 +114,15 @@ export function compareMddImportPaths(nameA, nameB, mdxKey) {
  * @returns {{sources: DictionaryImportSource[], errors: Error[]}}
  */
 export function createMdictImportSources(files, dropPaths) {
-    /**
-     * @param {File} file
-     * @returns {string}
-     */
-    const getPath = (file) => {
-        const path = dropPaths?.get(file);
-        return typeof path === 'string' ? normalizeMdictImportPath(path) : getFilePath(file);
-    };
-    /** @type {Map<string, {file: File, firstIndex: number, resources: File[], resourcePaths: Set<string>, invalid: boolean}>} */
+    const selection = files.map((file) => ({file, path: getFilePath(file, dropPaths?.get(file))}));
+    /** @type {Map<string, {file: File, firstIndex: number, resources: Map<string, File>, invalid: boolean}>} */
     const groups = new Map();
     /** @type {Array<{firstIndex: number, source: DictionaryImportSource}>} */
     const pending = [];
     /** @type {Error[]} */
     const errors = [];
     // Index MDX paths first so file-picker/drop order cannot affect pairing.
-    for (const [index, file] of files.entries()) {
-        const path = getPath(file);
+    for (const [index, {file, path}] of selection.entries()) {
         if (path.endsWith('.zip')) {
             pending.push({firstIndex: index, source: {type: 'zip', file}});
         } else if (path.endsWith('.mdx')) {
@@ -113,36 +134,36 @@ export function createMdictImportSources(files, dropPaths) {
                 }
                 group.invalid = true;
             } else {
-                groups.set(key, {file, firstIndex: index, resources: [], resourcePaths: new Set(), invalid: false});
+                groups.set(key, {file, firstIndex: index, resources: new Map(), invalid: false});
             }
         } else if (!path.endsWith('.mdd')) {
             errors.push(new Error(`Unsupported dictionary file: ${file.name}. Select a Yomitan .zip archive or an .mdx file with its optional matching .mdd files.`));
         }
     }
     const mdxKeys = new Set(groups.keys());
-    for (const [index, file] of files.entries()) {
-        const path = getPath(file);
+    for (const [index, {file, path}] of selection.entries()) {
         if (!path.endsWith('.mdd')) { continue; }
-        const key = resolveMddImportKey(path, mdxKeys);
+        const key = resolveNormalizedMddKey(path, mdxKeys);
         if (key === null) {
             errors.push(new Error(`Found MDD resources without a matching MDX file: ${file.name}. Select the matching .mdx and all its .mdd files together, using the original filenames and folder. An .mdd file cannot be imported on its own.`));
             continue;
         }
         const group = groups.get(key);
         if (typeof group === 'undefined' || group.invalid) { continue; }
-        if (group.resourcePaths.has(path)) {
+        if (group.resources.has(path)) {
             group.invalid = true;
             errors.push(new Error(`Duplicate MDD resource path: ${file.name}. Select only one copy of each resource file; no files in this dictionary group were imported.`));
             continue;
         }
-        group.resourcePaths.add(path);
-        group.resources.push(file);
+        group.resources.set(path, file);
         group.firstIndex = Math.min(group.firstIndex, index);
     }
     for (const [key, group] of groups) {
         if (group.invalid) { continue; }
-        group.resources.sort((a, b) => compareMddImportPaths(getPath(a), getPath(b), key));
-        pending.push({firstIndex: group.firstIndex, source: {type: 'mdx', mdxFile: group.file, mddFiles: group.resources}});
+        const mddFiles = [...group.resources]
+            .sort(([a], [b]) => compareNormalizedMddPaths(a, b, key))
+            .map(([, file]) => file);
+        pending.push({firstIndex: group.firstIndex, source: {type: 'mdx', mdxFile: group.file, mddFiles}});
     }
     pending.sort((a, b) => a.firstIndex - b.firstIndex);
     return {sources: pending.map(({source}) => source), errors};
