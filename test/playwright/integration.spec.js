@@ -20,6 +20,7 @@ import JSZip from 'jszip';
 import {createServer} from 'node:http';
 import {readFileSync} from 'fs';
 import {createDictionaryArchiveData} from '../../dev/dictionary-archive-util.js';
+import {makeFixturePng, makeMdictFixture} from '../util/mdict-binary-fixture.js';
 import {startAnkiMockHttpServer} from '../e2e/anki-mock-http-server.js';
 import {createAnkiMockState} from '../e2e/anki-mock-state.js';
 import {
@@ -752,6 +753,35 @@ test('search clipboard', async ({page, extensionId}) => {
         await writeToClipboardFromPage(page, clipboardMonitorUpdatedValue);
         await expect(page.locator('#search-textbox')).toHaveValue(clipboardMonitorUpdatedValue);
     }).toPass({timeout: 15_000});
+});
+
+test('MDX image links navigate to the referenced entry without opening the icon', async ({page, extensionId}) => {
+    const mdx = makeMdictFixture([
+        {key: '日本', value: '<a href="entry://東京"><b><img src="map.png" alt="Tokyo map" width="48" height="48"></b></a>'},
+        {key: '東京', value: 'Linked destination'},
+    ], {title: 'Linked icons'});
+    const mdd = makeMdictFixture([{key: 'map.png', value: makeFixturePng([10, 20, 30, 255])}], {mdd: true});
+    const base = `chrome-extension://${extensionId}`;
+    await page.goto(`${base}/settings.html`);
+    await waitForSettingsPageReady(page);
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-file-input').setInputFiles([
+        {name: 'linked.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'linked.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ]);
+    await expect(page.locator('#dictionary-install-count')).toHaveText('1', {timeout: 60_000});
+    await page.goto(`${base}/search.html`);
+    await waitForSearchPageReady(page);
+    await waitForTermsLookupReady(page, '日本');
+    await runSearch(page, '日本');
+    const link = page.getByRole('link', {name: 'Tokyo map'});
+    await expect(link.locator('canvas')).toBeVisible();
+    await expect(link.locator('a')).toHaveCount(0);
+    const pages = page.context().pages();
+    await link.locator('.gloss-image-container').click();
+    await expect(page.locator('#dictionary-entries')).toContainText('Linked destination');
+    expect(page.context().pages()).toEqual(pages);
 });
 
 test('chromium settings URL import routes an MDX listing through the browser flow and supports lookup', async ({page, extensionId}) => {

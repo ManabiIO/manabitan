@@ -147,6 +147,60 @@ describe('StructuredContentGenerator MDX rendering compatibility', () => {
         expect(image?.querySelector('img.gloss-image')?.getAttribute('src')).toBe('https://example.invalid/cover.jpg');
     });
 
+    test('only the enclosing link handles image clicks, even through formatting', () => {
+        const display = {setContent: vi.fn()};
+        const manager = new DisplayContentManager(/** @type {import('../ext/js/display/display.js').Display} */ (/** @type {unknown} */ (display)));
+        const open = vi.spyOn(manager, 'openMediaInTab').mockResolvedValue();
+        const generator = new StructuredContentGenerator(manager, window.document, /** @type {Window} */ (/** @type {unknown} */ (window)));
+        const prototype = window.HTMLCanvasElement.prototype;
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, 'transferControlToOffscreen');
+        Object.defineProperty(prototype, 'transferControlToOffscreen', {configurable: true, value: () => ({})});
+        try {
+            /** @type {import('structured-content').ImageElement} */
+            const icon = {tag: 'img', path: 'icon.png', alt: 'Listen'};
+            const node = generator.createStructuredContent([
+                {tag: 'a', href: 'media:voice%201.mp3', content: {tag: 'span', content: [icon]}},
+                {tag: 'a', href: '#', content: {tag: 'a', href: 'media:disabled.mp3', content: icon}},
+                {tag: 'a', href: '?query=target&wildcards=off', content: {tag: 'table', content: {tag: 'tr', content: {tag: 'td', content: icon}}}},
+                icon,
+            ], 'Test');
+            const images = node.querySelectorAll('canvas');
+            expect(images).toHaveLength(4);
+            expect(manager.loadMediaRequests.map(({path}) => path)).toEqual(new Array(4).fill('icon.png'));
+            expect(images[0].getAttribute('aria-label')).toBe('Listen');
+            images[0].click();
+            expect(open.mock.calls.map(([path]) => path)).toEqual(['voice 1.mp3']);
+            images[1].click();
+            images[2].click();
+            expect(display.setContent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({params: {query: 'target', wildcards: 'off'}}));
+            images[3].click();
+            expect(open.mock.calls.map(([path]) => path)).toEqual(['voice 1.mp3', 'icon.png']);
+            expect(node.querySelector('a a')).toBeNull();
+        } finally {
+            manager.unloadAll();
+            if (typeof descriptor === 'undefined') {
+                Reflect.deleteProperty(prototype, 'transferControlToOffscreen');
+            } else {
+                Object.defineProperty(prototype, 'transferControlToOffscreen', descriptor);
+            }
+        }
+    });
+
+    test('Anki HTML keeps linked images inside the authored destination after serialization', () => {
+        const provider = /** @type {import('../ext/js/templates/template-renderer-media-provider.js').TemplateRendererMediaProvider} */ (/** @type {unknown} */ ({getMedia: () => 'icon.png'}));
+        const manager = new AnkiTemplateRendererContentManager(provider, /** @type {import('anki-templates').NoteData} */ (/** @type {unknown} */ ({})));
+        const generator = new StructuredContentGenerator(manager, window.document, /** @type {Window} */ (/** @type {unknown} */ (window)));
+        const node = generator.createStructuredContent({
+            tag: 'a', href: 'https://example.org/entry', content: {tag: 'img', path: 'icon.png', alt: 'Entry'},
+        }, 'Test');
+        const card = new window.DOMParser().parseFromString(node.outerHTML, 'text/html');
+        expect(card.querySelectorAll('a')).toHaveLength(1);
+        expect(card.querySelector('a[href="https://example.org/entry"] img[alt="Entry"]')?.getAttribute('src')).toBe('icon.png');
+        expect(node.querySelector('.gloss-image-link')?.hasAttribute('href')).toBe(false);
+        manager.unloadAll();
+        expect(node.querySelector('img')?.hasAttribute('src')).toBe(false);
+    });
+
     test('media links open dictionary media in display mode', async () => {
         const display = {
             application: {
