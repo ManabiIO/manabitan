@@ -1905,11 +1905,13 @@ export class DictionaryImportController {
         if (content.byteLength === 0) {
             throw new Error(`Fetched dictionary archive had no content: ${url}`);
         }
-        const fileName = directFileName ?? 'fileFromURL.zip';
-        if (isMdxDictionaryFileName(fileName)) {
-            const mdxFile = new File([content], fileName, {type: contentType || 'application/octet-stream'});
-            return {type: 'mdx', mdxFile, mddFiles: []};
+        const deliveredUrl = response.url || url;
+        const deliveredName = getDictionaryFileNameFromUrl(deliveredUrl);
+        if (deliveredName !== null && isMdxDictionaryFileName(deliveredName)) {
+            const mdxFile = new File([content], deliveredName, {type: contentType || 'application/octet-stream'});
+            return await this._attachMdxCompanions(deliveredUrl, mdxFile, timeoutMs, onProgress, abortSignal);
         }
+        const fileName = directFileName ?? 'fileFromURL.zip';
         return {type: 'zip', file: new File([content], fileName, {type: contentType || 'application/zip'})};
     }
 
@@ -1924,11 +1926,20 @@ export class DictionaryImportController {
     async _downloadMdxImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, mdxFileName) {
         const downloadedFile = await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal);
         const mdxFile = downloadedFile.name === mdxFileName ? downloadedFile : new File([downloadedFile], mdxFileName, {type: downloadedFile.type});
-        const listing = await this._getMdxListingForUrl(url, mdxFileName, abortSignal);
-        if (listing === null) {
-            return {type: 'mdx', mdxFile, mddFiles: []};
-        }
-        const mddFiles = await this._downloadListingFiles(listing.mddLinks, timeoutMs, onProgress, abortSignal);
+        return await this._attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal);
+    }
+
+    /**
+     * @param {string} url
+     * @param {File} mdxFile
+     * @param {number} timeoutMs
+     * @param {import('dictionary-worker').ImportProgressCallback} onProgress
+     * @param {AbortSignal} abortSignal
+     * @returns {Promise<MdxImportSource>}
+     */
+    async _attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal) {
+        const listing = await this._getMdxListingForUrl(url, mdxFile.name, abortSignal);
+        const mddFiles = listing === null ? [] : await this._downloadListingFiles(listing.mddLinks, timeoutMs, onProgress, abortSignal);
         return {type: 'mdx', mdxFile, mddFiles};
     }
 
@@ -2018,7 +2029,9 @@ export class DictionaryImportController {
             const parsedUrl = new URL(resolvedUrl);
             if (
                 (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
-                new URL('.', parsedUrl).href !== directoryUrl
+                new URL('.', parsedUrl).href !== directoryUrl ||
+                // A decoded separator would change the directory after the sibling check.
+                /%2f|%5c/iu.test(parsedUrl.pathname.slice(parsedUrl.pathname.lastIndexOf('/') + 1))
             ) { continue; }
             parsedUrl.hash = '';
             resolvedUrl = parsedUrl.href;
