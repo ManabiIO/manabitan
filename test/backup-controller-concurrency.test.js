@@ -96,6 +96,7 @@ describe('BackupController replacement ownership', () => {
     test('queues reset behind a pending import so the final persisted settings follow user action order', async () => {
         const controller = createController();
         const importGate = deferred();
+        Reflect.set(controller, '_settingsController', {optionsRevision: 0});
         /** @type {string[]} */
         const order = [];
         Reflect.set(controller, '_importSettingsFile', vi.fn(async () => {
@@ -107,7 +108,7 @@ describe('BackupController replacement ownership', () => {
             profileCurrent: 0,
             profiles: [{id: 'default-profile', name: 'Default', options: {general: {popupTheme: 'default', popupThemePreset: 'default'}}, conditionGroups: []}],
         })});
-        Reflect.set(controller, '_settingsResetModal', null);
+        Reflect.set(controller, '_settingsResetModal', {isVisible: () => true, setVisible: vi.fn()});
         Reflect.set(controller, '_themeController', {theme: null, themePreset: null, siteOverride: false, prepare: vi.fn(), updateTheme: vi.fn()});
         Reflect.set(controller, '_settingsImportSetOptionsFull', vi.fn(async () => { order.push('reset-persist'); }));
         const ensureSettings = vi.mocked(DictionaryController.ensureDictionarySettings);
