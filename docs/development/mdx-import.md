@@ -4,18 +4,20 @@ Manabitan’s experimental MDX flow now imports `.mdx` and companion `.mdd` file
 
 ## Runtime flow
 
-- [`dictionary-import-controller.js`](../../ext/js/pages/settings/dictionary-import-controller.js) groups `.mdx` / `.mdd` inputs, reports the existing settings-page upload progress, and sends raw MDX bytes to the dictionary worker without changing the UI flow.
-- [`dictionary-worker.js`](../../ext/js/dictionary/dictionary-worker.js) and [`dictionary-worker-handler.js`](../../ext/js/dictionary/dictionary-worker-handler.js) expose the direct `importMdxDictionary` worker action and keep MDX imports on the same import-session path as ZIP imports.
-- [`mdx-converter.js`](../../ext/js/dictionary/mdx/mdx-converter.js) parses MDX data, resolves `@@@LINK=` redirects, migrates HTML into structured content, rewrites asset/audio references, and materializes an in-memory dictionary file map for the importer.
-- [`dictionary-importer.js`](../../ext/js/dictionary/dictionary-importer.js) consumes either ZIP-backed archive entries or the in-memory MDX file map through the same import pipeline.
-- Vendored parser code under [`ext/js/dictionary/mdx/vendor/`](../../ext/js/dictionary/mdx/vendor/) is browser-adapted third-party code and intentionally kept out of the normal type/lint surface.
+1. [Settings](../../ext/js/pages/settings/dictionary-import-controller.js) groups local files or resolves URL downloads. It asks the [MDX client](../../ext/js/comm/mdx.js) to read the selected files and transfer their bytes to a [dedicated conversion worker](../../ext/js/dictionary/mdx-worker-main.js).
+2. The [converter](../../ext/js/dictionary/mdx/mdx-converter.js) resolves `@@@LINK=` aliases, converts definitions to structured content and assembles a file map. It resolves images before encoding term banks so a missing image can fall back to alternate text. Conversion and display use the [same CSS URL parser](../../ext/js/data/css-url.js).
+3. The worker packages the map as an in-memory Yomitan ZIP and transfers it back to settings. Settings shows conversion notes and submits the archive for ordinary [dictionary import](../../ext/js/dictionary/dictionary-importer.js). A successful conversion alone does not establish that the dictionary was installed or enabled.
+
+The separate [dictionary worker](../../ext/js/dictionary/dictionary-worker.js) also exposes `importMdxDictionary`. Its [handler](../../ext/js/dictionary/dictionary-worker-handler.js) runs the same archive converter before calling the ZIP importer. Changes to conversion options, progress or errors should cover both callers.
+
+Vendored parser code under [`ext/js/dictionary/mdx/vendor/`](../../ext/js/dictionary/mdx/vendor/) is browser-adapted third-party code and intentionally kept out of the normal type/lint surface.
 
 ## What still lives in `dev/native/mdx-import/`
 
 - [`mdx_to_yomitan.py`](../../dev/native/mdx-import/mdx_to_yomitan.py) remains the reference Python implementation for parity checks and development experiments.
 - [`native_host.py`](../../dev/native/mdx-import/native_host.py) remains available as a non-runtime reference for the old native-host approach.
 
-Those files are no longer part of the extension’s normal MDX import path, and runtime MDX imports no longer go through a generated intermediate ZIP archive.
+Both Python files are development references. The extension performs conversion locally in JavaScript.
 
 ## Local testing
 
@@ -28,7 +30,7 @@ The Playwright coverage for this lives in [`integration.spec.js`](../../test/pla
 ## Notes
 
 - `.mdd` files are optional unless the dictionary actually ships bundled media or images.
-- URL import still accepts a direct `.mdx` URL or a simple HTML directory listing that exposes one `.mdx` file plus matching `.mdd` links.
+- URL import accepts a direct `.mdx` URL, a download URL that redirects to an `.mdx` file, or an HTML directory listing with one `.mdx` and its matching `.mdd` links.
 - Unsupported, encrypted, or unhandled MDX variants should fail with parser/import errors instead of helper-install errors.
 - The browser path currently targets the same experimental compatibility band as the old helper flow; it is not meant as a blanket promise for every MDX variant in the wild.
 
