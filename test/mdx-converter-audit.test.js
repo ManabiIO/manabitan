@@ -259,6 +259,44 @@ test('media links skip missing alternatives, keep fallback labels and disable un
     expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(2);
 });
 
+test('media fallbacks select compatible, storable data and retain their MIME types through import', async () => {
+    const mdx = makeMdictFixture([{key: 'word',
+        value: [
+            '<video src="gone.mp4"><source src="legacy.avi"><source src="clip.MP4">watch</video>',
+            '<video><source src="data:video/unknown,ignored"><source src="data:video/webm;base64,AQID">embedded</video>',
+            '<video src="data:video/mp4,mp4">inline mp4</video>',
+            '<audio><source src="data:image/png,wrong"><source src="data:audio/webm,webm">listen</audio>',
+            '<video><source src="legacy.avi">no supported format</video>',
+        ].join('')}]);
+    const mdd = makeMdictFixture([
+        {key: 'legacy.avi', value: Uint8Array.of(9)},
+        {key: 'clip.MP4', value: Uint8Array.of(7, 8)},
+    ], {mdd: true});
+    const {files, phaseTimings} = await createMdxImportData('clips.mdx', {enableAudio: true}, mdx.bytes, [{name: 'clips.mdd', bytes: mdd.bytes}]);
+    const paths = [
+        'mdict-media/clip.MP4',
+        'mdict-media/embedded/video/000001.webm',
+        'mdict-media/embedded/video/000002.mp4',
+        'mdict-media/embedded/audio/000003.weba',
+    ];
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        ...paths.map((path) => ({tag: 'a', href: 'media:' + path})),
+        {tag: 'a', href: '#', content: ['no supported format']},
+    ]}});
+    expect([...files.keys()].filter((path) => path.startsWith('mdict-media/')).sort()).toEqual([...paths].sort());
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(0);
+    const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+    /** @type {import('dictionary-importer').ArchiveFileMap} */
+    const fileMap = new Map();
+    for (const [filename, bytes] of files) { fileMap.set(filename, {filename, bytes}); }
+    /** @type {Map<string, string>} */
+    const stored = new Map();
+    await importer._importMdictMediaFiles(fileMap, 'Clips', [], async (items) => {
+        for (const {path, mediaType} of items) { stored.set(path, mediaType); }
+    });
+    expect(paths.map((path) => stored.get(path))).toEqual(['video/mp4', 'video/webm', 'video/mp4', 'audio/webm']);
+});
+
 test('embedded legacy MIME spellings produce media paths understood by the importer', async () => {
     const mdx = makeMdictFixture([{key: 'word',
         value: [
