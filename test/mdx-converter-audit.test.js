@@ -61,6 +61,21 @@ test('MDict document selectors address one glossary root without collapsing sibl
     expect(styles).toContain(':nth-child(2n + 1)');
 });
 
+test('invalid UTF-8 escapes stay literal without losing valid escapes in the same link or asset', async () => {
+    const png = makeFixturePng([10, 20, 30, 255]);
+    const mdx = makeMdictFixture([{
+        key: 'source',
+        value: '<a href="entry://%FF%20%E7%8C%AB%2520">cat</a><img src="a%FF%20%F0%A0%AE%B7%2F.png">',
+    }]);
+    const mdd = makeMdictFixture([{key: 'a%FF 𠮷%2F.png', value: png}], {mdd: true});
+    const {files} = await createMdxImportData('mix.mdx', {}, mdx.bytes, [{name: 'mix.mdd', bytes: mdd.bytes}]);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {tag: 'a', href: '?query=%25FF%20%E7%8C%AB%2520&wildcards=off'},
+        {tag: 'img', path: 'mdict-media/a%FF 𠮷%2F.png'},
+    ]}});
+    expect(files.get('mdict-media/a%FF 𠮷%2F.png')).toEqual(png);
+});
+
 test('empty redirects are reported once and cannot match a punctuation key under StripKey', async () => {
     const mdx = makeMdictFixture([
         {key: '-', value: 'dash'},

@@ -288,6 +288,42 @@ test('MDX entry links retain significant whitespace through Back and Forward', a
     await expect(entries).toContainText('linked definition');
 });
 
+test('MDX scans whole supplementary kanji and decodes valid escapes beside a literal percent byte', async ({page, extensionId}) => {
+    const title = 'MDict Unicode scan';
+    const base = 'chrome-extension://' + extensionId;
+    const target = '猫%FF 𠮷';
+    const mdx = makeMdictFixture([
+        {key: '𠮷野', value: '<a href="entry://猫%FF%20%F0%A0%AE%B7">see linked cat</a><img src="a%FF%20%F0%A0%AE%B7.png">'},
+        {key: target, value: 'linked definition'},
+        {key: '\u{32421}', value: 'Extension J definition'},
+    ], {title, stripKey: 'No', keysPerBlock: 1});
+    const png = makeFixturePng([80, 40, 0, 255]);
+    const mdd = makeMdictFixture([{key: 'a%FF 𠮷.png', value: png}], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'Unicode.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'Unicode.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.goto(base + '/search.html?query=𠮷野');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    const parsed = await api(page, 'parseText', {
+        text: ['𠮷野山', '\u{32421}'],
+        optionsContext: {depth: 0, url: page.url()},
+        scanLength: 2,
+        useInternalParser: true,
+        useMecabParser: false,
+        useAllFrequencyDictionaries: false,
+    });
+    expect(parsed).toMatchObject([
+        {content: [[{text: '𠮷野', headwords: [[{term: '𠮷野'}]]}], [{text: '山'}]]},
+        {content: [[{text: '\u{32421}', headwords: [[{term: '\u{32421}'}]]}]]},
+    ]);
+    await assertStoredMedia(page, title, 'mdict-media/a%FF 𠮷.png', png);
+    const entries = page.locator('#dictionary-entries');
+    await entries.locator('a.gloss-link').filter({hasText: 'see linked cat'}).click();
+    await expect(entries).toContainText('linked definition');
+    await expect(page.locator('#search-textbox')).toHaveValue(target);
+});
+
 test('MDX folder drop reserves Settings through the last MDD read and imports the pair once', async ({page, extensionId}) => {
     const title = 'MDict folder reservation';
     const png = makeFixturePng([20, 90, 180, 255]);

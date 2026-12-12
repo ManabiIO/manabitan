@@ -585,15 +585,23 @@ function collapsePosixPath(path) {
 function decodePercentEncodedPathSegments(path, preserveEncodedSeparators = false) {
     const decodedParts = [];
     for (const part of path.split('/')) {
+        const encodedPart = preserveEncodedSeparators ?
+            part.replace(/%(?:2f|5c)/giu, (match) => `%25${match.slice(1)}`) :
+            part;
         try {
-            const encodedPart = preserveEncodedSeparators ?
-                part.replace(/%(?:2f|5c)/giu, (match) => `%25${match.slice(1)}`) :
-                part;
             // A literal percent sign should not prevent decoding a valid
             // escaped space or Unicode character in the same filename.
             decodedParts.push(decodeURIComponent(encodedPart.replace(/%(?![\da-f]{2})/giu, '%25')));
         } catch (_error) {
-            decodedParts.push(part);
+            // An invalid UTF-8 byte can be part of the literal key. Recover
+            // each complete encoded character independently, exactly once.
+            decodedParts.push(encodedPart.replace(/%(?:[0-7][\da-f]|[cd][\da-f]%[89ab][\da-f]|e[\da-f](?:%[89ab][\da-f]){2}|f[0-4](?:%[89ab][\da-f]){3})/giu, (sequence) => {
+                try {
+                    return decodeURIComponent(sequence);
+                } catch {
+                    return sequence;
+                }
+            }));
         }
     }
     return decodedParts.join('/');

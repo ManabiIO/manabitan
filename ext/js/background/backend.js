@@ -3564,7 +3564,8 @@ null;
         while (i < ii) {
             const codePoint = /** @type {number} */ (text.codePointAt(i));
             const character = String.fromCodePoint(codePoint);
-            const substring = text.substring(i, i + scanLength);
+            // Scan lengths count characters. Translator spans and i use UTF-16 offsets.
+            const substring = readCodePointsForward(text, i, scanLength);
             const metadataMode = useAllFrequencyDictionaries === true ? 1 : 0;
             const cacheKey = JSON.stringify([optionsContext.current, optionsContext.index, profileId, metadataMode, substring]);
             let cached = this._textParseCacheGeneration === cacheGeneration ? this._textParseCache.get(cacheKey) : void 0;

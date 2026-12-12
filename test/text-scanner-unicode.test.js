@@ -86,6 +86,74 @@ test.for(kinds.flatMap((kind) => [false, true].flatMap((layoutAwareScan) => [
     expect(lookup).toHaveBeenCalledOnce();
 });
 
+test.for([false, true])('a supplementary kanji split across text nodes is one lookup and selection unit (layout=%s)', async (layout, {window}) => {
+    const {document} = window;
+    const node = document.createTextNode('前𠮷野');
+    document.body.append(node);
+    const tail = node.splitText(2);
+    const forward = new DOMTextScanner(node, 1, !layout, layout).seek(1);
+    expect(forward.content).toBe('𠮷');
+    expect(forward.node).toBe(tail);
+    expect(forward.offset).toBe(1);
+    expect(forward.seek(1).content).toBe('𠮷野');
+    const backward = new DOMTextScanner(tail, 1, !layout, layout, true).seek(-1);
+    expect(backward.content).toBe('𠮷');
+    expect(backward.node).toBe(node);
+    expect(backward.offset).toBe(1);
+    expect(backward.seek(-1).content).toBe('前𠮷');
+
+    const range = document.createRange();
+    range.setStart(node, 1);
+    range.collapse(true);
+    const source = TextSourceRange.create(range);
+    const lookup = vi.fn().mockResolvedValue(hit('𠮷'));
+    const scanner = createScanner(lookup, layout);
+    await scanner.search(source);
+    expect(lookup.mock.calls[0][0]).toBe('𠮷野');
+    const selected = scanner.getCurrentTextSource();
+    expect(selected?.text()).toBe('𠮷');
+    expect(selected instanceof TextSourceRange && selected.range.toString()).toBe('𠮷');
+});
+
+test('collapsed spaces can end a seek immediately before a split pair in either direction', ({window}) => {
+    const {document} = window;
+    const node = document.createTextNode('前  𠮷  後');
+    document.body.append(node);
+    const tail = node.splitText(4);
+    tail.before(document.createTextNode(''));
+    const forward = new DOMTextScanner(node, 0).seek(2);
+    expect(forward.content).toBe('前 ');
+    expect(forward.node).toBe(node);
+    expect(forward.offset).toBe(3);
+    expect(forward.seek(1).content).toBe('前 𠮷');
+    const backward = new DOMTextScanner(tail, tail.length).seek(-2);
+    expect(backward.content).toBe(' 後');
+    expect(backward.node).toBe(tail);
+    expect(backward.offset).toBe(1);
+    expect(backward.seek(-1).content).toBe('𠮷 後');
+});
+
+test('a split pair does not extend a scan past a text-node root', ({window}) => {
+    const node = window.document.createTextNode('𠮷');
+    window.document.body.append(node);
+    const tail = node.splitText(1);
+    expect(new DOMTextScanner(node, 0).seek(1, node).content).toBe('\ud842');
+    expect(new DOMTextScanner(tail, 1).seek(-1, tail).content).toBe('\udfb7');
+});
+
+test('successive seeks continue at the last offset after crossing nodes', ({window}) => {
+    const {document} = window;
+    const node = document.createTextNode('猫犬鳥魚');
+    document.body.append(node);
+    const tail = node.splitText(2);
+    const forward = new DOMTextScanner(node, 1).seek(2).seek(1);
+    const backward = new DOMTextScanner(tail, 1).seek(-2).seek(-1);
+    expect(forward.content).toBe('犬鳥魚');
+    expect(backward.content).toBe('猫犬鳥');
+    expect(forward.seek(1).seek(1).content).toBe('犬鳥魚');
+    expect(backward.seek(-1).seek(-1).content).toBe('猫犬鳥');
+});
+
 test.for(kinds)('shortened fallback preserves the matched code-point span: %s', async (kind, {window}) => {
     const match = '\u{20bb7}野家';
     const lookup = vi.fn()
