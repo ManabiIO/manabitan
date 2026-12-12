@@ -41,15 +41,18 @@ test('MDict rejects malformed UTF-16 header text before interpreting attributes'
     expect(() => new MDX('invalid.mdx', bytes)).toThrow(TypeError)
 })
 
-for (const encodingLabel of ['UTF16BE', 'UTF_16BE']) {
-    test(`${encodingLabel} preserves big-endian code units across split record blocks`, () => {
+for (const encodingLabel of ['UTF16BE', 'UTF_16BE', 'UTF-16-BE', 'UTF16_BE', 'UTF_16_LE', 'UTF16-LE']) {
+    test(`${encodingLabel} preserves byte order and code units across split record blocks`, () => {
         const {bytes} = makeMdictFixture([{key: '日本', value: '日本語🗾'}], {
             encoding: 'utf16le',
             encodingLabel,
-            textEncoder: (text) => Buffer.from(text, 'utf16le').swap16(),
+            textEncoder: (text) => {
+                const encoded = Buffer.from(text, 'utf16le')
+                return encodingLabel.endsWith('BE') ? encoded.swap16() : encoded
+            },
             recordBlockSize: 3,
         })
-        const dictionary = new MDX('big-endian.mdx', bytes)
+        const dictionary = new MDX('byte-order.mdx', bytes)
         try {
             expect(dictionary.lookup('日本').definition).toBe('日本語🗾\0')
         } finally {
@@ -57,6 +60,43 @@ for (const encodingLabel of ['UTF16BE', 'UTF_16BE']) {
         }
     })
 }
+
+for (const [version, encodingLabel] of [
+    ['1.2', 'CP932'],
+    ['2.0', 'CP932'],
+    ['1.2', 'cp-932'],
+    ['2.0', 'Windows-932'],
+    ['1.2', 'Windows932'],
+    ['2.0', 'Windows31J'],
+    ['1.2', 'ShiftJIS'],
+]) {
+    test(`MDX ${version} ${encodingLabel} preserves Windows Japanese keys and definitions across byte boundaries`, async () => {
+        // Independent CP932 bytes for 日本 and the Windows extension ①.
+        const {bytes} = makeMdictFixture([{key: '日本', value: '①日本'}], {
+            version,
+            encodingLabel,
+            textEncoder: (text) => Buffer.from(text === '日本' ? '93fa967b' : '874093fa967b', 'hex'),
+            recordBlockSize: 1,
+        })
+        const dictionary = new MDX('windows.mdx', bytes)
+        try {
+            expect(dictionary.keyInfoList[0]).toMatchObject({firstKey: '日本', lastKey: '日本'})
+            expect(dictionary.lookup('日本').definition).toBe('①日本\0')
+        } finally {
+            dictionary.close()
+        }
+        const {files} = await createMdxImportData('windows.mdx', {}, bytes, [])
+        expect(new TextDecoder().decode(files.get('term_bank_1.json'))).toContain('①日本')
+    })
+}
+
+test('CP932 still rejects incomplete multibyte keys with valid checksums', () => {
+    const {bytes} = makeMdictFixture([{key: 'broken', value: Uint8Array.of(65)}], {
+        encodingLabel: 'CP932',
+        textEncoder: () => Uint8Array.of(0x93),
+    })
+    expect(() => new MDX('broken.mdx', bytes)).toThrow(TypeError)
+})
 
 for (const encoding of /** @type {const} */ (['utf8', 'utf16le'])) {
     const invalid = encoding === 'utf8' ? Uint8Array.of(0xc3) : Uint8Array.of(0, 0xd8)
