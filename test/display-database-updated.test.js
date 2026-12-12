@@ -22,7 +22,10 @@ import {Display} from '../ext/js/display/display.js';
 
 /** @returns {Display} */
 function createDisplay() {
-    return Object.assign(Object.create(Display.prototype), {_history: {invalidateDictionaryEntries: vi.fn()}});
+    return Object.assign(Object.create(Display.prototype), {
+        _history: {invalidateDictionaryEntries: vi.fn()},
+        _contentManager: {invalidateMedia: vi.fn()},
+    });
 }
 
 describe('Display dictionary update handling', () => {

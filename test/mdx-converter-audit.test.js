@@ -196,6 +196,17 @@ test('MDD directory segments normalize consistently for images, media links and 
     ]}});
 });
 
+test('blank MDict cross-references preserve their labels without navigating away', async () => {
+    const links = ['entry://', 'bword://', 'd:', 'x:', 'entry://%20%09', 'entry://猫'];
+    const mdx = makeMdictFixture([{key: 'word', value: links.map((href, index) => `<a href="${href}">see ${index}</a>`).join('')}]);
+    const {files} = await createMdxImportData('links.mdx', {}, mdx.bytes, []);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: links.map((_, index) => ({
+        tag: 'a',
+        href: index === 5 ? '?query=%E7%8C%AB&wildcards=off' : '#',
+        content: [`see ${index}`],
+    }))}});
+});
+
 test('literal percent signs do not block adjacent path escapes in MDD resources or cross-references', async () => {
     const png = makeFixturePng([1, 2, 3, 255]);
     const mdx = makeMdictFixture([{key: 'word',

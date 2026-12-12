@@ -554,6 +554,7 @@ function encodeMediaPath(value) {
  * @returns {string}
  */
 function createSearchHref(query) {
+    if (query.trim().length === 0) { return '#'; }
     return `?query=${encodeURIComponent(query)}&wildcards=off`;
 }
 

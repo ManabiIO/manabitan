@@ -61,7 +61,7 @@ apng=b''.join([
     png_chunk(b'IEND',b''),
 ])
 write('web-media.zip','Web Media',[[
-    ['動画検査','どうがけんさ','','',0,[{'type':'image','path':'pixel.apng','width':1,'height':1}],2,''],
+    ['動画検査','どうがけんさ','','',0,[{'type':'image','path':'pixel.apng','width':24,'height':24,'description':'Animation <1> & caption'}],2,''],
     ['画像検査','がぞうけんさ','','',0,[
     '<img onerror=window.__dictionaryExecuted=true>',
     {'type':'structured-content','content':[

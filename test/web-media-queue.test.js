@@ -11,7 +11,7 @@ function controlledMedia() {
     const requests = vi.fn(() => new Promise((resolve) => {
         resolvers.push(() => resolve({content: new ArrayBuffer(1), mediaType: 'image/png'}));
     }));
-    const media = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: requests}));
+    const media = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: requests})));
     return {media, resolvers, requests};
 }
 
@@ -20,7 +20,7 @@ test('Reader creates image URLs for APNG, BMP and ICO while refusing empty and n
         content: new ArrayBuffer(path === 'empty' ? 0 : 1),
         mediaType: path === 'empty' ? 'image/png' : path,
     }));
-    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: requests}));
+    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: requests})));
     const manager = new ReaderMedia(client, () => {});
     const created = vi.spyOn(URL, 'createObjectURL');
     try {
@@ -63,6 +63,28 @@ test('one render bounds concurrent media requests and preserves duplicate coales
     }
 });
 
+test('deletion blocks queued and in-flight images only for the affected dictionary', async () => {
+    const {media, resolvers, requests} = controlledMedia();
+    const manager = new ReaderMedia(media, () => {});
+    const loaded = vi.fn();
+    const failed = vi.fn();
+    try {
+        for (const name of ['A', 'B', 'C', 'D']) {
+            manager.loadMediaUrl('same.png', name, loaded, failed);
+        }
+        manager.loadMediaUrl('same.png', 'A', loaded, failed);
+        manager.loadMediaUrl('queued.png', 'A', loaded, failed);
+        await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(4));
+        media.dispatchEvent(new CustomEvent('dictionaryinvalidate', {detail: {deletionTitle: 'A'}}));
+        for (const resolve of resolvers) { resolve(); }
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(3));
+        expect(loaded).toHaveBeenCalledTimes(3);
+        expect(requests).toHaveBeenCalledTimes(4);
+    } finally {
+        manager.dispose();
+    }
+});
+
 test('media queue refuses excess unique URLs and does not start requests after disposal', async () => {
     const {media, resolvers, requests} = controlledMedia();
     const manager = new ReaderMedia(media, () => {});
@@ -92,7 +114,7 @@ test('rendered media have a cumulative blob budget, with coalescing and cleanup'
         content: {byteLength: sizes.get(path)},
         mediaType: 'image/png',
     }));
-    const media = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: requests}));
+    const media = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: requests})));
     // Simulate large media sizes without allocating hundreds of MiB in CI.
     vi.stubGlobal('Blob', class {
         /**
@@ -127,7 +149,7 @@ test('transient media errors do not poison the URL cache or duplicate a recovere
     const requests = vi.fn()
         .mockRejectedValueOnce(new Error('busy'))
         .mockResolvedValue({content: new ArrayBuffer(1), mediaType: 'image/png'});
-    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: requests}));
+    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: requests})));
     const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:media-retry');
     const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     const manager = new ReaderMedia(client, () => {});
@@ -151,7 +173,7 @@ test('transient media errors do not poison the URL cache or duplicate a recovere
 
 test('repeated failed image retries cannot bypass the render request cap', async () => {
     const requests = vi.fn().mockRejectedValue(new Error('worker busy'));
-    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: requests}));
+    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: requests})));
     const manager = new ReaderMedia(client, () => {});
     const failed = vi.fn();
     try {

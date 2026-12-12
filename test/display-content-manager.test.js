@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
+import {Display} from '../ext/js/display/display.js';
 import {DisplayContentManager} from '../ext/js/display/display-content-manager.js';
 
 function setup() {
@@ -131,6 +132,25 @@ describe('dictionary media tab requests', () => {
         expect(window.open).not.toHaveBeenCalled();
         expect(URL.createObjectURL).not.toHaveBeenCalled();
         display.application.api.getMedia.mockResolvedValue([media()]);
+        await open();
+        expect(window.open).toHaveBeenCalledOnce();
+    });
+
+    test('a database change retires pending media before the replacement lookup starts', async () => {
+        const {display, window, manager, open} = setup();
+        const pending = Promise.withResolvers();
+        display.application.api.getMedia.mockReturnValueOnce(pending.promise).mockResolvedValue([media()]);
+        const owner = Object.assign(Object.create(Display.prototype), {
+            _contentManager: manager,
+            _history: {invalidateDictionaryEntries: vi.fn()},
+            _refreshAfterDictionaryDatabaseUpdate: vi.fn(),
+        });
+        const request = open();
+        owner._onDatabaseUpdated({type: 'dictionary', cause: 'import'});
+        pending.resolve([media()]);
+        await request;
+        expect(window.open).not.toHaveBeenCalled();
+        expect(URL.createObjectURL).not.toHaveBeenCalled();
         await open();
         expect(window.open).toHaveBeenCalledOnce();
     });

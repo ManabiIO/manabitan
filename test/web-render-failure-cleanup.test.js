@@ -40,7 +40,7 @@ function result(dictionaryEntries) {
     return /** @type {import('../ext/web/client.js').LookupResult} */ (/** @type {unknown} */ ({dictionaryEntries}));
 }
 
-const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: async () => null}));
+const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media: async () => null})));
 
 test('a structured glossary render error disposes media and preserves previous content', () => {
     const dispose = vi.spyOn(ReaderMedia.prototype, 'dispose');
@@ -64,7 +64,7 @@ test('a structured glossary render error disposes media and preserves previous c
 
 test('queued dictionary images cannot start new worker reads after a render exception', async () => {
     const media = vi.fn(async () => ({content: new ArrayBuffer(1), mediaType: 'image/png'}));
-    const clientWithMedia = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media}));
+    const clientWithMedia = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ (Object.assign(new EventTarget(), {media})));
     const queued = vi.spyOn(ReaderMedia.prototype, 'loadMediaUrl');
     vi.spyOn(StructuredContentGenerator.prototype, 'createStructuredContent').mockImplementation(() => {
         throw new Error('later definition failed');

@@ -147,11 +147,7 @@ export class StructuredContentGenerator {
         node.appendChild(linkText);
 
         if (!insideLink && this._contentManager instanceof DisplayContentManager) {
-            node.addEventListener('click', () => {
-                if (this._contentManager instanceof DisplayContentManager) {
-                    void this._contentManager.openMediaInTab(path, dictionary, this._window);
-                }
-            });
+            this._contentManager.prepareMediaLink(node, path, dictionary, this._window);
         }
 
         node.dataset.path = path;
@@ -226,6 +222,13 @@ export class StructuredContentGenerator {
                     },
                 );
             } else if ('loadMediaUrl' in this._contentManager) {
+                // Reader hosts do not have the extension's one-pixel em scale.
+                if (node.dataset.sizeUnits !== 'em') { imageContainer.style.width = `${usedWidth}px`; }
+                const onFailure = () => {
+                    node.dataset.imageLoadState = 'load-error';
+                    node.textContent = alt || 'Image failed to load';
+                };
+                image.addEventListener('error', onFailure, {once: true});
                 this._contentManager.loadMediaUrl(
                     path,
                     dictionary,
@@ -235,9 +238,7 @@ export class StructuredContentGenerator {
                         // imported SVG as a same-origin document can run scripts.
                         node.removeAttribute('href');
                     },
-                    () => {
-                        this._setImageData(node, /** @type {HTMLImageElement} */ (image), imageBackground, null, true);
-                    },
+                    onFailure,
                 );
             }
         }
@@ -585,7 +586,9 @@ export class StructuredContentGenerator {
         if (media) {
             const mediaPath = getStructuredContentMediaPath(href);
             node.href = '#';
-            if (this._contentManager instanceof DisplayContentManager || 'loadMediaUrl' in this._contentManager) {
+            if (this._contentManager instanceof DisplayContentManager) {
+                this._contentManager.prepareMediaLink(node, mediaPath, dictionary, this._window);
+            } else if ('loadMediaUrl' in this._contentManager) {
                 const contentManager = this._contentManager;
                 node.addEventListener('click', (e) => {
                     e.preventDefault();

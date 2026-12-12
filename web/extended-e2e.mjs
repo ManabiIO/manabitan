@@ -221,6 +221,9 @@ export async function runExtended({context, page, origin, fixtures, check, impor
         await page.evaluate(() => find('動画検査'));
         const animation = page.locator('#result [data-path="pixel.apng"] .gloss-image');
         await expect.poll(() => animation.evaluate((el) => el.complete && el.naturalWidth === 1)).toBe(true);
+        await expect(animation).toHaveCSS('width', '24px');
+        await expect(animation).toHaveCSS('height', '24px');
+        await expect(page.locator('#result .gloss-image-description')).toHaveText('Animation <1> & caption');
         assert.equal(await page.evaluate(async () => (await runtime.media('Web Media', 'pixel.apng'))?.mediaType), 'image/apng');
         await page.evaluate(() => find('画像検査'));
         await expect(page.locator('#result .gloss-image')).toHaveCount(1);
@@ -245,6 +248,23 @@ export async function runExtended({context, page, origin, fixtures, check, impor
         assert.deepEqual(requests.slice(start).filter((url) => url.includes('/dictionary-probe')), []);
         const link = page.locator('#result a').filter({hasText: '学校を見る'});
         await link.click(); await expect(page.locator('#result .headword').first()).toContainText('学校');
+    });
+    await check('same-title reinstall cannot supply images to an older definition', async () => {
+        await page.evaluate(async () => {
+            const {renderDictionaryResults} = await import('/vendor/web/render.js');
+            const archive = document.querySelector('#archive').files[0];
+            const result = await runtime.lookup('動画検査');
+            window.disposeRender?.();
+            // Queue the replacement ahead of the renderer's deferred image read.
+            const deletion = runtime.deleteDictionary('Web Media');
+            const reinstall = runtime.importDictionary(archive);
+            window.disposeRender = renderDictionaryResults(document.querySelector('#result'), result, runtime, find);
+            await Promise.all([deletion, reinstall]);
+        });
+        const image = page.locator('#result [data-path="pixel.apng"]');
+        await expect(image).toHaveAttribute('data-image-load-state', 'load-error');
+        await page.evaluate(() => find('動画検査'));
+        await expect.poll(() => image.locator('img').evaluate((el) => el.naturalWidth)).toBe(1);
     });
     await check('default archive size mismatch fails before import', async () => {
         const code = await page.evaluate(async () => (await import('/vendor/web/presets.js')).downloadDefaultDictionary(new URL('/short-default.zip', location.href)).then(() => null, (e) => e.code));
