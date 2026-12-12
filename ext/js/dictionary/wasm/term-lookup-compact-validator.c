@@ -1079,3 +1079,350 @@ int32_t decodeBaseColumns(
     }
     return 1;
 }
+
+typedef struct {
+    double content_offset_base;
+    uint32_t count;
+    uint32_t ref_count;
+    uint32_t unique_index_list_ptr;
+    uint32_t resolved_offsets_ptr;
+    uint32_t resolved_lengths_ptr;
+    uint32_t score_list_ptr;
+    int32_t uniform_score;
+    uint32_t has_uniform_score;
+    uint32_t max_packed_cap;
+    uint32_t out_ptr;
+    uint32_t scratch_ptr;
+} EncodePackedOffsetRequest;
+
+_Static_assert(sizeof(EncodePackedOffsetRequest) == 56u, "EncodePackedOffsetRequest ABI");
+
+enum {
+    MRF5_MAGIC = 0x3546524du,
+    MRF5_HEADER_BYTES = 28u,
+    MRF5_FORMAT = 5u,
+    MRF5_FLAG_UNIFORM_SCORE_C = 1u,
+    MRF5_FLAG_U8_SCORE_KEYS_C = 2u,
+    MRF5_FLAG_REF_RUNS_C = 4u,
+    MRF5_FLAG_OFFSET_RUNS_C = 8u,
+    MRF5_FLAG_U8_LENGTHS_C = 16u,
+    MRF5_VALID_FLAGS_C = 31u,
+    MRF5_U32_NULL = 0xffffffffu,
+    MRF5_MAX_OFFSET_DELTA = 0xfffffffeu,
+    MRF5_SCORE_HASH_SIZE = 4096u,
+    MRF5_SCORE_HASH_MASK = 4095u,
+    MRF5_SCORE_HASH_MAX_LOAD = 2048u,
+};
+
+static int32_t mrf5_score_hash_keys[MRF5_SCORE_HASH_SIZE];
+static uint16_t mrf5_score_hash_vals[MRF5_SCORE_HASH_SIZE];
+static uint16_t mrf5_score_hash_used[MRF5_SCORE_HASH_MAX_LOAD];
+static int32_t mrf5_scores_buf[MRF5_SCORE_HASH_MAX_LOAD + 1u];
+
+static inline uint32_t mrf5_align4(uint32_t n) {
+    return (n + 3u) & ~3u;
+}
+
+static int mrf5_zero_padded(const uint8_t* bytes, uint32_t start, uint32_t end) {
+    for (uint32_t i = start; i < end; ++i) {
+        if (bytes[i] != 0u) { return 0; }
+    }
+    return 1;
+}
+
+/* Encodes MRF5 offset-run packed record fields bit-identically to JS
+ * encodePackedOffsetRecordFieldsFromReferences.
+ * Returns: >0 byteLength on success, 0 to fall back to JS, -1 on RangeError. */
+int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
+    const uint32_t count = req->count;
+    const uint32_t ref_count = req->ref_count;
+    if (count < 512u || ref_count == 0u) { return 0; }
+    const double base = req->content_offset_base;
+    if (!(base >= 0.0)) { return 0; }
+
+    const uint32_t* const unique_index_list = (const uint32_t*)(uintptr_t)req->unique_index_list_ptr;
+    const double* const resolved_offsets = (const double*)(uintptr_t)req->resolved_offsets_ptr;
+    const uint32_t* const resolved_lengths = (const uint32_t*)(uintptr_t)req->resolved_lengths_ptr;
+    uint8_t* const out = (uint8_t*)(uintptr_t)req->out_ptr;
+    uint32_t* const delta_offsets = (uint32_t*)(uintptr_t)req->scratch_ptr;
+    uint16_t* const score_keys = (uint16_t*)(delta_offsets + ref_count);
+
+    uint32_t max_len = 0u;
+    for (uint32_t u = 0u; u < ref_count; ++u) {
+        const uint32_t len = resolved_lengths[u];
+        if (len >= 0xffffu) { return 0; }
+        if (len > max_len) { max_len = len; }
+        const double raw = resolved_offsets[u];
+        if (raw < 0.0) {
+            delta_offsets[u] = MRF5_U32_NULL;
+        } else {
+            const double diff = raw - base;
+            if (!(diff >= 0.0 && diff <= 4294967294.0)) { return 0; }
+            const uint32_t d = (uint32_t)diff;
+            if ((double)d != diff) { return 0; }
+            delta_offsets[u] = d;
+        }
+    }
+
+    uint32_t score_count = 1u;
+    if (req->has_uniform_score != 0u) {
+        mrf5_scores_buf[0] = req->uniform_score;
+    } else {
+        const int32_t* const score_list = (const int32_t*)(uintptr_t)req->score_list_ptr;
+        const int32_t first_score = score_list[0];
+        mrf5_scores_buf[0] = first_score;
+        uint32_t first_diff = 1u;
+        while (first_diff < count && score_list[first_diff] == first_score) { ++first_diff; }
+        if (first_diff < count) {
+            for (uint32_t i = 0u; i < first_diff; ++i) { score_keys[i] = 0u; }
+            uint32_t used_count = 1u;
+            const uint32_t first_slot = (((uint32_t)first_score * 0x9e3779b1u) >> 20u) & MRF5_SCORE_HASH_MASK;
+            mrf5_score_hash_keys[first_slot] = first_score;
+            mrf5_score_hash_vals[first_slot] = 1u;
+            mrf5_score_hash_used[0] = (uint16_t)first_slot;
+            int32_t last_score = first_score;
+            uint16_t last_key = 0u;
+            int overflow = 0;
+            for (uint32_t i = first_diff; i < count; ++i) {
+                const int32_t score = score_list[i];
+                if (score == last_score) {
+                    score_keys[i] = last_key;
+                    continue;
+                }
+                uint32_t slot = (((uint32_t)score * 0x9e3779b1u) >> 20u) & MRF5_SCORE_HASH_MASK;
+                uint16_t key = 0u;
+                for (;;) {
+                    const uint16_t stored = mrf5_score_hash_vals[slot];
+                    if (stored == 0u) {
+                        if (used_count >= MRF5_SCORE_HASH_MAX_LOAD) {
+                            overflow = 1;
+                            break;
+                        }
+                        key = (uint16_t)score_count;
+                        mrf5_scores_buf[score_count++] = score;
+                        mrf5_score_hash_keys[slot] = score;
+                        mrf5_score_hash_vals[slot] = (uint16_t)(key + 1u);
+                        mrf5_score_hash_used[used_count++] = (uint16_t)slot;
+                        break;
+                    }
+                    if (mrf5_score_hash_keys[slot] == score) {
+                        key = (uint16_t)(stored - 1u);
+                        break;
+                    }
+                    slot = (slot + 1u) & MRF5_SCORE_HASH_MASK;
+                }
+                if (overflow) { break; }
+                last_score = score;
+                last_key = key;
+                score_keys[i] = key;
+            }
+            for (uint32_t u = 0u; u < used_count; ++u) {
+                mrf5_score_hash_vals[mrf5_score_hash_used[u]] = 0u;
+            }
+            if (overflow) { return 0; }
+        }
+    }
+
+    const uint32_t compact_byte_length = 16u + score_count * 4u + count * 6u;
+    if (compact_byte_length >= count * 12u) { return 0; }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (unique_index_list[i] >= ref_count) { return -1; }
+    }
+
+    const uint32_t max_byte_length = compact_byte_length < req->max_packed_cap ? compact_byte_length : req->max_packed_cap;
+    const uint32_t use_u8_lengths = max_len <= 255u ? 1u : 0u;
+    const uint32_t uniform_score_flag = score_count == 1u ? 1u : 0u;
+    const uint32_t u8_scores = (!uniform_score_flag && score_count <= 256u) ? 1u : 0u;
+    const uint32_t lengths_bytes = mrf5_align4(use_u8_lengths ? count : count * 2u);
+    const uint32_t score_key_bytes = uniform_score_flag ? 0u : mrf5_align4(u8_scores ? count : count * 2u);
+    const uint32_t base_bytes = MRF5_HEADER_BYTES + score_count * 4u + lengths_bytes + score_key_bytes;
+    if (max_byte_length <= base_bytes + 1u) { return 0; }
+    const uint32_t max_runs = (max_byte_length - 1u - base_bytes) / 8u;
+    if (max_runs == 0u) { return 0; }
+
+    uint32_t* const runs_out = (uint32_t*)(out + MRF5_HEADER_BYTES + score_count * 4u);
+    uint32_t run_count = 0u;
+    uint32_t i = 0u;
+    while (i < count) {
+        if (run_count >= max_runs) { return 0; }
+        const uint32_t start_delta = delta_offsets[unique_index_list[i]];
+        uint32_t j = i + 1u;
+        uint32_t mode = 0u;
+        if (j < count) {
+            const uint32_t d1 = delta_offsets[unique_index_list[j]];
+            if (d1 == start_delta) {
+                ++j;
+                while (j < count && delta_offsets[unique_index_list[j]] == start_delta) { ++j; }
+            } else if (start_delta != MRF5_U32_NULL && d1 == start_delta + 4u && start_delta <= MRF5_MAX_OFFSET_DELTA - 4u) {
+                mode = 1u;
+                uint32_t expected = start_delta + 8u;
+                ++j;
+                while (j < count && expected <= MRF5_MAX_OFFSET_DELTA && delta_offsets[unique_index_list[j]] == expected) {
+                    if (expected > MRF5_MAX_OFFSET_DELTA - 4u) { ++j; break; }
+                    expected += 4u;
+                    ++j;
+                }
+            }
+        }
+        const uint32_t run_len = j - i;
+        runs_out[run_count * 2u] = start_delta;
+        runs_out[run_count * 2u + 1u] = (mode << 31u) | (run_len - 1u);
+        ++run_count;
+        i = j;
+    }
+
+    const uint32_t byte_length = base_bytes + run_count * 8u;
+    if (byte_length >= max_byte_length) { return 0; }
+
+    const uint32_t flags =
+        MRF5_FLAG_OFFSET_RUNS_C |
+        (use_u8_lengths ? MRF5_FLAG_U8_LENGTHS_C : 0u) |
+        (uniform_score_flag ? MRF5_FLAG_UNIFORM_SCORE_C : (u8_scores ? MRF5_FLAG_U8_SCORE_KEYS_C : 0u));
+
+    uint32_t* const header = (uint32_t*)out;
+    header[0] = MRF5_MAGIC;
+    header[1] = count;
+    header[2] = score_count;
+    header[3] = MRF5_FORMAT;
+    header[4] = flags;
+    header[5] = 0u;
+    header[6] = run_count;
+
+    int32_t* const out_scores = (int32_t*)(out + MRF5_HEADER_BYTES);
+    for (uint32_t s = 0u; s < score_count; ++s) { out_scores[s] = mrf5_scores_buf[s]; }
+
+    uint32_t cursor = MRF5_HEADER_BYTES + score_count * 4u + run_count * 8u;
+    if (use_u8_lengths) {
+        uint8_t* const dst_len = out + cursor;
+        for (uint32_t r = 0u; r < count; ++r) {
+            dst_len[r] = (uint8_t)resolved_lengths[unique_index_list[r]];
+        }
+        for (uint32_t p = count; p < lengths_bytes; ++p) { dst_len[p] = 0u; }
+    } else {
+        uint16_t* const dst_len = (uint16_t*)(out + cursor);
+        for (uint32_t r = 0u; r < count; ++r) {
+            dst_len[r] = (uint16_t)resolved_lengths[unique_index_list[r]];
+        }
+        for (uint32_t p = count * 2u; p < lengths_bytes; ++p) { out[cursor + p] = 0u; }
+    }
+    cursor += lengths_bytes;
+
+    if (!uniform_score_flag) {
+        if (u8_scores) {
+            uint8_t* const dst_sk = out + cursor;
+            for (uint32_t r = 0u; r < count; ++r) { dst_sk[r] = (uint8_t)score_keys[r]; }
+            for (uint32_t p = count; p < score_key_bytes; ++p) { dst_sk[p] = 0u; }
+        } else {
+            uint16_t* const dst_sk = (uint16_t*)(out + cursor);
+            for (uint32_t r = 0u; r < count; ++r) { dst_sk[r] = score_keys[r]; }
+            for (uint32_t p = count * 2u; p < score_key_bytes; ++p) { out[cursor + p] = 0u; }
+        }
+    }
+    return (int32_t)byte_length;
+}
+
+/* Validates an MRF5 packed record-fields buffer and populates run_ends_out[0..run_count-1].
+ * Returns 1 on success, 0 on any structural or bounds error. */
+int32_t validatePackedRecordFields(
+    const uint8_t* bytes,
+    uint32_t byte_len,
+    uint32_t count,
+    uint32_t* run_ends_out
+) {
+    if (byte_len < MRF5_HEADER_BYTES || count == 0u) { return 0; }
+    const uint32_t* const header = (const uint32_t*)bytes;
+    const uint32_t magic = header[0];
+    const uint32_t h_count = header[1];
+    const uint32_t score_count = header[2];
+    const uint32_t format = header[3];
+    const uint32_t flags = header[4];
+    const uint32_t table_count = header[5];
+    const uint32_t run_count = header[6];
+    if (
+        magic != MRF5_MAGIC || h_count != count ||
+        score_count == 0u || score_count >= 0xffffu ||
+        format != MRF5_FORMAT || (flags & ~MRF5_VALID_FLAGS_C) != 0u
+    ) { return 0; }
+    const uint32_t uniform_score = (flags & MRF5_FLAG_UNIFORM_SCORE_C) != 0u;
+    const uint32_t u8_scores = (flags & MRF5_FLAG_U8_SCORE_KEYS_C) != 0u;
+    const uint32_t ref_runs = (flags & MRF5_FLAG_REF_RUNS_C) != 0u;
+    const uint32_t offset_runs = (flags & MRF5_FLAG_OFFSET_RUNS_C) != 0u;
+    const uint32_t u8_lengths = (flags & MRF5_FLAG_U8_LENGTHS_C) != 0u;
+    if (
+        (uniform_score && u8_scores) ||
+        (uniform_score && score_count != 1u) ||
+        (u8_scores && score_count > 256u) ||
+        ref_runs == offset_runs ||
+        (u8_lengths && !offset_runs) ||
+        (ref_runs && (table_count == 0u || table_count >= 0xffffu)) ||
+        (!ref_runs && table_count != 0u) ||
+        run_count == 0u || run_count > count
+    ) { return 0; }
+
+    const uint64_t body_bytes = ref_runs ?
+        ((uint64_t)table_count * 4ull + (uint64_t)mrf5_align4(table_count * 2u) + (uint64_t)run_count * 4ull) :
+        ((uint64_t)run_count * 8ull + (uint64_t)mrf5_align4(u8_lengths ? count : count * 2u));
+    const uint64_t score_key_bytes = uniform_score ? 0ull : (uint64_t)mrf5_align4(u8_scores ? count : count * 2u);
+    const uint64_t expected_len = (uint64_t)MRF5_HEADER_BYTES + (uint64_t)score_count * 4ull + body_bytes + score_key_bytes;
+    if (expected_len != (uint64_t)byte_len) { return 0; }
+
+    uint32_t cursor = MRF5_HEADER_BYTES + score_count * 4u;
+    uint32_t row_cursor = 0u;
+    if (ref_runs) {
+        cursor += table_count * 4u;
+        const uint32_t padded_lengths = mrf5_align4(table_count * 2u);
+        if (!mrf5_zero_padded(bytes, cursor + table_count * 2u, cursor + padded_lengths)) { return 0; }
+        cursor += padded_lengths;
+        const uint32_t* const runs = (const uint32_t*)(bytes + cursor);
+        cursor += run_count * 4u;
+        for (uint32_t r = 0u; r < run_count; ++r) {
+            const uint32_t packed = runs[r];
+            const uint32_t start_ref = packed & 0xffffu;
+            const uint32_t mode = (packed >> 16u) & 1u;
+            const uint32_t run_len = (packed >> 17u) + 1u;
+            if (start_ref >= table_count || (mode != 0u && start_ref + run_len - 1u >= table_count)) { return 0; }
+            row_cursor += run_len;
+            if (row_cursor > count) { return 0; }
+            run_ends_out[r] = row_cursor;
+        }
+    } else {
+        const uint32_t* const runs = (const uint32_t*)(bytes + cursor);
+        cursor += run_count * 8u;
+        for (uint32_t r = 0u; r < run_count; ++r) {
+            const uint32_t start_delta = runs[r * 2u];
+            const uint32_t meta = runs[r * 2u + 1u];
+            const uint32_t mode = (meta >> 31u) & 1u;
+            const uint32_t run_len = (meta & 0x7fffffffu) + 1u;
+            if (mode != 0u && (start_delta == MRF5_U32_NULL || run_len - 1u > (MRF5_MAX_OFFSET_DELTA - start_delta) / 4u)) { return 0; }
+            if (run_len > count - row_cursor) { return 0; }
+            row_cursor += run_len;
+            run_ends_out[r] = row_cursor;
+        }
+        const uint32_t raw_len_bytes = u8_lengths ? count : count * 2u;
+        const uint32_t padded_len_bytes = mrf5_align4(raw_len_bytes);
+        if (!mrf5_zero_padded(bytes, cursor + raw_len_bytes, cursor + padded_len_bytes)) { return 0; }
+        cursor += padded_len_bytes;
+    }
+    if (row_cursor != count) { return 0; }
+
+    if (!uniform_score) {
+        if (u8_scores) {
+            const uint8_t* const sk = bytes + cursor;
+            const uint32_t padded = mrf5_align4(count);
+            if (!mrf5_zero_padded(bytes, cursor + count, cursor + padded)) { return 0; }
+            if (score_count < 256u) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (sk[i] >= score_count) { return 0; }
+                }
+            }
+        } else {
+            const uint16_t* const sk = (const uint16_t*)(bytes + cursor);
+            const uint32_t padded = mrf5_align4(count * 2u);
+            if (!mrf5_zero_padded(bytes, cursor + count * 2u, cursor + padded)) { return 0; }
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (sk[i] >= score_count) { return 0; }
+            }
+        }
+    }
+    return 1;
+}

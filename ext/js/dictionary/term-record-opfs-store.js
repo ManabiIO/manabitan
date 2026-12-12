@@ -421,6 +421,55 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         const u8Scores = (flags & MRF5_FLAG_U8_SCORE_KEYS) !== 0;
         const useRefRuns = (flags & MRF5_FLAG_REF_RUNS) !== 0;
         const useU8Lengths = (flags & MRF5_FLAG_U8_LENGTHS) !== 0;
+        const nativeValidate = resolvedNativeLookupChecks?.validatePackedRecordFields ?? null;
+        if (nativeValidate !== null) {
+            const nativeRunEnds = nativeValidate(bytes, count, runCount);
+            if (nativeRunEnds !== null) {
+                let cursor = PACKED_RECORD_FIELDS_HEADER_BYTES;
+                const scores = new Int32Array(bytes.buffer, bytes.byteOffset + cursor, scoreCount);
+                cursor += scoreCount * 4;
+                /** @type {Uint32Array|null} */
+                let offsets = null;
+                /** @type {Uint16Array|null} */
+                let lengths = null;
+                /** @type {Uint8Array|null} */
+                let lengthsU8 = null;
+                /** @type {Uint32Array|null} */
+                let refRuns = null;
+                /** @type {Uint32Array|null} */
+                let offsetRuns = null;
+                if (useRefRuns) {
+                    offsets = new Uint32Array(bytes.buffer, bytes.byteOffset + cursor, tableCount);
+                    cursor += tableCount * 4;
+                    lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, tableCount);
+                    cursor += align4Bytes(tableCount * 2);
+                    refRuns = new Uint32Array(bytes.buffer, bytes.byteOffset + cursor, runCount);
+                    cursor += runCount * 4;
+                } else {
+                    offsetRuns = new Uint32Array(bytes.buffer, bytes.byteOffset + cursor, runCount * 2);
+                    cursor += runCount * 8;
+                    if (useU8Lengths) {
+                        lengthsU8 = bytes.subarray(cursor, cursor + count);
+                        cursor += align4Bytes(count);
+                    } else {
+                        lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
+                        cursor += align4Bytes(count * 2);
+                    }
+                }
+                /** @type {Uint16Array|null} */
+                let scoreKeys = null;
+                /** @type {Uint8Array|null} */
+                let scoreKeysU8 = null;
+                if (!uniformScore) {
+                    if (u8Scores) {
+                        scoreKeysU8 = bytes.subarray(cursor, cursor + count);
+                    } else {
+                        scoreKeys = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
+                    }
+                }
+                return {offsets, lengths, lengthsU8, referenceKeys: null, scoreKeys, scoreKeysU8, scores, refRuns, offsetRuns, runEnds: nativeRunEnds};
+            }
+        }
         let cursor = PACKED_RECORD_FIELDS_HEADER_BYTES;
         const scores = new Int32Array(bytes.buffer, bytes.byteOffset + cursor, scoreCount);
         cursor += scoreCount * 4;
@@ -1301,20 +1350,23 @@ function encodePackedOffsetRecordFieldsFromReferences(
  * when it yields meaningful byte savings.
  * @param {Uint8Array} packedFields
  * @param {number} count
+ * @param {boolean} [cloneOnFallback=false]
  * @returns {Uint8Array}
  */
-function tryCompressPackedRecordFieldsWithZstd(packedFields, count) {
+function tryCompressPackedRecordFieldsWithZstd(packedFields, count, cloneOnFallback = false) {
     if (
         packedFields.byteLength < PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES ||
         !isTermContentZstdInitialized()
     ) {
-        return packedFields;
+        return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
     }
     let compressed;
     try {
-        compressed = compressTermContentZstd(packedFields, null);
+        // Zstd fast level -1 yields ~35% faster serial packing and ~3x faster
+        // first-lookup decoding with comparable or smaller MRF6 output size.
+        compressed = compressTermContentZstd(packedFields, null, -1);
     } catch (_) {
-        return packedFields;
+        return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
     }
     const compressedByteLength = compressed.byteLength;
     const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressedByteLength);
@@ -1323,7 +1375,7 @@ function tryCompressPackedRecordFieldsWithZstd(packedFields, count) {
         compressedByteLength >= packedFields.byteLength ||
         totalLength + 64 >= packedFields.byteLength
     ) {
-        return packedFields;
+        return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
     }
     const output = new Uint8Array(totalLength);
     const header = new Uint32Array(output.buffer, 0, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
@@ -1486,10 +1538,18 @@ function getContentOffsetDelta(offset, base) {
 
 /** @type {ReturnType<typeof import('./term-lookup-native-validation.js').loadNativeLookupChecks>|null} */
 let nativeLookupChecks = null;
+/** @type {Awaited<ReturnType<typeof import('./term-lookup-native-validation.js').loadNativeLookupChecks>>|null} */
+let resolvedNativeLookupChecks = null;
 
 /** @returns {ReturnType<typeof import('./term-lookup-native-validation.js').loadNativeLookupChecks>} */
 function getNativeLookupChecks() {
-    nativeLookupChecks ??= import('./term-lookup-native-validation.js').then(({loadNativeLookupChecks}) => loadNativeLookupChecks()).catch(() => null);
+    nativeLookupChecks ??= import('./term-lookup-native-validation.js')
+        .then(({loadNativeLookupChecks}) => loadNativeLookupChecks())
+        .then((checks) => {
+            resolvedNativeLookupChecks = checks;
+            return checks;
+        })
+        .catch(() => null);
     return nativeLookupChecks;
 }
 
@@ -7818,6 +7878,30 @@ view.chunks :
         ) {
             const {uniqueIndexList, offsets: resolvedOffsets, lengths: resolvedLengths} = directReferences
             const refCount = resolvedOffsets.length
+            const nativeEncodePacked = resolvedNativeLookupChecks?.encodePackedOffsetRecordFields ?? null
+            if (
+                nativeEncodePacked !== null &&
+                this._experimentalReferenceTableFields &&
+                this._importSessionActive &&
+                count >= PACKED_RECORD_FIELDS_MIN_ROWS &&
+                refCount * 2 > count
+            ) {
+                const nativePacked = nativeEncodePacked({
+                    uniqueIndexList,
+                    resolvedOffsets,
+                    resolvedLengths,
+                    count,
+                    contentOffsetBase,
+                    scoreList: hasUniformInt32Score ? null : /** @type {Int32Array} */ (chunk.scoreList),
+                    uniformScore: hasUniformInt32Score ? /** @type {number} */ (chunk.uniformScore) : 0,
+                    hasUniformScore: hasUniformInt32Score,
+                    maxPackedCap: MAX_PACKED_RECORD_FIELDS_BYTES,
+                    borrowOutput: true,
+                })
+                if (nativePacked !== null) {
+                    return tryCompressPackedRecordFieldsWithZstd(nativePacked, count, true)
+                }
+            }
             let allLengthsCompact = true
             let allOffsetsNonNegative = true
             for (let u = 0; u < refCount; ++u) {

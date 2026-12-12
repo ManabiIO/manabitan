@@ -181,4 +181,58 @@ describe('Dictionary import profile visibility', () => {
         await expect(verifyImportedDictionaryVisible.call(controller, 'Jitendex', true))
             .resolves.toBeUndefined();
     });
+
+    test('fires early import-mode exit callback only after triggerDatabaseUpdated resolves while options read-back is still in flight', async () => {
+        const finalizeDeferred = /** @type {(this: DictionaryImportController, pending: unknown[], generation: number, onDatabaseUpdatedTriggered?: (() => void)|null) => Promise<{errors: Error[], importedTitles: string[]}>} */ (
+            getDictionaryImportControllerMethod('_finalizeDeferredImportedDictionaries')
+        );
+        /** @type {() => void} */
+        let resolveTrigger = () => {};
+        /** @type {(value: unknown) => void} */
+        let resolveOptions = () => {};
+        /** @type {string[]} */
+        const events = [];
+        const controller = /** @type {DictionaryImportController} */ (/** @type {unknown} */ ({
+            _isImportRunCurrent: () => true,
+            _finalizeImportedDictionaryResult: vi.fn().mockResolvedValue({errors: [], importedTitle: 'JMdict'}),
+            _recordImportLocalPhase: vi.fn(),
+            _verifyImportedDictionaryVisible: vi.fn().mockResolvedValue(void 0),
+            _settingsController: {
+                getOptionsContext: () => ({profileId: 'selected', index: 0}),
+                getOptionsFull: () => new Promise((resolve) => {
+                    resolveOptions = resolve;
+                }),
+                application: {
+                    api: {
+                        triggerDatabaseUpdated: () => new Promise((resolve) => {
+                            events.push('trigger-start');
+                            resolveTrigger = () => {
+                                events.push('trigger-done');
+                                resolve(void 0);
+                            };
+                        }),
+                    },
+                },
+            },
+        }));
+
+        const pendingPromise = finalizeDeferred.call(
+            controller,
+            [{dictionaryTitle: 'JMdict', localPhaseTimings: [], profilesDictionarySettings: null}],
+            1,
+            () => { events.push('early-exit-started'); },
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(events).toEqual(['trigger-start']);
+
+        resolveTrigger();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(events).toEqual(['trigger-start', 'trigger-done', 'early-exit-started']);
+
+        resolveOptions({profiles: [{id: 'selected', options: {dictionaries: [{name: 'JMdict', enabled: true}]}}]});
+        const result = await pendingPromise;
+        expect(result).toEqual({errors: [], importedTitles: ['JMdict']});
+    });
 });

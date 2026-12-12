@@ -4258,6 +4258,14 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     } else if (useCompactPrecompressedWaves) {
         targetGroupCount = precompressedTargetGroups;
     }
+    const splitTailGroups = (
+        lazy && overlapFirstCompressedGroup &&
+        options.precompressTermContentBlocks === true &&
+        workerCount >= 4 &&
+        totalBytes >= 256 * 1024 * 1024
+    ) ?
+        Math.min(4, Math.floor(workerCount / 2)) :
+        0;
     const groups = useCompactPrecompressedWaves ?
         partitionSourceBanksFrontLoaded(sources, workerCount * 4) :
         partitionSourceBanks(
@@ -4265,6 +4273,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
             totalBytes,
             targetGroupCount,
             overlapFirstCompressedGroup,
+            splitTailGroups,
         );
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -4924,13 +4933,37 @@ function partitionSourceBanksFrontLoaded(contentBytes, groupCount) {
 
 /**
  * @template T
+ * @param {T[]} group
+ * @returns {number}
+ */
+function findBalancedGroupMidpoint(group) {
+    let total = 0;
+    for (const item of group) { total += getPartitionSourceByteLength(item); }
+    const half = total / 2;
+    let bestIndex = 1;
+    let bestDiff = Infinity;
+    let running = 0;
+    for (let i = 0; i < group.length - 1; ++i) {
+        running += getPartitionSourceByteLength(group[i]);
+        const diff = Math.abs(running - half);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIndex = i + 1;
+        }
+    }
+    return bestIndex;
+}
+
+/**
+ * @template T
  * @param {T[]} contentBytes
  * @param {number} totalBytes
  * @param {number} requestedGroupCount
  * @param {boolean} [splitFirstGroup=false]
+ * @param {number} [splitTailGroups=0]
  * @returns {T[][]}
  */
-function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false) {
+function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, splitFirstGroup = false, splitTailGroups = 0) {
     const groupCount = Math.min(requestedGroupCount, contentBytes.length);
     const groups = [];
     let start = 0;
@@ -4958,6 +4991,27 @@ function partitionSourceBanks(contentBytes, totalBytes, requestedGroupCount, spl
     if (splitFirstGroup && firstGroup.length >= 2) {
         const midpoint = Math.floor(firstGroup.length / 2);
         groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
+    if (splitTailGroups > 0 && groups.length > 2) {
+        const tailCount = Math.min(splitTailGroups, groups.length - 2);
+        const tailStart = groups.length - tailCount;
+        /** @type {T[][]} */
+        const splitTail = [];
+        for (let i = tailStart; i < groups.length; ++i) {
+            const group = groups[i];
+            if (group.length < 2) {
+                splitTail.push(group);
+                continue;
+            }
+            const midpoint = findBalancedGroupMidpoint(group);
+            splitTail.push(group.slice(0, midpoint), group.slice(midpoint));
+        }
+        const lastTail = splitTail[splitTail.length - 1];
+        if (lastTail.length >= 4) {
+            const midpoint = findBalancedGroupMidpoint(lastTail);
+            splitTail.splice(-1, 1, lastTail.slice(0, midpoint), lastTail.slice(midpoint));
+        }
+        groups.splice(tailStart, tailCount, ...splitTail);
     }
     return groups;
 }

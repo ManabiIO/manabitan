@@ -33,7 +33,9 @@ const MAX_BLOOM_BATCH_ENTRIES = 65536;
 /** @typedef {(bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean} ValidateCompactIndex */
 /** @typedef {{wordCount: number, probe: (hash1s: Uint32Array, hash2s: Uint32Array, lengths: Uint32Array) => {rawBytes: number, possibleDuplicateBytes: number}, insert: (hash1s: Uint32Array, hash2s: Uint32Array, lengths: Uint32Array) => void, release: () => void}} NativeBloomAccelerator */
 
-/** @typedef {{validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number}} NativeLookupChecks */
+/** @typedef {(params: {uniqueIndexList: Uint32Array, resolvedOffsets: Float64Array, resolvedLengths: Uint32Array, count: number, contentOffsetBase: number, scoreList: Int32Array|null, uniformScore: number, hasUniformScore: boolean, maxPackedCap: number, borrowOutput?: boolean}) => Uint8Array|null} NativeEncodePackedOffsetRecordFields */
+/** @typedef {(bytes: Uint8Array, count: number, runCount: number) => Uint32Array|null} NativeValidatePackedRecordFields */
+/** @typedef {{validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null}} NativeLookupChecks */
 
 /** @type {Promise<NativeLookupChecks|null>|null} */
 let validatorPromise = null;
@@ -292,6 +294,8 @@ export function loadNativeLookupChecks() {
         const decodeBaseColumns = createNativeBaseColumnsDecoder(instance);
         const buildDerived = createNativeDerivedBuilder(instance);
         const queryBaseExact = createNativeExactBaseQuerier(instance);
+        const encodePackedOffsetRecordFields = createNativePackedOffsetRecordFieldsEncoder(instance);
+        const validatePackedRecordFields = createNativePackedRecordFieldsValidator(instance);
         if (decompressLz4 !== null || decodeBaseColumns !== null || buildDerived !== null || queryBaseExact !== null) {
             registerNativeLookupIndexAccelerators({
                 ...(decompressLz4 !== null ? {decompressLz4} : {}),
@@ -300,7 +304,7 @@ export function loadNativeLookupChecks() {
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
             });
         }
-        return {validate, checksum};
+        return {validate, checksum, encodePackedOffsetRecordFields, validatePackedRecordFields};
     })().catch(() => null);
     return validatorPromise;
 }
@@ -1042,5 +1046,141 @@ export function createNativeExactBaseQuerier(instance) {
         } catch (_) {
             return null;
         }
+    };
+}
+
+/**
+ * Encodes MRF5 offset-run packed record fields in WASM, reusing the validator
+ * instance's heap. Returns a newly owned Uint8Array on success, null to fall
+ * back to JavaScript, or throws RangeError on out-of-range reference indices.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NativeEncodePackedOffsetRecordFields|null}
+ */
+export function createNativePackedOffsetRecordFieldsEncoder(instance) {
+    const {memory, __heap_base: heapBase, encodePackedOffsetRecordFields} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof encodePackedOffsetRecordFields !== 'function'
+    ) {
+        return null;
+    }
+    const requestStart = Math.ceil(heapBase.value / 8) * 8;
+    const dataStart = requestStart + 56;
+    return (params) => {
+        const {
+            uniqueIndexList,
+            resolvedOffsets,
+            resolvedLengths,
+            count,
+            contentOffsetBase,
+            scoreList,
+            uniformScore,
+            hasUniformScore,
+            maxPackedCap,
+            borrowOutput = false,
+        } = params;
+        const refCount = resolvedOffsets.length;
+        if (
+            count < 512 ||
+            refCount === 0 ||
+            resolvedLengths.length !== refCount ||
+            uniqueIndexList.length < count ||
+            (!hasUniformScore && (scoreList === null || scoreList.length < count)) ||
+            !Number.isSafeInteger(contentOffsetBase) ||
+            contentOffsetBase < 0 ||
+            maxPackedCap <= 28
+        ) {
+            return null;
+        }
+        let cursor = dataStart;
+        const uniqueIdxPtr = cursor;
+        cursor += count * 4;
+        cursor = Math.ceil(cursor / 8) * 8;
+        const resolvedOffsetsPtr = cursor;
+        cursor += refCount * 8;
+        const resolvedLengthsPtr = cursor;
+        cursor += refCount * 4;
+        const scoreListPtr = hasUniformScore ? 0 : cursor;
+        if (!hasUniformScore) { cursor += count * 4; }
+        const outPtr = cursor;
+        cursor += align4(maxPackedCap);
+        const scratchPtr = cursor;
+        const scratchBytes = refCount * 4 + align4(count * 2);
+        const needed = scratchPtr + scratchBytes;
+        if (needed > MAX_LZ4_WORK_BYTES) { return null; }
+        const missing = needed - memory.buffer.byteLength;
+        if (missing > 0) {
+            memory.grow(Math.ceil(missing / 65536));
+        }
+        const buf = memory.buffer;
+        new Uint32Array(buf, uniqueIdxPtr, count).set(
+            uniqueIndexList.length === count ? uniqueIndexList : uniqueIndexList.subarray(0, count),
+        );
+        new Float64Array(buf, resolvedOffsetsPtr, refCount).set(resolvedOffsets);
+        new Uint32Array(buf, resolvedLengthsPtr, refCount).set(resolvedLengths);
+        if (!hasUniformScore && scoreList !== null) {
+            new Int32Array(buf, scoreListPtr, count).set(
+                scoreList.length === count ? scoreList : scoreList.subarray(0, count),
+            );
+        }
+        const reqF64 = new Float64Array(buf, requestStart, 1);
+        reqF64[0] = contentOffsetBase;
+        const reqU32 = new Uint32Array(buf, requestStart + 8, 12);
+        reqU32[0] = count;
+        reqU32[1] = refCount;
+        reqU32[2] = uniqueIdxPtr;
+        reqU32[3] = resolvedOffsetsPtr;
+        reqU32[4] = resolvedLengthsPtr;
+        reqU32[5] = scoreListPtr;
+        reqU32[6] = uniformScore | 0;
+        reqU32[7] = hasUniformScore ? 1 : 0;
+        reqU32[8] = maxPackedCap;
+        reqU32[9] = outPtr;
+        reqU32[10] = scratchPtr;
+        reqU32[11] = 0;
+        const result = Number(encodePackedOffsetRecordFields(requestStart));
+        if (result < 0) {
+            throw new RangeError('Invalid resolved term content reference index');
+        }
+        if (result === 0) { return null; }
+        return borrowOutput ?
+            new Uint8Array(memory.buffer, outPtr, result) :
+            new Uint8Array(memory.buffer.slice(outPtr, outPtr + result));
+    };
+}
+
+/**
+ * Validates an MRF5 packed record-fields buffer and builds its runEnds table
+ * in WASM. Returns null if validation fails or input exceeds workspace budget.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NativeValidatePackedRecordFields|null}
+ */
+export function createNativePackedRecordFieldsValidator(instance) {
+    const {memory, __heap_base: heapBase, validatePackedRecordFields} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof validatePackedRecordFields !== 'function'
+    ) {
+        return null;
+    }
+    const baseStart = Math.ceil(heapBase.value / 8) * 8;
+    return (bytes, count, runCount) => {
+        const byteLen = bytes.byteLength;
+        if (byteLen < 28 || count <= 0 || runCount <= 0 || runCount > count) { return null; }
+        const runEndsPtr = align4(baseStart + byteLen);
+        const needed = runEndsPtr + runCount * 4;
+        if (needed > MAX_LZ4_WORK_BYTES) { return null; }
+        const missing = needed - memory.buffer.byteLength;
+        if (missing > 0) {
+            memory.grow(Math.ceil(missing / 65536));
+        }
+        new Uint8Array(memory.buffer, baseStart, byteLen).set(bytes);
+        const ok = Number(validatePackedRecordFields(baseStart, byteLen, count, runEndsPtr));
+        if (ok !== 1) { return null; }
+        return new Uint32Array(memory.buffer.slice(runEndsPtr, runEndsPtr + runCount * 4));
     };
 }

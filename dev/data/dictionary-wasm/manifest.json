@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "dfb22b7b16689f27e25c8f98295465d9385cd31039e1c8656fe2bbee9cf1d87e",
+    "sourceDigest": "41e924165e0c24f86327572aecc0abbfff1546d988e9956990bfaa88d09e0237",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -88,11 +88,13 @@
                 "-Wl,--export=buildDerivedFromBase",
                 "-Wl,--export=queryBaseExact",
                 "-Wl,--export=decodeBaseColumns",
+                "-Wl,--export=encodePackedOffsetRecordFields",
+                "-Wl,--export=validatePackedRecordFields",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "c0016cd50db2f8d9eb67233d0e1bc067769f7693b09df28455985cf41e636d97"
+            "sha256": "7c61060e0958d292e05f07e64f1c9feed7a2dc8d729e97f1ea8776b9f73ee125"
         }
     ]
 }
