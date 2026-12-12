@@ -7,7 +7,7 @@ import {DisplayContentManager} from '../ext/js/display/display-content-manager.j
 
 function setup() {
     const display = {
-        application: {api: {getMedia: vi.fn()}},
+        application: {api: {getMedia: vi.fn(), drawMedia: vi.fn()}},
         onError: vi.fn(),
     };
     const focus = vi.fn();
@@ -24,12 +24,65 @@ function media() {
 }
 
 beforeEach(() => {
+    vi.useFakeTimers();
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:dictionary-media');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
 });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+});
+
+describe('dictionary canvas batches', () => {
+    test('a failed draw cannot leave transferred canvases in a later batch', async () => {
+        const {manager, display} = setup();
+        const {drawMedia} = display.application.api;
+        const error = new Error('Transfer failed');
+        drawMedia.mockImplementationOnce(() => { throw error; });
+        const first = /** @type {OffscreenCanvas} */ ({});
+        const second = /** @type {OffscreenCanvas} */ ({});
+        manager.loadMedia('first.png', 'A', first);
+        await manager.executeMediaRequests();
+        expect(display.onError).toHaveBeenCalledExactlyOnceWith(error);
+        manager.loadMedia('second.png', 'B', second);
+        await manager.executeMediaRequests();
+        await manager.executeMediaRequests();
+        expect(drawMedia).toHaveBeenCalledTimes(2);
+        expect(drawMedia).toHaveBeenLastCalledWith([{path: 'second.png', dictionary: 'B', canvas: second}], [second]);
+    });
+
+    test('a listener cleanup failure still releases the old lookup canvases', async () => {
+        const {manager, display} = setup();
+        const listeners = Reflect.get(manager, '_eventListeners');
+        vi.spyOn(listeners, 'removeAllEventListeners').mockImplementationOnce(() => { throw new Error('Cleanup failed'); });
+        manager.loadMedia('old.png', 'A', /** @type {OffscreenCanvas} */ ({}));
+        expect(() => manager.unloadAll()).toThrow('Cleanup failed');
+        await manager.executeMediaRequests();
+        expect(display.application.api.drawMedia).not.toHaveBeenCalled();
+    });
+});
 
 describe('dictionary media tab requests', () => {
+    test('each tab URL survives a lookup change and expires independently even without a window handle', async () => {
+        const {manager, display, window, open} = setup();
+        display.application.api.getMedia.mockResolvedValue([media()]);
+        vi.mocked(URL.createObjectURL).mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second');
+        await open();
+        manager.unloadAll();
+        vi.advanceTimersByTime(1000);
+        window.open.mockReturnValue(/** @type {ReturnType<typeof window.open>} */ (/** @type {unknown} */ (null)));
+        await open();
+        manager.unloadAll();
+        vi.advanceTimersByTime(58999);
+        expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:first');
+        vi.advanceTimersByTime(1000);
+        expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
+        expect(URL.revokeObjectURL).toHaveBeenLastCalledWith('blob:second');
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
     test('opens the exact requested bytes and MIME type without an opener', async () => {
         const {display, window, open} = setup();
         display.application.api.getMedia.mockResolvedValue([media()]);
@@ -89,6 +142,7 @@ describe('dictionary media tab requests', () => {
         window.open.mockImplementation(() => { throw failure; });
         await expect(open()).resolves.toBeUndefined();
         expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:dictionary-media');
+        expect(vi.getTimerCount()).toBe(0);
         expect(display.onError).toHaveBeenCalledWith(failure);
     });
 
