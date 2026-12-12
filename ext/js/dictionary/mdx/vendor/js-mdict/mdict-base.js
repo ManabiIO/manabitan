@@ -4,13 +4,15 @@ import common from './utils.js';
 import { FileScanner } from './scanner.js';
 import {inflateSync} from '../pako.js';
 import {assert, bytesToHex} from '../../browser-util.js';
-const UTF_16LE_DECODER = new TextDecoder('utf-16le');
+// Checksums validate bytes, not their declared encoding. Replacement decoding
+// can merge distinct headwords or asset paths and hide corrupt definitions.
+const UTF_16LE_DECODER = new TextDecoder('utf-16le', {fatal: true});
 const UTF16 = 'UTF-16';
-const UTF_8_DECODER = new TextDecoder('utf-8');
+const UTF_8_DECODER = new TextDecoder('utf-8', {fatal: true});
 const UTF8 = 'UTF-8';
-const BIG5_DECODER = new TextDecoder('big5');
+const BIG5_DECODER = new TextDecoder('big5', {fatal: true});
 const BIG5 = 'BIG5';
-const GB18030_DECODER = new TextDecoder('gb18030');
+const GB18030_DECODER = new TextDecoder('gb18030', {fatal: true});
 const GB18030 = 'GB18030';
 
 /**
@@ -34,6 +36,9 @@ function resolveEncoding(value) {
         case 'utf-16':
         case 'utf-16le':
             return {encoding: UTF16, decoder: UTF_16LE_DECODER};
+        case 'utf16be':
+        case 'utf-16be':
+            return {encoding: UTF16, decoder: new TextDecoder('utf-16be', {fatal: true})};
         case 'gbk':
         case 'gb2312':
         case 'gb18030':
@@ -43,7 +48,7 @@ function resolveEncoding(value) {
             return {encoding: BIG5, decoder: BIG5_DECODER};
     }
     try {
-        const decoder = new TextDecoder(label);
+        const decoder = new TextDecoder(label, {fatal: true});
         // Key lengths and terminators use code units, regardless of which
         // accepted UTF-16 label selected the decoder or its byte order.
         const encoding = decoder.encoding === 'utf-16le' || decoder.encoding === 'utf-16be' ? UTF16 : label.toUpperCase();
@@ -526,7 +531,7 @@ class MDictBase {
         }
         // Preserve literal leading U+FEFF in keys and key-info boundaries.
         // Header and definition decoding retain their existing BOM handling.
-        this.meta.keyDecoder = new TextDecoder(this.meta.decoder.encoding, {ignoreBOM: true});
+        this.meta.keyDecoder = new TextDecoder(this.meta.decoder.encoding, {ignoreBOM: true, fatal: true});
     }
     /**
      * STEP 2. read key block header
