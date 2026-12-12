@@ -85,14 +85,19 @@ export function createReaderScanner(client: ManabiTanWebClient, container: HTMLE
         if (active) {callbacks.onEmpty?.();}
     });
     scanner.prepare();
+    // A same-position hover is only redundant for the same dictionaries.
+    // Leave queued user input intact: the worker executes lookups in order.
+    const invalidate = () => scanner.clearSelection();
     const start = () => {
         generation += 1;
         active = true;
+        client.addEventListener('dictionaryinvalidate', invalidate);
         scanner.setEnabled(true);
     };
     const stop = () => {
         generation += 1;
         active = false;
+        client.removeEventListener('dictionaryinvalidate', invalidate);
         scanner.setEnabled(false);
         scanner.clearSelection();
         scanner.clearMousePosition();

@@ -4,6 +4,7 @@ import type {Summary} from '../../types/ext/dictionary-importer';
 
 export interface CallOptions { signal?: AbortSignal, onProgress?: (progress: unknown) => void }
 interface Pending {
+    operation: Operation;
     timeout: number;
     cancellationRequested: boolean;
     resolve: (value: unknown) => void;
@@ -22,7 +23,7 @@ function cancellationError(signal?: AbortSignal): Error {
 }
 
 /** Origin-local, versioned worker adapter. It never contacts a Manabi server. */
-export class ManabiTanWebClient {
+export class ManabiTanWebClient extends EventTarget {
     /**
      *
      */
@@ -56,6 +57,7 @@ export class ManabiTanWebClient {
     private opening?: {id: number, promise: Promise<Status>};
     private ready = false;
     constructor() {
+        super();
         /**
          *
          */
@@ -80,6 +82,11 @@ export class ManabiTanWebClient {
             this.pending.delete(result.id);
             entry.cleanup();
             this.updateWatchdog();
+            // A mutation can commit before its final status/preferences write
+            // fails. Invalidate retained scans on terminal replies, not progress.
+            if (entry.operation === 'import' || entry.operation === 'delete' || entry.operation === 'enable') {
+                this.dispatchEvent(new Event('dictionaryinvalidate'));
+            }
             if (result.error) {
                 const error = new WebRuntimeError(result.error.code ?? 'operation_failed', result.error.message);
                 error.name = result.error.name;
@@ -188,7 +195,7 @@ export class ManabiTanWebClient {
             const cleanup = () => {
                 options.signal?.removeEventListener('abort', onAbort);
             };
-            this.pending.set(id, {timeout, cancellationRequested: false, resolve: (v) => resolve(v as T), reject, cleanup, progress: options.onProgress});
+            this.pending.set(id, {operation, timeout, cancellationRequested: false, resolve: (v) => resolve(v as T), reject, cleanup, progress: options.onProgress});
             this.updateWatchdog();
             options.signal?.addEventListener('abort', onAbort, {once: true});
             try {

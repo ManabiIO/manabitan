@@ -116,6 +116,34 @@ try {
     await check('frequency dictionary uses the same importer and appears in results', async () => {
         await importFile('web-frequency.zip'); const result = await page.evaluate(() => find('猫')); assert.ok(result.dictionaryEntries.some((e) => e.frequencies.some((f) => f.dictionary === 'Web Frequency' && f.frequency === 42))); await expect(page.locator('#result .frequency')).toContainText('42');
     });
+    await check('active scanner retries the same word after a dictionary change', async () => {
+        const target = await page.locator('#text').evaluate((el) => {
+            const range = document.createRange();
+            range.setStart(el.firstChild, 0);
+            range.setEnd(el.firstChild, 1);
+            const rect = range.getBoundingClientRect();
+            return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+        });
+        await page.evaluate(() => scan());
+        try {
+            for (const enabled of [true, false, true]) {
+                await page.evaluate(async (value) => {
+                    await runtime.setEnabled('Web Frequency', value);
+                    window.disposeRender?.();
+                    document.querySelector('#result').replaceChildren();
+                }, enabled);
+                await page.mouse.move(0, 0);
+                await page.keyboard.down('Shift');
+                try { await page.mouse.move(target.x, target.y); } finally { await page.keyboard.up('Shift'); }
+                await expect(page.locator('#result .headword').first()).toContainText('猫');
+                const frequency = page.locator('#result .frequency');
+                await expect(frequency).toHaveCount(enabled ? 1 : 0);
+                if (enabled) { await expect(frequency).toContainText('42'); }
+            }
+        } finally {
+            await page.evaluate(() => scanner.stop());
+        }
+    });
     await check('failed custom ZIP does not erase the committed dictionary', async () => {
         const before = await page.evaluate(() => runtime.status()); const error = await page.evaluate(() => runtime.importDictionary(new Blob(['invalid zip'])).then(() => null, (e) => e.message)); assert.ok(error);
         const after = await page.evaluate(() => runtime.status()); assert.deepEqual(after.dictionaries.map((d) => d.title), before.dictionaries.map((d) => d.title)); assert.ok((await page.evaluate(() => runtime.lookup('猫'))).dictionaryEntries.length);

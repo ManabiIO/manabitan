@@ -225,6 +225,7 @@ test('dictionary changes refresh identical queries and retire pending parses', a
         _queryParserContainer: window.document.createElement('div'),
         _isQueryParserVisible: () => true,
         _progressIndicatorVisible: {setOverride: vi.fn(), clearOverride: vi.fn()},
+        _history: {invalidateDictionaryEntries: vi.fn()},
         _refreshAfterDictionaryDatabaseUpdate: vi.fn(),
     });
     const pending = Promise.withResolvers();

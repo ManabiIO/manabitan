@@ -169,6 +169,82 @@ async function refresh(display, event) {
     return await setContent.mock.results[0].value
 }
 
+/**
+ * @param {Display} display
+ * @param {'back'|'forward'} direction
+ */
+async function navigate(display, direction) {
+    const render = vi.spyOn(display, '_onStateChanged')
+    expect(display.history[direction]()).toBe(true)
+    await render.mock.results[0].value
+    render.mockRestore()
+}
+
+test.for(['options', 'dictionary'])('%s updates keep popup history and invalidate supplied results on both sides', async (event, {window}) => {
+    const {display, api} = setup(window, 'popup')
+    display.history.useBrowserHistory = false
+    await publish(display, {dictionaryEntries: [entry]})
+    await publish(display, null) // An explicit no-lookup preview.
+    await publish(display, {dictionaryEntries: []})
+    await navigate(display, 'back')
+    expect(api.kanjiFind).not.toHaveBeenCalled()
+    const updated = {...entry, definitions: ['new cat']}
+    api.kanjiFind.mockResolvedValue([updated])
+    const refreshPopup = vi.spyOn(display, 'searchLast')
+    if (event === 'options') {
+        display._onOptionsUpdated()
+    } else {
+        display._onDatabaseUpdated({type: 'dictionary', cause: 'import'})
+    }
+    await vi.waitFor(() => expect(refreshPopup).toHaveBeenCalledOnce())
+    expect(display.history.hasPrevious()).toBe(true)
+    expect(display.history.hasNext()).toBe(true)
+    expect(api.kanjiFind).not.toHaveBeenCalled()
+    await navigate(display, 'forward')
+    expect(display.dictionaryEntries).toEqual([updated])
+    await navigate(display, 'back')
+    expect(display.dictionaryEntries).toEqual([])
+    await navigate(display, 'back')
+    expect(display.dictionaryEntries).toEqual([updated])
+    expect(api.kanjiFind).toHaveBeenCalledTimes(2)
+})
+
+test('a search update while loading a profile cannot restore stale scanner content', async ({window}) => {
+    const {display, api} = setup(window)
+    const pending = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers())
+    vi.spyOn(display, '_setOptionsContextIfDifferent').mockReturnValue(pending.promise)
+    const render = publish(display, {
+        dictionaryEntries: [entry],
+        dictionaryAvailability: [{dictionary: 'Test', generationId: 'old', status: 'repairing', reason: null}],
+    })
+    const updated = {...entry, definitions: ['fresh result']}
+    api.kanjiFind.mockResolvedValue([updated])
+    // The Search controller may defer replay while a draft is being edited.
+    display._onOptionsUpdated()
+    expect(display.history.content?.dictionaryAvailability).toBeUndefined()
+    pending.resolve()
+    expect(await render).toBe('completed')
+    expect(api.kanjiFind).toHaveBeenCalledOnce()
+    expect(display.dictionaryEntries).toEqual([updated])
+    expect(display.history.content?.dictionaryEntries).toBeUndefined()
+    expect(window.history.state.dictionaryEntriesRestorable).toBe(true)
+})
+
+test.for(['options', 'dictionary'])('%s popup refresh cannot replace a newer scanner publication', async (event, {window}) => {
+    const {display, api} = setup(window, 'popup')
+    await publish(display, {dictionaryEntries: [entry]})
+    const pending = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers())
+    const update = vi.spyOn(display, 'updateOptions').mockReturnValue(pending.promise)
+    const operation = event === 'options' ? display._refreshAfterOptionsUpdate() : display._refreshAfterDictionaryDatabaseUpdate()
+    await vi.waitFor(() => expect(update).toHaveBeenCalledOnce())
+    const latest = {...entry, definitions: ['latest scan']}
+    await publish(display, {dictionaryEntries: [latest]})
+    pending.resolve()
+    await operation
+    expect(api.kanjiFind).not.toHaveBeenCalled()
+    expect(display.dictionaryEntries).toEqual([latest])
+})
+
 test.for(['options', 'dictionary', 'profile'].flatMap((event) => [false, true].map((empty) => ({event, empty}))))('$event refresh reconstructs supplied scanner results (empty=$empty)', async ({event, empty}, {window}) => {
     const {display, api} = setup(window, 'popup')
     expect(await publish(display, {dictionaryEntries: empty ? [] : [entry]})).toBe('completed')
