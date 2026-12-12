@@ -83,3 +83,58 @@ export function isRecognizedTransientUpdateTitle(title, summary) {
     const summaryStage = typeof stageValue === 'string' ? stageValue.trim() : '';
     return summaryToken === transientInfo.token && summaryStage === transientInfo.stage;
 }
+
+/**
+ * Publish a staged import once, either in the local worker or through the
+ * settings API. Only the original staging receipt can authorize cleanup.
+ * @param {import('dictionary-importer').Summary} result
+ * @param {import('dictionary-importer').ImportDetails} details
+ * @param {(params: import('api').ApiParams<'replaceDictionaryTitle'>) => Promise<void>} replace
+ * @param {(title: string, generation: string) => Promise<void>} cleanup
+ * @returns {Promise<boolean>} Whether this call performed the replacement.
+ * @throws {Error} If the receipt does not match the request or publication fails.
+ */
+export async function publishDictionaryReplacement(result, details, replace, cleanup) {
+    const {replacementDictionaryTitle: replacedDictionaryTitle, expectedGenerationId} = details;
+    if (typeof replacedDictionaryTitle !== 'string' || !replacedDictionaryTitle) { return false; }
+    const {title, sourceTitle, storageGenerationId} = result;
+    const token = details.updateSessionToken?.trim() || null;
+    const staged = (
+        title === details.dictionaryTitleOverride?.trim() &&
+        result.transientUpdateStage === 'update-staging' &&
+        result.updateSessionToken === token &&
+        isRecognizedTransientUpdateTitle(title, result)
+    );
+    const alreadyPublished = (
+        title === sourceTitle && !result.transientUpdateStage &&
+        result.replacedDictionaryTitle === replacedDictionaryTitle && result.updateSessionToken === token
+    );
+    if (typeof expectedGenerationId !== 'undefined' && (
+        !token || result.importSuccess !== true || typeof storageGenerationId !== 'string' || !storageGenerationId ||
+        !sourceTitle || (title === sourceTitle ? !alreadyPublished : !staged)
+    )) {
+        throw new Error('Invalid dictionary replacement receipt. Please retry the update.');
+    }
+    if (!sourceTitle || title === sourceTitle) {
+        result.replacedDictionaryTitle = replacedDictionaryTitle;
+        return false;
+    }
+
+    const summary = {...result, title: sourceTitle, sourceTitle, replacedDictionaryTitle, updateSessionToken: token};
+    delete summary.transientUpdateStage;
+    try {
+        await replace({fromDictionaryTitle: title, toDictionaryTitle: sourceTitle, replacedDictionaryTitle, summary, expectedGenerationId});
+    } catch (error) {
+        if (staged && typeof storageGenerationId === 'string' && storageGenerationId.length > 0) {
+            try {
+                await cleanup(title, storageGenerationId);
+            } catch (_) {
+                // Startup recovery can retry cleanup. Preserve the publication error.
+            }
+        }
+        throw error;
+    }
+    Object.assign(result, summary);
+    delete result.transientUpdateStage;
+    return true;
+}

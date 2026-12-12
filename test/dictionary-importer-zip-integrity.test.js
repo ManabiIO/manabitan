@@ -27,12 +27,13 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 /**
  * @param {0|6} level
+ * @param {string} [title]
  * @returns {Promise<Uint8Array>}
  */
-async function archive(level) {
+async function archive(level, title = '日本語 size fixture') {
     const writer = new ZipWriter(new Uint8ArrayWriter(), {level});
     const options = {useWebWorkers: false};
-    await writer.add('index.json', new TextReader(JSON.stringify({title: '日本語 size fixture', revision: '1', format: 3})), options);
+    await writer.add('index.json', new TextReader(JSON.stringify({title, revision: '1', format: 3})), options);
     await writer.add('term_bank_1.json', new TextReader(JSON.stringify([
         ['日本語', '', '', '', 1, ['日本語の意味', {type: 'image', path: 'image.png'}], 1, ''],
     ])), options);
@@ -102,6 +103,30 @@ async function importArchive(importer, db, bytes) {
         /** @type {import('dictionary-importer').ImportDetails} */ ({skipImageMetadata: true, zipUseWebWorkers: false}),
     );
 }
+
+describe('dictionary title validation before storage', () => {
+    test.each(['missing-stage', 'stage-as-source', 'wrong-token'])('refuses an unpublishable title before creating a row (%s)', async (scenario) => {
+        const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+        const db = database();
+        const stage = 'Original [update-staging attempt]';
+        const title = scenario === 'stage-as-source' ? stage : 'New';
+        const replacement = {
+            replacementDictionaryTitle: 'Original',
+            expectedGenerationId: 'old',
+            dictionaryTitleOverride: scenario === 'missing-stage' ? void 0 : stage,
+            updateSessionToken: scenario === 'wrong-token' ? 'other' : 'attempt',
+        };
+        const result = await importer.importDictionary(
+            /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (db)),
+            new Blob([await archive(0, title)]),
+            {...replacement, skipImageMetadata: true, zipUseWebWorkers: false},
+        );
+        expect(db.addWithResult).not.toHaveBeenCalled();
+        expect(db.startBulkImport).not.toHaveBeenCalled();
+        expect(result.result).toBeNull();
+        expect(result.errors[0]?.message).toContain('Invalid dictionary replacement');
+    });
+});
 
 describe('decoded dictionary ZIP sizes', () => {
     for (const level of /** @type {const} */ ([0, 6])) {

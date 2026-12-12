@@ -24,7 +24,7 @@ import {safePerformance} from '../../core/safe-performance.js';
 import {toError} from '../../core/to-error.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {Mdx} from '../../comm/mdx.js';
-import {isRecognizedTransientUpdateTitle} from '../../data/dictionary-replacement.js';
+import {publishDictionaryReplacement} from '../../data/dictionary-replacement.js';
 import {createMdictImportSources, compareMddImportPaths, resolveMddImportKey} from '../../dictionary/mdict-import-sources.js';
 import {appendMdictConversionWarnings} from './mdict-import-feedback.js';
 import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiments.js';
@@ -3208,83 +3208,24 @@ export class DictionaryImportController {
             return {errors: [], importedTitle: null};
         }
 
-        const replacementDictionaryTitle = (
-            typeof importDetails.replacementDictionaryTitle === 'string' &&
-            importDetails.replacementDictionaryTitle.length > 0
-        ) ?
-            importDetails.replacementDictionaryTitle :
-            null;
-        const sourceDictionaryTitle = (
-            typeof result.sourceTitle === 'string' &&
-            result.sourceTitle.length > 0
-        ) ?
-            result.sourceTitle :
-            String(result.title || '');
-        if (
-            replacementDictionaryTitle !== null &&
-            sourceDictionaryTitle.length > 0 &&
-            result.title !== sourceDictionaryTitle
-        ) {
+        const replacementDictionaryTitle = importDetails.replacementDictionaryTitle || null;
+        const sourceDictionaryTitle = result.sourceTitle || result.title;
+        if (replacementDictionaryTitle !== null) {
             const replacementStartTime = safePerformance.now();
-            const replacementSummary = {
-                ...result,
-                title: sourceDictionaryTitle,
-                sourceTitle: sourceDictionaryTitle,
-                replacedDictionaryTitle: replacementDictionaryTitle,
-                updateSessionToken: (
-                    typeof importDetails.updateSessionToken === 'string' &&
-                    importDetails.updateSessionToken.trim().length > 0
-                ) ?
-                    importDetails.updateSessionToken.trim() :
-                    null,
-            };
-            delete replacementSummary.transientUpdateStage;
             const {api} = this._settingsController.application;
-            try {
-                await api.replaceDictionaryTitle({
-                    fromDictionaryTitle: result.title,
-                    toDictionaryTitle: sourceDictionaryTitle,
-                    replacedDictionaryTitle: replacementDictionaryTitle,
-                    summary: replacementSummary,
-                    expectedGenerationId: importDetails.expectedGenerationId,
-                });
-            } catch (error) {
-                // Offscreen import and publication are separate writes. Only
-                // remove the exact staging row returned by this import.
-                if (
-                    result.title === importDetails.dictionaryTitleOverride?.trim() &&
-                    result.transientUpdateStage === 'update-staging' &&
-                    result.updateSessionToken === replacementSummary.updateSessionToken &&
-                    isRecognizedTransientUpdateTitle(result.title, result) &&
-                    typeof result.storageGenerationId === 'string' && result.storageGenerationId.length > 0
-                ) {
-                    try {
-                        await api.deleteDictionaryByTitle(result.title, result.storageGenerationId);
-                    } catch (_) {
-                        // Preserve the publication error. Startup recovery can retry cleanup.
-                    }
-                }
-                throw error;
+            const published = await publishDictionaryReplacement(
+                result,
+                importDetails,
+                (params) => api.replaceDictionaryTitle(params),
+                (title, generation) => api.deleteDictionaryByTitle(title, generation),
+            );
+            const phase = 'replace-imported-dictionary-title';
+            const details = {replacedDictionaryTitle: replacementDictionaryTitle, sourceDictionaryTitle};
+            if (published) {
+                recordLocalPhase(phase, replacementStartTime, safePerformance.now(), details);
+            } else {
+                localPhaseTimings.push({phase, elapsedMs: 0, details: {...details, skipped: true, alreadyAppliedInWorker: true}});
             }
-            Object.assign(result, replacementSummary);
-            delete result.transientUpdateStage;
-            const replacementEndTime = safePerformance.now();
-            recordLocalPhase('replace-imported-dictionary-title', replacementStartTime, replacementEndTime, {
-                replacedDictionaryTitle: replacementDictionaryTitle,
-                sourceDictionaryTitle,
-            });
-        } else if (replacementDictionaryTitle !== null && sourceDictionaryTitle.length > 0) {
-            result.replacedDictionaryTitle = replacementDictionaryTitle;
-            localPhaseTimings.push({
-                phase: 'replace-imported-dictionary-title',
-                elapsedMs: 0,
-                details: {
-                    skipped: true,
-                    alreadyAppliedInWorker: true,
-                    replacedDictionaryTitle: replacementDictionaryTitle,
-                    sourceDictionaryTitle,
-                },
-            });
         }
         const staleAfterReplaceResult = getStaleImportResult('before-add-dictionary-settings');
         if (staleAfterReplaceResult !== null) { return staleAfterReplaceResult; }
