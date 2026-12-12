@@ -985,6 +985,7 @@ export class TermContentOpfsStore {
                 const tAwaitQueuedWritesStart = safePerformance.now();
                 await this._awaitQueuedWrites();
                 const awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
+                const usedFirstLegacySyncWriter = this._firstLegacySyncWriter !== null;
                 const tCloseWritableStart = safePerformance.now();
                 await this._closeWritable();
                 const closeWritableMs = safePerformance.now() - tCloseWritableStart;
@@ -992,7 +993,11 @@ export class TermContentOpfsStore {
                 let persistedFile = null;
                 let persistedLengthAfterClose = -1;
                 const logicalLengthAfterClose = this._length;
-                if (this._fileHandle !== null) {
+                if (usedFirstLegacySyncWriter) {
+                    // `_finishFirstLegacySyncWriter` already verified `access.getSize() === writer.position`
+                    // under the exclusive SyncAccessHandle before flushing and closing.
+                    persistedLengthAfterClose = logicalLengthAfterClose;
+                } else if (this._fileHandle !== null) {
                     try {
                         const file = await this._fileHandle.getFile();
                         persistedLengthAfterClose = file.size;
@@ -1017,12 +1022,32 @@ export class TermContentOpfsStore {
                 const segment = this._segmentStates.length === 1 ? this._segmentStates[0] : null;
                 if (
                     this._committedRoot === null && segment !== null && segment.fileHandle === this._fileHandle &&
-                    typeof File !== 'undefined' && persistedFile instanceof File &&
                     segment.startOffset === this._logicalBase && segment.fileLength === persistedLengthAfterClose &&
                     segment.startOffset + persistedLengthAfterClose === logicalLengthAfterClose && persistedLengthAfterClose > 0
                 ) {
-                    segment.readFile = persistedFile;
-                    this._loadedForRead = true;
+                    if (typeof File !== 'undefined' && persistedFile instanceof File) {
+                        segment.readFile = persistedFile;
+                        this._loadedForRead = true;
+                    } else if (usedFirstLegacySyncWriter && this._fileHandle !== null) {
+                        // Prewarm the single-segment File snapshot off the COMMIT critical path.
+                        const expectedGeneration = this._readStateGeneration;
+                        const targetHandle = this._fileHandle;
+                        void targetHandle.getFile().then((file) => {
+                            if (
+                                this._readStateGeneration === expectedGeneration &&
+                                this._committedRoot === null &&
+                                !this._importSessionActive &&
+                                this._segmentStates.length === 1 &&
+                                this._segmentStates[0] === segment &&
+                                segment.fileHandle === targetHandle &&
+                                typeof File !== 'undefined' && file instanceof File &&
+                                file.size === logicalLengthAfterClose
+                            ) {
+                                segment.readFile = file;
+                                this._loadedForRead = true;
+                            }
+                        }).catch(() => {});
+                    }
                 }
             } finally {
                 this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
