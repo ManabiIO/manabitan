@@ -170,6 +170,41 @@ describe('DictionaryController database refresh ordering', () => {
         return controller;
     }
 
+    test('an options-only render cannot strand a completed delete refresh', async () => {
+        const controller = createRefreshController();
+        const complete = vi.fn();
+        Object.assign(controller, {
+            _onDictionariesUpdate: complete,
+            _settingsController: {getDictionaryInfo: async () => []},
+            _updateEntries: async () => { Reflect.set(controller, '_entriesUpdateToken', {}); },
+        });
+        await controller._onDatabaseUpdated({type: 'dictionary', cause: 'delete'});
+        expect(complete).toHaveBeenCalledOnce();
+    });
+
+    test('a stale delete confirmation cannot overwrite a newer target', async () => {
+        const controller = createRefreshController();
+        const pending = Promise.withResolvers();
+        const names = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce([]);
+        const label = {textContent: ''};
+        const node = {dataset: {}, querySelector: () => label};
+        const modal = {node, setVisible: vi.fn()};
+        Object.assign(controller, {_deleteDictionaryModal: modal, getProfileNamesUsingDictionary: names});
+        const first = controller.deleteDictionary('First');
+        await controller.deleteDictionary('Second');
+        pending.resolve([]);
+        await first;
+        expect(modal.setVisible).toHaveBeenCalledOnce();
+        expect(node.dataset).toEqual({dictionaryTitle: 'Second'});
+    });
+
+    test('delete confirmation includes profiles using only the popup blur selector', async () => {
+        const controller = createRefreshController();
+        const profiles = [{name: 'Reader', options: {general: {popupBlurByFrequencyDictionary: 'Book'}, dictionaries: []}}];
+        Reflect.set(controller, '_settingsController', {getOptionsFull: async () => ({profiles})});
+        await expect(controller.getProfileNamesUsingDictionary('Book')).resolves.toEqual(['Reader']);
+    });
+
     test('an older options response cannot render entries after a newer database refresh', async () => {
         const olderOptions = /** @type {import('core').DeferredPromiseDetails<import('settings').ProfileOptions>} */ (deferPromise());
         const newerOptions = /** @type {import('core').DeferredPromiseDetails<import('settings').ProfileOptions>} */ (deferPromise());

@@ -27,7 +27,7 @@ import {Mdx} from '../../comm/mdx.js';
 import {createMdictImportSources, compareMddImportPaths, resolveMddImportKey} from '../../dictionary/mdict-import-sources.js';
 import {appendMdictConversionWarnings} from './mdict-import-feedback.js';
 import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiments.js';
-import {DictionaryController} from './dictionary-controller.js';
+import {DictionaryController, DictionaryImportTimeoutError} from './dictionary-controller.js';
 
 const OPFS_REQUIRED_USER_MESSAGE = 'Manabitan requires OPFS storage support.';
 const MAX_DROP_ENTRIES = 1000;
@@ -87,6 +87,20 @@ const MDX_UPLOAD_PROGRESS_RATIO = 0.45;
  */
 function getLowercaseFileName(fileName) {
     return fileName.replaceAll('\\', '/').toLowerCase();
+}
+
+/**
+ * @param {import('dictionary-importer').Summary} summary
+ * @returns {import('settings-modifications').DictionaryReplacementGuard|undefined}
+ */
+function getReplacementGuard(summary) {
+    const {replacedDictionaryTitle: sourceName, storageGenerationId: generationId, updateSessionToken} = summary;
+    if (
+        typeof sourceName !== 'string' || sourceName.length === 0 || sourceName === summary.title ||
+        typeof generationId !== 'string' || generationId.length === 0 ||
+        typeof updateSessionToken !== 'string' || updateSessionToken.length === 0
+    ) { return void 0; }
+    return {sourceName, generationId, updateSessionToken};
 }
 
 /**
@@ -1578,7 +1592,9 @@ export class DictionaryImportController {
             completed = true;
             await onImportDone(result);
         };
-        this._observeImportTask(start(done).catch(async (error) => {
+        this._observeImportTask(start(done).then(async () => {
+            if (!completed) { await done({ok: false, errors: [new Error('Dictionary import was superseded')], importedTitles: []}); }
+        }).catch(async (error) => {
             log.error(error);
             await done({ok: false, errors: [toError(error)], importedTitles: []});
         }));
@@ -1606,8 +1622,8 @@ export class DictionaryImportController {
         const timeoutMs = 180_000;
         const absoluteTimeoutMs = 2 * 60 * 60 * 1000;
         const startedAt = safePerformance.now();
-        const idleError = new Error(`${label} did not complete within ${String(timeoutMs)}ms without progress`);
-        const absoluteError = new Error(`${label} did not complete within ${String(absoluteTimeoutMs)}ms`);
+        const idleError = new DictionaryImportTimeoutError(`${label} did not complete within ${String(timeoutMs)}ms without progress`);
+        const absoluteError = new DictionaryImportTimeoutError(`${label} did not complete within ${String(absoluteTimeoutMs)}ms`);
         /** @type {?import('core').Timeout} */
         let timer = null;
         const watchdogPromise = new Promise((_resolve, reject) => {
@@ -3212,6 +3228,8 @@ export class DictionaryImportController {
             const replacementSummary = {
                 ...result,
                 title: sourceDictionaryTitle,
+                sourceTitle: sourceDictionaryTitle,
+                replacedDictionaryTitle: replacementDictionaryTitle,
                 updateSessionToken: (
                     typeof importDetails.updateSessionToken === 'string' &&
                     importDetails.updateSessionToken.trim().length > 0
@@ -3219,20 +3237,22 @@ export class DictionaryImportController {
                     importDetails.updateSessionToken.trim() :
                     null,
             };
+            delete replacementSummary.transientUpdateStage;
             await this._settingsController.application.api.replaceDictionaryTitle({
                 fromDictionaryTitle: result.title,
                 toDictionaryTitle: sourceDictionaryTitle,
                 replacedDictionaryTitle: replacementDictionaryTitle,
                 summary: replacementSummary,
             });
-            result.title = sourceDictionaryTitle;
-            result.sourceTitle = sourceDictionaryTitle;
+            Object.assign(result, replacementSummary);
+            delete result.transientUpdateStage;
             const replacementEndTime = safePerformance.now();
             recordLocalPhase('replace-imported-dictionary-title', replacementStartTime, replacementEndTime, {
                 replacedDictionaryTitle: replacementDictionaryTitle,
                 sourceDictionaryTitle,
             });
         } else if (replacementDictionaryTitle !== null && sourceDictionaryTitle.length > 0) {
+            result.replacedDictionaryTitle = replacementDictionaryTitle;
             localPhaseTimings.push({
                 phase: 'replace-imported-dictionary-title',
                 elapsedMs: 0,
@@ -3261,7 +3281,9 @@ export class DictionaryImportController {
         });
         const staleBeforeCleanupResult = getStaleImportResult('before-remove-replaced-dictionary-settings');
         if (staleBeforeCleanupResult !== null) { return staleBeforeCleanupResult; }
-        if (replacementDictionaryTitle !== null && shouldAddDictionarySettings && errors2.length === 0) {
+        // A guarded migration already moved all matching live rows. A second
+        // unguarded delete would erase them if the receipt became stale.
+        if (replacementDictionaryTitle !== null && shouldAddDictionarySettings && errors2.length === 0 && !getReplacementGuard(result)) {
             // A failed migration still owns the old preference rows. Never
             // turn a recoverable settings error into their explicit deletion.
             const removeOldSettingsStartTime = safePerformance.now();
@@ -3507,7 +3529,29 @@ export class DictionaryImportController {
         ) ?
             summary.replacedDictionaryTitle :
             null;
-        const selectorSourceTitle = sourceTitle ?? replacedTitle;
+        const replacementGuard = getReplacementGuard(summary);
+        /** @type {import('settings-modifications').Modification[]} */
+        const targets = [];
+        /**
+         * @param {string} profileId
+         * @param {string} sourceName
+         * @param {import('settings-controller').ProfileDictionarySettings[]} captured
+         */
+        const migrateProfile = (profileId, sourceName, captured) => {
+            targets.push({
+                action: 'replaceDictionaryName',
+                profileId,
+                sourceName,
+                name: title,
+                styles,
+                fallbackSettings: captured.map(({index, ...item}) => ({index, item})),
+                replacementGuard,
+            });
+            for (const selector of /** @type {const} */ (['mainDictionary', 'sortFrequencyDictionary', 'popupBlurByFrequencyDictionary'])) {
+                targets.push({action: 'setDictionarySelector', profileId, selector, expectedValue: sourceName, value: title, replacementGuard});
+            }
+        };
+        const selectorSourceTitle = replacedTitle ?? sourceTitle;
         let optionsFull;
         // Workaround Firefox bug sometimes causing getOptionsFull to fail
         for (let i = 0, success = false; (i < 10) && (success === false); i++) {
@@ -3521,25 +3565,11 @@ export class DictionaryImportController {
         if (!optionsFull) {
             const readError = new Error('Failed to automatically set dictionary settings. A page refresh and manual enabling of the dictionary may be required.');
             if (profilesDictionarySettings !== null) {
-                /** @type {import('settings-modifications').Modification[]} */
-                const targets = [];
                 for (const [profileId, profileDictionarySettings] of Object.entries(profilesDictionarySettings)) {
                     if (!Array.isArray(profileDictionarySettings) || profileDictionarySettings.length === 0) { continue; }
-                    const sourceName = profileDictionarySettings[0].name;
+                    const sourceName = replacedTitle ?? profileDictionarySettings[0].name;
                     if (typeof sourceName !== 'string' || sourceName.length === 0 || sourceName === title) { continue; }
-                    targets.push(
-                        {
-                            action: 'replaceDictionaryName',
-                            profileId,
-                            sourceName,
-                            name: title,
-                            styles,
-                            fallbackSettings: profileDictionarySettings.map(({index, ...item}) => ({index, item})),
-                        },
-                        {action: 'setDictionarySelector', profileId, selector: 'mainDictionary', expectedValue: sourceName, value: title},
-                        {action: 'setDictionarySelector', profileId, selector: 'sortFrequencyDictionary', expectedValue: sourceName, value: title},
-                        {action: 'setDictionarySelector', profileId, selector: 'popupBlurByFrequencyDictionary', expectedValue: sourceName, value: title},
-                    );
+                    migrateProfile(profileId, sourceName, profileDictionarySettings);
                 }
                 if (targets.length > 0) { return await this._modifyGlobalSettings(targets); }
             }
@@ -3550,8 +3580,6 @@ export class DictionaryImportController {
         if (typeof selectedProfileId !== 'string' || selectedProfileId.length === 0 || optionsFull.profiles.filter(({id}) => id === selectedProfileId).length !== 1) {
             return [new Error('Unable to identify the active profile; dictionary settings were not changed.')];
         }
-        /** @type {import('settings-modifications').Modification[]} */
-        const targets = [];
         const profileCount = optionsFull.profiles.length;
         for (let i = 0; i < profileCount; ++i) {
             const {options, id: profileId} = optionsFull.profiles[i];
@@ -3559,6 +3587,19 @@ export class DictionaryImportController {
             const defaultSettings = DictionaryController.createDefaultDictionarySettings(title, enabled, styles);
 
             const profileDictionarySettings = profilesDictionarySettings?.[profileId];
+            if (replacedTitle !== null && replacedTitle !== title) {
+                // The archive's sourceTitle is the new title. Even profiles
+                // without captured rows may use the old title in selectors,
+                // generated Anki markers, or aliases added during import.
+                let fallback = Array.isArray(profileDictionarySettings) ? profileDictionarySettings : [];
+                if (fallback.length === 0 && !options.dictionaries.some(({name}) => name === title || name === replacedTitle)) {
+                    // Keep creation of the missing default under the same
+                    // generation check as the rename and selector changes.
+                    fallback = [{...DictionaryController.createDefaultDictionarySettings(replacedTitle, enabled, styles), index: options.dictionaries.length}];
+                }
+                migrateProfile(profileId, replacedTitle, fallback);
+                continue;
+            }
             if (!Array.isArray(profileDictionarySettings) || profileDictionarySettings.length === 0) {
                 const existingIndex = options.dictionaries.findIndex((dictionary) => dictionary.name === title);
                 if (existingIndex < 0) {

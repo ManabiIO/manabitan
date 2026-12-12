@@ -272,7 +272,7 @@ export class SettingsController extends EventDispatcher {
     async downloadDictionaryFromUrl(url) {
         /** @type {import('core').DeferredPromiseDetails<File|null>} */
         const {promise, resolve} = deferPromise();
-        this.trigger('downloadDictionaryFromUrl', {url, onDownloadDone: resolve});
+        if (!this.trigger('downloadDictionaryFromUrl', {url, onDownloadDone: resolve})) { return null; }
         return await promise;
     }
 
@@ -285,12 +285,13 @@ export class SettingsController extends EventDispatcher {
     async importDictionaryFromFile(files, profilesDictionarySettings, importDetailsOverrides = null) {
         /** @type {import('core').DeferredPromiseDetails<import('settings-controller').ImportDictionaryDoneResult>} */
         const {promise, resolve} = deferPromise();
-        this.trigger('importDictionaryFromFile', {
+        const handled = this.trigger('importDictionaryFromFile', {
             files,
             profilesDictionarySettings,
             importDetailsOverrides,
             onImportDone: resolve,
         });
+        if (!handled) { return {ok: false, errors: [new Error('Dictionary importer is unavailable')], importedTitles: []}; }
         return await promise;
     }
 
@@ -303,12 +304,13 @@ export class SettingsController extends EventDispatcher {
     async importDictionaryFromUrl(url, profilesDictionarySettings, importDetailsOverrides = null) {
         /** @type {import('core').DeferredPromiseDetails<import('settings-controller').ImportDictionaryDoneResult>} */
         const {promise, resolve} = deferPromise();
-        this.trigger('importDictionaryFromUrl', {
+        const handled = this.trigger('importDictionaryFromUrl', {
             url,
             profilesDictionarySettings,
             importDetailsOverrides,
             onImportDone: resolve,
         });
+        if (!handled) { return {ok: false, errors: [new Error('Dictionary importer is unavailable')], importedTitles: []}; }
         return await promise;
     }
 

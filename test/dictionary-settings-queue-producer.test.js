@@ -822,6 +822,64 @@ describe('dictionary settings producers through the real options queue', () => {
         expect(current.general.mainDictionary).toBe('Old title');
     });
 
+    test.each(['selector-only', 'late-alias', 'source-reinstalled', 'newer-generation', 'stale-read-fallback'])('worker cutover migrates only preferences belonging to its live receipt (%s)', async (state) => {
+        const {backend, settingsController, dictionaryDatabase} = await createHarness();
+        const initial = /** @type {import('settings').Options} */ (Reflect.get(backend, '_options'));
+        const original = {...DictionaryController.createDefaultDictionarySettings('Old title', true, ''), alias: 'Primary'};
+        const late = {...original, alias: 'New alias', enabled: false};
+        initial.profiles[0].options.dictionaries = [original];
+        const sibling = initial.profiles[1].options;
+        if (state === 'late-alias') { sibling.dictionaries = [late]; }
+        sibling.general.mainDictionary = 'Old title';
+        sibling.general.sortFrequencyDictionary = 'Old title';
+        sibling.general.popupBlurByFrequencyDictionary = 'Old title';
+        sibling.anki = /** @type {import('settings').AnkiOptions} */ (/** @type {unknown} */ ({cardFormats: [{fields: {Glossary: {value: '{single-glossary-old-title}'}}}]}));
+        const workerResult = {...importSummary('Fresh title'), sourceTitle: 'Fresh title', storageGenerationId: 'generation', updateSessionToken: 'token', importSuccess: true};
+        const receipt = {...workerResult, replacedDictionaryTitle: 'Old title'};
+        const current = state === 'selector-only' || state === 'late-alias';
+        if (current) {
+            dictionaryDatabase.getDictionaryInfo.mockResolvedValue([receipt]);
+        } else if (state === 'source-reinstalled') {
+            dictionaryDatabase.getDictionaryInfo.mockResolvedValue([receipt, importSummary('Old title')]);
+        } else {
+            dictionaryDatabase.getDictionaryInfo.mockResolvedValue([{...receipt, storageGenerationId: 'different-generation'}]);
+        }
+        if (state === 'stale-read-fallback') {
+            vi.spyOn(settingsController, 'getOptionsFull').mockRejectedValue(new Error('temporary options read failure'));
+        }
+        const importer = /** @type {DictionaryImportController} */ (Object.create(DictionaryImportController.prototype));
+        Reflect.set(importer, '_settingsController', settingsController);
+        Reflect.set(importer, '_activeImportRunGeneration', 1);
+        Reflect.set(importer, '_recordImportDebugSnapshot', vi.fn());
+        Reflect.set(settingsController, 'refresh', vi.fn(async () => {}));
+        const result = await importer._finalizeImportedDictionaryResult({
+            dictionaryTitle: 'Old title',
+            importStartTime: 1,
+            importDetails: {replacementDictionaryTitle: 'Old title', updateSessionToken: 'token'},
+            importResult: {result: workerResult, errors: []},
+            workerImportStartTime: 1,
+            workerImportEndTime: 2,
+            useImportSession: false,
+            finalizeImportSession: true,
+            importRunGeneration: 1,
+            profilesDictionarySettings: {'profile-a': [{...original, index: 0}]},
+            localPhaseTimings: [],
+            notifyDatabaseUpdated: false,
+            showErrors: false,
+        });
+        expect(result.errors).toEqual([]);
+        const saved = /** @type {import('settings').Options} */ (Reflect.get(backend, '_options'));
+        if (!current) {
+            expect(saved).toEqual(initial);
+            return;
+        }
+        expect(saved.profiles[0].options.dictionaries).toEqual([{...original, name: 'Fresh title'}]);
+        const migrated = saved.profiles[1].options;
+        expect(migrated.dictionaries).toEqual([state === 'late-alias' ? {...late, name: 'Fresh title'} : DictionaryController.createDefaultDictionarySettings('Fresh title', false, '')]);
+        expect(migrated.general).toMatchObject({mainDictionary: 'Fresh title', sortFrequencyDictionary: 'Fresh title', popupBlurByFrequencyDictionary: 'Fresh title'});
+        expect(migrated.anki.cardFormats[0].fields.Glossary.value).toBe('{single-glossary-fresh-title}');
+    });
+
     test('live dictionary reconciliation recovers committed update preferences before orphan pruning', async () => {
         const {backend, settingsController, installed, dictionaryDatabase} = await createHarness();
         installed.push('Fresh title');
