@@ -89,7 +89,13 @@ export function isRecognizedTransientUpdateTitle(title, summary) {
  * settings API. Only the original staging receipt can authorize cleanup.
  * @param {import('dictionary-importer').Summary} result
  * @param {import('dictionary-importer').ImportDetails} details
- * @param {(params: import('api').ApiParams<'replaceDictionaryTitle'>) => Promise<void>} replace
+ * @param {(params: {
+ *   fromDictionaryTitle: string,
+ *   toDictionaryTitle: string,
+ *   replacedDictionaryTitle: string,
+ *   summary: import('dictionary-importer').Summary,
+ *   expectedGenerationId?: string
+ * }) => Promise<void>} replace
  * @param {(title: string, generation: string) => Promise<void>} cleanup
  * @returns {Promise<boolean>} Whether this call performed the replacement.
  * @throws {Error} If the receipt does not match the request or publication fails.
