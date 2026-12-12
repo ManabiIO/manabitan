@@ -264,7 +264,8 @@ test('invalidation fences in-flight renders and disposes old entry actions', () 
     const display = Object.create(Display.prototype);
     const old = {};
     let unloaded = 0,
-        cleared = 0;
+        cleared = 0,
+        mediaCleared = 0;
     Object.assign(display, {_setContentToken: old,
         _closePopups() {},
         _closeAllPopupMenus() {},
@@ -273,6 +274,10 @@ test('invalidation fences in-flight renders and disposes old entry actions', () 
         }},
         _contentManager: {unloadAll() {
             unloaded++;
+        }},
+        _dictionaryCssMediaResolver: {clear() {
+            mediaCleared++;
+            return false;
         }},
         _triggerContentClear() {},
         _dictionaryEntries: [1],
@@ -284,6 +289,7 @@ test('invalidation fences in-flight renders and disposes old entry actions', () 
     display.invalidateSearchDraft();
     assert.notEqual(display._setContentToken, old);
     assert.equal(unloaded, 1);
+    assert.equal(mediaCleared, 1);
     assert.equal(cleared, 1);
     assert.deepEqual(display._dictionaryEntries, []);
     assert.equal(display._container.textContent, '');

@@ -140,6 +140,7 @@ function createRenderingDisplay() {
         _options: null,
         _eventListeners: {removeAllEventListeners: vi.fn()},
         _contentManager: {unloadAll: vi.fn()},
+        _dictionaryCssMediaResolver: {clear: vi.fn()},
         _elementOverflowController: {clearElements: vi.fn()},
         _container: {textContent: ''},
     })) {
@@ -229,6 +230,7 @@ describe('per-render publication completion ownership', () => {
         const current = show(display, currentPublication).then(currentDone);
         const currentToken = renders[1].token;
         cancel(display, oldPublication);
+        expect(display._dictionaryCssMediaResolver.clear).toHaveBeenCalledTimes(cancelOldFirst ? 1 : 0);
         expect(Reflect.get(display, '_setContentToken')).toBe(currentToken);
         renders[0].finish();
         await handlers[0];
@@ -236,6 +238,7 @@ describe('per-render publication completion ownership', () => {
         expect(currentDone).not.toHaveBeenCalled();
         // A caller still waiting for confirmation can cancel the actual current render.
         cancel(display, currentPublication);
+        expect(display._dictionaryCssMediaResolver.clear).toHaveBeenCalledTimes(cancelOldFirst ? 2 : 1);
         expect(Reflect.get(display, '_setContentToken')).not.toBe(currentToken);
         renders[1].finish();
         await Promise.all([current, ...handlers]);

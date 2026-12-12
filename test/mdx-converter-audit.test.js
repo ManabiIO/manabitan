@@ -168,6 +168,31 @@ test('conversion and display agree on quoted CSS continuations and malformed URL
     expect(files.has('mdict-media/decoy.png')).toBe(false);
 });
 
+test('quoted image-set candidates resolve relative MDD paths and exclude unrelated CSS strings', async () => {
+    const mdx = makeMdictFixture([{key: 'word', value: '<span style="background: -webkit-image-set(\'inline.png\' 1x, \'absent.png\' 2x)">entry</span>'}]);
+    const css = [
+        String.raw`.one{background:IMAGE-SET(/* first */ "../images/a\2c b.png" type("image/png") 1x, '../images/b.png' 2x)}`,
+        String.raw`.two{background:image-\73 et(linear-gradient(red, blue) 1x, u\72 l("../images/c.png" /* fallback */) 2x, "../images/d.png" 3x)}`,
+        '.three{content:"image-set(fake.png)"; font-family:"decoy.png"; background:other-image-set("no.png")}',
+    ].join('\n');
+    const png = makeFixturePng([10, 20, 30, 255]);
+    const paths = ['images/a,b.png', 'images/b.png', 'images/c.png', 'images/d.png', 'inline.png'];
+    const mdd = makeMdictFixture([
+        {key: 'css/theme.css', value: css},
+        ...paths.map((key) => ({key, value: png})),
+    ], {mdd: true});
+    const {files, phaseTimings} = await createMdxImportData('set.mdx', {}, mdx.bytes, [{name: 'set.mdd', bytes: mdd.bytes}]);
+    for (const path of paths) { expect(files.get(`mdict-media/${path}`), path).toEqual(png); }
+    const stylesheet = new TextDecoder().decode(files.get('styles.css'));
+    expect(getMdictMediaPathsFromCss(stylesheet)).toEqual(paths.slice(0, 4).map((path) => `mdict-media/${path}`));
+    expect(stylesheet).toContain('type("image/png")');
+    expect(stylesheet).toContain('other-image-set("no.png")');
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {style: {background: '-webkit-image-set(url("mdict-media/inline.png") 1x, url("mdict-media/absent.png") 2x)'}},
+    ]}});
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(1);
+});
+
 test('above-root paths cannot shadow or reference a sibling image', async () => {
     const png = makeFixturePng([5, 10, 15, 255]);
     const mdx = makeMdictFixture([{key: 'word', value: '<img src="a.png"><img src="%2e%2e/a.png" alt="invalid">'}]);

@@ -647,6 +647,7 @@ export class Display extends EventDispatcher {
         this._dictionaryEntryNodes = [];
         this._elementOverflowController.clearElements();
         this._container.textContent = '';
+        this._clearDictionaryCssMedia();
         this._setNoContentVisible(false);
         this._setNoDictionariesVisible(false);
     }
@@ -1548,9 +1549,19 @@ export class Display extends EventDispatcher {
         if (options === null || this._setContentToken !== token) { return; }
 
         try {
-            const {targets, inlineStyleElements} = collectDictionaryCssMediaTargets(this._container, options.dictionaries, window.location.href);
+            const {targets, activeBlobUrls, inlineStyleElements} = collectDictionaryCssMediaTargets(this._container, options.dictionaries, window.location.href);
+            if (this._dictionaryCssMediaResolver.retainActive(targets, activeBlobUrls)) {
+                // Restore original paths before another render can read revoked URLs.
+                this.setCustomCss(this._getCustomCss(options));
+            }
             if (targets.length === 0) { return; }
-            await this._dictionaryCssMediaResolver.resolve(targets);
+            try {
+                await this._dictionaryCssMediaResolver.resolve(targets);
+            } catch (error) {
+                if (this._setContentToken !== token || this._application.webExtension.unloaded) { return; }
+                log.error(error);
+                // Other joined batches may have succeeded. Publish their URLs below.
+            }
             if (this._setContentToken !== token) { return; }
 
             for (const {element, dictionary} of inlineStyleElements) {
@@ -1898,9 +1909,17 @@ export class Display extends EventDispatcher {
     }
 
     /** */
+    _clearDictionaryCssMedia() {
+        if (this._dictionaryCssMediaResolver.clear() && this._options !== null) {
+            this.setCustomCss(this._getCustomCss(this._options));
+        }
+    }
+
+    /** */
     _clearContent() {
         this._dictionaryAvailabilityNotification?.close(false);
         this._container.textContent = '';
+        this._clearDictionaryCssMedia();
         this._setNoContentVisible(false);
         this._setNoDictionariesVisible(this._options !== null && !this._options.dictionaries.some(({enabled}) => enabled));
         this._updateNavigationAuto();

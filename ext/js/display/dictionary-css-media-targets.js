@@ -37,7 +37,7 @@ const IMAGE_BEARING_PROPERTIES = [
  * @param {HTMLElement} container
  * @param {Array<{name: string, enabled: boolean, styles?: string}>} dictionaries
  * @param {string} baseUrl
- * @returns {{targets: Array<{dictionary: string, path: string}>, inlineStyleElements: Array<{element: HTMLElement, dictionary: string}>}}
+ * @returns {{targets: Array<{dictionary: string, path: string}>, activeBlobUrls: Set<string>, inlineStyleElements: Array<{element: HTMLElement, dictionary: string}>}}
  */
 export function collectDictionaryCssMediaTargets(container, dictionaries, baseUrl) {
     /** @type {Map<string, {styles: string, pseudoElements: Array<string|null>}>} */
@@ -58,6 +58,8 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
     const inlineStyleElements = [];
     /** @type {Array<{dictionary: string, path: string}>} */
     const targets = [];
+    /** @type {Set<string>} */
+    const activeBlobUrls = new Set();
     const targetKeys = new Set();
     /**
      * @param {string} dictionary
@@ -84,15 +86,16 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
             const style = getComputedStyle(element, pseudoElement);
             for (const property of IMAGE_BEARING_PROPERTIES) {
                 const value = style.getPropertyValue(property);
-                if (!value.includes('url(') || !value.includes('mdict-media/')) { continue; }
+                const hasPaths = value.includes('mdict-media/');
+                if (!hasPaths && !value.includes('blob:')) { continue; }
                 let declaredPaths = declaredMediaPaths.get(dictionary);
-                if (typeof declaredPaths === 'undefined') {
+                if (hasPaths && typeof declaredPaths === 'undefined') {
                     declaredPaths = getMdictMediaUrlPathMap(mediaStyles.styles, baseUrl);
                     declaredMediaPaths.set(dictionary, declaredPaths);
                 }
-                for (const path of getMdictMediaPathsFromComputedCss(value, baseUrl, declaredPaths)) { addTarget(dictionary, path); }
+                for (const path of getMdictMediaPathsFromComputedCss(value, baseUrl, declaredPaths, activeBlobUrls)) { addTarget(dictionary, path); }
             }
         }
     }
-    return {targets, inlineStyleElements};
+    return {targets, activeBlobUrls, inlineStyleElements};
 }

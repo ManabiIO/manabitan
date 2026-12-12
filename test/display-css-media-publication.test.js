@@ -35,6 +35,7 @@ test.each(['discovery', 'publication', 'obsolete-fetch'])('CSS media contains fa
         querySelectorAll: () => [{style: {cssText: ''}, closest: () => ({dataset: {dictionary: 'A'}})}],
     });
     Reflect.set(display, '_dictionaryCssMediaResolver', {
+        retainActive: vi.fn(),
         async resolve() {
             if (stage === 'obsolete-fetch') {
                 Reflect.set(display, '_setContentToken', {});
@@ -56,6 +57,38 @@ test.each(['discovery', 'publication', 'obsolete-fetch'])('CSS media contains fa
         } else {
             expect(reportError).toHaveBeenCalledExactlyOnceWith(error);
         }
+    } finally {
+        vi.unstubAllGlobals();
+        reportError.mockRestore();
+    }
+});
+
+test('a failed shared request does not hide images loaded by the current render', async () => {
+    const error = new Error('Earlier batch failed');
+    const reportError = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const first = Promise.withResolvers();
+    const second = {dictionary: 'A', path: 'mdict-media/b.png', mediaType: 'image/png', content: 'AA=='};
+    const getMedia = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce([second]);
+    const resolver = new DictionaryCssMediaResolver({getMedia}, {createObjectURL: () => 'blob:healthy'});
+    const pending = resolver.resolve([{dictionary: 'A', path: 'mdict-media/a.png'}]).catch((reason) => reason);
+    const display = /** @type {Display} */ (Object.create(Display.prototype));
+    const token = /** @type {import('core').TokenObject} */ ({});
+    const style = {cssText: 'background: url(mdict-media/a.png), url(mdict-media/b.png)'};
+    Object.assign(display, {
+        _options: {dictionaries: [{name: 'A', enabled: true}]},
+        _setContentToken: token,
+        _application: {webExtension: {unloaded: false}},
+        _dictionaryCssMediaResolver: resolver,
+        _container: {querySelectorAll: () => [{style, closest: () => ({dataset: {dictionary: 'A'}})}]},
+    });
+    vi.stubGlobal('window', {location: {href: 'chrome-extension://example/search.html'}});
+    try {
+        const rendering = display._resolveDictionaryCssMedia(token);
+        first.reject(error);
+        expect(await pending).toBe(error);
+        await rendering;
+        expect(reportError).toHaveBeenCalledExactlyOnceWith(error);
+        expect(style.cssText).toBe('background: url(mdict-media/a.png), url("blob:healthy")');
     } finally {
         vi.unstubAllGlobals();
         reportError.mockRestore();

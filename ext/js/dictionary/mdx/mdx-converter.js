@@ -1701,7 +1701,7 @@ function convertInlineStyle(styleText, assetPrefix, assetReferences) {
         }
         const mappedName = INLINE_STYLE_PROPERTY_MAP.get(propertyName);
         if (typeof mappedName !== 'string') { continue; }
-        if (/url\(/iu.test(value)) {
+        if (value.includes('(')) {
             value = rewriteCssAssetUrls(value, assetPrefix, null, assetReferences);
         }
         style[mappedName] = value;

@@ -47,12 +47,32 @@ export function readCssEscape(value, startIndex, allowContinuation = false) {
 }
 
 /**
+ * @param {string} css
+ * @param {number} index
+ * @returns {number}
+ */
+function skipCssTrivia(css, index) {
+    while (index < css.length) {
+        if (/[\t\n\f\r ]/u.test(css[index])) {
+            ++index;
+        } else if (css.startsWith('/*', index)) {
+            const end = css.indexOf('*/', index + 2);
+            index = end < 0 ? css.length : end + 2;
+        } else {
+            break;
+        }
+    }
+    return index;
+}
+
+/**
  * @param {string} value
- * @param {number} startIndex
+ * @param {number} startIndex Position after the opening parenthesis or at a quoted candidate.
+ * @param {boolean} [imageSetString] The quoted filename itself is a complete image-set candidate.
  * @returns {{path: string, endIndex: number}|null}
  */
-function readCssUrl(value, startIndex) {
-    let index = startIndex + 4;
+function readCssUrl(value, startIndex, imageSetString = false) {
+    let index = startIndex;
     while (index < value.length && /[\t\n\f\r ]/u.test(value[index])) { index += 1; }
     const quote = value[index] === '"' || value[index] === "'" ? value[index++] : '';
     let path = '';
@@ -61,7 +81,8 @@ function readCssUrl(value, startIndex) {
         if (quote.length > 0) {
             if (character === quote) {
                 index += 1;
-                while (index < value.length && /[\t\n\f\r ]/u.test(value[index])) { index += 1; }
+                if (imageSetString) { return {path, endIndex: index}; }
+                index = skipCssTrivia(value, index);
                 return value[index] === ')' ? {path, endIndex: index + 1} : null;
             }
             if (/[\n\r\f]/u.test(character)) { return null; }
@@ -91,25 +112,32 @@ function readCssUrl(value, startIndex) {
 }
 
 /**
- * Discover literal url() functions without rewriting quoted content, comments,
- * or identifier suffixes. Converted dictionary styles use this function spelling.
+ * Discover url() and image-set() filenames without rewriting other strings,
+ * comments, type descriptors or identifier suffixes.
  * @param {string} css
  * @returns {Array<{path: string, startIndex: number, endIndex: number}>}
  */
 export function getCssUrlTokens(css) {
     const tokens = [];
+    // Each open parenthesis records whether its direct children are image choices.
+    /** @type {boolean[]} */
+    const imageSets = [];
+    let optionStart = false;
     for (let index = 0; index < css.length;) {
-        if (css.startsWith('/*', index)) {
-            const end = css.indexOf('*/', index + 2);
-            index = end < 0 ? css.length : end + 2;
-            continue;
-        }
+        index = skipCssTrivia(css, index);
+        if (index === css.length) { break; }
         const character = css[index];
-        if (character === '\\') {
-            index = readCssEscape(css, index, true)?.endIndex ?? css.length;
-            continue;
-        }
+        const candidate = optionStart;
+        optionStart = false;
         if (character === '"' || character === "'") {
+            if (candidate) {
+                const token = readCssUrl(css, index, true);
+                if (token !== null) {
+                    tokens.push({...token, startIndex: index});
+                    index = token.endIndex;
+                    continue;
+                }
+            }
             const quote = character;
             index += 1;
             while (index < css.length) {
@@ -121,22 +149,52 @@ export function getCssUrlTokens(css) {
             }
             continue;
         }
-        const previous = index > 0 ? css[index - 1] : '';
-        if (
-            css.slice(index, index + 4).toLowerCase() !== 'url(' ||
-            /[A-Za-z0-9_-]/u.test(previous) || (previous.codePointAt(0) ?? 0) >= 0x80
-        ) {
-            index += 1;
+        if (character === ')' || character === ',') {
+            if (character === ')') {
+                imageSets.pop();
+            } else {
+                optionStart = imageSets.at(-1) === true;
+            }
+            ++index;
+            continue;
+        }
+
+        // Read a whole identifier, so escaped names work and suffixes such
+        // as other-image-set or myurl never count as image functions.
+        const startIndex = index;
+        let segmentStart = index;
+        let name = '';
+        while (index < css.length) {
+            if (css[index] === '\\') {
+                const escape = readCssEscape(css, index);
+                if (escape === null) { break; }
+                name += css.slice(segmentStart, index) + escape.value;
+                index = escape.endIndex;
+                segmentStart = index;
+            } else if (/[A-Za-z0-9_-]/u.test(css[index]) || css.charCodeAt(index) >= 0x80) {
+                ++index;
+            } else {
+                break;
+            }
+        }
+        if (css[index] !== '(') {
+            if (startIndex === index) { ++index; }
+            continue;
+        }
+        name = (name + css.slice(segmentStart, index)).toLowerCase();
+        ++index;
+        if (name !== 'url') {
+            optionStart = name === 'image-set' || name === '-webkit-image-set';
+            imageSets.push(optionStart);
             continue;
         }
         const token = readCssUrl(css, index);
         if (token !== null) {
-            tokens.push({...token, startIndex: index});
+            tokens.push({...token, startIndex});
             index = token.endIndex;
             continue;
         }
         // Do not discover another function inside a malformed URL token.
-        index += 4;
         while (index < css.length) {
             if (css[index] === '\\') {
                 index = readCssEscape(css, index, true)?.endIndex ?? css.length;
