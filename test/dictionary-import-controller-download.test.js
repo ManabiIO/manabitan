@@ -161,6 +161,54 @@ describe('settings dictionary unused response cleanup', () => {
 });
 
 describe('settings MDX directory redirects', () => {
+    test('mixed byte escapes do not hide the dictionary extension or change the requested URL', async () => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+        const base = 'https://example.com/sets/';
+        const url = base + 'Book%FF%20%E7%8C%AB%2Emdx';
+        const html = '<a href="Book%FF%20%E7%8C%AB%2Emdx">book</a><a href="Book%25FF%20%E7%8C%AB.mdd">media</a>';
+        const fetch = vi.fn(async () => new Response(html, {headers: {'Content-Type': 'text/html'}}));
+        vi.stubGlobal('fetch', fetch);
+        const controller = createController();
+        const resources = vi.spyOn(controller, '_downloadListingFiles').mockResolvedValue([]);
+        const signal = new AbortController().signal;
+        const progress = vi.fn();
+        const task = controller._createImportSourceFromUrl(url, 120_000, progress, signal);
+        const request = DownloadRequest.instances[0];
+        request?.onload?.();
+        const source = await task;
+        expect(source).toMatchObject({type: 'mdx', mdxFile: {name: 'Book%FF 猫.mdx'}});
+        expect(request.open).toHaveBeenCalledWith('GET', url, true);
+        expect(fetch).toHaveBeenCalledExactlyOnceWith(base, {signal});
+        expect(resources).toHaveBeenCalledExactlyOnceWith([{url: base + 'Book%25FF%20%E7%8C%AB.mdd', fileName: 'Book%FF 猫.mdd'}], 120_000, progress, signal);
+    });
+
+    test.each([
+        ['old.zip', 'New.MDX', 'mdx'],
+        ['old.mdx', 'New.ZIP', 'zip'],
+    ])('dispatches %s to the importer for the delivered %s exactly once', async (original, delivered, type) => {
+        vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+        const controller = createController();
+        const listing = vi.spyOn(controller, '_getMdxListingForUrl').mockResolvedValue(null);
+        const url = 'https://cdn.example.com/latest/' + delivered;
+        const signal = new AbortController().signal;
+        const task = controller._createImportSourceFromUrl('https://example.com/' + original, 120_000, vi.fn(), signal);
+        const request = DownloadRequest.instances[0];
+        Reflect.set(request, 'responseURL', url);
+        request.onload?.();
+        const source = await task;
+        expect(source.type).toBe(type);
+        const file = source.type === 'zip' ? source.file : source.mdxFile;
+        expect(file.name).toBe(delivered);
+        expect(new Uint8Array(await file.arrayBuffer())).toEqual(Uint8Array.of(0, 128, 255));
+        expect(DownloadRequest.instances).toHaveLength(1);
+        if (type === 'mdx') {
+            expect(listing).toHaveBeenCalledExactlyOnceWith(url, delivered, signal);
+        } else {
+            expect(listing).not.toHaveBeenCalled();
+        }
+    });
+
     test('an explicit query selects the matching MDX link without guessing between MDD files', async () => {
         vi.stubGlobal('DOMParser', DOMParser);
         const controller = createController();
@@ -197,6 +245,7 @@ describe('settings MDX directory redirects', () => {
         Reflect.set(request, 'responseURL', responseUrl);
         request.onload?.();
         const source = await task;
+        if (source.type !== 'mdx') { throw new Error('Expected MDX source'); }
         expect(source.mdxFile.name).toBe(name);
         expect(fetch).toHaveBeenCalledExactlyOnceWith(directory, {signal});
         expect(download).toHaveBeenCalledExactlyOnceWith([{url: directory + resource, fileName: resource}], 120_000, progress, signal);

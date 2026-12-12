@@ -26,6 +26,7 @@ import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {Mdx} from '../../comm/mdx.js';
 import {publishDictionaryReplacement} from '../../data/dictionary-replacement.js';
 import {createMdictImportSources, compareMddImportPaths, normalizeMdictImportPath, resolveMddImportKey} from '../../dictionary/mdict-import-sources.js';
+import {decodePercentEncodedPathSegments} from '../../dictionary/mdict-url.js';
 import {appendMdictConversionWarnings} from './mdict-import-feedback.js';
 import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiments.js';
 import {DictionaryController, DictionaryImportTimeoutError} from './dictionary-controller.js';
@@ -129,7 +130,7 @@ function getDictionaryFileNameFromUrl(url) {
         if (name.length === 0) { return null; }
         // Decode only the last segment. Opaque download paths may contain
         // encoded separators, which must never change the file's directory.
-        return decodeURIComponent(name.replace(/%(?=2f|5c)|%(?![\da-f]{2})/giu, '%25'));
+        return decodePercentEncodedPathSegments(name, true);
     } catch (_error) {
         return null;
     }
@@ -2023,11 +2024,8 @@ export class DictionaryImportController {
     async _createImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal) {
         if (isMddUrl(url)) { throw new Error(STANDALONE_MDD_ERROR); }
         const directFileName = getDictionaryFileNameFromUrl(url);
-        if (directFileName !== null && isZipDictionaryFileName(directFileName)) {
-            return {type: 'zip', file: await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal)};
-        }
-        if (directFileName !== null && isMdxDictionaryFileName(directFileName)) {
-            return await this._downloadMdxImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, directFileName);
+        if (directFileName !== null && (isZipDictionaryFileName(directFileName) || isMdxDictionaryFileName(directFileName))) {
+            return await this._downloadNamedImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, directFileName);
         }
 
         const response = await fetch(url, {signal: abortSignal});
@@ -2067,30 +2065,29 @@ export class DictionaryImportController {
      * @param {number} timeoutMs
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
-     * @param {string} mdxFileName
+     * @param {string} fileName
      * @param {MdictFileLink[]|null} [listedResources]
-     * @returns {Promise<MdxImportSource>}
+     * @returns {Promise<DictionaryImportSource>}
      */
-    async _downloadMdxImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, mdxFileName, listedResources = null) {
+    async _downloadNamedImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, fileName, listedResources = null) {
         const downloadInfo = {responseUrl: url};
         const downloadedFile = await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal, downloadInfo);
-        // A direct MDX URL can redirect to a versioned dictionary in another
-        // folder. Generic download endpoints retain the original MDX identity.
+        // A named redirect can change the archive format as well as the stem.
+        // Opaque download endpoints retain the original name and directory.
         const deliveredName = getDictionaryFileNameFromUrl(downloadInfo.responseUrl);
-        if (deliveredName !== null && isMdxDictionaryFileName(deliveredName)) {
-            // A named redirect can move just the definitions to another set.
-            // Reuse a listing only for the same stem in the same directory.
+        if (deliveredName !== null && (isMdxDictionaryFileName(deliveredName) || isZipDictionaryFileName(deliveredName))) {
             if (
-                normalizeMdictImportPath(deliveredName) !== normalizeMdictImportPath(mdxFileName) ||
+                normalizeMdictImportPath(deliveredName) !== normalizeMdictImportPath(fileName) ||
                 new URL('.', downloadInfo.responseUrl).href !== new URL('.', url).href
             ) {
                 listedResources = null;
             }
             url = downloadInfo.responseUrl;
-            mdxFileName = deliveredName;
+            fileName = deliveredName;
         }
-        const mdxFile = downloadedFile.name === mdxFileName ? downloadedFile : new File([downloadedFile], mdxFileName, {type: downloadedFile.type});
-        return await this._attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal, listedResources);
+        const file = downloadedFile.name === fileName ? downloadedFile : new File([downloadedFile], fileName, {type: downloadedFile.type});
+        if (isZipDictionaryFileName(fileName)) { return {type: 'zip', file}; }
+        return await this._attachMdxCompanions(url, file, timeoutMs, onProgress, abortSignal, listedResources);
     }
 
     /**
@@ -2113,11 +2110,11 @@ export class DictionaryImportController {
      * @param {number} timeoutMs
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
-     * @returns {Promise<MdxImportSource>}
+     * @returns {Promise<DictionaryImportSource>}
      */
     async _downloadMdxImportSourceFromListing(listing, timeoutMs, onProgress, abortSignal) {
         const {mdxLink, mddLinks} = listing;
-        return await this._downloadMdxImportSourceFromUrl(mdxLink.url, timeoutMs, onProgress, abortSignal, mdxLink.fileName, mddLinks);
+        return await this._downloadNamedImportSourceFromUrl(mdxLink.url, timeoutMs, onProgress, abortSignal, mdxLink.fileName, mddLinks);
     }
 
     /**

@@ -4342,7 +4342,9 @@ export class DictionaryImporter {
             fileMap.keys();
         for (const path of candidatePaths) {
             if (!path.startsWith('mdict-media/') || importedPaths.has(path) || this._imageMetadataByPath.has(path)) { continue; }
-            const mediaType = getVideoMediaTypeFromFileName(path) ?? getAudioMediaTypeFromFileName(path);
+            const mediaType = /\.txt$/iu.test(path) ?
+                'text/plain;charset=utf-8' :
+                getVideoMediaTypeFromFileName(path) ?? getAudioMediaTypeFromFileName(path);
             if (mediaType === null && getImageMediaTypeFromFileName(path) === null) { continue; }
             paths.push({path, mediaType});
             if (paths.length >= 128) { await flush(); }

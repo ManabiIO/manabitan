@@ -382,7 +382,7 @@ test('direct MDX download preserves its URL filename for companion discovery', a
         };
     };
     c._downloadListingFiles = async () => [new File(['mdd'], 'Book.2024.mdd')];
-    const source = await c._downloadMdxImportSourceFromUrl(
+    const source = await c._downloadNamedImportSourceFromUrl(
         'https://example.com/Book.2024.mdx',
         100,
         () => {},
