@@ -216,6 +216,34 @@ test('display contains parser failures, releases progress and retries identical 
     expect(parser.needsTextUpdate).toBe(false);
 });
 
+test('dictionary changes refresh identical queries and retire pending parses', async ({window}) => {
+    const {parser, api} = setup(window);
+    const display = /** @type {Display} */ (Object.create(Display.prototype));
+    Object.assign(display, {
+        _queryParser: parser,
+        _fullQuery: '日本',
+        _queryParserContainer: window.document.createElement('div'),
+        _isQueryParserVisible: () => true,
+        _progressIndicatorVisible: {setOverride: vi.fn(), clearOverride: vi.fn()},
+        _refreshAfterDictionaryDatabaseUpdate: vi.fn(),
+    });
+    const pending = Promise.withResolvers();
+    api.parseText.mockResolvedValueOnce(results('initial')).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(results('replacement'));
+    await parser.setText('日本');
+    const update = vi.spyOn(display, '_setQueryParserText');
+    for (const cause of /** @type {const} */ (['import', 'edit'])) {
+        display._onDatabaseUpdated({type: 'dictionary', cause});
+        expect(parser._parseResults).toEqual([]);
+        display._updateQueryParser();
+    }
+    expect(update).toHaveBeenCalledTimes(2);
+    await update.mock.results[1].value;
+    pending.resolve(results('stale'));
+    await update.mock.results[0].value;
+    expect(parser._queryParser.textContent).toBe('replacement');
+    expect(parser.needsTextUpdate).toBe(false);
+});
+
 test('ordinary empty parse results remain stable and do not request endless retries', async ({window}) => {
     const {parser, api} = setup(window);
     api.parseText.mockResolvedValueOnce([]);
