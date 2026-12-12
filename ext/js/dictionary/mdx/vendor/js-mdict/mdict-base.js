@@ -263,13 +263,11 @@ class MDictBase {
     strip(key) {
         if (this._isStripKey()) {
             key = key.replace(common.REGEXP_STRIPKEY[this.meta.ext], '$1');
+            // MDD-specific equivalences must also honor StripKey and its override.
+            if (this.meta.ext === 'mdd') { key = key.replace(/_/g, '!'); }
         }
         if (!this._isKeyCaseSensitive()) {
             key = key.toLowerCase();
-        }
-        if (this.meta.ext == 'mdd') {
-            key = key.replace(common.REGEXP_STRIPKEY[this.meta.ext], '$1');
-            key = key.replace(/_/g, '!');
         }
         // Whitespace is part of key identity unless the dictionary's StripKey rule removes it.
         return key;

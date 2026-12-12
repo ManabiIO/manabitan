@@ -147,6 +147,51 @@ test('ordinary parser selection persists and renders the selected parser', async
     } finally { fixture.close(); }
 });
 
+test.for(['猫', '犬'])('history navigation parses %s once under the destination profile', async (query, {window: _window}) => {
+    const {display, parser, api, close} = await setup();
+    const optionsContext = {index: 1, profileId: 'profile-b'};
+    const token = /** @type {import('core').TokenObject} */ ({});
+    display._setContentToken = token;
+    display._fullQuery = '猫';
+    display.queryParserVisible = true;
+    display.history.replaceState({optionsContext}, {});
+    api.parseText.mockClear().mockResolvedValueOnce([parseResult('scan', query)]);
+    const setText = vi.spyOn(parser, 'setText');
+    try {
+        const rendering = display._setContentTermsOrKanji('terms', new URLSearchParams({query, lookup: 'false'}), token);
+        expect(parser._queryParser.textContent).toBe(query);
+        expect(api.parseText).not.toHaveBeenCalled();
+        await rendering;
+        expect(display.getOptionsProfileId()).toBe('profile-b');
+        expect(setText).toHaveBeenCalledExactlyOnceWith(query);
+        await setText.mock.results[0].value;
+        expect(api.parseText).toHaveBeenCalledExactlyOnceWith(query, optionsContext, parser._scanLength, true, true, false);
+        expect(parser._queryParser.dataset.parsed).toBe('true');
+        expect(parser.needsTextUpdate).toBe(false);
+    } finally { close(); }
+});
+
+test('a superseded preview never starts parsing after its options wait', async ({window: _window}) => {
+    const {display, parser, api, close} = await setup();
+    const token = /** @type {import('core').TokenObject} */ ({});
+    display._setContentToken = token;
+    display._fullQuery = '猫';
+    display.queryParserVisible = true;
+    const gate = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
+    vi.spyOn(display, '_setOptionsContextIfDifferent').mockReturnValueOnce(gate.promise);
+    api.parseText.mockClear();
+    const rendering = display._setContentTermsOrKanji('terms', new URLSearchParams({query: '犬'}), token);
+    try {
+        expect(parser._queryParser.textContent).toBe('犬');
+        expect(parser._queryParser.dataset.parsed).toBe('false');
+        display._setContentToken = {};
+        gate.resolve();
+        await rendering;
+        expect(api.parseText).not.toHaveBeenCalled();
+        expect(api.modifySettings).not.toHaveBeenCalled();
+    } finally { gate.resolve(); close(); }
+});
+
 test.for([false, true])('a delayed parser selection response cannot affect a newly applied profile (error=%s)', async (error, {window}) => {
     const fixture = await setup();
     fixture.state.delayResponse = true;

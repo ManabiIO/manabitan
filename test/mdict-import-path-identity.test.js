@@ -78,6 +78,60 @@ describe('MDict import path identity', () => {
         expect(normalizeMdictImportPath(' Folder\\BOOK.MDD')).toBe(' Folder/book.mdd');
         expect(resolveMddImportKey(' Folder\\Book.2.MDD', new Set([' Folder/book']))).toBe(' Folder/book');
     });
+
+    test('keeps Greek stems ending in sigma identical across extensions and numeric volumes', () => {
+        const mdxFile = file('ΛΟΓΟΣ/ΛΟΓΟΣ.MDX');
+        const mddFiles = [file('ΛΟΓΟΣ/λογος.mdd'), file('ΛΟΓΟΣ/ΛΟΓΟΣ.2.MDD'), file('ΛΟΓΟΣ/λογοσ.10.mdd')];
+        const other = file('λογος/λογος.mdd');
+        const {sources, errors} = createMdictImportSources([mddFiles[2], other, mdxFile, mddFiles[1], mddFiles[0]]);
+        expect(sources).toEqual([{type: 'mdx', mdxFile, mddFiles}]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0].message).toContain('without a matching MDX');
+    });
+
+    test('case-equivalent resource names cannot provide two copies of one volume', () => {
+        const zip = file('independent.zip');
+        const {sources, errors} = createMdictImportSources([file('ΟΣ.mdx'), file('ος.1.mdd'), file('οσ.1.mdd'), zip]);
+        expect(sources).toEqual([{type: 'zip', file: zip}]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0].message).toContain('Duplicate MDD resource path');
+    });
+
+    test('a literal backslash in a browser filename does not turn a sibling into a nested dictionary', () => {
+        const sibling = file('Books/Set\\Word.mdx');
+        const siblingMedia = file('Books/set\\word.2.MDD');
+        const nested = file('Books/Set/Word.mdx');
+        const nestedMedia = file('Books/Set/word.mdd');
+        const {sources, errors} = createMdictImportSources([siblingMedia, nested, nestedMedia, sibling]);
+        expect(errors).toEqual([]);
+        expect(sources).toEqual([
+            {type: 'mdx', mdxFile: sibling, mddFiles: [siblingMedia]},
+            {type: 'mdx', mdxFile: nested, mddFiles: [nestedMedia]},
+        ]);
+    });
+
+    test('dropped folders with literal backslashes cannot supply a nested folder’s resources', () => {
+        const mdx = file('Book.mdx');
+        const media = file('Book.1.mdd');
+        const {sources, errors} = createMdictImportSources([mdx, media], new Map([
+            [mdx, '/A/B/Book.mdx'],
+            [media, '/A\\B/Book.1.mdd'],
+        ]));
+        expect(sources).toEqual([{type: 'mdx', mdxFile: mdx, mddFiles: []}]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0].message).toContain('without a matching MDX');
+    });
+
+    test('accepts Windows relative paths where the file name follows the final separator', () => {
+        const mdx = file('Book.mdx');
+        const media = file('Book.1.mdd');
+        const {sources, errors} = createMdictImportSources([mdx, media], new Map([
+            [mdx, 'A\\B\\Book.mdx'],
+            [media, 'A/B/Book.1.mdd'],
+        ]));
+        expect(errors).toEqual([]);
+        expect(sources).toEqual([{type: 'mdx', mdxFile: mdx, mddFiles: [media]}]);
+    });
 });
 
 
@@ -102,6 +156,13 @@ describe('MDict URL filename identity', () => {
     test('encoded path separators cannot turn a nested file into a sibling resource', () => {
         const result = listing(['Book.mdx', 'Book.mdd', 'nested%2FBook.1.mdd', 'nested%5CBook.2.mdd', 'nested%2FOther.mdx'], null);
         expect(result?.mddLinks.map(({fileName}) => fileName)).toEqual(['Book.mdd']);
+    });
+
+    test('uses the same case-insensitive stem for a Greek URL and its numbered resources', () => {
+        const names = ['ΛΟΓΟΣ.MDX', 'λογος.10.mdd', 'ΛΟΓΟΣ.2.MDD', 'λογοσ.mdd'];
+        const result = listing(names.map((name) => encodeURIComponent(name)), 'λογος.mdx');
+        expect(result?.mdxLink.fileName).toBe(names[0]);
+        expect(result?.mddLinks.map(({fileName}) => fileName)).toEqual([names[3], names[2], names[1]]);
     });
 
     test('selects a whitespace-distinct MDX without declaring an ambiguous match', () => {

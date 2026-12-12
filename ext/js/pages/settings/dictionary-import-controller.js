@@ -25,7 +25,7 @@ import {toError} from '../../core/to-error.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {Mdx} from '../../comm/mdx.js';
 import {publishDictionaryReplacement} from '../../data/dictionary-replacement.js';
-import {createMdictImportSources, compareMddImportPaths, resolveMddImportKey} from '../../dictionary/mdict-import-sources.js';
+import {createMdictImportSources, compareMddImportPaths, normalizeMdictImportPath, resolveMddImportKey} from '../../dictionary/mdict-import-sources.js';
 import {appendMdictConversionWarnings} from './mdict-import-feedback.js';
 import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiments.js';
 import {DictionaryController, DictionaryImportTimeoutError} from './dictionary-controller.js';
@@ -83,14 +83,6 @@ const MDX_UPLOAD_PROGRESS_RATIO = 0.45;
  */
 
 /**
- * @param {string} fileName
- * @returns {string}
- */
-function getLowercaseFileName(fileName) {
-    return fileName.replaceAll('\\', '/').toLowerCase();
-}
-
-/**
  * @param {import('dictionary-importer').Summary} summary
  * @returns {import('settings-modifications').DictionaryReplacementGuard|undefined}
  */
@@ -109,7 +101,7 @@ function getReplacementGuard(summary) {
  * @returns {boolean}
  */
 function isZipDictionaryFileName(fileName) {
-    return getLowercaseFileName(fileName).endsWith('.zip');
+    return normalizeMdictImportPath(fileName).endsWith('.zip');
 }
 
 /**
@@ -117,7 +109,7 @@ function isZipDictionaryFileName(fileName) {
  * @returns {boolean}
  */
 function isMdxDictionaryFileName(fileName) {
-    return getLowercaseFileName(fileName).endsWith('.mdx');
+    return normalizeMdictImportPath(fileName).endsWith('.mdx');
 }
 
 /**
@@ -2087,7 +2079,7 @@ export class DictionaryImportController {
 
         let mdxLink = null;
         if (typeof mdxFileName === 'string' && mdxFileName.length > 0) {
-            const matchingMdx = fileLinks.filter(({fileName}) => getLowercaseFileName(fileName) === getLowercaseFileName(mdxFileName) && isMdxDictionaryFileName(fileName));
+            const matchingMdx = fileLinks.filter(({fileName}) => normalizeMdictImportPath(fileName) === normalizeMdictImportPath(mdxFileName) && isMdxDictionaryFileName(fileName));
             if (matchingMdx.length !== 1) { return null; }
             [mdxLink] = matchingMdx;
         } else {
@@ -2097,16 +2089,16 @@ export class DictionaryImportController {
         }
         if (mdxLink === null) { return null; }
 
-        const mdxKey = getLowercaseFileName(mdxLink.fileName).slice(0, -4);
+        const mdxKey = normalizeMdictImportPath(mdxLink.fileName).slice(0, -4);
         const mdxKeys = new Set(fileLinks
             .filter(({fileName}) => isMdxDictionaryFileName(fileName))
-            .map(({fileName}) => getLowercaseFileName(fileName).slice(0, -4)));
+            .map(({fileName}) => normalizeMdictImportPath(fileName).slice(0, -4)));
         const mddLinks = fileLinks
             .filter(({fileName}) => resolveMddImportKey(fileName, mdxKeys) === mdxKey)
             .sort((a, b) => compareMddImportPaths(a.fileName, b.fileName, mdxKey));
         const resourceNames = new Set();
         for (const {fileName} of mddLinks) {
-            const key = getLowercaseFileName(fileName);
+            const key = normalizeMdictImportPath(fileName);
             if (resourceNames.has(key)) {
                 throw new Error(`Ambiguous MDD resource in directory listing: ${fileName}. Download one complete dictionary set and select its files together.`);
             }

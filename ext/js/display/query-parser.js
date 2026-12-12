@@ -201,9 +201,13 @@ export class QueryParser extends EventDispatcher {
         }
     }
 
-    /** Retire both pending and rendered results, even when the query stays the same. */
-    invalidateText() {
+    /**
+     * Retire both pending and rendered results, even when the query stays the same.
+     * @param {string} [text] Plain text to show until the next parse.
+     */
+    invalidateText(text = this._text) {
         this._setTextToken = null;
+        this._text = text;
         this._needsTextUpdate = (this._useInternalParser || this._useMecabParser) && this._text.length > 0;
         this._setPreview(this._text);
     }
@@ -330,7 +334,7 @@ export class QueryParser extends EventDispatcher {
         this._textScanner.clearSelection();
         this._queryParser.textContent = '';
         this._queryParser.dataset.parsed = 'false';
-        this._queryParser.appendChild(this._createParseResult(terms));
+        this._queryParser.appendChild(this._createParseResult(terms, true));
     }
 
     /** */
@@ -395,9 +399,10 @@ export class QueryParser extends EventDispatcher {
 
     /**
      * @param {import('api').ParseTextLine[]} data
+     * @param {boolean} [preview] Keep unparsed text free of generated readings.
      * @returns {DocumentFragment}
      */
-    _createParseResult(data) {
+    _createParseResult(data, preview = false) {
         let offset = 0;
         const fragment = document.createDocumentFragment();
         for (let i = 0; i < data.length; i++) {
@@ -410,10 +415,12 @@ export class QueryParser extends EventDispatcher {
                 const isLastTerm = i === data.length - 1;
                 const trimmedText = isLastTerm ? text.trimEnd() : trimTrailingWhitespacePlusSpace(text);
                 const leadingNewlinesRemoved = isLastTerm ? 0 : Math.max(0, (text.match(/^\n+/)?.[0].length ?? 0) - 1);
-                if (reading.length === 0) {
+                // Kana often arrives without a separate reading. In romaji
+                // mode the surface itself supplies the reading in that case.
+                const reading2 = reading.length > 0 || (!preview && this._readingMode === 'romaji') ? this._convertReading(trimmedText, reading) : '';
+                if (reading.length === 0 && reading2.length === 0) {
                     termNode.appendChild(this._createTextNode(trimmedText, offset, leadingNewlinesRemoved));
                 } else {
-                    const reading2 = this._convertReading(trimmedText, reading);
                     termNode.appendChild(this._createSegment(trimmedText, reading2, offset, leadingNewlinesRemoved));
                 }
                 offset += text.length;

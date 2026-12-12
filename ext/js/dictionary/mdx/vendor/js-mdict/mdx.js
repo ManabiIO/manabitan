@@ -51,6 +51,11 @@ export class MDX extends Mdict {
     prefix(prefix) {
         const keywordList = this._getLookupKeywordList()
         const normalizedPrefix = this.strip(prefix)
+        if (prefix.length > 0 && normalizedPrefix.length === 0) {
+            // A punctuation-only prefix is literal. Only an actually empty
+            // prefix requests every key, including unrelated words.
+            return keywordList.filter((item) => item.keyText.startsWith(prefix))
+        }
         const matches = []
         for (let index = this._lookupKeyLowerBound(normalizedPrefix); index < keywordList.length; index += 1) {
             const item = keywordList[index]

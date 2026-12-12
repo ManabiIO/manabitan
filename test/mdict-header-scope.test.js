@@ -6,6 +6,7 @@
 
 import {Buffer} from 'node:buffer'
 import {expect, test} from 'vitest'
+import {createMdxImportData} from '../ext/js/dictionary/mdx/mdx-converter.js'
 import {MDD} from '../ext/js/dictionary/mdx/vendor/js-mdict/mdd.js'
 import {MDX} from '../ext/js/dictionary/mdx/vendor/js-mdict/mdx.js'
 import common from '../ext/js/dictionary/mdx/vendor/js-mdict/utils.js'
@@ -78,4 +79,76 @@ test('an unclosed prolog comment cannot supply a usable dictionary header', () =
     const {bytes} = makeMdictFixture([{key: '猫', value: 'cat'}])
     const xml = '<!-- <Dictionary GeneratedByEngineVersion="2.0" Encoding="UTF-8"/>'
     expect(() => new MDX('broken.mdx', replaceHeader(bytes, xml))).toThrow(/unterminated mdict header prolog/iu)
+})
+
+for (const flag of [' Yes ', ' TrUe ', '1']) {
+    test(`MDX lookup and redirect matching honor XML key flags "${flag}"`, async () => {
+        const fixture = makeMdictFixture([
+            {key: 'Foo-Bar', value: 'definition'},
+            {key: 'Alias', value: '@@@LINK=FooBar'},
+            {key: 'WrongCase', value: '@@@LINK=foo-bar'},
+        ], {keysPerBlock: 1})
+        const bytes = replaceHeader(fixture.bytes, `<Dictionary GeneratedByEngineVersion="2.0" KeyCaseSensitive="${flag}" StripKey="${flag}"/>`)
+        const dictionary = new MDX('flags.mdx', bytes)
+        try {
+            expect(dictionary.lookup('FooBar').definition).toBe('definition\0')
+            expect(dictionary.lookup('foo-bar').definition).toBeNull()
+            expect(dictionary.prefix('FooB')).toMatchObject([{keyText: 'Foo-Bar'}])
+        } finally {
+            dictionary.close()
+        }
+        const {files} = await createMdxImportData('flags.mdx', {}, bytes, [])
+        const rows = /** @type {string[][]} */ (JSON.parse(new TextDecoder().decode(files.get('term_bank_1.json'))))
+        expect(rows.map(([term]) => term).sort()).toEqual(['Alias', 'Foo-Bar'])
+    })
+}
+
+for (const [stripKey, isStripKey] of /** @type {const} */ ([['No', undefined], ['Yes', false]])) {
+    test(`MDD preserves path identity with StripKey=${stripKey} and override=${String(isStripKey)}`, () => {
+        const {bytes} = makeMdictFixture([
+            {key: '\\red bird.png', value: Uint8Array.of(1)},
+            {key: '\\redbird.png', value: Uint8Array.of(2)},
+            {key: '\\icon_2.png', value: Uint8Array.of(3)},
+        ], {mdd: true, stripKey, keyCaseSensitive: 'No', keysPerBlock: 1})
+        const dictionary = new MDD('paths.mdd', bytes, {isStripKey})
+        try {
+            expect(dictionary.locate('\\REDBIRD.PNG').definition).toBe('Ag==')
+            expect(dictionary.locate('\\RED BIRD.PNG').definition).toBe('AQ==')
+            expect(dictionary.locate('\\icon!2.png').definition).toBeNull()
+            expect(dictionary.locate('\\icon_2.png').definition).toBe('Aw==')
+        } finally {
+            dictionary.close()
+        }
+    })
+}
+
+test('explicitly enabled MDD stripping still resolves equivalent paths', () => {
+    const {bytes} = makeMdictFixture([{key: '\\red bird.png', value: Uint8Array.of(1)}], {mdd: true, stripKey: 'No'})
+    const dictionary = new MDD('paths.mdd', bytes, {isStripKey: true})
+    try {
+        expect(dictionary.locate('\\redbird.png').definition).toBe('AQ==')
+    } finally {
+        dictionary.close()
+    }
+})
+
+test('StripKey cannot turn absent punctuation into a different definition or a wildcard prefix', () => {
+    const {bytes} = makeMdictFixture([
+        {key: '-', value: 'hyphen'},
+        {key: '.', value: 'period'},
+        {key: '-able', value: 'suffix'},
+        {key: 'able', value: 'adjective'},
+    ], {stripKey: 'Yes', keysPerBlock: 1})
+    const dictionary = new MDX('punctuation.mdx', bytes)
+    try {
+        expect(dictionary.lookup('-').definition).toBe('hyphen\0')
+        expect(dictionary.lookup('.').definition).toBe('period\0')
+        expect(dictionary.lookup('!').definition).toBeNull()
+        expect(dictionary.lookup('').definition).toBeNull()
+        expect(dictionary.prefix('!')).toEqual([])
+        expect(dictionary.prefix('-')).toMatchObject([{keyText: '-'}, {keyText: '-able'}])
+        expect(dictionary.prefix('')).toHaveLength(4)
+    } finally {
+        dictionary.close()
+    }
 })

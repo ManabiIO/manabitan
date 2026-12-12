@@ -28,14 +28,78 @@ function controller() {
 }
 
 describe('DictionaryController active and pending tasks', () => {
+    test('counts each installed dictionary once across aliases and ignores a superseded row list', async () => {
+        const value = controller();
+        const gate = Promise.withResolvers();
+        const getDictionaryCounts = vi.fn().mockResolvedValueOnce({counts: [{terms: 5}, {terms: 2}, {terms: 3}], total: {terms: 11}}).mockReturnValueOnce(gate.promise);
+        const rows = ['Book', 'Book', 'book'].map((dictionaryTitle) => ({dictionaryTitle, setCounts: vi.fn()}));
+        const setCounts = vi.fn();
+        Object.assign(value, {
+            _dictionaryTaskQueue: [],
+            _dictionaries: [{title: 'book'}, {title: 'Book'}, {title: 'Unlisted'}],
+            _dictionaryEntries: rows,
+            _settingsController: {application: {api: {getDictionaryCounts}}},
+            _setButtonsEnabled: vi.fn(),
+            _setCounts: setCounts,
+        });
+        await value._checkIntegrity();
+        expect(getDictionaryCounts).toHaveBeenCalledWith(['book', 'Book', 'Unlisted'], true);
+        expect(rows[0].setCounts).toHaveBeenCalledWith({terms: 2});
+        expect(rows[1].setCounts).toHaveBeenCalledWith({terms: 2});
+        expect(rows[2].setCounts).toHaveBeenCalledWith({terms: 5});
+        expect(setCounts).toHaveBeenCalledWith([{terms: 5}, {terms: 2}, {terms: 3}], {terms: 11});
+
+        const pending = value._checkIntegrity();
+        Reflect.set(value, '_dictionaryEntries', [...rows].reverse());
+        Reflect.set(value, '_entriesUpdateToken', {});
+        gate.resolve({counts: [{terms: 11}, {terms: 22}, {terms: 1}], total: {terms: 34}});
+        await pending;
+        for (const row of rows) { expect(row.setCounts).toHaveBeenCalledOnce(); }
+        expect(setCounts).toHaveBeenCalledOnce();
+    });
+
+    test('reports failed and incomplete integrity reads without publishing partial counts or stale errors', async () => {
+        const value = controller();
+        const gate = Promise.withResolvers();
+        const getDictionaryCounts = vi.fn().mockRejectedValueOnce(new Error('Storage unavailable'))
+            .mockResolvedValueOnce({counts: [], total: {terms: 0}})
+            .mockResolvedValueOnce({counts: [{terms: 1}], total: null})
+            .mockReturnValueOnce(gate.promise);
+        const showError = vi.fn();
+        const setCounts = vi.fn();
+        const enable = vi.fn();
+        Object.assign(value, {
+            _dictionaryTaskQueue: [],
+            _dictionaries: [{title: 'Book'}],
+            _dictionaryEntries: [{dictionaryTitle: 'Book', setCounts}],
+            _settingsController: {application: {api: {getDictionaryCounts}}},
+            _showMutationError: showError,
+            _setButtonsEnabled: enable,
+            _setCounts: setCounts,
+        });
+        await value._checkIntegrity();
+        expect(showError).toHaveBeenCalledWith(new Error('Storage unavailable'));
+        await value._checkIntegrity();
+        await value._checkIntegrity();
+        expect(showError).toHaveBeenCalledTimes(3);
+        expect(setCounts).not.toHaveBeenCalled();
+        const pending = value._checkIntegrity();
+        Reflect.set(value, '_databaseStateToken', {});
+        gate.reject(new Error('Stale error'));
+        await pending;
+        expect(showError).toHaveBeenCalledTimes(3);
+        expect(enable).toHaveBeenLastCalledWith(true);
+        expect(value._checkingIntegrity).toBe(false);
+    });
+
     test.each(['integrity', 'updates'])('keeps confirmed work pending until the %s check settles', async (check) => {
         const value = controller();
         const gate = Promise.withResolvers();
         const update = vi.fn().mockResolvedValue(void 0);
         Object.assign(value, {
             _dictionaryTaskQueue: [],
-            _dictionaries: [],
-            _dictionaryEntries: [{dictionaryTitle: 'Book', checkForUpdate: () => gate.promise}],
+            _dictionaries: [{title: 'Book'}],
+            _dictionaryEntries: [{dictionaryTitle: 'Book', setCounts: vi.fn(), checkForUpdate: () => gate.promise}],
             _settingsController: {application: {api: {getDictionaryCounts: () => gate.promise}}},
             _clearMutationErrors: vi.fn(),
             _setButtonsEnabled: vi.fn(),
@@ -47,7 +111,7 @@ describe('DictionaryController active and pending tasks', () => {
         value._enqueueTask({type: 'update', dictionaryTitle: 'Book', downloadUrl: 'first'});
         value._enqueueTask({type: 'update', dictionaryTitle: 'Book', downloadUrl: 'latest'});
         expect(update).not.toHaveBeenCalled();
-        gate.resolve(check === 'updates' ? true : {counts: [], total: {}});
+        gate.resolve(check === 'updates' ? true : {counts: [{terms: 1}], total: {terms: 1}});
         await running;
         expect(update).toHaveBeenCalledExactlyOnceWith('Book', 'latest');
         expect(value.isDictionaryInTaskQueue('Book')).toBe(false);

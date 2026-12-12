@@ -23,9 +23,10 @@ import {EventListenerCollection} from '../../core/event-listener-collection.js';
 import {ExtensionError} from '../../core/extension-error.js';
 import {parseJson, readResponseJson} from '../../core/json.js';
 import {log} from '../../core/log.js';
+import {toError} from '../../core/to-error.js';
 import {deferPromise} from '../../core/utilities.js';
 import {getCompletedDictionaryReplacements, getInstalledGeneration, isRecognizedTransientUpdateTitle} from '../../data/dictionary-replacement.js';
-import {compareRevisions} from '../../dictionary/dictionary-data-util.js';
+import {compareRevisions, isDictionaryUpdateUrl} from '../../dictionary/dictionary-data-util.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {bindDictionaryRowOwnership, createDictionaryRowOwnership, getDictionaryRowOwnership} from './dictionary-row-ownership.js';
 
@@ -86,6 +87,25 @@ function cancelResponseBody(response) {
     } catch {
         // A response body can already be locked by response.json().
     }
+}
+
+/**
+ * Multiple profile rows can refer to the same installed dictionary.
+ * @param {DictionaryEntry[]} entries
+ * @returns {Map<string, DictionaryEntry[]>}
+ */
+function groupEntriesByTitle(entries) {
+    /** @type {Map<string, DictionaryEntry[]>} */
+    const groups = new Map();
+    for (const entry of entries) {
+        const group = groups.get(entry.dictionaryTitle);
+        if (group) {
+            group.push(entry);
+        } else {
+            groups.set(entry.dictionaryTitle, [entry]);
+        }
+    }
+    return groups;
 }
 
 class DictionaryEntry {
@@ -265,6 +285,16 @@ class DictionaryEntry {
         this._enabledCheckbox.checked = value;
     }
 
+    /** @param {string | null} url */
+    setUpdateDownloadUrl(url) {
+        this._updateDownloadUrl = url;
+        if (url === null) {
+            this.hideUpdatesAvailableButton();
+        } else {
+            this.showUpdatesAvailableButton();
+        }
+    }
+
     /** */
     hideUpdatesAvailableButton() {
         this._updatesAvailable.hidden = true;
@@ -272,15 +302,16 @@ class DictionaryEntry {
     }
 
     /**
+     * @param {DictionaryEntry[]} [aliases] Other rows from the same render and installation.
      * @returns {Promise<boolean>}
      */
-    async checkForUpdate() {
+    async checkForUpdate(aliases = []) {
         this._cancelUpdateCheck();
         const generation = this._updateCheckGeneration;
         const abortController = new AbortController();
         this._updateCheckAbortController = abortController;
-        this.hideUpdatesAvailableButton();
-        this._updateDownloadUrl = null;
+        const rows = [this, ...aliases];
+        for (const row of rows) { row.setUpdateDownloadUrl(null); }
         const {isUpdatable, indexUrl, revision: currentRevision, downloadUrl: currentDownloadUrl} = this._dictionaryInfo;
         if (!isUpdatable || !indexUrl || !currentDownloadUrl) {
             this._updateCheckAbortController = null;
@@ -289,22 +320,18 @@ class DictionaryEntry {
 
         /** @type {Response | undefined} */
         let response;
-        /** @type {ReturnType<typeof setTimeout> | undefined} */
-        let timeout;
-        /** @type {() => void} */
-        let rejectDeadline = () => {};
-        const deadline = new Promise((_, reject) => {
-            rejectDeadline = () => reject(new Error(`Dictionary update check timed out after ${DICTIONARY_UPDATE_CHECK_TIMEOUT_MS}ms`));
-            timeout = setTimeout(() => {
-                if (this._updateCheckGeneration === generation) {
-                    this._updateCheckGeneration++;
-                    this._updateCheckAbortController = null;
-                }
-                abortController.abort();
-                cancelResponseBody(response);
-                rejectDeadline();
-            }, DICTIONARY_UPDATE_CHECK_TIMEOUT_MS);
-        });
+        // Some transports ignore abort, including while decoding the body.
+        // Settle the owning check immediately even if the read never finishes.
+        /** @type {import('core').DeferredPromiseDetails<never>} */
+        const cancelled = deferPromise();
+        const onAbort = () => {
+            cancelResponseBody(response);
+            cancelled.reject(toError(abortController.signal.reason));
+        };
+        abortController.signal.addEventListener('abort', onAbort, {once: true});
+        const timeout = setTimeout(() => {
+            abortController.abort(new Error(`Dictionary update check timed out after ${DICTIONARY_UPDATE_CHECK_TIMEOUT_MS}ms`));
+        }, DICTIONARY_UPDATE_CHECK_TIMEOUT_MS);
 
         const check = async () => {
             response = await fetch(indexUrl, {signal: abortController.signal});
@@ -336,15 +363,16 @@ class DictionaryEntry {
 
             const downloadUrl = latestDownloadUrl ?? currentDownloadUrl;
 
-            this._updateDownloadUrl = downloadUrl;
-            this.showUpdatesAvailableButton();
+            if (!isDictionaryUpdateUrl(downloadUrl)) { throw new Error('Invalid dictionary download URL'); }
+            for (const row of rows) { row.setUpdateDownloadUrl(downloadUrl); }
             return true;
         };
 
         try {
-            return await Promise.race([check(), deadline]);
+            return await Promise.race([check(), cancelled.promise]);
         } finally {
             clearTimeout(timeout);
+            abortController.signal.removeEventListener('abort', onAbort);
             if (this._updateCheckGeneration === generation) { this._updateCheckAbortController = null; }
         }
     }
@@ -354,7 +382,9 @@ class DictionaryEntry {
         this._updateCheckGeneration++;
         const abortController = this._updateCheckAbortController;
         this._updateCheckAbortController = null;
-        if (abortController !== null && !abortController.signal.aborted) { abortController.abort(); }
+        if (abortController !== null && !abortController.signal.aborted) {
+            abortController.abort(new Error('Dictionary update check was cancelled'));
+        }
     }
 
     /**
@@ -565,7 +595,7 @@ class DictionaryEntry {
                     return value;
                 }
                 if (value && typeof value === 'object' && 'total' in value) {
-                    return value.total ? `${value.total}` : false;
+                    return value.total || this._databaseCounts?.[key] ? String(value.total) : false;
                 }
                 if (typeof value === 'boolean') { return value.toString(); }
                 return false;
@@ -581,7 +611,7 @@ class DictionaryEntry {
             const infoElement = querySelectorNotNull(details, '.dictionary-details-entry-info');
 
             labelElement.textContent = `${label}:`;
-            if (this._databaseCounts && this._databaseCounts[key]) {
+            if (typeof this._databaseCounts?.[key] === 'number') {
                 displayText = 'Expected: ' + displayText + ' (Database: ' + this._databaseCounts[key] + ')';
             }
             infoElement.textContent = displayText;
@@ -1333,6 +1363,9 @@ export class DictionaryController {
         const dictionaries = this._dictionaries;
         if (dictionaries === null) { return; }
         this._updateMainDictionarySelectOptions(dictionaries);
+        this._extraInfo?.cleanup();
+        this._extraInfo = null;
+        if (this._checkUpdatesButton) { this._checkUpdatesButton.textContent = 'Check for Updates'; }
 
         /** @type {Map<string, {generationId: string, url: string|null}>} */
         const dictionaryUpdateDownloadUrlMap = new Map();
@@ -1644,9 +1677,6 @@ export class DictionaryController {
     /** */
     async _checkForUpdates() {
         if (this._dictionaries === null || this._checkingIntegrity || this._checkingUpdates || this._isTaskQueueRunning) { return; }
-        let hasUpdates = false;
-        let hadFailures = false;
-        let currentCheck = true;
         const entries = this._dictionaryEntries;
         const entriesUpdateToken = this._entriesUpdateToken;
         try {
@@ -1654,37 +1684,32 @@ export class DictionaryController {
             this._clearMutationErrors();
             this._setButtonsEnabled(false);
 
-            const updateChecks = entries.map((entry) => entry.checkForUpdate());
+            const groups = groupEntriesByTitle(entries);
+            const updateChecks = Array.from(groups.values(), ([entry, ...aliases]) => entry.checkForUpdate(aliases));
             const results = await Promise.allSettled(updateChecks);
             if (this._dictionaryEntries !== entries || this._entriesUpdateToken !== entriesUpdateToken) {
-                currentCheck = false;
                 return;
             }
             const updateCount = results.reduce((sum, result) => (sum + (result.status === 'fulfilled' && result.value ? 1 : 0)), 0);
             const failures = results
                 .filter((result) => result.status === 'rejected')
                 .map((result) => /** @type {unknown} */ (/** @type {PromiseRejectedResult} */ (result).reason));
-            hadFailures = (failures.length > 0);
+            const hadFailures = (failures.length > 0);
             if (hadFailures) {
                 reportDiagnostics('dictionary-update-check-failed', {
                     failedCount: failures.length,
                     totalCount: results.length,
                 });
                 const [firstFailure] = failures;
-                const error = firstFailure instanceof Error ? firstFailure : new Error(String(firstFailure));
-                this._showMutationError(error);
+                this._showMutationError(toError(firstFailure));
             }
             if (this._checkUpdatesButton !== null) {
-                hasUpdates = !!updateCount;
-                this._checkUpdatesButton.textContent = hasUpdates ?
+                this._checkUpdatesButton.textContent = updateCount > 0 ?
                     `${updateCount} update${updateCount > 1 ? 's' : ''}${hadFailures ? ' (partial)' : ''}` :
                     (hadFailures ? 'Check failed' : 'No updates');
             }
         } finally {
             this._setButtonsEnabled(true);
-            if (currentCheck && this._checkUpdatesButton !== null && !hasUpdates && !hadFailures) {
-                this._checkUpdatesButton.disabled = true;
-            }
             this._checkingUpdates = false;
             if (this._dictionaryTaskQueue.length > 0) { void this._runTaskQueue(); }
         }
@@ -1695,21 +1720,31 @@ export class DictionaryController {
         if (Reflect.get(globalThis, 'manabitanDisableIntegrityCounts') === true) { return; }
         if (this._dictionaries === null || this._checkingIntegrity || this._checkingUpdates || this._isTaskQueueRunning) { return; }
 
+        const entries = this._dictionaryEntries;
+        const entriesToken = this._entriesUpdateToken;
+        const databaseToken = this._databaseStateToken;
+        const isCurrent = () => this._databaseStateToken === databaseToken && this._entriesUpdateToken === entriesToken && this._dictionaryEntries === entries;
         try {
             this._checkingIntegrity = true;
+            this._clearMutationErrors();
             this._setButtonsEnabled(false);
 
-            const token = this._databaseStateToken;
-            const dictionaryTitles = this._dictionaryEntries.map(({dictionaryTitle}) => dictionaryTitle);
-            const {counts, total} = await this._settingsController.application.api.getDictionaryCounts(dictionaryTitles, true);
-            if (this._databaseStateToken !== token) { return; }
-
-            for (let i = 0, ii = Math.min(counts.length, this._dictionaryEntries.length); i < ii; ++i) {
-                const entry = this._dictionaryEntries[i];
-                entry.setCounts(counts[i]);
+            // Count the installed catalog, including dictionaries without a
+            // visible row while settings are being reconciled.
+            const titles = [...new Set(this._dictionaries.map(({title}) => title))];
+            const {counts, total} = await this._settingsController.application.api.getDictionaryCounts(titles, true);
+            if (!isCurrent()) { return; }
+            if (!total || !Array.isArray(counts) || counts.length !== titles.length || counts.some((group) => !group)) {
+                throw new Error('Incomplete dictionary integrity counts');
             }
 
-            this._setCounts(counts, /** @type {import('dictionary-database').DictionaryCountGroup} */ (total));
+            const countsByTitle = new Map(titles.map((title, index) => [title, counts[index]]));
+            for (const entry of entries) {
+                entry.setCounts(countsByTitle.get(entry.dictionaryTitle) ?? null);
+            }
+            this._setCounts(counts, total);
+        } catch (error) {
+            if (isCurrent()) { this._showMutationError(toError(error)); }
         } finally {
             this._setButtonsEnabled(true);
             this._checkingIntegrity = false;

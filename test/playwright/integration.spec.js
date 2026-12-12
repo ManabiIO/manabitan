@@ -1020,6 +1020,27 @@ test('settings restore preserves custom templates and rejects a damaged second p
     expect(await invokeRuntimeApi(page, 'optionsGetFull')).toMatchObject(restored);
 });
 
+test('dictionary checks stay available after a no-updates result', async ({page, extensionId}) => {
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await waitForSettingsPageReady(page);
+    await importValidationDictionariesFromSettings(page, ['Reader Dictionary 1']);
+    const options = /** @type {import('settings').Options} */ (await invokeRuntimeApi(page, 'optionsGetFull'));
+    options.profiles[0].options.general.showAdvanced = true;
+    await invokeRuntimeApi(page, 'setAllSettings', {value: options, source: 'playwright-dictionary-checks'});
+    await page.reload();
+    await waitForSettingsPageReady(page);
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    const updates = page.locator('#dictionary-check-updates');
+    await updates.click();
+    await expect(updates).toHaveText('No updates');
+    await expect(updates).toBeEnabled();
+    await updates.click();
+    await page.locator('#dictionary-check-integrity').click();
+    await expect(page.locator('#dictionary-list .dictionary-integrity-button-check')).toBeVisible();
+    await expect(page.locator('#dictionary-error')).toBeHidden();
+    await expect(updates).toBeEnabled();
+});
+
 test('a stale delete cannot remove a newly installed dictionary in Chromium', async ({page, extensionId}) => {
     const dictionaryTitle = 'Reader Dictionary 1';
     await page.goto('chrome-extension://' + extensionId + '/settings.html');

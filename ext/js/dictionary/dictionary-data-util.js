@@ -348,6 +348,43 @@ export function isNonNounVerbOrAdjective(wordClasses) {
  * @returns {boolean}
  */
 export function compareRevisions(current, latest) {
+    return isEarlierVersion(current, latest, false);
+}
+
+/**
+ * Extension versions permit omitted trailing zeros. Free-form dictionary
+ * revisions retain their lexical fallback for different component counts.
+ * @param {string} current
+ * @param {string} minimum
+ * @returns {boolean}
+ */
+export function isBelowMinimumVersion(current, minimum) {
+    return isEarlierVersion(current, minimum, true);
+}
+
+/**
+ * @param {string | undefined} value
+ * @returns {boolean}
+ */
+export function isDictionaryUpdateUrl(value) {
+    if (typeof value !== 'string') { return false; }
+    try {
+        const {protocol} = new URL(value);
+        return protocol === 'http:' || protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
+// Private
+
+/**
+ * @param {string} current
+ * @param {string} latest
+ * @param {boolean} padMissing
+ * @returns {boolean}
+ */
+function isEarlierVersion(current, latest, padMissing) {
     const simpleVersionTest = /^(\d+\.)*\d+$/; // dot-separated integers, so 4.7 or 24.1.1.1 are ok, 1.0.0-alpha is not
     if (!simpleVersionTest.test(current) || !simpleVersionTest.test(latest)) {
         return current < latest;
@@ -356,15 +393,15 @@ export function compareRevisions(current, latest) {
     const currentParts = current.split('.');
     const latestParts = latest.split('.');
 
-    if (currentParts.length !== latestParts.length) {
+    if (!padMissing && currentParts.length !== latestParts.length) {
         return current < latest;
     }
 
-    for (let i = 0; i < currentParts.length; i++) {
+    for (let i = 0; i < Math.max(currentParts.length, latestParts.length); i++) {
         // Revision components have no numeric size limit. Comparing canonical
         // decimal strings avoids rounding wide integers or overflowing to Infinity.
-        const currentPart = currentParts[i].replace(/^0+/, '');
-        const latestPart = latestParts[i].replace(/^0+/, '');
+        const currentPart = (currentParts[i] ?? '').replace(/^0+/, '');
+        const latestPart = (latestParts[i] ?? '').replace(/^0+/, '');
         if (currentPart.length !== latestPart.length) {
             return currentPart.length < latestPart.length;
         }
@@ -375,8 +412,6 @@ export function compareRevisions(current, latest) {
 
     return false;
 }
-
-// Private
 
 /**
  * @param {string} reading
