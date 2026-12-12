@@ -118,11 +118,12 @@ function isMdxDictionaryFileName(fileName) {
  */
 function getDictionaryFileNameFromUrl(url) {
     try {
-        const parsed = new URL(url);
-        const pathName = decodeURIComponent(parsed.pathname);
-        const segments = pathName.split('/');
-        const fileName = segments.length > 0 ? segments[segments.length - 1] : '';
-        return fileName.length > 0 ? fileName : null;
+        const {pathname} = new URL(url);
+        const name = pathname.slice(pathname.lastIndexOf('/') + 1);
+        if (name.length === 0) { return null; }
+        // Decode only the last segment. Opaque download paths may contain
+        // encoded separators, which must never change the file's directory.
+        return decodeURIComponent(name.replace(/%(?=2f|5c)|%(?![\da-f]{2})/giu, '%25'));
     } catch (_error) {
         return null;
     }
@@ -1187,7 +1188,7 @@ export class DictionaryImportController {
     _onFileDropEnter(e) {
         e.preventDefault();
         if (!e.dataTransfer) { return; }
-        for (const item of e.dataTransfer.items) {
+        for (const item of e.dataTransfer.items ?? []) {
             // Directories and files with no extension both show as ''
             if (
                 item.type === '' ||
@@ -1231,7 +1232,7 @@ export class DictionaryImportController {
         const dropPaths = new Map();
         let fileEntries;
         try {
-            fileEntries = await this._getAllFileEntries(e.dataTransfer.items);
+            fileEntries = await this._getAllFileEntries(e.dataTransfer.items, e.dataTransfer.files);
         } catch (error) {
             const normalizedError = toError(error);
             log.error(normalizedError);
@@ -1239,14 +1240,20 @@ export class DictionaryImportController {
             return;
         }
         for (const fileEntry of fileEntries) {
-            if (!fileEntry) { continue; }
+            if (!('file' in fileEntry)) {
+                fileArray.push(fileEntry);
+                continue;
+            }
             try {
                 /** @type {File} */
                 const file = await new Promise((resolve, reject) => { fileEntry.file(resolve, reject); });
                 fileArray.push(file);
-                if (fileEntry.fullPath) { dropPaths.set(file, fileEntry.fullPath); }
+                if (fileEntry.fullPath) { dropPaths.set(file, fileEntry.fullPath.replace(/^\//u, '')); }
             } catch (error) {
-                log.error(error);
+                // Omitting an unreadable Book.1.mdx could silently assign
+                // Book.1.mdd to Book.mdx as a numbered volume.
+                this._showErrors([new Error(`Could not read dropped file "${fileEntry.fullPath || fileEntry.name}". No files from this drop were imported. ${toError(error).message}`)]);
+                return;
             }
         }
         if (fileArray.length === 0) { return; }
@@ -1254,33 +1261,40 @@ export class DictionaryImportController {
     }
 
     /**
-     * @param {DataTransferItemList} dataTransferItemList
-     * @returns {Promise<FileSystemFileEntry[]>}
-     * @throws {Error} If the drop exceeds the item limit.
+     * @param {DataTransferItemList|undefined} dataTransferItemList
+     * @param {FileList} [files]
+     * @returns {Promise<(FileSystemFileEntry|File)[]>}
+     * @throws {Error} If a dropped file is inaccessible or the drop exceeds the item limit.
      */
-    async _getAllFileEntries(dataTransferItemList) {
-        /** @type {(FileSystemFileEntry)[]} */
+    async _getAllFileEntries(dataTransferItemList, files) {
+        /** @type {(FileSystemFileEntry|File)[]} */
         const fileEntries = [];
-        /** @type {(FileSystemEntry | null)[]} */
+        /** @type {(FileSystemEntry|File|null)[]} */
         const entries = [];
-        for (let i = 0; i < dataTransferItemList.length; i++) {
-            entries.push(dataTransferItemList[i].webkitGetAsEntry());
+        // Snapshot File objects before the first await. Some browsers expose
+        // files without the directory-entry API, only during the drop event.
+        const items = dataTransferItemList ?? [];
+        if (items.length === 0 && files) {
+            for (const file of files) { entries.push(file); }
+        }
+        for (const item of items) {
+            const entry = item.webkitGetAsEntry?.() ?? item.getAsFile?.() ?? null;
+            if (entry === null && item.kind === 'file') { throw new Error('Could not read a dropped file. Select the dictionary files using the file picker instead.'); }
+            entries.push(entry);
         }
         // The growing list includes both visited and pending entries. Count
         // each exactly once and keep concurrent drops independent.
         if (entries.length > MAX_DROP_ENTRIES) { throw new Error('Directory upload item count too large'); }
         for (const entry of entries) {
             if (!entry) { continue; }
-            if (entry.isFile) {
+            if ('isDirectory' in entry && entry.isDirectory) {
+                const directory = /** @type {FileSystemDirectoryEntry} */ (entry);
+                entries.push(...await this._readAllDirectoryEntries(directory.createReader(), MAX_DROP_ENTRIES - entries.length));
+            } else if (!('isFile' in entry) || entry.isFile) {
                 const extension = entry.name.substring(entry.name.lastIndexOf('.'), entry.name.length).toLowerCase();
                 if (extension === '.zip' || extension === '.mdx' || extension === '.mdd') {
-                    // @ts-expect-error - ts does not recognize `if (entry.isFile)` as verifying `entry` is type `FileSystemFileEntry` and instanceof does not work
-                    fileEntries.push(entry);
+                    fileEntries.push(/** @type {FileSystemFileEntry|File} */ (entry));
                 }
-            } else if (entry.isDirectory) {
-                // @ts-expect-error - ts does not recognize `if (entry.isDirectory)` as verifying `entry` is type `FileSystemDirectoryEntry` and instanceof does not work
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
-                entries.push(...await this._readAllDirectoryEntries(entry.createReader(), MAX_DROP_ENTRIES - entries.length));
             }
         }
         return fileEntries;
@@ -1358,13 +1372,13 @@ export class DictionaryImportController {
      * @param {Event} e
      */
     async _onImportFileChange(e) {
-        /** @type {import('./modal.js').Modal} */ (this._importModal).setVisible(false);
         const node = /** @type {HTMLInputElement} */ (e.currentTarget);
         const {files} = node;
         if (files === null) { return; }
         const files2 = [...files];
         node.value = '';
         if (files2.length === 0) { return; }
+        /** @type {import('./modal.js').Modal} */ (this._importModal).setVisible(false);
         this._observeImportTask(this.importFiles(files2, null, null));
     }
 
@@ -1828,9 +1842,10 @@ export class DictionaryImportController {
      * @param {number} timeoutMs
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {AbortSignal} abortSignal
+     * @param {{responseUrl: string}} [downloadInfo]
      * @returns {Promise<File>}
      */
-    async _downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal) {
+    async _downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal, downloadInfo) {
         return await new Promise((resolve, reject) => {
             const request = new XMLHttpRequest();
             const cleanup = () => {
@@ -1877,6 +1892,7 @@ export class DictionaryImportController {
                 }
                 const fileName = getDictionaryFileNameFromUrl(url) ?? 'fileFromURL.zip';
                 const contentType = request.getResponseHeader('Content-Type') || 'application/zip';
+                if (downloadInfo && request.responseURL) { downloadInfo.responseUrl = request.responseURL; }
                 cleanup();
                 resolve(new File([contentBytes], fileName, {type: contentType}));
             };
@@ -1959,7 +1975,15 @@ export class DictionaryImportController {
      * @returns {Promise<MdxImportSource>}
      */
     async _downloadMdxImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal, mdxFileName) {
-        const downloadedFile = await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal);
+        const downloadInfo = {responseUrl: url};
+        const downloadedFile = await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal, downloadInfo);
+        // A direct MDX URL can redirect to a versioned dictionary in another
+        // folder. Generic download endpoints retain the original MDX identity.
+        const deliveredName = getDictionaryFileNameFromUrl(downloadInfo.responseUrl);
+        if (deliveredName !== null && isMdxDictionaryFileName(deliveredName)) {
+            url = downloadInfo.responseUrl;
+            mdxFileName = deliveredName;
+        }
         const mdxFile = downloadedFile.name === mdxFileName ? downloadedFile : new File([downloadedFile], mdxFileName, {type: downloadedFile.type});
         return await this._attachMdxCompanions(url, mdxFile, timeoutMs, onProgress, abortSignal);
     }
@@ -1999,6 +2023,8 @@ export class DictionaryImportController {
      * @returns {Promise<{mdxLink: {url: string, fileName: string}, mddLinks: Array<{url: string, fileName: string}>}|null>}
      */
     async _getMdxListingForUrl(url, mdxFileName, abortSignal) {
+        const {pathname} = new URL(url);
+        if (/%2f|%5c/iu.test(pathname.slice(pathname.lastIndexOf('/') + 1))) { return null; }
         const parentUrl = new URL('.', url).href;
         let listingUrl = parentUrl;
         let html;
@@ -2052,12 +2078,23 @@ export class DictionaryImportController {
         /** @type {Array<{url: string, fileName: string}>} */
         const fileLinks = [];
         const directoryUrl = new URL('.', baseUrl).href;
+        // Resolve links as the browser would, but keep the sibling boundary
+        // anchored to the actual listing even when <base> points elsewhere.
+        let linkBaseUrl = baseUrl;
+        const baseHref = document.querySelector('base[href]')?.getAttribute('href');
+        if (typeof baseHref === 'string') {
+            try {
+                linkBaseUrl = new URL(baseHref, baseUrl).href;
+            } catch (_error) {
+                // An invalid base leaves the document URL in effect.
+            }
+        }
         const seenUrls = new Set();
         for (const anchor of document.querySelectorAll('a[href]')) {
             const href = anchor.getAttribute('href') || '';
             let resolvedUrl;
             try {
-                resolvedUrl = new URL(href, baseUrl).href;
+                resolvedUrl = new URL(href, linkBaseUrl).href;
             } catch (_error) {
                 continue;
             }

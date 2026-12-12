@@ -162,6 +162,66 @@ describe('settings dictionary unused response cleanup', () => {
 
 describe('settings MDX directory redirects', () => {
     test.each([
+        ['https://cdn.example.org/sets/Book%202.MDX', 'https://cdn.example.org/sets/', 'Book 2.MDX', 'Book 2.mdd'],
+        ['https://cdn.example.org/opaque/download.bin', 'https://example.com/old/', 'Book.mdx', 'Book.mdd'],
+    ])('direct MDX companion discovery follows a named redirect and preserves a generic download name (%s)', async (responseUrl, directory, mdxName, mddName) => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+        const listing = new Response(`<a href="${encodeURIComponent(mdxName)}">definitions</a><a href="${encodeURIComponent(mddName)}">media</a>`, {headers: {'Content-Type': 'text/html'}});
+        const fetch = vi.fn().mockResolvedValue(listing);
+        vi.stubGlobal('fetch', fetch);
+        const controller = createController();
+        const resource = new File(['media'], mddName);
+        const download = vi.spyOn(controller, '_downloadListingFiles').mockResolvedValue([resource]);
+        const signal = new AbortController().signal;
+        const progress = vi.fn();
+        const task = controller._createImportSourceFromUrl('https://example.com/old/Book.mdx', 120_000, progress, signal);
+        const request = DownloadRequest.instances[0];
+        Reflect.set(request, 'responseURL', responseUrl);
+        request.onload?.();
+        const source = await task;
+        if (source.type !== 'mdx') { throw new Error('Expected MDX source'); }
+        expect(source.mdxFile.name).toBe(mdxName);
+        expect(new Uint8Array(await source.mdxFile.arrayBuffer())).toEqual(Uint8Array.of(0, 128, 255));
+        expect(source.mddFiles).toEqual([resource]);
+        expect(fetch).toHaveBeenCalledExactlyOnceWith(directory, {signal});
+        expect(download).toHaveBeenCalledExactlyOnceWith([{url: directory + encodeURIComponent(mddName), fileName: mddName}], 120_000, progress, signal);
+        expect(DownloadRequest.instances).toHaveLength(1);
+    });
+
+    test.each(['%2F', '%5C'])('an opaque MDX filename with %s cannot borrow resources from a different path', async (separator) => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        const fetch = vi.fn().mockResolvedValue(new Response('<a href="Book.mdx">other</a><a href="Book.mdd">wrong media</a>', {headers: {'Content-Type': 'text/html'}}));
+        vi.stubGlobal('fetch', fetch);
+        const controller = createController();
+        const download = vi.spyOn(controller, '_downloadDictionaryFileViaXhr').mockResolvedValue(new File(['entries'], 'generic'));
+        const name = `nested${separator}Book.mdx`;
+        const source = await controller._createImportSourceFromUrl(`https://example.com/${name}`, 120_000, vi.fn(), new AbortController().signal);
+        if (source.type !== 'mdx') { throw new Error('Expected MDX source'); }
+        expect(source.mdxFile.name).toBe(name);
+        expect(source.mddFiles).toEqual([]);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(download).toHaveBeenCalledOnce();
+    });
+
+    test('listing link resolution respects the HTML base while checking siblings against the delivered directory', () => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        const controller = createController();
+        const listing = controller._parseMdxListingDocument('https://example.com/sets/', [
+            '<base href="../other/"><a href="Book.mdd">foreign</a>',
+            '<a href="/sets/Book.mdx">dictionary</a><a href="../sets/Book.2.mdd">local</a>',
+        ].join(''), null);
+        expect(listing?.mddLinks).toEqual([{url: 'https://example.com/sets/Book.2.mdd', fileName: 'Book.2.mdd'}]);
+    });
+
+    test('decodes a filename independently of a literal percent in its directory or in its stem', () => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        const listing = createController()._parseMdxListingDocument('https://example.com/100%/', '<a href="50%%20Book.mdx">definitions</a><a href="50%25%20Book.mdd">media</a>', null);
+        expect(listing?.mdxLink.fileName).toBe('50% Book.mdx');
+        expect(listing?.mddLinks.map(({fileName}) => fileName)).toEqual(['50% Book.mdd']);
+    });
+
+    test.each([
         ['https://example.com/dictionaries', 'https://example.com/dictionaries/'],
         ['https://example.com/dictionaries/', 'https://cdn.example.com/releases/current/'],
         ['https://example.com/dictionaries/', ''],
