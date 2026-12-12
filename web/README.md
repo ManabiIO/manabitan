@@ -6,7 +6,7 @@ Build with Node 24.21.0: `npm ci`, `npm run build:libs`, then `node web/build.mj
 
 Load `web/client.js` only on actual dictionary use. Create ManabiTanWebClient, await open(), then call lookup(), importDictionary(Blob), status(), setEnabled(), deleteDictionary() or close(). Request options support AbortSignal and import progress. `web/scanner.js` adapts the real scanner to a specified document container; its includeSelector restricts Reader-controlled gestures. `web/render.js` renders returned definitions with the shared structured renderer and a host-local media adapter. Load the supplied structured-content CSS. The media disposer must run when replacing/closing results.
 
-Use `search(text)` for a compact preview. When `preview.incomplete` is true, at least one dictionary was unavailable. Show any returned matches and avoid treating an empty preview as a definitive miss. Use `search(text, true)` to retrieve the full lookup with per-dictionary recovery information in `lookup.dictionaryAvailability`.
+Call [`search(text)`](../ext/web/client.ts) for a compact preview. When `preview.incomplete` is true, at least one dictionary was unavailable. Show any returned matches and avoid treating an empty preview as a definitive miss. Call `search(text, true)` for the [full search result](../ext/web/protocol.ts) with per-dictionary recovery information in `lookup.dictionaryAvailability`.
 
 ## Storage ownership and recovery
 
