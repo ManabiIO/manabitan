@@ -103,6 +103,28 @@ describe('generation-owned durable dictionary health', () => {
         expect(installed.find((item) => item.title === title)?.termRecordStorageName).toBe('new-storage');
     });
 
+    test('a stale delete cannot remove a dictionary reinstalled under the same title', async () => {
+        const {database, connection} = createDatabase();
+        const before = connection.selectObjects('SELECT * FROM dictionaries');
+        await expect(database.deleteDictionary('JMdict', 1000, () => {}, 'previous-generation')).rejects.toThrow('has changed');
+        expect(connection.selectObjects('SELECT * FROM dictionaries')).toEqual(before);
+        expect(connection.selectValues('SELECT dictionary FROM kanji')).toEqual(['JMdict', stagingTitle]);
+        await database.deleteDictionary('JMdict', 1000, () => {}, 'old-generation');
+        expect(connection.selectValues('SELECT title FROM dictionaries')).toEqual([stagingTitle]);
+    });
+
+    test('the replacement transaction rechecks the selected generation before moving the old dictionary', async () => {
+        const {database, connection, newSummary} = createDatabase();
+        const before = connection.selectObjects('SELECT * FROM dictionaries');
+        const summary = {...newSummary, title: 'JMdict', updateSessionToken: 'health-test'};
+        await expect(database.replaceDictionaryTitle(stagingTitle, 'JMdict', summary, 'JMdict', 'previous-generation')).rejects.toThrow('has changed');
+        await expect(database.replaceDictionaryTitle(stagingTitle, 'JMdict', {...summary, storageGenerationId: 'different-staging'}, 'JMdict', 'old-generation')).rejects.toThrow('has changed');
+        expect(connection.selectObjects('SELECT * FROM dictionaries')).toEqual(before);
+        expect(connection.selectValues('SELECT dictionary FROM kanji')).toEqual(['JMdict', stagingTitle]);
+        await database.replaceDictionaryTitle(stagingTitle, 'JMdict', summary, 'JMdict', 'old-generation');
+        expect((await reopen(connection).getDictionaryInfo()).map(({storageGenerationId}) => storageGenerationId)).toEqual(['new-generation']);
+    });
+
     test('a healthy replacement does not inherit old quarantine on reopen', async () => {
         const {database, connection, newSummary} = createDatabase();
         Reflect.get(database, '_termRecordStore').markDictionaryReimportRequired('old-storage', 'old checksum failure');

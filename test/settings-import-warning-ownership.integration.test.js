@@ -141,6 +141,108 @@ async function createHarness(onUpdate = async () => {}) {
 }
 
 describe('settings import warning ownership through the file input', () => {
+    test('rejects incomplete and newer backups before normalization can discard profiles or substitute defaults', async () => {
+        const {controller, optionsUtil, persisted} = await createHarness();
+        const options = optionsUtil.getDefault();
+        const profile = options.profiles[0];
+        const invalid = [
+            {},
+            {general: {}},
+            {...options, profiles: []},
+            {...options, profiles: 'bad'},
+            {...options, profiles: [profile, null]},
+            {...options, profiles: [profile, {...profile, options: {}}]},
+            {...options, profiles: [profile, {...profile, options: {general: {}}}]},
+            {...options, profiles: [{...profile, options: {...profile.options, general: []}}]},
+            {...options, profileCurrent: 1},
+            {...options, profileCurrent: 0.5},
+            {...options, version: options.version + 1},
+            {...options, version: 'unknown'},
+        ];
+        const showError = vi.spyOn(controller, '_showSettingsImportError').mockImplementation(() => {});
+        for (const value of invalid) {
+            await dispatchFileChange(controller, new File([JSON.stringify({version: 0, options: value})], 'invalid.json'));
+        }
+        expect(showError).toHaveBeenCalledTimes(invalid.length);
+        expect(optionsUtil.update).not.toHaveBeenCalled();
+        expect(DictionaryController.ensureDictionarySettings).not.toHaveBeenCalled();
+        expect(persisted).toEqual([]);
+
+        // A failed restore must release the queue for an intact backup.
+        const sibling = structuredClone(profile);
+        sibling.name = 'Second profile';
+        sibling.id = 'second';
+        options.profiles.push(sibling);
+        options.profileCurrent = 1;
+        const save = vi.spyOn(controller, '_settingsImportSetOptionsFull');
+        await dispatchFileChange(controller, new File([JSON.stringify({version: 0, options})], 'valid.json'));
+        expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            profileCurrent: 1,
+            profiles: [expect.objectContaining({id: profile.id}), expect.objectContaining({id: sibling.id})],
+        }));
+    });
+
+    test('aborting a file read releases a queued restore', async () => {
+        const {controller, optionsUtil, persisted} = await createHarness();
+        const showError = vi.spyOn(controller, '_showSettingsImportError').mockImplementation(() => {});
+        const read = Reflect.get(FileReader.prototype, 'readAsArrayBuffer');
+        /**
+         * @this {FileReader}
+         * @param {Blob} file
+         */
+        function abortRead(file) {
+            read.call(this, file);
+            this.abort();
+        }
+        const reader = vi.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(abortRead);
+        try {
+            const cancelled = dispatchFileChange(controller, makeBackup('cancelled', optionsUtil));
+            const retry = dispatchFileChange(controller, new File([JSON.stringify({version: 0, options: optionsUtil.getDefault()})], 'retry.json'));
+            await Promise.all([cancelled, retry]);
+        } finally {
+            reader.mockRestore();
+        }
+        expect(showError).toHaveBeenCalledWith(expect.objectContaining({message: expect.stringContaining('cancelled')}));
+        expect(persisted).toEqual(['Default']);
+    });
+
+    test('a warning opened before a settings refresh cannot overwrite the newer profiles', async () => {
+        const {controller, warningModal, optionsUtil, persisted} = await createHarness();
+        const settings = {optionsRevision: 1};
+        Reflect.set(controller, '_settingsController', settings);
+        const showError = vi.spyOn(controller, '_showSettingsImportError').mockImplementation(() => {});
+        const task = dispatchFileChange(controller, makeBackup('previous', optionsUtil));
+        await waitFor(() => warningModal.isVisible());
+        ++settings.optionsRevision;
+        warningModal.node.querySelector('.settings-import-warning-import-button')?.dispatchEvent(new MouseEvent('click'));
+        await task;
+        expect(persisted).toEqual([]);
+        expect(showError).toHaveBeenCalledWith(expect.objectContaining({message: expect.stringContaining('Settings changed')}));
+        expect(warningModal.hasListeners('visibilityChanged')).toBe(false);
+    });
+
+    test('dismissal followed by a hidden button click in the same turn cannot authorize a restore', async () => {
+        const {controller, warningModal, optionsUtil, persisted} = await createHarness();
+        const task = dispatchFileChange(controller, makeBackup('dismissed', optionsUtil));
+        await waitFor(() => warningModal.isVisible());
+        warningModal.setVisible(false, false);
+        warningModal.node.querySelector('.settings-import-warning-import-button')?.dispatchEvent(new MouseEvent('click'));
+        await task;
+        expect(persisted).toEqual([]);
+        expect(warningModal.hasListeners('visibilityChanged')).toBe(false);
+        expect(DictionaryController.ensureDictionarySettings).not.toHaveBeenCalled();
+    });
+
+    test('synchronous dismissal while opening a warning releases the queue and a reset confirmation is single-use', async () => {
+        const {controller, warningModal, optionsUtil, persisted} = await createHarness();
+        window.addEventListener('manabitan:modal-visibility-changed', () => warningModal.setVisible(false, false), {once: true});
+        await dispatchFileChange(controller, makeBackup('cancelled', optionsUtil));
+        expect(warningModal.hasListeners('visibilityChanged')).toBe(false);
+        controller._onSettingsResetClick();
+        await Promise.all([controller._onSettingsResetConfirmClick(), controller._onSettingsResetConfirmClick()]);
+        expect(persisted).toEqual(['Default']);
+    });
+
     test('one confirmation can commit only its backup when a second file is selected during upgrade', async () => {
         const firstUpgrade = deferred();
         const secondUpgrade = deferred();

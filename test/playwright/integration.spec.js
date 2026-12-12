@@ -1002,6 +1002,40 @@ test('chromium settings drag and drop imports both local MDX fixtures in one bat
     }).toPass({timeout: 30_000});
 });
 
+test('settings restore preserves custom templates and rejects a damaged second profile', async ({page, extensionId}) => {
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await waitForSettingsPageReady(page);
+    const options = /** @type {import('settings').Options} */ (await invokeRuntimeApi(page, 'optionsGetFull'));
+    const input = page.locator('#settings-import-file');
+    options.profiles[0].name = 'Restored profile';
+    options.profiles[0].options.anki.fieldTemplates = '';
+    await input.setInputFiles({name: 'backup.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({version: 0, options}))});
+    await page.locator('#settings-import-warning-modal .settings-import-warning-import-button.danger').click();
+    const restored = {profiles: [{name: 'Restored profile', options: {anki: {fieldTemplates: ''}}}]};
+    await expect.poll(async () => await invokeRuntimeApi(page, 'optionsGetFull')).toMatchObject(restored);
+
+    const damaged = {...options, profiles: [{...options.profiles[0], name: 'Unexpected'}, {options: null}]};
+    await input.setInputFiles({name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({version: 0, options: damaged}))});
+    await expect(page.locator('#settings-import-error-message')).toContainText('profile 2');
+    expect(await invokeRuntimeApi(page, 'optionsGetFull')).toMatchObject(restored);
+});
+
+test('a stale delete cannot remove a newly installed dictionary in Chromium', async ({page, extensionId}) => {
+    const dictionaryTitle = 'Reader Dictionary 1';
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await waitForSettingsPageReady(page);
+    await importValidationDictionariesFromSettings(page, [dictionaryTitle]);
+    const [original] = /** @type {import('dictionary-importer').Summary[]} */ (await invokeRuntimeApi(page, 'getDictionaryInfo'));
+    expect(original.storageGenerationId).toBeTruthy();
+    await invokeRuntimeApi(page, 'deleteDictionaryByTitle', {dictionaryTitle, expectedGenerationId: original.storageGenerationId});
+    expect(await invokeRuntimeApi(page, 'getDictionaryInfo')).toEqual([]);
+    await importValidationDictionariesFromSettings(page, [dictionaryTitle]);
+    const [current] = /** @type {import('dictionary-importer').Summary[]} */ (await invokeRuntimeApi(page, 'getDictionaryInfo'));
+    expect(current.storageGenerationId).not.toBe(original.storageGenerationId);
+    await expect(invokeRuntimeApi(page, 'deleteDictionaryByTitle', {dictionaryTitle, expectedGenerationId: original.storageGenerationId})).rejects.toThrow('has changed');
+    expect(await invokeRuntimeApi(page, 'getDictionaryInfo')).toMatchObject([{title: dictionaryTitle, storageGenerationId: current.storageGenerationId}]);
+});
+
 test('a renamed dictionary update preserves its alias and selectors after settings reload', async ({page, extensionId}) => {
     const before = 'Reader Dictionary 1';
     const after = 'Reader Dictionary 2';
@@ -1022,6 +1056,8 @@ test('a renamed dictionary update preserves its alias and selectors after settin
     await waitForSettingsPageReady(page);
     await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
 
+    const [selected] = /** @type {import('dictionary-importer').Summary[]} */ (await invokeRuntimeApi(page, 'getDictionaryInfo'));
+    if (!selected.storageGenerationId) { throw new Error('Missing original dictionary generation'); }
     const [{file}] = await getImportValidationDictionaryArchives([after]);
     const server = createServer((_request, response) => {
         response.writeHead(200, {'Content-Type': 'application/zip', 'Content-Length': file.buffer.length, 'Access-Control-Allow-Origin': '*'});
@@ -1034,11 +1070,12 @@ test('a renamed dictionary update preserves its alias and selectors after settin
         });
         const address = server.address();
         if (!address || typeof address === 'string') { throw new Error('Missing dictionary server address'); }
-        await page.locator('#dictionary-confirm-update-modal').evaluate((modal, {title, url}) => {
+        await page.locator('#dictionary-confirm-update-modal').evaluate((modal, {title, url, generationId}) => {
             modal.dataset.dictionaryTitle = title;
+            modal.dataset.expectedGenerationId = generationId;
             modal.dataset.downloadUrl = url;
             modal.querySelector('button#dictionary-confirm-update-button')?.dispatchEvent(new MouseEvent('click', {bubbles: true}));
-        }, {title: before, url: 'http://127.0.0.1:' + address.port + '/book.zip'});
+        }, {title: before, generationId: selected.storageGenerationId, url: 'http://127.0.0.1:' + address.port + '/book.zip'});
         await verifyImportedDictionariesEnabled(page, [after]);
         await expect(page.locator('.dictionary-import-progress:visible')).toHaveCount(0);
         await page.reload();

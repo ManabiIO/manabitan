@@ -94,12 +94,10 @@ export class SearchDisplayController {
         this._clipboardMonitorProfileId = null;
         /** @type {boolean} */
         this._clipboardMonitorOptionsValue = false;
-        /** @type {import('clipboard-monitor').ClipboardReaderLike} */
-        this._clipboardReaderLike = {
-            getText: this._display.application.api.clipboardGet.bind(this._display.application.api),
-        };
         /** @type {ClipboardMonitor} */
-        this._clipboardMonitor = new ClipboardMonitor(this._clipboardReaderLike);
+        this._clipboardMonitor = new ClipboardMonitor({
+            getText: this._display.application.api.clipboardGet.bind(this._display.application.api),
+        });
         /** @type {import('application').ApiMap} */
         this._apiMap = createApiMap([
             ['searchDisplayControllerGetMode', this._onMessageGetMode.bind(this)],
@@ -124,6 +122,10 @@ export class SearchDisplayController {
         this._contentUpdateQuery = '';
         /** @type {ReturnType<typeof setTimeout>|null} */
         this._liveSearchTimer = null;
+        /** @type {boolean} */
+        this._searchDraftPending = false;
+        /** @type {?object} */
+        this._refreshRequest = null;
         /** @type {boolean} */
         this._composing = false;
     }
@@ -314,8 +316,14 @@ export class SearchDisplayController {
     async _refreshAfterOptionsUpdate() {
         const contentType = Reflect.get(this._display, '_contentType');
         if (contentType === 'unloaded') { return; }
+        const request = this._refreshRequest = {};
+        const contentToken = Reflect.get(this._display, '_setContentToken');
         try {
             await this._display.updateOptions();
+            // Never replay an old lookup after navigation, a new draft, or a
+            // newer refresh. Long drafts may be waiting for explicit submit.
+            if (this._refreshRequest !== request || this._searchDraftPending || this._composing) { return; }
+            if (Reflect.get(this._display, '_setContentToken') !== contentToken) { return; }
             const currentType = Reflect.get(this._display, '_contentType');
             if (currentType === 'terms' || currentType === 'kanji') {
                 this._display.searchLast(false, true);
@@ -338,19 +346,8 @@ export class SearchDisplayController {
     /**
      * @returns {Promise<void>}
      */
-    async _refreshAfterDictionaryDatabaseUpdate() {
-        if (Reflect.get(this._display, '_contentType') === 'unloaded') { return; }
-        try {
-            await this._display.updateOptions();
-            const contentType = Reflect.get(this._display, '_contentType');
-            if (contentType === 'terms' || contentType === 'kanji') {
-                this._display.searchLast(false, true);
-            }
-        } catch (error) {
-            if (!this._display.application.webExtension.unloaded) {
-                log.error(error);
-            }
-        }
+    _refreshAfterDictionaryDatabaseUpdate() {
+        return this._refreshAfterOptionsUpdate();
     }
 
     /**
@@ -361,11 +358,11 @@ export class SearchDisplayController {
         const monitorEnabled = options.clipboard.enableSearchPageMonitor;
         if (profileId !== this._clipboardMonitorProfileId || monitorEnabled !== this._clipboardMonitorOptionsValue) {
             this._invalidateClipboardUpdates();
+            this._clipboardMonitorProfileId = profileId;
+            this._clipboardMonitorOptionsValue = monitorEnabled;
+            this._clipboardMonitorEnabled = monitorEnabled;
+            this._updateClipboardMonitorEnabled();
         }
-        this._clipboardMonitorProfileId = profileId;
-        this._clipboardMonitorOptionsValue = monitorEnabled;
-        this._clipboardMonitorEnabled = options.clipboard.enableSearchPageMonitor;
-        this._updateClipboardMonitorEnabled();
         this._updateSearchSettings(options);
         this._queryInput.lang = options.general.language;
         await this._updateProfileSelect();
@@ -395,6 +392,10 @@ export class SearchDisplayController {
         // submitted search; later clear/history events retain normal syncing.
         if (type === 'clear' && this._searchRequestSequence === 0 && this._queryInput.value.length > 0) {
             preserveSearchInput = true;
+        }
+        if (!preserveSearchInput) {
+            ++this._clipboardUpdateSequence;
+            this._cancelLiveSearch();
         }
         this._contentUpdateSequence = this._searchRequestSequence;
         this._contentUpdateQuery = typeof query === 'string' ? query : '';
@@ -469,11 +470,13 @@ export class SearchDisplayController {
     _cancelLiveSearch() {
         if (this._liveSearchTimer !== null) { clearTimeout(this._liveSearchTimer); }
         this._liveSearchTimer = null;
+        this._searchDraftPending = false;
     }
 
     /** */
     _scheduleLiveSearch() {
         this._cancelLiveSearch();
+        this._searchDraftPending = true;
         this._display.invalidateSearchDraft();
         // Keep the established explicit-submit path for pasted blocks of text.
         // Count Unicode code points, not UTF-16 code units, so supplementary
@@ -552,16 +555,12 @@ export class SearchDisplayController {
     }
 
     /** */
-    async _onCopy() {
-        // A copy from this page supersedes clipboard text still being validated.
-        // Retire it before reading the new baseline, which can itself be delayed.
+    _onCopy() {
+        if (!this._clipboardMonitorEnabled || !this._canEnableClipboardMonitor() || !document.hasFocus()) { return; }
+        // Start a fresh polling generation. Its silent first read supersedes
+        // in-flight polls and earlier copies, even when reads settle out of order.
         ++this._clipboardUpdateSequence;
-        // Ignore copy from search page; clipboard access can be denied.
-        try {
-            this._clipboardMonitor.setPreviousText(document.hasFocus() ? await this._clipboardReaderLike.getText(false) : '');
-        } catch (error) {
-            if (!this._display.application.webExtension.unloaded) { log.error(error); }
-        }
+        this._clipboardMonitor.start();
     }
 
     /**
@@ -608,9 +607,14 @@ export class SearchDisplayController {
         const generation = ++this._clipboardUpdateSequence;
         const searchSequence = this._searchRequestSequence;
         const currentQuery = this._queryInput.value;
-        const options = this._display.getOptions();
+        let options = this._display.getOptions();
         if (options === null) { return; }
-        if (checkText && !await this._display.application.api.isTextLookupWorthy(text, options.general.language)) { return; }
+        if (checkText) {
+            const {language} = options.general;
+            if (!await this._display.application.api.isTextLookupWorthy(text, language)) { return; }
+            options = this._display.getOptions();
+            if (options === null || options.general.language !== language) { return; }
+        }
         // Validation crosses an async boundary: a newer clipboard event, user
         // edit, search, or disabled monitor must retire this older candidate.
         if (generation !== this._clipboardUpdateSequence || searchSequence !== this._searchRequestSequence ||
@@ -739,6 +743,7 @@ export class SearchDisplayController {
 
     /** */
     _onModeChange() {
+        this._invalidateClipboardUpdates();
         this._updateClipboardMonitorEnabled();
     }
 
@@ -940,11 +945,13 @@ export class SearchDisplayController {
             }
             if (results[0].error) { throw ExtensionError.deserialize(results[0].error); }
             if (results[0].result !== value) { throw new Error('Clipboard monitor update was not acknowledged'); }
+            if (isCurrent()) { this._clipboardMonitorOptionsValue = value; }
         } catch (error) {
             if (isCurrent()) {
                 const options = await this._getSearchProfileOptions(profileId);
                 if (isCurrent() && options !== null) {
                     this._clipboardMonitorEnabled = options.clipboard.enableSearchPageMonitor;
+                    this._clipboardMonitorOptionsValue = this._clipboardMonitorEnabled;
                     this._updateClipboardMonitorEnabled();
                 }
             }

@@ -56,6 +56,16 @@ afterEach(() => {
 });
 
 describe('offscreen dictionary mutation cache coherence', () => {
+    test('the worker forwards the expected installed generation on delete and replacement', async () => {
+        const {worker, database} = await createHarness();
+        await worker._invokeAction('deleteDictionaryOffscreen', {dictionaryTitle: 'Book', expectedGenerationId: 'original'}, []);
+        await worker._invokeAction('replaceDictionaryTitleOffscreen', {
+            fromDictionaryTitle: 'Staged', toDictionaryTitle: 'New', replacedDictionaryTitle: 'Book', expectedGenerationId: 'original',
+        }, []);
+        expect(database.deleteDictionary).toHaveBeenCalledWith('Book', 1000, expect.any(Function), 'original');
+        expect(database.replaceDictionaryTitle).toHaveBeenCalledWith('Staged', 'New', null, 'Book', 'original');
+    });
+
     test.each(mutationCases)('$action invalidates translator caches after mutation succeeds', async ({action, params, method}) => {
         const {worker, database, translator} = await createHarness();
         await worker._invokeAction(action, params, []);

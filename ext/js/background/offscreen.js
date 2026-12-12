@@ -278,18 +278,13 @@ export class Offscreen {
     }
 
     /** @type {import('offscreen').ApiHandler<'deleteDictionaryOffscreen'>} */
-    async _deleteDictionaryHandler({dictionaryTitle}) {
-        await this._invokeDictionaryWorker('deleteDictionaryOffscreen', {dictionaryTitle});
+    async _deleteDictionaryHandler(params) {
+        await this._invokeDictionaryWorker('deleteDictionaryOffscreen', params);
     }
 
     /** @type {import('offscreen').ApiHandler<'replaceDictionaryTitleOffscreen'>} */
-    async _replaceDictionaryTitleHandler({fromDictionaryTitle, toDictionaryTitle, summaryOverride, replacedDictionaryTitle}) {
-        await this._invokeDictionaryWorker('replaceDictionaryTitleOffscreen', {
-            fromDictionaryTitle,
-            toDictionaryTitle,
-            summaryOverride,
-            replacedDictionaryTitle,
-        });
+    async _replaceDictionaryTitleHandler(params) {
+        await this._invokeDictionaryWorker('replaceDictionaryTitleOffscreen', params);
     }
 
     /** @type {import('offscreen').ApiHandler<'getDictionaryCountsOffscreen'>} */

@@ -24,6 +24,7 @@ import {safePerformance} from '../../core/safe-performance.js';
 import {toError} from '../../core/to-error.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {Mdx} from '../../comm/mdx.js';
+import {isRecognizedTransientUpdateTitle} from '../../data/dictionary-replacement.js';
 import {createMdictImportSources, compareMddImportPaths, resolveMddImportKey} from '../../dictionary/mdict-import-sources.js';
 import {appendMdictConversionWarnings} from './mdict-import-feedback.js';
 import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiments.js';
@@ -3238,12 +3239,33 @@ export class DictionaryImportController {
                     null,
             };
             delete replacementSummary.transientUpdateStage;
-            await this._settingsController.application.api.replaceDictionaryTitle({
-                fromDictionaryTitle: result.title,
-                toDictionaryTitle: sourceDictionaryTitle,
-                replacedDictionaryTitle: replacementDictionaryTitle,
-                summary: replacementSummary,
-            });
+            const {api} = this._settingsController.application;
+            try {
+                await api.replaceDictionaryTitle({
+                    fromDictionaryTitle: result.title,
+                    toDictionaryTitle: sourceDictionaryTitle,
+                    replacedDictionaryTitle: replacementDictionaryTitle,
+                    summary: replacementSummary,
+                    expectedGenerationId: importDetails.expectedGenerationId,
+                });
+            } catch (error) {
+                // Offscreen import and publication are separate writes. Only
+                // remove the exact staging row returned by this import.
+                if (
+                    result.title === importDetails.dictionaryTitleOverride?.trim() &&
+                    result.transientUpdateStage === 'update-staging' &&
+                    result.updateSessionToken === replacementSummary.updateSessionToken &&
+                    isRecognizedTransientUpdateTitle(result.title, result) &&
+                    typeof result.storageGenerationId === 'string' && result.storageGenerationId.length > 0
+                ) {
+                    try {
+                        await api.deleteDictionaryByTitle(result.title, result.storageGenerationId);
+                    } catch (_) {
+                        // Preserve the publication error. Startup recovery can retry cleanup.
+                    }
+                }
+                throw error;
+            }
             Object.assign(result, replacementSummary);
             delete result.transientUpdateStage;
             const replacementEndTime = safePerformance.now();

@@ -107,8 +107,13 @@ export class ClipboardReader {
             target.value = '';
             try {
                 target.focus();
-                document.execCommand('paste');
+                const pasted = document.execCommand('paste');
                 const result = target.value;
+                if (!pasted && !result) {
+                    // A denied paste is not a successful empty clipboard read.
+                    // Polling must retain its previous baseline until recovery.
+                    throw new Error('Cannot paste clipboard text; check extension permissions');
+                }
                 return (typeof result === 'string' ? result : '');
             } finally {
                 // A thrown paste can still leave private text in the target.
@@ -187,6 +192,7 @@ export class ClipboardReader {
             const reader = new FileReader();
             reader.onload = () => resolve(/** @type {string} */ (reader.result));
             reader.onerror = () => reject(reader.error);
+            reader.onabort = () => reject(new Error('Clipboard image read was cancelled'));
             reader.readAsDataURL(file);
         });
     }

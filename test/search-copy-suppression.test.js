@@ -43,6 +43,49 @@ function setup(getText, document) {
     return {controller, publish}
 }
 
+test('local copies never read the clipboard when monitoring is disabled or forbidden by the mode', ({window}) => {
+    const getText = vi.fn(async () => 'private')
+    const {controller} = setup(getText, window.document)
+    controller._clipboardMonitorEnabled = false
+    controller._onCopy()
+    controller._clipboardMonitorEnabled = true
+    controller.setMode('action-popup')
+    controller._onCopy()
+    expect(getText).not.toHaveBeenCalled()
+})
+
+test('overlapping local copies cannot race each other or the next polling tick', async ({window}) => {
+    const first = /** @type {PromiseWithResolvers<string>} */ (Promise.withResolvers())
+    const second = /** @type {PromiseWithResolvers<string>} */ (Promise.withResolvers())
+    let clipboard = 'initial'
+    const getText = vi.fn(async () => clipboard)
+    const {controller, publish} = setup(getText, window.document)
+    const monitor = controller._clipboardMonitor
+    try {
+        monitor.start()
+        await vi.advanceTimersByTimeAsync(0)
+        getText.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+        controller._onCopy()
+        controller._onCopy()
+        clipboard = 'second'
+        await vi.advanceTimersByTimeAsync(250)
+        expect(publish).not.toHaveBeenCalled()
+        second.resolve(clipboard)
+        await vi.advanceTimersByTimeAsync(0)
+        first.resolve('first')
+        await vi.advanceTimersByTimeAsync(250)
+        expect(publish).not.toHaveBeenCalled()
+        clipboard = 'external'
+        await vi.advanceTimersByTimeAsync(250)
+        expect(publish).toHaveBeenCalledOnce()
+        expect(publish.mock.calls[0][0]).toMatchObject({params: {query: 'external'}})
+    } finally {
+        first.resolve('first')
+        second.resolve('second')
+        monitor.stop()
+    }
+})
+
 test.for(['\n読む \t', '\u3000読む\u3000'])('copying Search text with surrounding whitespace does not replace the current search (%j)', async (copied, {window}) => {
     let clipboard = '初期値'
     const getText = vi.fn(async () => clipboard)
@@ -52,7 +95,7 @@ test.for(['\n読む \t', '\u3000読む\u3000'])('copying Search text with surrou
         monitor.start()
         await vi.advanceTimersByTimeAsync(0)
         clipboard = copied
-        await controller._onCopy()
+        controller._onCopy()
 
         await vi.advanceTimersByTimeAsync(250)
 
@@ -82,7 +125,7 @@ test.for([false, true])('a pending clipboard poll cannot undo a newer Search cop
             vi.advanceTimersByTime(250)
         }
         clipboard = '自分でコピーした語'
-        await controller._onCopy()
+        controller._onCopy()
         // The older transport response was captured before this page's copy.
         pending.resolve('古いクリップボード')
         await vi.advanceTimersByTimeAsync(250)
@@ -118,15 +161,14 @@ test.for([false, true])('copying Search text retires an older clipboard validati
 
         clipboard = '検索からコピーした語'
         if (copyReadPending) { getText.mockReturnValueOnce(copiedText.promise) }
-        const copy = controller._onCopy()
-        if (!copyReadPending) { await copy }
+        controller._onCopy()
+        if (!copyReadPending) { await vi.advanceTimersByTimeAsync(0) }
         validation.resolve(true)
         await vi.advanceTimersByTimeAsync(0)
 
         expect(publish).not.toHaveBeenCalled()
         expect(controller._queryInput.value).toBe('元の検索')
         copiedText.resolve(clipboard)
-        await copy
         await vi.advanceTimersByTimeAsync(250)
         expect(publish).not.toHaveBeenCalled()
 

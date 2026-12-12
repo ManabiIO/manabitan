@@ -63,12 +63,44 @@ describe('BackupController settings reset', () => {
             updateTheme: vi.fn(),
         };
         const showError = vi.fn();
+        Reflect.set(controller, '_settingsController', {optionsRevision: 0});
         Reflect.set(controller, '_optionsUtil', {getDefault: getDefaultOptions});
-        Reflect.set(controller, '_settingsResetModal', {setVisible: vi.fn()});
+        Reflect.set(controller, '_settingsResetModal', {isVisible: () => true, setVisible: vi.fn()});
         Reflect.set(controller, '_themeController', themeController);
         Reflect.set(controller, '_showSettingsImportError', showError);
         return {themeController, showError};
     }
+
+    test('reports a defaults read failure without persisting or applying a reset theme', async () => {
+        const controller = createControllerForInternalTests();
+        const {themeController, showError} = configureResetController(controller);
+        const failure = new Error('options schema unavailable');
+        Reflect.set(controller, '_optionsUtil', {getDefault: () => { throw failure; }});
+        const persist = vi.fn();
+        Reflect.set(controller, '_settingsImportSetOptionsFull', persist);
+        await controller._onSettingsResetConfirmClick();
+        expect(showError).toHaveBeenCalledWith(failure);
+        expect(persist).not.toHaveBeenCalled();
+        expect(themeController.prepare).not.toHaveBeenCalled();
+    });
+
+    test('an intervening options refresh invalidates a reset waiting on dictionary information', async () => {
+        const controller = createControllerForInternalTests();
+        const {themeController, showError} = configureResetController(controller);
+        const settings = {optionsRevision: 1};
+        Reflect.set(controller, '_settingsController', settings);
+        const persist = vi.fn();
+        Reflect.set(controller, '_settingsImportSetOptionsFull', persist);
+        const ensureSettings = vi.spyOn(DictionaryController, 'ensureDictionarySettings').mockImplementation(async () => { ++settings.optionsRevision; });
+        try {
+            await controller._onSettingsResetConfirmClick();
+        } finally {
+            ensureSettings.mockRestore();
+        }
+        expect(showError).toHaveBeenCalledWith(expect.objectContaining({message: expect.stringContaining('Settings changed')}));
+        expect(persist).not.toHaveBeenCalled();
+        expect(themeController.prepare).not.toHaveBeenCalled();
+    });
 
     test('does not apply the reset theme or hide a persistence failure', async () => {
         const controller = createControllerForInternalTests();

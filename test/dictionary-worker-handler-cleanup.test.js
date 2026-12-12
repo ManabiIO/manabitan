@@ -37,7 +37,7 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
             'JMdict [update-staging update-token]',
         );
 
-        expect(database.deleteDictionary).not.toHaveBeenCalledWith(title, 1000, expect.any(Function));
+        expect(database.deleteDictionary).not.toHaveBeenCalled();
         expect(shardPredicate?.(title)).toBe(false);
     });
 
@@ -56,7 +56,7 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
             title,
         );
 
-        expect(database.deleteDictionary).toHaveBeenCalledWith(title, 1000, expect.any(Function));
+        expect(database.deleteDictionary).toHaveBeenCalledWith(title, 1000, expect.any(Function), title);
         expect(database.cleanupTransientTermRecordShards).not.toHaveBeenCalled();
     });
 
@@ -337,7 +337,7 @@ describe('DictionaryWorkerHandler exact cleanup identity', () => {
         const sibling = title.trim();
         let predicate = (/** @type {string} */ _name) => false;
         const database = {
-            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'identity-token', transientUpdateStage: 'update-staging'}, {title: sibling, updateSessionToken: 'identity-token', transientUpdateStage: 'update-staging'}]),
+            getDictionaryInfo: vi.fn(async () => [{title, storageGenerationId: 'staging-generation', updateSessionToken: 'identity-token', transientUpdateStage: 'update-staging'}, {title: sibling, updateSessionToken: 'identity-token', transientUpdateStage: 'update-staging'}]),
             deleteDictionary: vi.fn(async (name) => {
                 if (name !== title) { throw new Error('wrong identity'); }
             }),
@@ -347,7 +347,7 @@ describe('DictionaryWorkerHandler exact cleanup identity', () => {
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
             title,
         );
-        expect(database.deleteDictionary).toHaveBeenCalledExactlyOnceWith(title, 1000, expect.any(Function));
+        expect(database.deleteDictionary).toHaveBeenCalledExactlyOnceWith(title, 1000, expect.any(Function), 'staging-generation');
         expect(predicate(title)).toBe(true);
         // A differently spelled installed dictionary must never inherit permission to delete.
         expect(predicate(sibling)).toBe(false);

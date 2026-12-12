@@ -23,13 +23,46 @@ import {log} from '../../core/log.js';
 import {isObjectNotArray} from '../../core/object-utilities.js';
 import {toError} from '../../core/to-error.js';
 import {isLocalhostUrl} from '../../core/utilities.js';
-import {arrayBufferUtf8Decode} from '../../data/array-buffer-util.js';
 import {OptionsUtil} from '../../data/options-util.js';
 import {getAllPermissions} from '../../data/permissions-util.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {DictionaryController} from './dictionary-controller.js';
 
 const STARTUP_DIAGNOSTICS_STORAGE_KEY = 'manabitanStartupDiagnostics';
+
+/**
+ * OptionsUtil.update repairs damaged local storage by dropping invalid
+ * profiles and creating defaults. A restore must not replace the user's
+ * settings with a repaired subset of an unreadable backup.
+ * @param {Record<string, unknown>} options
+ * @param {number} currentVersion
+ * @throws {Error} If the backup cannot be restored without discarding profile data.
+ */
+function validateBackupOptions(options, currentVersion) {
+    const {version, profiles, profileCurrent} = options;
+    if (typeof version !== 'undefined' && (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > currentVersion)) {
+        throw new Error('Invalid or unsupported settings version in backup');
+    }
+    if (typeof profiles === 'undefined' && typeof profileCurrent === 'undefined' && isObjectNotArray(options.general) && Object.keys(options.general).length > 0) {
+        // Legacy exports stored one profile directly in options.
+        return;
+    }
+    if (!Array.isArray(profiles) || profiles.length === 0) {
+        throw new Error('Backup does not contain any settings profiles');
+    }
+    if (
+        (typeof profileCurrent !== 'undefined' || profiles.length > 1) &&
+        (typeof profileCurrent !== 'number' || !Number.isInteger(profileCurrent) || profileCurrent < 0 || profileCurrent >= profiles.length)
+    ) {
+        throw new Error('Invalid default profile in backup');
+    }
+    for (let i = 0; i < profiles.length; ++i) {
+        const profile = /** @type {unknown} */ (profiles[i]);
+        if (!isObjectNotArray(profile) || !isObjectNotArray(profile.options) || !isObjectNotArray(profile.options.general) || Object.keys(profile.options.general).length === 0) {
+            throw new Error(`Invalid settings for profile ${i + 1} in backup`);
+        }
+    }
+}
 
 export class BackupController {
     /**
@@ -80,7 +113,17 @@ export class BackupController {
             this._settingsImportWarningModal = this._modalController.getModal('settings-import-warning');
         }
 
-        this._addNodeEventListener('#settings-export-button', 'click', this._onSettingsExportClick.bind(this), false);
+        const exportButton = document.querySelector('#settings-export-button');
+        if (exportButton !== null) {
+            // Export is also available on the info page, which has no settings modals.
+            const errorMessage = document.createElement('div');
+            errorMessage.className = 'danger-text';
+            errorMessage.setAttribute('role', 'alert');
+            exportButton.after(errorMessage);
+            exportButton.addEventListener('click', () => {
+                void this._onSettingsExportClick(errorMessage).catch((error) => log.error(error));
+            });
+        }
         this._addNodeEventListener('#settings-import-button', 'click', this._onSettingsImportClick.bind(this), false);
         this._addNodeEventListener('#settings-import-file', 'change', this._onSettingsImportFileChange.bind(this), false);
         this._addNodeEventListener('#settings-reset-button', 'click', this._onSettingsResetClick.bind(this), false);
@@ -136,14 +179,14 @@ export class BackupController {
      * @returns {Promise<import('backup-controller').BackupData>}
      */
     async _getSettingsExportData(date) {
-        const optionsFull = await this._settingsController.getOptionsFull();
+        const optionsFull = structuredClone(await this._settingsController.getOptionsFull());
         const environment = await this._settingsController.application.api.getEnvironmentInfo();
         const fieldTemplatesDefault = await this._settingsController.application.api.getDefaultAnkiFieldTemplates();
         const permissions = await getAllPermissions();
 
         // Format options
         for (const {options} of optionsFull.profiles) {
-            if (options.anki.fieldTemplates === fieldTemplatesDefault || !options.anki.fieldTemplates) {
+            if (options.anki.fieldTemplates === fieldTemplatesDefault) {
                 options.anki.fieldTemplates = null;
             }
         }
@@ -328,19 +371,21 @@ export class BackupController {
         }
     }
 
-    /** */
-    async _onSettingsExportClick() {
-        if (this._settingsExportRevoke !== null) {
-            this._settingsExportRevoke();
-            this._settingsExportRevoke = null;
-        }
-
-        const date = new Date(Date.now());
-
+    /**
+     * @param {HTMLElement} [errorMessage]
+     */
+    async _onSettingsExportClick(errorMessage) {
         /** @type {?import('core').TokenObject} */
         const token = {};
         this._settingsExportToken = token;
         try {
+            if (errorMessage) { errorMessage.textContent = ''; }
+            if (this._settingsExportRevoke !== null) {
+                this._settingsExportRevoke();
+                this._settingsExportRevoke = null;
+            }
+
+            const date = new Date(Date.now());
             const data = await this._getSettingsExportData(date);
             if (this._settingsExportToken !== token) {
                 // A new export has been started
@@ -350,6 +395,10 @@ export class BackupController {
             const fileName = `yomitan-settings-${this._getSettingsExportDateString(date, '-', '-', '-', 6)}.json`;
             const blob = new Blob([JSON.stringify(data, null, 4)], {type: 'application/json'});
             this._saveBlob(blob, fileName);
+        } catch (error) {
+            if (this._settingsExportToken !== token) { return; }
+            if (errorMessage) { errorMessage.textContent = `Settings export failed: ${toError(error).message}`; }
+            throw error;
         } finally {
             if (this._settingsExportToken === token) {
                 this._settingsExportToken = null;
@@ -366,6 +415,7 @@ export class BackupController {
             const reader = new FileReader();
             reader.onload = () => resolve(/** @type {ArrayBuffer} */ (reader.result));
             reader.onerror = () => reject(reader.error);
+            reader.onabort = () => reject(new Error('Settings file read was cancelled'));
             reader.readAsArrayBuffer(file);
         });
     }
@@ -418,8 +468,8 @@ export class BackupController {
     async _showSettingsImportWarnings(warnings) {
         const modal = this._settingsImportWarningModal;
         if (modal === null) { return {result: false}; }
-        const buttons = /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('.settings-import-warning-import-button'));
-        const messageContainer = document.querySelector('#settings-import-warning-message');
+        const buttons = /** @type {NodeListOf<HTMLElement>} */ (modal.node.querySelectorAll('.settings-import-warning-import-button'));
+        const messageContainer = modal.node.querySelector('#settings-import-warning-message');
         if (buttons.length === 0 || messageContainer === null) {
             return {result: false};
         }
@@ -436,6 +486,8 @@ export class BackupController {
 
         // Show modal
         modal.setVisible(true);
+        // Focus and modal visibility listeners can synchronously dismiss it.
+        if (!modal.isVisible()) { return {result: false}; }
 
         // Wait for modal to close
         return new Promise((resolve) => {
@@ -445,6 +497,12 @@ export class BackupController {
             const onButtonClick = (e) => {
                 const element = /** @type {HTMLElement} */ (e.currentTarget);
                 e.preventDefault();
+                // visibilityChanged is delivered by MutationObserver. A click
+                // in the same turn as cancellation must not approve a restore.
+                if (!modal.isVisible()) {
+                    complete({result: false});
+                    return;
+                }
                 complete({
                     result: true,
                     sanitize: element.dataset.importSanitize === 'true',
@@ -561,7 +619,9 @@ export class BackupController {
     async _importSettingsFile(file) {
         if (this._optionsUtil === null) { throw new Error('OptionsUtil invalid'); }
 
-        const dataString = arrayBufferUtf8Decode(await this._readFileArrayBuffer(file));
+        const revision = this._settingsController.optionsRevision;
+        // Replacement characters could silently change valid JSON string values.
+        const dataString = new TextDecoder('utf-8', {fatal: true}).decode(await this._readFileArrayBuffer(file));
         /** @type {import('backup-controller').BackupData} */
         const data = parseJson(dataString);
 
@@ -592,6 +652,7 @@ export class BackupController {
         if (!isObjectNotArray(optionsFull)) {
             throw new Error(`Invalid options type: ${typeof optionsFull}`);
         }
+        validateBackupOptions(optionsFull, this._optionsUtil.getDefault().version);
 
         // Upgrade options
         optionsFull = await this._optionsUtil.update(optionsFull);
@@ -612,7 +673,10 @@ export class BackupController {
         // Update dictionaries
         await DictionaryController.ensureDictionarySettings(this._settingsController, void 0, optionsFull, false, false);
 
-        // Assign options
+        // A second tab can replace all profiles while the warning is open.
+        if (revision !== this._settingsController.optionsRevision) {
+            throw new Error('Settings changed while the backup was being imported. Please review them and try again.');
+        }
         await this._settingsImportSetOptionsFull(optionsFull);
     }
 
@@ -650,21 +714,22 @@ export class BackupController {
 
     /** */
     async _onSettingsResetConfirmClick() {
-        if (this._settingsResetModal !== null) {
-            this._settingsResetModal.setVisible(false);
-        }
+        if (!this._settingsResetModal?.isVisible()) { return; }
+        this._settingsResetModal.setVisible(false);
 
         await this._runSettingsReplacement(async () => {
-            if (this._optionsUtil === null) { throw new Error('OptionsUtil invalid'); }
-
-            // Get default options
-            const optionsFull = this._optionsUtil.getDefault();
-
+            let optionsFull;
             try {
+                if (this._optionsUtil === null) { throw new Error('OptionsUtil invalid'); }
+                const revision = this._settingsController.optionsRevision;
+                optionsFull = this._optionsUtil.getDefault();
+
                 // Update dictionaries
                 await DictionaryController.ensureDictionarySettings(this._settingsController, void 0, optionsFull, false, false);
 
-                // Assign options
+                if (revision !== this._settingsController.optionsRevision) {
+                    throw new Error('Settings changed while the reset was being prepared. Please review them and try again.');
+                }
                 await this._settingsImportSetOptionsFull(optionsFull);
             } catch (e) {
                 this._showSettingsImportError(toError(e));

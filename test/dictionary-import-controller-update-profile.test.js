@@ -523,6 +523,40 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         await expect(verifyImportedDictionaryVisible.call(controller, title, true)).rejects.toThrow('was not enabled');
     });
 
+    test.each(['owned', 'other-token', 'missing-generation', 'published', 'cleanup-failed'])('failed replacement cleans only its own staged generation (%s)', async (scenario) => {
+        const controller = createControllerForInternalTests();
+        const failure = new Error('Selected dictionary changed');
+        const replaceDictionaryTitle = vi.fn().mockRejectedValue(failure);
+        const deleteDictionaryByTitle = vi.fn();
+        if (scenario === 'cleanup-failed') { deleteDictionaryByTitle.mockRejectedValue(new Error('Already gone')); }
+        const title = 'Book [update-staging attempt]';
+        const result = {
+            title,
+            sourceTitle: 'Book',
+            storageGenerationId: scenario === 'missing-generation' ? '' : 'pending',
+            updateSessionToken: scenario === 'other-token' ? 'other' : 'attempt',
+            transientUpdateStage: scenario === 'published' ? void 0 : 'update-staging',
+            importSuccess: true,
+        };
+        Object.assign(controller, {
+            _settingsController: {application: {api: {replaceDictionaryTitle, deleteDictionaryByTitle}}},
+            _recordImportDebugSnapshot: vi.fn(),
+            _tryImportDictionaryOffscreen: vi.fn().mockResolvedValue({result, errors: []}),
+        });
+        await expect(importDictionaryFromZip.call(controller, new File([], 'book.zip'), {}, {
+            replacementDictionaryTitle: 'Book',
+            expectedGenerationId: 'original',
+            dictionaryTitleOverride: title,
+            updateSessionToken: 'attempt',
+        }, false, false, vi.fn())).rejects.toBe(failure);
+        expect(replaceDictionaryTitle).toHaveBeenCalledWith(expect.objectContaining({expectedGenerationId: 'original'}));
+        if (scenario === 'owned' || scenario === 'cleanup-failed') {
+            expect(deleteDictionaryByTitle).toHaveBeenCalledExactlyOnceWith(title, 'pending');
+        } else {
+            expect(deleteDictionaryByTitle).not.toHaveBeenCalled();
+        }
+    });
+
     test.each(['', ' \ufeff'])('profile update preserves exact titles: %j', async (padding) => {
         const oldTitle = `${padding}Jitendex.org [2025-01-01]${padding}`;
         const newTitle = `${padding}Jitendex.org [2026-02-05]${padding}`;

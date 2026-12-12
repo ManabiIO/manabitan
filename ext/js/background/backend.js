@@ -2137,10 +2137,10 @@ export class Backend {
     }
 
     /** @type {import('api').ApiHandler<'deleteDictionaryByTitle'>} */
-    async _onApiDeleteDictionaryByTitle({dictionaryTitle}) {
+    async _onApiDeleteDictionaryByTitle({dictionaryTitle, expectedGenerationId}) {
         await this._runDictionaryMutation(async () => {
             await this._ensureDictionaryDatabaseReady();
-            await this._dictionaryDatabase.deleteDictionary(dictionaryTitle, 1000, () => {});
+            await this._dictionaryDatabase.deleteDictionary(dictionaryTitle, 1000, () => {}, expectedGenerationId);
             await this._refreshDictionaryDatabaseAfterCommittedMutation('delete');
         });
     }
@@ -2148,7 +2148,7 @@ export class Backend {
     /**
      * @param {import('api').ApiParams<'replaceDictionaryTitle'>} params
      */
-    async _onApiReplaceDictionaryTitle({fromDictionaryTitle, toDictionaryTitle, summary, replacedDictionaryTitle}) {
+    async _onApiReplaceDictionaryTitle({fromDictionaryTitle, toDictionaryTitle, summary, replacedDictionaryTitle, expectedGenerationId}) {
         await this._runDictionaryMutation(async () => {
             await this._ensureDictionaryDatabaseReady();
             await this._dictionaryDatabase.replaceDictionaryTitle(
@@ -2156,6 +2156,7 @@ export class Backend {
                 toDictionaryTitle,
                 (typeof summary === 'object' && summary !== null && !Array.isArray(summary)) ? summary : null,
                 typeof replacedDictionaryTitle === 'string' ? replacedDictionaryTitle : null,
+                expectedGenerationId,
             );
             await this._refreshDictionaryDatabaseAfterCommittedMutation('edit');
         });

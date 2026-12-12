@@ -46,6 +46,48 @@ async function setup(window) {
     return {controller, state, save, start, stop};
 }
 
+test('unrelated refreshes preserve the polling baseline and validation uses the latest search preferences', async ({window}) => {
+    const {controller, state, start} = await setup(window);
+    const validation = /** @type {PromiseWithResolvers<boolean>} */ (Promise.withResolvers());
+    Reflect.set(controller._display.application.api, 'isTextLookupWorthy', vi.fn(() => validation.promise));
+    const search = vi.spyOn(controller, '_search').mockImplementation(() => {});
+    state.options.clipboard.enableSearchPageMonitor = true;
+    await controller._onDisplayOptionsUpdated({options: state.options});
+    const pending = controller._updateSearchFromClipboard('日本語', true, true);
+    state.options = structuredClone(state.options);
+    state.options.clipboard.maximumSearchLength = 2;
+    state.options.clipboard.autoSearchContent = false;
+    await controller._onDisplayOptionsUpdated({options: state.options});
+    validation.resolve(true);
+    await pending;
+    expect(start).toHaveBeenCalledOnce();
+    expect(controller._queryInput.value).toBe('日本');
+    expect(search).toHaveBeenCalledExactlyOnceWith(true, 'clear', false, ['clipboard']);
+});
+
+for (const change of ['language', 'mode']) {
+    test('clipboard validation cannot publish after a change of ' + change, async ({window}) => {
+        const {controller, state} = await setup(window);
+        const validation = /** @type {PromiseWithResolvers<boolean>} */ (Promise.withResolvers());
+        Reflect.set(controller._display.application.api, 'isTextLookupWorthy', vi.fn(() => validation.promise));
+        const search = vi.spyOn(controller, '_search').mockImplementation(() => {});
+        state.options.clipboard.enableSearchPageMonitor = true;
+        await controller._onDisplayOptionsUpdated({options: state.options});
+        const pending = controller._updateSearchFromClipboard('日本語', true, true);
+        if (change === 'language') {
+            state.options = structuredClone(state.options);
+            state.options.general.language = 'en';
+            await controller._onDisplayOptionsUpdated({options: state.options});
+        } else {
+            controller.setMode('action-popup');
+            controller._onModeChange();
+        }
+        validation.resolve(true);
+        await pending;
+        expect(search).not.toHaveBeenCalled();
+    });
+}
+
 test('a delayed clipboard grant cannot undo a newer disabled choice', async ({window}) => {
     const {controller, save, start} = await setup(window);
     const permission = /** @type {PromiseWithResolvers<boolean>} */ (Promise.withResolvers());

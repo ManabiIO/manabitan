@@ -170,6 +170,20 @@ describe('DictionaryController database refresh ordering', () => {
         return controller;
     }
 
+    test.each(['original', 'replacement'])('refresh only keeps pending download URLs for the original installation (%s)', async (storageGenerationId) => {
+        const controller = createRefreshController();
+        const createEntry = vi.fn();
+        const url = 'https://example.org/original.zip';
+        Object.assign(controller, {
+            _dictionaryEntries: [{dictionaryTitle: 'Book', generationId: 'original', updateDownloadUrl: url, cleanup: vi.fn()}],
+            _dictionaries: [{title: 'Book', storageGenerationId}],
+            _createDictionaryEntry: createEntry,
+        });
+        Reflect.set(controller._settingsController, 'getOptions', async () => ({dictionaries: [{name: 'Book'}]}));
+        await controller._updateEntries(null, false);
+        expect(createEntry.mock.calls[0][4]).toBe(storageGenerationId === 'original' ? url : null);
+    });
+
     test('an options-only render cannot strand a completed delete refresh', async () => {
         const controller = createRefreshController();
         const complete = vi.fn();
