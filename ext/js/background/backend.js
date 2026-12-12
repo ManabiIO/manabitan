@@ -3556,7 +3556,7 @@ null;
             const cacheKey = JSON.stringify([optionsContext.current, optionsContext.index, profileId, metadataMode, substring]);
             let cached = this._textParseCacheGeneration === cacheGeneration ? this._textParseCache.get(cacheKey) : void 0;
             if (typeof cached === 'undefined') {
-                const {dictionaryEntries, originalTextLength} = await this._translator.findTerms(
+                const {dictionaryEntries, originalTextLength, dictionaryAvailability} = await this._translator.findTerms(
                     mode,
                     substring,
                     findTermsOptions,
@@ -3601,7 +3601,8 @@ null;
                     }
                 }
                 cached = {originalTextLength, textSegments};
-                if (typeof optionsContext.index !== 'undefined' && this._textParseCacheGeneration === cacheGeneration) {
+                // Repair can complete without a database update. Retry partial readings and misses.
+                if (!dictionaryAvailability?.length && typeof optionsContext.index !== 'undefined' && this._textParseCacheGeneration === cacheGeneration) {
                     this._textParseCache.set(cacheKey, cached);
                 }
             }

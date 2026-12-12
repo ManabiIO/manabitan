@@ -119,6 +119,7 @@ function parseWorkerMessage(value) {
         case 'complete': {
             const result = params.result;
             const error = params.error;
+            if (typeof error !== 'undefined' && (typeof error !== 'string' || typeof result !== 'undefined')) { return null; }
             /** @type {{result?: {archiveContent?: ArrayBuffer, archiveFileName?: string}, error?: string}} */
             const completeParams = {};
             if (typeof error === 'string') {
@@ -219,6 +220,8 @@ export class Mdx {
             let timeout = null;
             let settled = false;
             let uploadedBytes = 0;
+            /** @type {MdxProgressDetails|null} */
+            let lastWorkerProgress = null;
             const totalUploadBytes = mdxFile.size + resourceFiles.reduce((sum, file) => sum + file.size, 0);
 
             /** @returns {void} */
@@ -321,7 +324,22 @@ export class Mdx {
                             return;
                         }
                         if (message.action === 'progress') {
-                            reportProgress(message.params.details);
+                            const progress = message.params.details;
+                            // Upload belongs to this client. The worker counts entries,
+                            // then archive bytes, with one fixed total per stage.
+                            if (
+                                progress.stage === 'upload' ||
+                                (lastWorkerProgress !== null && (
+                                    lastWorkerProgress.stage === progress.stage ?
+                                        progress.total !== lastWorkerProgress.total || progress.completed < lastWorkerProgress.completed :
+                                        lastWorkerProgress.stage === 'download'
+                                ))
+                            ) {
+                                fail(new Error('MDX conversion worker returned invalid progress'));
+                                return;
+                            }
+                            lastWorkerProgress = {...progress};
+                            reportProgress(progress);
                             return;
                         }
                         const {error = '', result} = message.params;
@@ -330,7 +348,7 @@ export class Mdx {
                             return;
                         }
                         const archiveContent = result?.archiveContent;
-                        if (!(archiveContent instanceof ArrayBuffer)) {
+                        if (!(archiveContent instanceof ArrayBuffer) || archiveContent.byteLength === 0) {
                             fail(new Error('MDX conversion worker returned invalid archive data'));
                             return;
                         }

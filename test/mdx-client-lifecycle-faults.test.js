@@ -43,6 +43,26 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 
+test.each([
+    ['repeated upload', {action: 'progress', params: {details: {stage: 'upload', completed: 1, total: 2}}}],
+    ['regression', {action: 'progress', params: {details: {stage: 'convert', completed: 0, total: 2}}}],
+    ['changed total', {action: 'progress', params: {details: {stage: 'convert', completed: 1, total: 4}}}],
+    ['empty archive', {action: 'complete', params: {result: {archiveContent: new ArrayBuffer(0)}}}],
+    ['conflicting result', {action: 'complete', params: {result, error: ''}}],
+])('malformed worker reply (%s) cannot reach observers or finish successfully', async (_name, message) => {
+    const {mdx, workers, file} = setup();
+    const progress = vi.fn();
+    const pending = mdx.convertDictionary({mdxFile: file}, progress);
+    await vi.waitFor(() => expect(workers).toHaveLength(1));
+    workers[0].emit({action: 'progress', params: {details: {stage: 'convert', completed: 1, total: 2}}});
+    workers[0].emit(message);
+    workers[0].emit({action: 'complete', params: {result}});
+    await expect(pending).rejects.toThrow(/invalid|malformed/u);
+    expect(progress).toHaveBeenCalledTimes(2);
+    expect(workers[0].terminate).toHaveBeenCalledOnce();
+    expect(mdx.isActive()).toBe(false);
+});
+
 test('a worker termination failure cannot strand completed conversion or retained ownership', async () => {
     const {mdx, workers, file} = setup();
     const completed = vi.fn();

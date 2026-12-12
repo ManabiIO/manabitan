@@ -102,6 +102,18 @@ function readingOf(result) {
 }
 
 describe('Backend parsed-reading cache lifetime', () => {
+    test('a partial reading is retried after repair and only the healthy result is reused', async () => {
+        const {findTerms, parse} = createParserHarness();
+        findTerms.mockResolvedValueOnce({
+            ...lookupResult('にほん'),
+            dictionaryAvailability: [{dictionary: 'Test', generationId: 'g', status: 'repairing', reason: null}],
+        }).mockResolvedValue(lookupResult('にっぽん'));
+        expect(readingOf(await parse())).toBe('にほん');
+        expect(readingOf(await parse())).toBe('にっぽん');
+        expect(readingOf(await parse())).toBe('にっぽん');
+        expect(findTerms).toHaveBeenCalledTimes(2);
+    });
+
     test('unchanged dictionaries reuse cached parsed readings', async () => {
         const {findTerms, parse} = createParserHarness();
         expect(readingOf(await parse())).toBe('にほん');

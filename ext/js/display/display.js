@@ -2626,6 +2626,7 @@ export class Display extends EventDispatcher {
      */
     _onDatabaseUpdated({type}) {
         if (type !== 'dictionary') { return; }
+        this._queryParser?.invalidateText();
         this._dictionaryCssMediaResolver?.clear();
         const options = this._options;
         if (options?.general && Array.isArray(options.dictionaries)) {

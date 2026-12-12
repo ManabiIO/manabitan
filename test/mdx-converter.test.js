@@ -673,7 +673,13 @@ describe('convertMdxToArchive', () => {
                 definition: '<p>paragraph <em>emphasis</em><span id="hero">ID only</span><img src="icon.png"></p>',
             }],
         });
-        const result = await convertMdxToArchive('bare-tags.mdx', {enableAudio: false}, new Uint8Array([1]), []);
+        mockState.mddFactory = () => [{keyText: 'icon.png', value: Uint8Array.of(1)}];
+        const result = await convertMdxToArchive(
+            'bare-tags.mdx',
+            {enableAudio: false},
+            new Uint8Array([1]),
+            [{name: 'bare-tags.mdd', bytes: Uint8Array.of(1)}],
+        );
         const zip = await loadArchive(result.archiveContent);
         const terms = /** @type {Array<[string, string, string, string, number, Array<unknown>, number, string]>} */ (await readJson(zip, 'term_bank_1.json'));
         const glossary = /** @type {{content: {content: Array<unknown>}}} */ (terms[0][5][0]);

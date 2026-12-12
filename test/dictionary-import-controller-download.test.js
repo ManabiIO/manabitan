@@ -184,6 +184,30 @@ describe('settings MDX directory redirects', () => {
         }, 120_000, onProgress, signal);
     });
 
+    test('a generic download redirected to an MDX uses its final name and companions without downloading it twice', async () => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        const response = new Response('definitions', {headers: {'Content-Type': 'application/octet-stream'}});
+        Object.defineProperty(response, 'url', {value: 'https://example.com/files/Book%202.MDX?version=1'});
+        const listing = new Response('<a href="Book%202.MDX">book</a><a href="Book%202.mdd">media</a>', {headers: {'Content-Type': 'text/html'}});
+        const fetch = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(listing);
+        vi.stubGlobal('fetch', fetch);
+        const controller = createController();
+        const resource = new File(['media'], 'Book 2.mdd');
+        const download = vi.fn().mockResolvedValue(resource);
+        controller._downloadDictionaryFileViaXhr = download;
+        const signal = new AbortController().signal;
+        const onProgress = vi.fn();
+        const source = await controller._createImportSourceFromUrl('https://example.com/download', 120_000, onProgress, signal);
+        expect(source.type).toBe('mdx');
+        if (source.type !== 'mdx') { throw new Error('Expected MDX source'); }
+        expect(source.mdxFile.name).toBe('Book 2.MDX');
+        expect(await source.mdxFile.text()).toBe('definitions');
+        expect(source.mddFiles).toEqual([resource]);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(fetch).toHaveBeenLastCalledWith('https://example.com/files/', {signal});
+        expect(download).toHaveBeenCalledExactlyOnceWith('https://example.com/files/Book%202.mdd', 120_000, onProgress, signal);
+    });
+
     test('redirected optional listing retains matching media and excludes other directories', async () => {
         vi.stubGlobal('DOMParser', DOMParser);
         const response = new Response('<a href="Book.mdx">MDX</a><a href="Book.mdd">base</a><a href="../Book.1.mdd">other directory</a>', {headers: {'Content-Type': 'text/html'}});

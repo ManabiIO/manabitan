@@ -158,9 +158,7 @@ export class QueryParser extends EventDispatcher {
             previousLanguage !== language
         );
         if (parsingChanged || !parsingEnabled) {
-            this._setTextToken = null;
-            this._needsTextUpdate = parsingEnabled && this._text.length > 0;
-            this._setPreview(this._text);
+            this.invalidateText();
         } else if ((selectedParserChanged || previousReadingMode !== this._readingMode) && this._parseResults.length > 0) {
             this._refreshSelectedParser(false);
             this._renderParserSelect();
@@ -201,6 +199,13 @@ export class QueryParser extends EventDispatcher {
             }
             throw error;
         }
+    }
+
+    /** Retire both pending and rendered results, even when the query stays the same. */
+    invalidateText() {
+        this._setTextToken = null;
+        this._needsTextUpdate = (this._useInternalParser || this._useMecabParser) && this._text.length > 0;
+        this._setPreview(this._text);
     }
 
     /** Cancel obsolete navigation without losing same-word hover suppression. */

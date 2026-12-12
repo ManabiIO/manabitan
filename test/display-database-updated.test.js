@@ -315,7 +315,7 @@ function createPreparingDisplay(getDictionaryInfo) {
         _themeController: {prepare: vi.fn()},
         _hotkeyHelpController: {prepare: vi.fn().mockResolvedValue(void 0)},
         _displayGenerator: {prepare: vi.fn().mockResolvedValue(void 0)},
-        _queryParser: {prepare: vi.fn(), on: vi.fn()},
+        _queryParser: {prepare: vi.fn(), on: vi.fn(), invalidateText: vi.fn()},
         _history: {prepare: vi.fn(), on: vi.fn()},
         _optionToggleHotkeyHandler: {prepare: vi.fn()},
         _progressIndicatorVisible: {on: vi.fn()},

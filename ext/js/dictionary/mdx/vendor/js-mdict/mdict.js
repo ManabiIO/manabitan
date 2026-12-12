@@ -42,6 +42,7 @@ export class Mdict extends MdictBase {
         this._isStripKeyOverride = isStripKeyOverride;
         this._isCaseSensitiveOverride = isCaseSensitiveOverride;
         this._lookupKeywordList = null;
+        this._partialRecordEnds = null;
         this._recordBlockCache = new Map();
         this._recordBlockCacheSize = 0;
         this._oversizedRecordBlockCandidateIndex = -1
@@ -216,7 +217,22 @@ export class Mdict extends MdictBase {
         const startOffset = this.keyInfoList[keyInfoId].keyBlockPackAccumulator + this._keyBlockStartOffset;
         const keyBlockPackedBuff = this.scanner.readBuffer(startOffset, packSize);
         const keyBlock = this.unpackKeyBlock(keyBlockPackedBuff, unpackSize);
-        return this.splitKeyBlock(keyBlock, keyInfoId);
+        const items = this.splitKeyBlock(keyBlock, keyInfoId);
+        // Adjacent keys can share a record or refer to records out of order.
+        // Use the validated global boundaries, including for the block's last
+        // key. Build this index only for callers requesting physical blocks.
+        if (this._partialRecordEnds === null) {
+            this._partialRecordEnds = new Map();
+            for (const {recordStartOffset, recordEndOffset} of this.keywordList) {
+                this._partialRecordEnds.set(recordStartOffset, recordEndOffset);
+            }
+        }
+        for (const item of items) {
+            const end = this._partialRecordEnds.get(item.recordStartOffset);
+            if (typeof end === 'undefined') { throw new RangeError('Invalid MDict record start offset'); }
+            item.recordEndOffset = end;
+        }
+        return items;
     }
     /**
      * lookupInfoBlock reduce word find the nearest key block
@@ -318,6 +334,7 @@ export class Mdict extends MdictBase {
         this.scanner.close();
         this.keywordList = [];
         this._lookupKeywordList = null;
+        this._partialRecordEnds = null;
         this.keyInfoList = [];
         this.recordInfoList = [];
         this._recordBlockCache.clear();

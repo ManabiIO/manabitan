@@ -99,6 +99,11 @@ describe('MDict URL filename identity', () => {
         );
     }
 
+    test('encoded path separators cannot turn a nested file into a sibling resource', () => {
+        const result = listing(['Book.mdx', 'Book.mdd', 'nested%2FBook.1.mdd', 'nested%5CBook.2.mdd', 'nested%2FOther.mdx'], null);
+        expect(result?.mddLinks.map(({fileName}) => fileName)).toEqual(['Book.mdd']);
+    });
+
     test('selects a whitespace-distinct MDX without declaring an ambiguous match', () => {
         const result = listing(['Book.mdx', '%20Book.mdx', 'Book.mdd', '%20Book.mdd', '%20Book.2.mdd'], ' Book.mdx');
         expect(result?.mdxLink.fileName).toBe(' Book.mdx');
