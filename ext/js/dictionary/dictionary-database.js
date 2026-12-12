@@ -11597,28 +11597,48 @@ this._readTermContentSignature(
         if (cursor !== uncompressedBytes) {
             throw new RangeError('Precompressed term content fallback unique length sum mismatch');
         }
-        const meta = new Uint32Array(chunk.contentMetaList);
-        if (chunk.contentMetaByUniqueIndex === true) {
-            if (meta.length !== uniqueCount * 4) {
-                throw new RangeError('Precompressed term content fallback unique metadata length mismatch');
+        let meta;
+        if (
+            chunk.contentMetaList.length === 0 &&
+            precompressed.uniqueHash1s instanceof Uint32Array &&
+            precompressed.uniqueHash2s instanceof Uint32Array &&
+            precompressed.uniqueHash1s.length === uniqueCount &&
+            precompressed.uniqueHash2s.length === uniqueCount
+        ) {
+            meta = new Uint32Array(uniqueCount * 4);
+            const uniqueHash1s = precompressed.uniqueHash1s;
+            const uniqueHash2s = precompressed.uniqueHash2s;
+            for (let u = 0, m = 0; u < uniqueCount; ++u, m += 4) {
+                meta[m] = reconstructedOffsets[u];
+                meta[m + 1] = uniqueLengths[u];
+                meta[m + 2] = uniqueHash1s[u];
+                meta[m + 3] = uniqueHash2s[u];
             }
-            for (let u = 0; u < uniqueCount; ++u) {
-                if (meta[u * 4 + 1] !== uniqueLengths[u]) {
-                    throw new RangeError(`Precompressed term content fallback length mismatch at unique index ${u}`);
-                }
-                meta[u * 4] = reconstructedOffsets[u];
-            }
+            chunk.contentMetaByUniqueIndex = true;
         } else {
-            const uniqueIndexList = chunk.contentUniqueIndexList;
-            if (!(uniqueIndexList instanceof Uint32Array) || uniqueIndexList.length !== chunk.rowCount || meta.length < chunk.rowCount * 4) {
-                throw new RangeError('Precompressed term content fallback row metadata length mismatch');
-            }
-            for (let rowIndex = 0; rowIndex < chunk.rowCount; ++rowIndex) {
-                const u = uniqueIndexList[rowIndex];
-                if (u >= uniqueCount || meta[rowIndex * 4 + 1] !== uniqueLengths[u]) {
-                    throw new RangeError(`Precompressed term content fallback length mismatch at row ${rowIndex}`);
+            meta = new Uint32Array(chunk.contentMetaList);
+            if (chunk.contentMetaByUniqueIndex === true) {
+                if (meta.length !== uniqueCount * 4) {
+                    throw new RangeError('Precompressed term content fallback unique metadata length mismatch');
                 }
-                meta[rowIndex * 4] = reconstructedOffsets[u];
+                for (let u = 0; u < uniqueCount; ++u) {
+                    if (meta[u * 4 + 1] !== uniqueLengths[u]) {
+                        throw new RangeError(`Precompressed term content fallback length mismatch at unique index ${u}`);
+                    }
+                    meta[u * 4] = reconstructedOffsets[u];
+                }
+            } else {
+                const uniqueIndexList = chunk.contentUniqueIndexList;
+                if (!(uniqueIndexList instanceof Uint32Array) || uniqueIndexList.length !== chunk.rowCount || meta.length < chunk.rowCount * 4) {
+                    throw new RangeError('Precompressed term content fallback row metadata length mismatch');
+                }
+                for (let rowIndex = 0; rowIndex < chunk.rowCount; ++rowIndex) {
+                    const u = uniqueIndexList[rowIndex];
+                    if (u >= uniqueCount || meta[rowIndex * 4 + 1] !== uniqueLengths[u]) {
+                        throw new RangeError(`Precompressed term content fallback length mismatch at row ${rowIndex}`);
+                    }
+                    meta[rowIndex * 4] = reconstructedOffsets[u];
+                }
             }
         }
         chunk.contentBytesBuffer = buffer;
@@ -12046,7 +12066,12 @@ this._readTermContentSignature(
                         throw new RangeError('Group-local term content persistence metadata count is invalid');
                     }
                     if (groupLocalContentDedup) {
-                        groupLocalPersistence = {pendingOffsets, pendingLengths, pendingResolvedDictNames};
+                        groupLocalPersistence = {
+                            pendingOffsets,
+                            pendingLengths,
+                            pendingResolvedDictNames,
+                            ownedValidatedOffsets: precompressedBlockStorage !== null && pendingOffsets instanceof Float64Array,
+                        };
                     }
                     if (earlyContentPersistence === null) {
                         this._addTermContentBlockProfile(importMetrics, persistenceResult.blockProfile ?? null);
@@ -12269,6 +12294,7 @@ this._readTermContentSignature(
                     groupLocalPersistence.pendingOffsets,
                     groupLocalPersistence.pendingLengths,
                     groupLocalPersistence.pendingResolvedDictNames,
+                    groupLocalPersistence.ownedValidatedOffsets === true ? {ownedValidatedOffsets: true} : void 0,
                 );
                 importMetrics.dedupGroupLocalCommitMs += safePerformance.now() - tGroupLocalCommitStart;
                 importMetrics.dedupGroupLocalRawBytes += rawBytes;
@@ -12485,8 +12511,24 @@ this._readTermContentSignature(
             null;
         if (contentDedupPlan !== null) { initializeTermContentPlanResolution(contentDedupPlan); }
         const useResolvedContentReferences = chunk.useResolvedContentReferences === true && contentDedupPlan !== null;
+        const omittedPrecompressedContentMeta = (
+            useUniqueContentMetadata &&
+            useContentSlab &&
+            contentMetaList.length === 0 &&
+            groupLocalContentDedup &&
+            contentDedupPlan !== null &&
+            typeof chunk.precompressedTermContent === 'object' &&
+            chunk.precompressedTermContent !== null &&
+            chunk.precompressedTermContent.uniqueLengths instanceof Uint32Array &&
+            chunk.precompressedTermContent.uniqueHash1s instanceof Uint32Array &&
+            chunk.precompressedTermContent.uniqueHash2s instanceof Uint32Array &&
+            chunk.precompressedTermContent.uniqueLengths.length === contentDedupPlan.resolvedFlags.length &&
+            chunk.precompressedTermContent.uniqueHash1s.length === contentDedupPlan.resolvedFlags.length &&
+            chunk.precompressedTermContent.uniqueHash2s.length === contentDedupPlan.resolvedFlags.length
+        );
         if (
             useUniqueContentMetadata &&
+            !omittedPrecompressedContentMeta &&
             (!useContentSlab || contentDedupPlan === null || contentMetaList.length !== contentDedupPlan.resolvedFlags.length * 4)
         ) {
             throw new RangeError('Artifact term content unique metadata is invalid');
@@ -12572,7 +12614,9 @@ null :
                 // and exact 0..uniqueCount-1 correspondence between `uniqueRowIndexes`
                 // and `uniqueIndexList` on these immutable ArrayBuffer views.
                 if (contentRowStart === 0) {
-                    if (contentBytesBaseOffset === 0) {
+                    if (omittedPrecompressedContentMeta && contentBytesBaseOffset === 0) {
+                        // Precompressed unique columns already validated and packed all spans in worker.
+                    } else if (contentBytesBaseOffset === 0) {
                         if (useUniqueContentMetadata) {
                             for (let uniqueIndex = 0, meta = 1; uniqueIndex < uniqueCount; ++uniqueIndex, meta += 4) {
                                 if (contentMetaList[meta] !== precompressedUniqueLengths[uniqueIndex]) {

@@ -158,6 +158,33 @@ describe('bounded group-local content history', () => {
         expect(policy.prepare(input.metadata, input.rows, input.lengths, false)).toBeNull();
     });
 
+    test('adopts owned validated Float64Array offsets for prepacked uniform groups and still validates fallbacks', () => {
+        const policy = new GroupLocalContentDedupPolicy();
+        const hash1s = new Uint32Array([10, 30]);
+        const hash2s = new Uint32Array([20, 40]);
+        const lengths = new Uint32Array([3, 4]);
+        const token = policy.preparePrepacked(hash1s, hash2s, lengths);
+        if (token === null) { throw new Error('Expected admission'); }
+        const offsets = new Float64Array([100, 200]);
+        policy.commit(token, offsets, lengths, 'raw-v6', {ownedValidatedOffsets: true});
+
+        const secondHash1s = new Uint32Array([50]);
+        const secondHash2s = new Uint32Array([60]);
+        const secondLengths = new Uint32Array([5]);
+        const secondToken = policy.preparePrepacked(secondHash1s, secondHash2s, secondLengths);
+        if (secondToken === null) { throw new Error('Expected second admission'); }
+        // Mixed codec arrays must still validate coordinates even when ownedValidatedOffsets is set.
+        expect(() => policy.commit(secondToken, new Float64Array([-1]), secondLengths, ['raw-v6'], {ownedValidatedOffsets: true})).toThrow('coordinate');
+        policy.discardPrepared(secondToken);
+
+        const seed = vi.fn();
+        policy.fallback(seed);
+        expect(seed.mock.calls).toEqual([
+            [10, 20, 100, 3, 'raw-v6'],
+            [30, 40, 200, 4, 'raw-v6'],
+        ]);
+    });
+
     test('reset invalidates pending work and releases the previous import journal', () => {
         const policy = new GroupLocalContentDedupPolicy();
         publish(policy, [[10, 20, 100]]);

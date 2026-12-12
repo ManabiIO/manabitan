@@ -3573,7 +3573,11 @@ class ParallelTermBankPipelineRun {
             if (this._overlapFirstCompressedGroup && this._options.precompressTermContentBlocks !== true && this._shouldPrecompressTermContent?.() !== true) {
                 void compileCanonicalScanModule().catch(() => {});
             }
-            this._maxLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
+            const prestartLeadGroups = Math.max(1, workers.length * (this._pipelineDoubleBuffer ? 2 : 1));
+            const fullLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
+            this._maxLeadGroups = this._onChunk === null ?
+                Math.min(fullLeadGroups, prestartLeadGroups) :
+                fullLeadGroups;
             this._activateLeadSources();
             this._initialDispatchCount = 0;
             this._initialDispatchTarget = Math.min(workers.length, this._groups.length);
@@ -3603,6 +3607,12 @@ class ParallelTermBankPipelineRun {
             if (this._backgroundPromise === null) { this.startBackground(); }
             const workers = await /** @type {Promise<Worker[]>} */ (this._backgroundPromise);
             this._throwIfStopped();
+            const fullLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
+            if (this._maxLeadGroups < fullLeadGroups) {
+                this._maxLeadGroups = fullLeadGroups;
+                this._activateLeadSources();
+                this._wakeLeadWaiters();
+            }
             await this._drainSink(workers);
             this._keepWorkers = true;
             return true;
@@ -5187,13 +5197,17 @@ export function copyWasmBackedColumnChunkForWorker(chunk, shareContentBytes, pro
 function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLookupRoute, preloadedSource, columnarMedia, ownedIndex, omitContentBytes = false, deduplicateProjectedMedia = false, omitPreparedPlanStrings = false) {
     const sourceContentMetaList = chunk.contentMetaList ?? new Uint32Array(0);
     const plan = chunk.termRecordPreinternedPlan;
-    const contentMetaList = (
-        chunk.contentMetaByUniqueIndex === true &&
-        sourceContentMetaList.buffer instanceof ArrayBuffer &&
-        sourceContentMetaList.buffer !== plan.stringsBuffer.buffer
-    ) ?
-        sourceContentMetaList :
-        new Uint32Array(sourceContentMetaList);
+    // Fresh distinct 0-byte ArrayBuffer when precompressed unique columns
+    // replace per-row metadata, so group-local aliasing checks stay distinct.
+    const contentMetaList = omitContentBytes ?
+        new Uint32Array(0) :
+        ((
+            chunk.contentMetaByUniqueIndex === true &&
+            sourceContentMetaList.buffer instanceof ArrayBuffer &&
+            sourceContentMetaList.buffer !== plan.stringsBuffer.buffer
+        ) ?
+            sourceContentMetaList :
+            new Uint32Array(sourceContentMetaList));
     let {contentBytesLength} = chunk;
     if (typeof contentBytesLength === 'undefined') {
         contentBytesLength = 0;
@@ -5505,11 +5519,12 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
                 new Float64Array(chunk.sequenceList) :
                 new Int32Array(chunk.sequenceList)),
         contentBytesList: chunk.contentBytesList.map((bytes) => new Uint8Array(bytes)),
-        contentHash1List: new Uint32Array(chunk.contentHash1List),
-        contentHash2List: new Uint32Array(chunk.contentHash2List),
+        contentHash1List: chunk.contentHash1List.length === 0 ? EMPTY_UINT32_ARRAY : new Uint32Array(chunk.contentHash1List),
+        contentHash2List: chunk.contentHash2List.length === 0 ? EMPTY_UINT32_ARRAY : new Uint32Array(chunk.contentHash2List),
         contentBytesBuffer,
         contentBytesBaseOffset: 0,
         contentMetaList,
+        ...(omitContentBytes ? {contentMetaByUniqueIndex: true} : {}),
         contentUniqueIndexList: chunk.contentUniqueIndexList === null ?
             null :
             new Uint32Array(chunk.contentUniqueIndexList),
