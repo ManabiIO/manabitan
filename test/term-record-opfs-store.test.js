@@ -7341,4 +7341,192 @@ describe('TermRecordOpfsStore persisted reference-table fields', () => {
         expect(writer._referenceTableFieldChunkCount).toBe(0);
         expect(writer._experimentalReferenceTableFields).toBe(false);
     });
+
+    test('emits Zstd-compressed MRF6 packed record fields and round-trips through reopen and corruption rejection', async () => {
+        const {readFile: readFsFile} = await import('node:fs/promises');
+        const origFetch = globalThis.fetch;
+        vi.stubGlobal('fetch', async (/** @type {RequestInfo|URL} */ input) => {
+            const url = input instanceof URL ? input : new URL(String(input));
+            return url.protocol === 'file:' ? new Response(await readFsFile(url)) : origFetch(input);
+        });
+        try {
+            const {initializeTermContentZstd} = /** @type {typeof import('../ext/js/dictionary/zstd-term-content.js')} */ (
+                await vi.importActual('../ext/js/dictionary/zstd-term-content.js')
+            );
+            await initializeTermContentZstd(void 0, {prewarmWorkers: false});
+            const dictionary = 'Packed Zstd MRF6';
+            const files = new Map();
+            const directory = createFakeDirectoryHandle(files);
+            const writer = new TermRecordOpfsStore();
+            writer._recordsDirectoryHandle = directory;
+            writer.setRawTermBankSourceBytes(128 * 1024 * 1024);
+            writer.setImportExperiments({experimentalReferenceTableFields: true});
+            const rowCount = 2048;
+            const uniqueCount = 64;
+            const offsets = new Float64Array(uniqueCount);
+            const lengths = new Uint32Array(uniqueCount);
+            for (let u = 0; u < uniqueCount; ++u) {
+                offsets[u] = 1000 + u * 4;
+                lengths[u] = 32 + (u % 128);
+            }
+            await writer.beginImportSession();
+            for (let chunkIndex = 0; chunkIndex < 3; ++chunkIndex) {
+                const uniqueIndexList = new Uint32Array(rowCount);
+                const expressionBytesList = [];
+                const readingBytesList = [];
+                const scoreList = new Int32Array(rowCount);
+                const sequenceList = new Int32Array(rowCount);
+                const baseRow = chunkIndex * rowCount;
+                for (let i = 0; i < rowCount; ++i) {
+                    const row = baseRow + i;
+                    uniqueIndexList[i] = (row * 7) % uniqueCount;
+                    expressionBytesList.push(new TextEncoder().encode(`expr-${row}`));
+                    readingBytesList.push(new Uint8Array(0));
+                    scoreList[i] = (row % 5) - 2;
+                    sequenceList[i] = row + 1;
+                }
+                await writer.appendBatchFromArtifactChunkResolvedContent(
+                    createArtifactTermRecordChunkWithResolvedContent(
+                        {
+                            dictionary,
+                            dictionaryTotalRows: rowCount * 3,
+                            rowCount,
+                            expressionBytesList,
+                            readingBytesList,
+                            readingEqualsExpressionList: new Uint8Array(rowCount).fill(1),
+                            scoreList,
+                            sequenceList,
+                            termRecordPreinternedPlan: null,
+                        },
+                        uniqueIndexList,
+                        offsets,
+                        lengths,
+                    ),
+                    [],
+                    [],
+                    'raw',
+                );
+            }
+            await writer.endImportSession();
+            writer.publishExactLookupRoute(dictionary);
+
+            // Exact lookup route hit and miss against MRF6 chunks.
+            const exactHitView = await writer.prepareExactLookupView(dictionary, ['expr-100']);
+            expect(exactHitView).not.toBeNull();
+            if (exactHitView !== null) {
+                const hitRecords = await writer.getByIdsAsync([101], exactHitView);
+                expect(hitRecords.get(101)?.expression).toBe('expr-100');
+            }
+            const exactMissView = await writer.prepareExactLookupView(dictionary, ['nonexistent-mrf6-key']);
+            expect(exactMissView).not.toBeNull();
+            expect(exactMissView?.chunks.length).toBe(0);
+
+            const indexEntry = [...files.entries()].find(([name]) => name.endsWith('.mbti'));
+            expect(indexEntry).toBeDefined();
+            const [indexName, indexBytes] = /** @type {[string, Uint8Array]} */ (indexEntry);
+            const indexView = new DataView(indexBytes.buffer, indexBytes.byteOffset, indexBytes.byteLength);
+            const chunkFormatFlags = indexView.getUint32(40 + 36, true);
+            expect(chunkFormatFlags).toBe(6);
+
+            const reader = new TermRecordOpfsStore();
+            reader._recordsDirectoryHandle = directory;
+            await reader._loadShardFiles(false);
+            await reader.ensureDictionariesLoaded([dictionary]);
+            expect(reader.getDictionaryHealth(dictionary).status).toBe('available');
+            const records = await reader.getByIdsAsync([1, 100, 1024, 2048]);
+            expect(records.size).toBe(4);
+            for (const id of [1, 100, 1024, 2048]) {
+                const row = id - 1;
+                const u = (row * 7) % uniqueCount;
+                expect(records.get(id)).toMatchObject({
+                    expression: `expr-${row}`,
+                    entryContentOffset: 1000 + u * 4,
+                    entryContentLength: 32 + (u % 128),
+                    score: (row % 5) - 2,
+                    sequence: id,
+                });
+            }
+
+            // Corrupted MRF6 payload must fail closed on reopen.
+            const corrupted = Uint8Array.from(indexBytes);
+            corrupted[corrupted.byteLength - 5] ^= 1;
+            files.set(indexName, corrupted);
+            const damagedReader = new TermRecordOpfsStore();
+            damagedReader._recordsDirectoryHandle = directory;
+            await damagedReader._loadShardFiles(false);
+            await damagedReader.ensureDictionariesLoaded([dictionary]);
+            expect(damagedReader.getDictionaryHealth(dictionary).status).toBe('reimportRequired');
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    test('preserves uniformScore across sliced chunks and reopens highly compressed shards below 4 bytes per record', async () => {
+        const dictionary = 'Compact Uniform Score';
+        const files = new Map();
+        const directory = createFakeDirectoryHandle(files);
+        const writer = new TermRecordOpfsStore();
+        writer._recordsDirectoryHandle = directory;
+        writer.setImportExperiments({experimentalReferenceTableFields: true});
+        const rowCount = 2000;
+        const uniqueCount = 4;
+        const offsets = new Float64Array(uniqueCount);
+        const lengths = new Uint32Array(uniqueCount);
+        for (let u = 0; u < uniqueCount; ++u) {
+            offsets[u] = 1000 + u * 4;
+            lengths[u] = 24;
+        }
+        const uniqueIndexList = new Uint32Array(rowCount);
+        const expressionBytesList = [];
+        const readingBytesList = [];
+        const sequenceList = new Int32Array(rowCount).fill(1);
+        const contentDictNames = [];
+        for (let i = 0; i < rowCount; ++i) {
+            uniqueIndexList[i] = i % uniqueCount;
+            expressionBytesList.push(new TextEncoder().encode(`k${i % 16}`));
+            readingBytesList.push(new Uint8Array(0));
+            // Force a chunkSlice split halfway through the chunk.
+            contentDictNames.push(i < 1000 ? 'raw' : 'raw-v6');
+        }
+        await writer.beginImportSession();
+        await writer.appendBatchFromArtifactChunkResolvedContent(
+            createArtifactTermRecordChunkWithResolvedContent(
+                {
+                    dictionary,
+                    dictionaryTotalRows: rowCount,
+                    rowCount,
+                    expressionBytesList,
+                    readingBytesList,
+                    readingEqualsExpressionList: new Uint8Array(rowCount).fill(1),
+                    scoreList: new Int32Array(0),
+                    uniformScore: 75,
+                    sequenceList,
+                    termRecordPreinternedPlan: null,
+                },
+                uniqueIndexList,
+                offsets,
+                lengths,
+            ),
+            [],
+            [],
+            contentDictNames,
+        );
+        await writer.endImportSession();
+
+        // Confirm at least one shard compressed below 4 bytes/record total and still reopens cleanly.
+        const indexFiles = [...files.entries()].filter(([name]) => name.endsWith('.mbti'));
+        expect(indexFiles.length).toBe(2);
+        expect(indexFiles.every(([, bytes]) => bytes.byteLength < 1000 * 4)).toBe(true);
+
+        const reader = new TermRecordOpfsStore();
+        reader._recordsDirectoryHandle = directory;
+        await reader._loadShardFiles(false);
+        await reader.ensureDictionariesLoaded([dictionary]);
+        expect(reader.getDictionaryHealth(dictionary).status).toBe('available');
+        const records = await reader.getByIdsAsync([1, 500, 1001, 2000]);
+        expect(records.size).toBe(4);
+        for (const id of [1, 500, 1001, 2000]) {
+            expect(records.get(id)?.score).toBe(75);
+        }
+    });
 });

@@ -328,5 +328,65 @@ describe('compact dense ZIP catalog', () => {
             await zipReader.close()
         }
     })
+
+    test('supports allowSmallArchive single-tail read with safe extra fields, empty dirs, and rejects Unicode Path alias', async () => {
+        /**
+         * @param {number} extraHeaderId
+         * @param {boolean} duplicateDir
+         * @returns {Blob}
+         */
+        const buildSmallArchive = (extraHeaderId, duplicateDir = false) => {
+            const payloadSize = 1024 * 1024
+            const dirName = new TextEncoder().encode('dir/')
+            const fileName = new TextEncoder().encode('index.json')
+            const extra = extraHeaderId === 0 ? new Uint8Array(0) : new Uint8Array(8)
+            if (extra.length > 0) {
+                const ev = new DataView(extra.buffer)
+                ev.setUint16(0, extraHeaderId, true)
+                ev.setUint16(2, 4, true)
+            }
+            const dirEntries = duplicateDir ? [dirName, dirName] : [dirName]
+            const cdLen = dirEntries.length * (46 + dirName.length) + (46 + fileName.length + extra.length)
+            const cd = new Uint8Array(cdLen)
+            const cv = new DataView(cd.buffer)
+            let cdPos = 0
+            let localOff = 0
+            for (const name of dirEntries) {
+                cv.setUint32(cdPos, 0x02014b50, true)
+                cv.setUint16(cdPos + 28, name.length, true)
+                cv.setUint8(cdPos + 38, 0x10)
+                cv.setUint32(cdPos + 42, localOff, true)
+                cd.set(name, cdPos + 46)
+                cdPos += 46 + name.length
+                localOff += 30 + name.length
+            }
+            cv.setUint32(cdPos, 0x02014b50, true)
+            cv.setUint16(cdPos + 8, 0x02, true)
+            cv.setUint16(cdPos + 10, 8, true)
+            cv.setUint32(cdPos + 20, payloadSize, true)
+            cv.setUint32(cdPos + 24, payloadSize + 10, true)
+            cv.setUint16(cdPos + 28, fileName.length, true)
+            cv.setUint16(cdPos + 30, extra.length, true)
+            cv.setUint32(cdPos + 42, localOff, true)
+            cd.set(fileName, cdPos + 46)
+            cd.set(extra, cdPos + 46 + fileName.length)
+            const dirOffset = localOff + 30 + fileName.length + payloadSize
+            const eocd = new Uint8Array(22)
+            const ev = new DataView(eocd.buffer)
+            ev.setUint32(0, 0x06054b50, true)
+            ev.setUint16(8, dirEntries.length + 1, true)
+            ev.setUint16(10, dirEntries.length + 1, true)
+            ev.setUint32(12, cdLen, true)
+            ev.setUint32(16, dirOffset, true)
+            return new Blob([new Uint8Array(dirOffset), cd, eocd])
+        }
+        const okMap = await readDenseZipFileMap(buildSmallArchive(0x5455), getData, () => {}, {allowSmallArchive: true})
+        expect(okMap).not.toBeNull()
+        expect(okMap?.size).toBe(1)
+        expect(okMap?.has('index.json')).toBe(true)
+        expect(okMap?.has('dir/')).toBe(false)
+        expect(await readDenseZipFileMap(buildSmallArchive(0x7075), getData, () => {}, {allowSmallArchive: true})).toBeNull()
+        await expect(readDenseZipFileMap(buildSmallArchive(0x5455, true), getData, () => {}, {allowSmallArchive: true})).rejects.toThrow("Duplicate archive filename: 'dir/'")
+    })
 })
 /* eslint-enable @stylistic/semi */

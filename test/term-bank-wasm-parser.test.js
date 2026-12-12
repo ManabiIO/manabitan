@@ -33,6 +33,7 @@ import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-con
 import {
     consumeLastTermBankWasmParseProfile,
     copyWasmBackedColumnChunk,
+    copyWasmBackedColumnChunkForWorker,
     disposeParallelTermBankParser,
     getParallelTermBankParserWorkerCount,
     inflateCompressedZipMediaBatchWasm,
@@ -828,7 +829,7 @@ describe('term-bank WASM parser', () => {
     });
 
     test.each([
-        [{hardwareConcurrency: 12, deviceMemory: 8}, 5],
+        [{hardwareConcurrency: 12, deviceMemory: 8}, 8],
         [{hardwareConcurrency: 12, deviceMemory: 4}, 2],
         [{hardwareConcurrency: 4, deviceMemory: 8}, 3],
         [{}, 2],
@@ -1720,6 +1721,10 @@ describe('term-bank WASM parser', () => {
     });
 
     maybeTest.each([
+        {sourceCount: 8, outcome: 'complete'},
+        {sourceCount: 9, outcome: 'complete'},
+        {sourceCount: 9, outcome: 'read-error'},
+        {sourceCount: 10, outcome: 'cancel'},
         {sourceCount: 31, outcome: 'complete'},
         {sourceCount: 32, outcome: 'complete'},
         {sourceCount: 33, outcome: 'cancel'},
@@ -4645,4 +4650,143 @@ describe('term bank wide sequence parity', () => {
             expect(actual).toStrictEqual([100]);
         },
     );
+
+    maybeTest('round-trips compact and spaced structured-content glossaries through raw-v6 tokenization', async () => {
+        const compactGlossary = '[{"type":"structured-content","content":[{"tag":"div","style":{"fontWeight":"bold"},"content":[{"tag":"div","data":{"content":"preamble"},"content":[{"tag":"details","data":{"content":"details-entry"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"Grammar"},{"tag":"span","title":"figurative","lang":"en","data":{"content":"tag","category":"usage"},"content":"fig"},{"tag":"ol","data":{"content":"glosses"},"content":[{"tag":"li","data":{"content":"item"},"content":[{"content":"nested"},{"tag":"ul","data":{"content":"sub"},"content":[{"tag":"li","content":"日本\\t日本語"},{"tag":"a","href":"?query=日本","content":"link"}]}]}]}]}]}]}]},{"type":"structured-content","content":"tail"}]';
+        const spacedGlossary = '[{"type": "structured-content", "content": [{"tag": "div", "data": {"class": "entry"}, "content": [{"tag": "div", "lang": "en", "content": [{"tag": "span", "title": "noun", "content": "n"}, {"tag": "ul", "content": [{"tag": "li", "content": "Japan"}, {"tag": "ruby", "content": ["日本", {"tag": "rt", "content": "にほん"}]}]}, {"tag": "table", "content": [{"tag": "tr", "content": [{"tag": "th", "content": "H"}, {"tag": "td", "data": {"class": "cell"}, "content": {"class": "inner", "content": "V"}}]}]}, {"tag": "img", "path": "img/a.webp"}]}]}]}]';
+        const sourceBytes = textEncoder.encode(`[
+            ["日本","にほん","n","v5",0,${compactGlossary},1,"P"],
+            ["日本","にっぽん","","",0,${spacedGlossary},2,""]
+        ]`);
+        /** @type {TermBankColumnChunk[]} */
+        const chunks = [];
+        await parseTermBankWithWasmColumnChunks(
+            sourceBytes,
+            3,
+            (chunk) => { chunks.push(chunk); },
+            8,
+            {emitContentSlab: true, emitTokenBinaryContent: true},
+        );
+        const [chunk] = chunks;
+        if (typeof chunk.contentBytesBaseOffset !== 'number' || !(chunk.contentMetaList instanceof Uint32Array) || !(chunk.contentBytesBuffer instanceof Uint8Array)) {
+            throw new Error('Expected token-binary content metadata');
+        }
+        const {contentBytesBaseOffset, contentMetaList, contentBytesBuffer} = chunk;
+        const readEntry = (/** @type {number} */ rowIndex) => {
+            const o = rowIndex * 4;
+            const start = contentBytesBaseOffset + contentMetaList[o];
+            const len = contentMetaList[o + 1];
+            return contentBytesBuffer.subarray(start, start + len);
+        };
+        const compactBytes = readEntry(0);
+        const spacedBytes = readEntry(1);
+        expect(compactBytes.byteLength).toBeLessThan(textEncoder.encode(compactGlossary).byteLength);
+        expect(spacedBytes.byteLength).toBeLessThan(textEncoder.encode(spacedGlossary).byteLength);
+        expect(decodeRawTermContentTokenBinary(compactBytes, textDecoder)).toStrictEqual({
+            rules: 'v5',
+            definitionTags: 'n',
+            termTags: 'P',
+            glossaryJson: compactGlossary,
+        });
+        expect(decodeRawTermContentTokenBinary(spacedBytes, textDecoder)).toStrictEqual({
+            rules: '',
+            definitionTags: '',
+            termTags: '',
+            glossaryJson: spacedGlossary,
+        });
+    });
+
+    maybeTest('batch-projects fused single-image media rows identically to standard projection and falls back on multi-image rows', async () => {
+        const g1 = '[{"type": "structured-content", "content": [{"tag": "div", "content": "One"}, {"tag": "img", "path": "img/c1.webp"}]}]';
+        const g2 = '[{"type": "structured-content", "content": [{"tag": "div", "content": "Two"}, {"tag": "img", "path": "img/c2.webp"}]}]';
+        const gDupPath = '[{"type": "structured-content", "content": [{"tag": "div", "content": "Dup"}, {"tag": "img", "path": "img/c1.webp"}]}]';
+        const gMulti = '[{"type": "structured-content", "content": [{"tag": "img", "path": "img/m1.webp"}, {"tag": "img", "path": "img/m2.webp"}]}]';
+        const singleSource = [
+            textEncoder.encode(`[
+                ["キャラA","きゃらA","name","",10,${g1},1,""],
+                ["キャラA2","きゃらA2","name","",10,${g1},2,""]
+            ]`),
+            textEncoder.encode(`[
+                ["キャラB","きゃらB","name","",10,${g2},3,""],
+                ["キャラC","きゃらC","name","",10,${gDupPath},4,""]
+            ]`),
+        ];
+        /** @type {Array<ReturnType<typeof copyWasmBackedColumnChunkForWorker>>} */
+        const batchedChunks = [];
+        await parseTermBankWithWasmColumnChunks(singleSource, 3, (chunk) => {
+            expect(chunk.batchProjectedMedia).toBeDefined();
+            expect(chunk.mediaRows).toHaveLength(0);
+            batchedChunks.push(copyWasmBackedColumnChunkForWorker(chunk, false, true, false, void 0, true, false, true, false));
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            mediaHintFastScan: true,
+            projectImagePaths: true,
+            deduplicateProjectedMedia: true,
+            batchProjectFusedMedia: true,
+        });
+        /** @type {Array<ReturnType<typeof copyWasmBackedColumnChunkForWorker>>} */
+        const baselineChunks = [];
+        await parseTermBankWithWasmColumnChunks(singleSource, 3, (chunk) => {
+            expect(chunk.batchProjectedMedia).toBeUndefined();
+            baselineChunks.push(copyWasmBackedColumnChunkForWorker(chunk, false, true, false, void 0, true, false, true, false));
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            mediaHintFastScan: true,
+            projectImagePaths: true,
+            deduplicateProjectedMedia: true,
+            batchProjectFusedMedia: false,
+        });
+        expect(batchedChunks[0]?.projectedMedia?.paths).toStrictEqual(['img/c1.webp', 'img/c2.webp']);
+        expect(batchedChunks[0]?.projectedMedia).toStrictEqual(baselineChunks[0]?.projectedMedia);
+
+        // Multi-image rows must fall back cleanly without dropping any path.
+        const multiSource = [
+            textEncoder.encode(`[["単","たん","name","",10,${g1},1,""]]`),
+            textEncoder.encode(`[["複","ふく","name","",10,${gMulti},2,""]]`),
+        ];
+        /** @type {Array<ReturnType<typeof copyWasmBackedColumnChunkForWorker>>} */
+        const multiChunks = [];
+        await parseTermBankWithWasmColumnChunks(multiSource, 3, (chunk) => {
+            expect(chunk.batchProjectedMedia).toBeUndefined();
+            multiChunks.push(copyWasmBackedColumnChunkForWorker(chunk, false, true, false, void 0, true, false, true, false));
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            mediaHintFastScan: true,
+            projectImagePaths: true,
+            deduplicateProjectedMedia: true,
+            batchProjectFusedMedia: true,
+        });
+        expect(multiChunks[0]?.projectedMedia?.paths).toStrictEqual(['img/c1.webp', 'img/m1.webp', 'img/m2.webp']);
+    });
+
+    maybeTest('handles nested compact li inside spaced li without stale cursor bypass or false rejection, and preserves media hints on lang and data keys', async () => {
+        const validNested = textEncoder.encode('[["x","x","","",0,[{"type":"structured-content","content":{"tag":"ul","content":[{"tag": "li", "content": {"content":"a","tag":"li"}}]}}],0,""]]');
+        /** @type {number[]} */
+        const validCounts = [];
+        await parseTermBankWithWasmColumnChunks(validNested, 3, (chunk) => { validCounts.push(chunk.rowCount); });
+        expect(validCounts).toStrictEqual([1]);
+
+        const malformedNested = textEncoder.encode('[["x","x","","",0,[{"type":"structured-content","content":{"tag":"ul","content":[{"tag": "li", "content": {"content":"a","tag":"li"}]}}],0,""]]');
+        await expect(parseTermBankWithWasmColumnChunks(malformedNested, 3, () => {})).rejects.toThrow();
+
+        const mediaInLangAndData = textEncoder.encode(`[
+            ["a","a","","",0,[{"type":"structured-content","content":{"tag":"span","lang":"img","content":"x"}}],0,""],
+            ["b","b","","",0,[{"type":"structured-content","content":{"tag":"span","data":{"content":"x","img":"y"},"content":"z"}}],0,""]
+        ]`);
+        /** @type {boolean[]} */
+        const hints = [];
+        await parseTermBankWithWasmChunks(mediaInLangAndData, 3, (rows) => {
+            for (const row of rows) { hints.push(row.glossaryMayContainMedia === true); }
+        }, 16, {mediaHintFastScan: true});
+        expect(hints).toStrictEqual([true, true]);
+    });
 });

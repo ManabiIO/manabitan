@@ -92,19 +92,58 @@ describe('resolved reference origin through internal record splits', () => {
         await candidate.store.beginImportSession()
         await encode(candidate.store, chunk)
         expect(candidate.append.mock.calls.map((args) => args[2])).toEqual([30000, 30000, 5536])
-        expect(candidate.append.mock.calls.map((args) => args[7])).toEqual([4, 4, 2])
+        expect(candidate.append.mock.calls.map((args) => args[7])).toEqual([5, 5, 5])
+        // Splits 0 and 1 use MRF5 reference-table runs (flag bit 4); split 2 declines
+        // reference tables because unused offsets[1]=100 precedes its base, falling back
+        // to direct offset runs (flag bit 8).
+        expect(candidate.append.mock.calls.map((args) => {
+            const fields = /** @type {Uint8Array} */ (args[6])
+            return new DataView(fields.buffer, fields.byteOffset, fields.byteLength).getUint32(16, true) & (4 | 8)
+        })).toEqual([4, 4, 8])
         for (const args of candidate.append.mock.calls) {
             const count = args[2]
             const first = args[1] - 1
             const fields = /** @type {Uint8Array} */ (args[6])
             const view = new DataView(fields.buffer, fields.byteOffset, fields.byteLength)
             const scores = view.getUint32(8, true)
-            const references = args[7] === 4 ? view.getUint32(16, true) : count
-            const offsetStart = (args[7] === 4 ? 20 : 16) + scores * 4
-            const keysStart = offsetStart + references * 4 + Math.ceil(references / 2) * 4
+            const flags = view.getUint32(16, true)
+            const isRefRuns = (flags & 4) !== 0
+            const tableCount = view.getUint32(20, true)
+            const runCount = view.getUint32(24, true)
+            const bodyStart = 28 + scores * 4
             for (const row of [0, count - 1]) {
-                const key = args[7] === 4 ? view.getUint16(keysStart + row * 2, true) : row
-                const offset = /** @type {number} */ (args[4]) + view.getUint32(offsetStart + key * 4, true)
+                let delta = 0
+                if (isRefRuns) {
+                    const offsetsStart = bodyStart
+                    const runsStart = offsetsStart + tableCount * 4 + Math.ceil(tableCount / 2) * 4
+                    let cursorRow = 0
+                    for (let r = 0; r < runCount; ++r) {
+                        const packed = view.getUint32(runsStart + r * 4, true)
+                        const runLen = (packed >>> 17) + 1
+                        if (row < cursorRow + runLen) {
+                            const startRef = packed & 0xffff
+                            const mode = (packed >>> 16) & 1
+                            const refIdx = mode !== 0 ? startRef + (row - cursorRow) : startRef
+                            delta = view.getUint32(offsetsStart + refIdx * 4, true)
+                            break
+                        }
+                        cursorRow += runLen
+                    }
+                } else {
+                    let cursorRow = 0
+                    for (let r = 0; r < runCount; ++r) {
+                        const startDelta = view.getUint32(bodyStart + r * 8, true)
+                        const meta = view.getUint32(bodyStart + r * 8 + 4, true)
+                        const runLen = (meta & 0x7fffffff) + 1
+                        if (row < cursorRow + runLen) {
+                            const mode = (meta >>> 31) & 1
+                            delta = mode !== 0 ? startDelta + (row - cursorRow) * 4 : startDelta
+                            break
+                        }
+                        cursorRow += runLen
+                    }
+                }
+                const offset = /** @type {number} */ (args[4]) + delta
                 expect(offset).toBe(chunk.resolvedContentReferences.offsets[chunk.resolvedContentReferences.uniqueIndexList[first + row]])
             }
         }
@@ -119,7 +158,7 @@ describe('resolved reference origin through internal record splits', () => {
         await candidate.store.beginImportSession()
         await expect(encode(candidate.store, chunk)).rejects.toThrow('Invalid term content offset')
         expect(candidate.append).toHaveBeenCalledTimes(1)
-        expect(candidate.append.mock.calls[0][7]).toBe(4)
+        expect(candidate.append.mock.calls[0][7]).toBe(5)
     })
 
     test('keeps direct output columns through the 30,000-row prepared-index segments', async () => {

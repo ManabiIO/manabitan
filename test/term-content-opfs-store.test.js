@@ -555,6 +555,8 @@ describe('TermContentOpfsStore', () => {
             fileLength: bytes.byteLength,
             startOffset: 0,
             readFile: nativeFile.file,
+            readSyncAccess: null,
+            readSyncAccessPromise: null,
         };
         const store = new TermContentOpfsStore();
         Reflect.set(store, '_segmentStates', [state]);
@@ -796,6 +798,8 @@ describe('TermContentOpfsStore', () => {
             fileLength: bytes.byteLength,
             startOffset: 0,
             readFile: nativeFile.file,
+            readSyncAccess: null,
+            readSyncAccessPromise: null,
         };
         const store = new TermContentOpfsStore();
         Reflect.set(store, '_segmentStates', [state]);
@@ -1426,8 +1430,11 @@ describe('TermContentOpfsStore', () => {
             readFile: null,
         }]);
 
-        await Reflect.get(store, '_writeDataToActiveSegments').call(store, new Blob([new Uint8Array([1, 2, 3])]));
+        const payload = new Blob([new Uint8Array([1, 2, 3])]);
+        await Reflect.get(store, '_writeDataToActiveSegments').call(store, payload);
 
+        expect(firstWritable.write.mock.calls[0].at(0)).toBe(payload);
+        expect(recoveredWritable.write.mock.calls[0].at(0)).toBe(payload);
         expect(fileHandle.createWritable).toHaveBeenCalledTimes(1);
         expect(recoveredWritable.seek).toHaveBeenCalledWith(10);
         expect(recoveredWritable.write).toHaveBeenCalledTimes(1);

@@ -151,12 +151,14 @@ export class ImportIndexWorkerClient {
      * Once this request is sent, an ambiguous failure cannot retry acquisition
      * locally: the worker may already have truncated the unpublished file.
      * @param {FileSystemFileHandle} fileHandle
+     * @param {number} [periodicFlushBytes]
      * @returns {Promise<WorkerImportIndexWriter|null>}
      */
-    async open(fileHandle) {
+    async open(fileHandle, periodicFlushBytes) {
         await this.ready;
         const writerId = this._nextWriterId++;
-        const status = await this.request(writerId, 'open', {fileHandle});
+        const params = typeof periodicFlushBytes === 'number' ? {fileHandle, periodicFlushBytes} : {fileHandle};
+        const status = await this.request(writerId, 'open', params);
         if (status === 'unsupported') { return null; }
         if (status !== 'opened') {
             const error = new Error('Import index worker returned invalid acquisition status');
@@ -322,6 +324,11 @@ export class WorkerImportIndexWriter {
             if (!Number.isSafeInteger(length)) { throw new RangeError('Import index chunk length overflow'); }
         }
         await this._enqueue('writeChunks', {chunks: owned}, [...buffers]);
+    }
+
+    /** @returns {Promise<void>} */
+    async flush() {
+        await this._enqueue('flush', {});
     }
 
     /** @returns {Promise<void>} */

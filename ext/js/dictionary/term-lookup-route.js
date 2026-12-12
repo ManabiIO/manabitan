@@ -16,6 +16,7 @@
  */
 
 import {hashTermKeyByteRange} from './term-key-hash.js';
+import {decodeCompressedLookupKeys, V9_FLAG_ZSTD_BASE_COLUMNS, V9_FLAG_ZSTD_KEYS} from './term-lookup-index.js';
 
 export const MIN_EXACT_LOOKUP_SOURCE_BYTES = 128 * 1024 * 1024;
 
@@ -24,6 +25,12 @@ export const MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES = 32 * 1024 * 1024;
 const BITS_PER_KEY = 20;
 const HASH_BUCKET_COUNT = 2 ** 20;
 const BASE_HEADER_BYTES = 32;
+const COMPACT_V9_INDEX_FORMAT_VERSION = 9;
+const V9_FLAG_UNIFORM_SEQUENCE = 2;
+const V9_FLAG_NO_READINGS = 4;
+const V9_FLAG_U8_KEY_LENGTHS = 8;
+const V9_FLAG_LZ4_KEYS = 16;
+const V9_FLAG_LZ4_BASE_COLUMNS = 64;
 
 /** @type {Uint32Array|null} */
 let masks = null;
@@ -66,6 +73,9 @@ export function buildTermLookupFilter(hashes) {
         const hash = hashes[i];
         const word = ((hash & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
         words[1 + word] |= maskTable[hash >>> 20];
+        const h2 = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b) >>> 0;
+        const word2 = ((h2 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
+        words[1 + word2] |= (1 << ((h2 >>> 20) & 31)) | (1 << ((h2 >>> 25) & 31));
     }
     return words;
 }
@@ -80,14 +90,64 @@ export function buildTermLookupFilter(hashes) {
 export function buildTermLookupFilterFromBase(base, prepared = null) {
     if (base.byteLength < BASE_HEADER_BYTES || (base.byteOffset & 3) !== 0) { return null; }
     const header = new DataView(base.buffer, base.byteOffset, BASE_HEADER_BYTES);
+    const rowCount = header.getUint32(0, true);
     const keyCount = header.getUint32(4, true);
     const byteLength = header.getUint32(8, true);
-    const lengthStart = BASE_HEADER_BYTES + (Math.ceil(byteLength / 4) * 4);
-    if (keyCount === 0 || keyCount >= 0xffff || lengthStart + keyCount * 2 > base.byteLength) { return null; }
+    const formatVersion = header.getUint32(12, true);
+    const sequenceKeyCount = header.getUint32(16, true);
+    const v9Flags = formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION ? header.getUint32(24, true) : 0;
+    const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
+    const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
+    const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompressedKeys = useLz4Keys || useZstdKeys;
+    const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
+    const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
+    const useCompressedBaseColumns = useLz4BaseColumns || useZstdBaseColumns;
+    const storedByteLength = useCompressedKeys ? header.getUint32(28, true) : byteLength;
+    const lengthStart = BASE_HEADER_BYTES + (Math.ceil(storedByteLength / 4) * 4);
+    const lengthsByteLength = useU8KeyLengths ? (Math.ceil(keyCount / 4) * 4) : (keyCount * 2);
+    if (
+        keyCount === 0 || keyCount >= 0xffff ||
+        (useLz4Keys && useZstdKeys) ||
+        (useLz4BaseColumns && useZstdBaseColumns) ||
+        (useCompressedKeys && (storedByteLength === 0 || storedByteLength >= byteLength)) ||
+        (!useCompressedBaseColumns && lengthStart + lengthsByteLength > base.byteLength) ||
+        (useCompressedBaseColumns && lengthStart + 4 > base.byteLength)
+    ) { return null; }
     if (prepared instanceof Uint32Array && prepared[0] === keyCount && prepared.length === 1 + filterWordCount(keyCount)) { return prepared; }
 
-    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + byteLength);
-    const lengths = new Uint16Array(base.buffer, base.byteOffset + lengthStart, keyCount);
+    let keyBytes;
+    if (useCompressedKeys) {
+        try {
+            keyBytes = decodeCompressedLookupKeys(base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedByteLength), byteLength, useZstdKeys);
+        } catch (_) {
+            return null;
+        }
+    } else {
+        keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + byteLength);
+    }
+    let lengths;
+    if (useCompressedBaseColumns) {
+        const compLen = new DataView(base.buffer, base.byteOffset + lengthStart, 4).getUint32(0, true);
+        if (compLen === 0 || lengthStart + 4 + compLen > base.byteLength) { return null; }
+        const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+        const rawColsLen = (Math.ceil((lengthsByteLength + rowCount * baseRowColumns * 2) / 4) * 4) + (sequenceKeyCount * 4);
+        let decodedCols;
+        try {
+            decodedCols = decodeCompressedLookupKeys(base.subarray(lengthStart + 4, lengthStart + 4 + compLen), rawColsLen, useZstdBaseColumns);
+        } catch (_) {
+            return null;
+        }
+        lengths = useU8KeyLengths ?
+            new Uint8Array(decodedCols.buffer, decodedCols.byteOffset, keyCount) :
+            new Uint16Array(decodedCols.buffer, decodedCols.byteOffset, keyCount);
+    } else {
+        lengths = useU8KeyLengths ?
+            new Uint8Array(base.buffer, base.byteOffset + lengthStart, keyCount) :
+            new Uint16Array(base.buffer, base.byteOffset + lengthStart, keyCount);
+    }
     const hashes = new Uint32Array(keyCount);
     let start = 0;
     for (let i = 0; i < keyCount; ++i) {
@@ -105,7 +165,12 @@ export function buildTermLookupFilterFromBase(base, prepared = null) {
  * @returns {boolean}
  */
 export function termLookupFilterMayContain(words, hash) {
-    const word = ((hash & (HASH_BUCKET_COUNT - 1)) * ((words.length - 1) / HASH_BUCKET_COUNT)) >>> 0;
+    const factor = (words.length - 1) / HASH_BUCKET_COUNT;
+    const word = ((hash & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
     const mask = hashMask(hash >>> 20);
-    return (words[1 + word] & mask) === mask;
+    if ((words[1 + word] & mask) !== mask) { return false; }
+    const h2 = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b) >>> 0;
+    const word2 = ((h2 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
+    const mask2 = (1 << ((h2 >>> 20) & 31)) | (1 << ((h2 >>> 25) & 31));
+    return (words[1 + word2] & mask2) === mask2;
 }

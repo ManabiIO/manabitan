@@ -202,4 +202,48 @@ describe('compact dense ZIP file map', () => {
         expect([...map.keys()]).toEqual(['first.png', 'third.png'])
         expect(map.get('first.png')).toBe(replacement)
     })
+
+    test('exports an independent compact directory copy until mutated or cleared', () => {
+        const map = fixture()
+        const snapshot = map.exportCompactDirectory()
+        expect(snapshot).not.toBeNull()
+        expect(snapshot?.count).toBe(3)
+        expect(snapshot?.metadata.length).toBe(18)
+        expect(snapshot?.filenames).toEqual(encoder.encode(filenames.join('')))
+        if (snapshot !== null) {
+            snapshot.filenames[0] = 0x5a
+            snapshot.metadata[0] = 9999
+        }
+        expect(map.get('first.png')).toMatchObject({filename: 'first.png', offset: 0})
+        // Reading one entry does not mutate the map.
+        expect(map.exportCompactDirectory()?.count).toBe(3)
+
+        const setMutated = fixture()
+        setMutated.set('extra.png', owned('extra.png'))
+        expect(setMutated.exportCompactDirectory()).toBeNull()
+
+        const deleteMutated = fixture()
+        deleteMutated.delete('second.png')
+        expect(deleteMutated.exportCompactDirectory()).toBeNull()
+
+        const cleared = fixture()
+        cleared.clear()
+        expect(cleared.exportCompactDirectory()).toBeNull()
+    })
+
+    test('filters first bytes and checks someKey without promoting or materializing entries', () => {
+        const map = fixture()
+        expect(map.getKeysMatchingFirstBytes(0x66, 0x74)).toEqual(['first.png', 'third.png'])
+        expect(map.getKeysMatchingFirstBytes(0x7a, 0x7a)).toEqual([])
+        expect(map.someKey((name) => name === 'second.png')).toBe(true)
+        expect(map.someKey((name) => name === 'missing.png')).toBe(false)
+        expect(Reflect.get(map, '_promoted')).toBe(false)
+        expect(materializedCount(map)).toBe(0)
+        // Keeps original key after caller mutates rawFilename on a materialized entry.
+        const first = map.get('first.png')
+        if (typeof first === 'undefined') { throw new Error('Missing first entry') }
+        /** @type {Uint8Array} */ (Reflect.get(first, 'rawFilename'))[0] = 0x78
+        expect(map.getKeysMatchingFirstBytes(0x66, 0x66)).toEqual(['first.png'])
+        expect([...map.keys()]).toEqual(filenames)
+    })
 })

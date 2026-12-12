@@ -37,6 +37,9 @@ export function copyMediaDiagnosticKeys(keys, byteLength) {
         const expressionLength = typeof expression === 'string' ? 0 : expression.byteLength;
         if (typeof expression === 'string') {
             (decodedKeys ??= new Map()).set(i, expression);
+        } else if (expressionLength <= 32) {
+            for (let k = 0; k < expressionLength; ++k) { bytes[offset + k] = expression[k]; }
+            offset += expressionLength;
         } else {
             bytes.set(expression, offset);
             offset += expressionLength;
@@ -46,7 +49,11 @@ export function copyMediaDiagnosticKeys(keys, byteLength) {
         if (typeof reading === 'string') {
             (decodedKeys ??= new Map()).set(i + 1, reading);
         } else if (reading !== expression) {
-            bytes.set(reading, offset);
+            if (readingLength <= 32) {
+                for (let k = 0; k < readingLength; ++k) { bytes[offset + k] = reading[k]; }
+            } else {
+                bytes.set(reading, offset);
+            }
             offset += readingLength;
         }
         const spanIndex = i * 2;

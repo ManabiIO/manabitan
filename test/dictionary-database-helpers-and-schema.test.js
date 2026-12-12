@@ -128,7 +128,7 @@ describe('dictionary-database-content-helpers', () => {
 describe('dictionary-database-schema', () => {
     test('schema DDL and index builders execute cleanly against SQLite', async () => {
         expect(CURRENT_DICTIONARY_SCHEMA_VERSION).toBe(10);
-        expect(MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION).toBe(13);
+        expect(MAX_SUPPORTED_DICTIONARY_SCHEMA_VERSION).toBe(14);
         expect(createDictionaryIndexesSql(false)).toEqual([]);
         expect(createDictionaryIndexesSql(true).length).toBeGreaterThan(0);
         expect(createDropDictionaryIndexesSql().length).toBeGreaterThan(createDictionaryIndexesSql(true).length);

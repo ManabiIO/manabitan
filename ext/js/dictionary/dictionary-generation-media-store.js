@@ -18,6 +18,9 @@
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {deferPromise} from '../core/utilities.js';
 import {safePerformance} from '../core/safe-performance.js';
+import {createImportIndexWorkerClient} from './term-record-import-index-worker-client.js';
+
+const MEDIA_WORKER_PERIODIC_FLUSH_BYTES = 48 * 1024 * 1024;
 
 const DIRECTORY = 'manabitan-dictionary-media-v1';
 const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -30,7 +33,26 @@ const ROW_CRC_OFFSET = 20;
 const MAX_ROWS = 300000;
 const MAX_DATA_BYTES = 256 * 1024 * 1024;
 const MAX_CONTENT_BYTES = 4 * 1024 * 1024;
+const SYNC_RANGE_SLICE_BYTES = 8 * 1024 * 1024;
 const DEFLATE_FLAG = 0x80000000;
+
+/**
+ * @param {FileSystemSyncAccessHandle} access
+ * @param {Uint8Array} bytes
+ * @param {number} position
+ * @throws {Error} If the synchronous access handle stops making progress.
+ */
+function writeAllSync(access, bytes, position) {
+    let written = 0;
+    while (written < bytes.byteLength) {
+        const view = written === 0 ? bytes : bytes.subarray(written);
+        const count = access.write(view, {at: position + written});
+        if (count <= 0) {
+            throw new Error('Short synchronous generation media write');
+        }
+        written += count;
+    }
+}
 
 /** @typedef {import('dictionary-importer').GenerationMediaDescriptor} GenerationMediaDescriptor */
 /** @typedef {{path: string, packedOffset: number, packedLength: number, compressionMethod: number, uncompressedLength: number, signature: number}} SourceMediaRange */
@@ -179,9 +201,10 @@ function createGenerationMediaIndexLayout(count, getPath) {
  * need their empty marker checksum recomputed.
  * @param {GenerationMediaIndex} plan
  * @param {Iterable<string>} paths
+ * @param {boolean} [allowDuplicates=false]
  * @returns {GenerationMediaIndex|null}
  */
-export function restrictGenerationMediaIndex({descriptor, index}, paths) {
+export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDuplicates = false) {
     if (!isGenerationMediaDescriptor(descriptor) || index.length !== descriptor.slotCount * ROW_BYTES) { return null; }
     const source = new DataView(index.buffer, index.byteOffset, index.byteLength);
     const keep = new Uint8Array(descriptor.slotCount);
@@ -191,11 +214,18 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths) {
         if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
         const slot = id - descriptor.firstId;
         const row = slot * ROW_BYTES;
-        if (source.getUint32(row, true) === 0 || keep[slot] !== 0 || source.getUint32(row + ROW_ID_OFFSET, true) !== id) { return null; }
+        if (source.getUint32(row, true) === 0 || source.getUint32(row + ROW_ID_OFFSET, true) !== id) { return null; }
+        if (keep[slot] !== 0) {
+            if (allowDuplicates) { continue; }
+            return null;
+        }
         keep[slot] = 1;
         ++count;
     }
     if (count === 0 || count > descriptor.count) { return null; }
+    if (count === descriptor.slotCount) {
+        return {descriptor: {...descriptor, count}, index};
+    }
     // Reuse the immutable index when all occupied slots remain. Copy only
     // before dropping the first occupied slot so the prepared source stays
     // unchanged while avoiding an unnecessary full-index allocation.
@@ -314,13 +344,16 @@ function isMediaRange(offset, length, outputLength, method, dataBytes) {
     (method === 8 || (method === 0 && length === outputLength));
 }
 
-const crcTable = Uint32Array.from({length: 256}, (_, byte) => {
+const crcTable0 = Uint32Array.from({length: 256}, (_, byte) => {
     let value = byte;
     for (let bit = 0; bit < 8; ++bit) {
         value = (value >>> 1) ^ ((value & 1) === 0 ? 0 : 0xedb88320);
     }
     return value;
 });
+const crcTable1 = Uint32Array.from({length: 256}, (_, i) => (crcTable0[i] >>> 8) ^ crcTable0[crcTable0[i] & 0xff]);
+const crcTable2 = Uint32Array.from({length: 256}, (_, i) => (crcTable1[i] >>> 8) ^ crcTable0[crcTable1[i] & 0xff]);
+const crcTable3 = Uint32Array.from({length: 256}, (_, i) => (crcTable2[i] >>> 8) ^ crcTable0[crcTable2[i] & 0xff]);
 
 /**
  * @param {Uint8Array} bytes
@@ -330,7 +363,18 @@ const crcTable = Uint32Array.from({length: 256}, (_, byte) => {
  */
 export function computeGenerationMediaCrc(bytes, start = 0, end = bytes.length) {
     let crc = 0xffffffff;
-    for (let i = start; i < end; ++i) { crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 0xff]; }
+    let i = start;
+    const end4 = end - 3;
+    for (; i < end4; i += 4) {
+        crc ^= bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24);
+        crc = (
+            crcTable3[crc & 0xff] ^
+            crcTable2[(crc >>> 8) & 0xff] ^
+            crcTable1[(crc >>> 16) & 0xff] ^
+            crcTable0[crc >>> 24]
+        );
+    }
+    for (; i < end; ++i) { crc = (crc >>> 8) ^ crcTable0[(crc ^ bytes[i]) & 0xff]; }
     return (~crc) >>> 0;
 }
 
@@ -446,7 +490,7 @@ export class DictionaryGenerationMediaStore {
      * called with the completed, CRC-checked index.
      * @param {string} generationId
      * @param {Omit<GenerationMediaDescriptor, 'dataBytes'>} geometry
-     * @returns {{promise: Promise<void>, appendRange: (offset: number, blob: Blob) => Promise<void>, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
+     * @returns {{promise: Promise<void>, appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
      * @throws {Error} If the staging geometry is invalid.
      */
     stageRanges(generationId, geometry) {
@@ -464,18 +508,120 @@ export class DictionaryGenerationMediaStore {
         let cancelled = false;
         let selected = false;
         let expectedOffset = 0;
+        let preallocatedTotalBytes = 0;
+        /** @type {Array<{start: number, end: number}>} */
+        const writtenRanges = [];
         const metrics = {setupMs: 0, payloadWriteMs: 0, indexWriteMs: 0, closeMs: 0, fileSnapshotMs: 0, headerValidationMs: 0, totalMs: 0};
         const startedAt = safePerformance.now();
         let writable = /** @type {FileSystemWritableFileStream|null} */ (null);
+        let syncAccess = /** @type {FileSystemSyncAccessHandle|null} */ (null);
+        let workerClient = /** @type {import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null} */ (null);
+        let workerWriter = /** @type {import('./term-record-import-index-worker-client.js').WorkerImportIndexWriter|null} */ (null);
+        let workerTruncatedSize = 0;
+        let payloadFlushQueued = false;
         let closed = false;
+        const abortWriter = async (/** @type {unknown} */ reason) => {
+            if (closed) { return; }
+            if (workerWriter !== null) {
+                closed = true;
+                const writer = workerWriter;
+                const client = workerClient;
+                workerWriter = null;
+                workerClient = null;
+                try {
+                    await writer.abort();
+                } finally {
+                    client?.dispose();
+                }
+                return;
+            }
+            if (workerClient !== null) {
+                workerClient.dispose();
+                workerClient = null;
+            }
+            if (syncAccess !== null) {
+                closed = true;
+                try { syncAccess.truncate(0); } catch (_) { /* Rollback unlinks this unpublished file. */ }
+                syncAccess.close();
+                return;
+            }
+            if (writable !== null) {
+                closed = true;
+                await (typeof reason === 'undefined' ? writable.abort() : writable.abort(reason));
+            }
+        };
         let writeChain = Promise.resolve().then(async () => {
             if (cancelled) { return; }
-            const directory = await this._getDirectory(true);
-            if (cancelled) { return; }
-            if (directory === null) { throw new Error('Dictionary media requires OPFS'); }
-            const handle = await directory.getFileHandle(generationId + '.bin', {create: true});
-            if (cancelled) { return; }
-            writable = await handle.createWritable();
+            const canTryWorker = typeof Worker === 'function' && typeof FileSystemFileHandle === 'function';
+            const clientPromise = canTryWorker ? createImportIndexWorkerClient() : Promise.resolve(null);
+            let handle;
+            try {
+                const directory = await this._getDirectory(true);
+                if (cancelled) {
+                    (await clientPromise)?.dispose();
+                    return;
+                }
+                if (directory === null) {
+                    throw new Error('Dictionary media requires OPFS');
+                }
+                handle = await directory.getFileHandle(generationId + '.bin', {create: true});
+            } catch (error) {
+                (await clientPromise)?.dispose();
+                throw error;
+            }
+            if (cancelled) {
+                (await clientPromise)?.dispose();
+                return;
+            }
+            const client = await clientPromise;
+            if (cancelled) {
+                client?.dispose();
+                return;
+            }
+            if (
+                client !== null &&
+                handle instanceof FileSystemFileHandle &&
+                typeof handle.createSyncAccessHandle === 'function'
+            ) {
+                workerClient = client;
+                const opened = await client.open(handle, MEDIA_WORKER_PERIODIC_FLUSH_BYTES);
+                if (opened !== null) {
+                    if (cancelled) {
+                        closed = true;
+                        workerClient = null;
+                        try {
+                            await opened.abort();
+                        } finally {
+                            client.dispose();
+                        }
+                        return;
+                    }
+                    workerWriter = opened;
+                    metrics.setupMs = safePerformance.now() - startedAt;
+                    return;
+                }
+                workerClient = null;
+                client.dispose();
+            } else {
+                client?.dispose();
+            }
+            if (typeof handle.createSyncAccessHandle === 'function') {
+                try {
+                    syncAccess = await handle.createSyncAccessHandle();
+                } catch (error) {
+                    if (!(error instanceof Error) || error.name !== 'NotSupportedError') { throw error; }
+                }
+                if (cancelled && syncAccess !== null) {
+                    const opened = syncAccess;
+                    syncAccess = null;
+                    closed = true;
+                    opened.close();
+                    return;
+                }
+            }
+            if (syncAccess === null) {
+                writable = await handle.createWritable();
+            }
             metrics.setupMs = safePerformance.now() - startedAt;
         });
         // Setup starts before callers know whether range staging is usable. Keep
@@ -484,23 +630,172 @@ export class DictionaryGenerationMediaStore {
         writeChain.catch(() => {});
         /**
          * @param {number} offset
-         * @param {Blob} blob
+         * @param {Blob|Uint8Array} data
+         * @param {number} [expectedTotalBytes]
          * @returns {Promise<void>}
          * @throws {Error} If this range is invalid or the writer fails.
          */
-        const appendRange = (offset, blob) => {
+        const appendRange = (offset, data, expectedTotalBytes) => {
+            const isBlob = data instanceof Blob;
+            const isBytes = data instanceof Uint8Array && data.buffer instanceof ArrayBuffer && Reflect.get(data.buffer, 'resizable') !== true;
+            const allowDisjoint = typeof expectedTotalBytes === 'number' && Number.isSafeInteger(expectedTotalBytes) && expectedTotalBytes > 0 && expectedTotalBytes <= MAX_DATA_BYTES;
+            const size = isBlob ? data.size : (isBytes ? data.byteLength : 0);
             if (
-                cancelled || selected || !Number.isSafeInteger(offset) || offset !== expectedOffset ||
-                !(blob instanceof Blob) || blob.size <= 0 || expectedOffset + blob.size > MAX_DATA_BYTES
+                cancelled || selected || !Number.isSafeInteger(offset) || offset < 0 ||
+                (!isBlob && !isBytes) || size <= 0 || offset + size > MAX_DATA_BYTES ||
+                (!allowDisjoint && offset !== expectedOffset) ||
+                (allowDisjoint && offset + size > expectedTotalBytes)
             ) {
                 return Promise.reject(new Error('Invalid generation media source range'));
             }
-            expectedOffset += blob.size;
+            const end = offset + size;
+            let insertAt = writtenRanges.length;
+            for (let i = 0; i < writtenRanges.length; ++i) {
+                if (end <= writtenRanges[i].start) {
+                    insertAt = i;
+                    break;
+                }
+                if (offset < writtenRanges[i].end) {
+                    return Promise.reject(new Error('Invalid generation media source range'));
+                }
+            }
+            const mergePrev = insertAt > 0 && writtenRanges[insertAt - 1].end === offset;
+            const mergeNext = insertAt < writtenRanges.length && writtenRanges[insertAt].start === end;
+            if (mergePrev && mergeNext) {
+                writtenRanges[insertAt - 1].end = writtenRanges[insertAt].end;
+                writtenRanges.splice(insertAt, 1);
+            } else if (mergePrev) {
+                writtenRanges[insertAt - 1].end = end;
+            } else if (mergeNext) {
+                writtenRanges[insertAt].start = offset;
+            } else {
+                writtenRanges.splice(insertAt, 0, {start: offset, end});
+            }
+            if (!allowDisjoint) {
+                expectedOffset = end;
+            } else if (expectedTotalBytes > preallocatedTotalBytes) {
+                preallocatedTotalBytes = expectedTotalBytes;
+            }
+            const payloadComplete = (
+                allowDisjoint &&
+                writtenRanges.length === 1 &&
+                writtenRanges[0].start === 0 &&
+                writtenRanges[0].end === preallocatedTotalBytes
+            );
             const queued = writeChain.then(async () => {
                 if (cancelled) { return; }
+                if (workerWriter !== null) {
+                    const start = safePerformance.now();
+                    const desiredEnd = payloadOffset + Math.max(end, preallocatedTotalBytes);
+                    /** @type {Promise<void>|null} */
+                    let truncPromise = null;
+                    if (desiredEnd > workerTruncatedSize) {
+                        workerTruncatedSize = desiredEnd;
+                        truncPromise = workerWriter.truncate(desiredEnd);
+                        void truncPromise.catch(() => {});
+                    }
+                    if (isBytes) {
+                        const seekPromise = workerWriter.seek(payloadOffset + offset);
+                        void seekPromise.catch(() => {});
+                        const owned = (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) ?
+                            data :
+                            Uint8Array.from(data);
+                        const writePromise = workerWriter.writeOwnedChunks([owned]);
+                        void writePromise.catch(() => {});
+                        if (payloadComplete && !payloadFlushQueued) {
+                            payloadFlushQueued = true;
+                            void workerWriter.flush().catch(() => {});
+                        }
+                        if (truncPromise !== null) { await truncPromise; }
+                        await seekPromise;
+                        await writePromise;
+                        metrics.payloadWriteMs += safePerformance.now() - start;
+                        return;
+                    }
+                    const blobData = /** @type {Blob} */ (data);
+                    const totalSize = blobData.size;
+                    let pos = 0;
+                    /** @type {Promise<ArrayBuffer>|null} */
+                    let nextSlice = totalSize <= SYNC_RANGE_SLICE_BYTES ?
+                        blobData.arrayBuffer() :
+                        blobData.slice(0, SYNC_RANGE_SLICE_BYTES).arrayBuffer();
+                    try {
+                        while (nextSlice !== null) {
+                            const currentPos = pos;
+                            const currentEnd = Math.min(totalSize, currentPos + SYNC_RANGE_SLICE_BYTES);
+                            const currentPromise = nextSlice;
+                            pos = currentEnd;
+                            nextSlice = pos < totalSize ?
+                                blobData.slice(pos, Math.min(totalSize, pos + SYNC_RANGE_SLICE_BYTES)).arrayBuffer() :
+                                null;
+                            if (nextSlice !== null) { void nextSlice.catch(() => {}); }
+                            const buffer = await currentPromise;
+                            if (cancelled) { return; }
+                            const chunk = new Uint8Array(buffer);
+                            if (chunk.byteLength !== currentEnd - currentPos) {
+                                throw new Error('Incomplete generation media source range read');
+                            }
+                            const seekPromise = workerWriter.seek(payloadOffset + offset + currentPos);
+                            void seekPromise.catch(() => {});
+                            await workerWriter.writeOwnedChunks([chunk]);
+                            await seekPromise;
+                        }
+                        if (truncPromise !== null) { await truncPromise; }
+                        if (payloadComplete && !payloadFlushQueued) {
+                            payloadFlushQueued = true;
+                            void workerWriter.flush().catch(() => {});
+                        }
+                    } finally {
+                        if (nextSlice !== null) { await nextSlice.catch(() => {}); }
+                    }
+                    metrics.payloadWriteMs += safePerformance.now() - start;
+                    return;
+                }
+                if (syncAccess !== null) {
+                    const start = safePerformance.now();
+                    const desiredEnd = payloadOffset + Math.max(end, preallocatedTotalBytes);
+                    if (syncAccess.getSize() < desiredEnd) {
+                        syncAccess.truncate(desiredEnd);
+                    }
+                    if (isBytes) {
+                        writeAllSync(syncAccess, data, payloadOffset + offset);
+                        metrics.payloadWriteMs += safePerformance.now() - start;
+                        return;
+                    }
+                    const blobData = /** @type {Blob} */ (data);
+                    const totalSize = blobData.size;
+                    let pos = 0;
+                    /** @type {Promise<ArrayBuffer>|null} */
+                    let nextSlice = totalSize <= SYNC_RANGE_SLICE_BYTES ?
+                        blobData.arrayBuffer() :
+                        blobData.slice(0, SYNC_RANGE_SLICE_BYTES).arrayBuffer();
+                    try {
+                        while (nextSlice !== null) {
+                            const currentPos = pos;
+                            const currentEnd = Math.min(totalSize, currentPos + SYNC_RANGE_SLICE_BYTES);
+                            const currentPromise = nextSlice;
+                            pos = currentEnd;
+                            nextSlice = pos < totalSize ?
+                                blobData.slice(pos, Math.min(totalSize, pos + SYNC_RANGE_SLICE_BYTES)).arrayBuffer() :
+                                null;
+                            if (nextSlice !== null) { void nextSlice.catch(() => {}); }
+                            const buffer = await currentPromise;
+                            if (cancelled) { return; }
+                            const chunk = new Uint8Array(buffer);
+                            if (chunk.byteLength !== currentEnd - currentPos) {
+                                throw new Error('Incomplete generation media source range read');
+                            }
+                            writeAllSync(syncAccess, chunk, payloadOffset + offset + currentPos);
+                        }
+                    } finally {
+                        if (nextSlice !== null) { await nextSlice.catch(() => {}); }
+                    }
+                    metrics.payloadWriteMs += safePerformance.now() - start;
+                    return;
+                }
                 if (writable === null) { throw new Error('Generation media range writer is unavailable'); }
                 const start = safePerformance.now();
-                await writable.write({type: 'write', position: payloadOffset + offset, data: blob});
+                await writable.write({type: 'write', position: payloadOffset + offset, data});
                 metrics.payloadWriteMs += safePerformance.now() - start;
             });
             writeChain = queued;
@@ -515,21 +810,66 @@ export class DictionaryGenerationMediaStore {
                 }
                 await writeChain;
                 if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
-                if (writable === null || expectedOffset !== selectedPrefix.descriptor.dataBytes) {
+                const coversExactSpan = (
+                    writtenRanges.length === 1 &&
+                    writtenRanges[0].start === 0 &&
+                    writtenRanges[0].end === selectedPrefix.descriptor.dataBytes
+                );
+                if ((writable === null && syncAccess === null && workerWriter === null) || !coversExactSpan) {
                     throw new Error('Generation media source ranges do not match the validated span');
                 }
-                let t = safePerformance.now();
-                await writable.truncate(payloadOffset + selectedPrefix.descriptor.dataBytes);
-                await writable.write({type: 'write', position: 0, data: selectedPrefix.prefix});
-                metrics.indexWriteMs = safePerformance.now() - t;
-                t = safePerformance.now();
-                await writable.close();
-                metrics.closeMs = safePerformance.now() - t;
-                closed = true;
+                if (workerWriter !== null) {
+                    let t = safePerformance.now();
+                    const prefixBytes = new Uint8Array(await selectedPrefix.prefix.arrayBuffer());
+                    if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                    const finalSize = payloadOffset + selectedPrefix.descriptor.dataBytes;
+                    if (workerTruncatedSize !== finalSize) {
+                        workerTruncatedSize = finalSize;
+                        await workerWriter.truncate(finalSize);
+                    }
+                    const seekPromise = workerWriter.seek(0);
+                    void seekPromise.catch(() => {});
+                    await workerWriter.writeOwnedChunks([prefixBytes]);
+                    await seekPromise;
+                    metrics.indexWriteMs = safePerformance.now() - t;
+                    t = safePerformance.now();
+                    const writer = workerWriter;
+                    const client = workerClient;
+                    workerWriter = null;
+                    workerClient = null;
+                    closed = true;
+                    try {
+                        await writer.close();
+                    } finally {
+                        client?.dispose();
+                    }
+                    metrics.closeMs = safePerformance.now() - t;
+                } else if (syncAccess !== null) {
+                    let t = safePerformance.now();
+                    const prefixBytes = new Uint8Array(await selectedPrefix.prefix.arrayBuffer());
+                    if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                    syncAccess.truncate(payloadOffset + selectedPrefix.descriptor.dataBytes);
+                    writeAllSync(syncAccess, prefixBytes, 0);
+                    metrics.indexWriteMs = safePerformance.now() - t;
+                    t = safePerformance.now();
+                    syncAccess.flush();
+                    syncAccess.close();
+                    metrics.closeMs = safePerformance.now() - t;
+                    closed = true;
+                } else if (writable !== null) {
+                    let t = safePerformance.now();
+                    await writable.truncate(payloadOffset + selectedPrefix.descriptor.dataBytes);
+                    await writable.write({type: 'write', position: 0, data: selectedPrefix.prefix});
+                    metrics.indexWriteMs = safePerformance.now() - t;
+                    t = safePerformance.now();
+                    await writable.close();
+                    metrics.closeMs = safePerformance.now() - t;
+                    closed = true;
+                }
                 const directory = await this._getDirectory(false);
                 if (directory === null) { throw new Error('Missing generation media directory'); }
                 const handle = await directory.getFileHandle(generationId + '.bin');
-                t = safePerformance.now();
+                let t = safePerformance.now();
                 const file = await handle.getFile();
                 metrics.fileSnapshotMs = safePerformance.now() - t;
                 t = safePerformance.now();
@@ -537,19 +877,17 @@ export class DictionaryGenerationMediaStore {
                 metrics.headerValidationMs = safePerformance.now() - t;
                 metrics.totalMs = safePerformance.now() - startedAt;
             } catch (error) {
-                if (writable !== null && !closed) {
-                    closed = true;
+                if ((writable !== null || syncAccess !== null || workerWriter !== null || workerClient !== null) && !closed) {
                     try {
-                        await writable.abort(error);
+                        await abortWriter(error);
                     } catch (abortError) {
                         throw new AggregateError([error, abortError], 'Generation media range write and abort failed');
                     }
                 }
                 throw error;
             } finally {
-                if (writable !== null && !closed) {
-                    closed = true;
-                    await writable.abort();
+                if ((writable !== null || syncAccess !== null || workerWriter !== null || workerClient !== null) && !closed) {
+                    await abortWriter(void 0);
                 }
             }
         })();

@@ -54,16 +54,54 @@ self.addEventListener('message', (event) => {
 /** @param {MessageEvent} event */
 async function compressContent(event) {
     const rawData = /** @type {unknown} */ (event.data);
-    const data = /** @type {{id?: unknown, content?: unknown, source?: unknown, sourceOffsets?: unknown, sourceLengths?: unknown, contentBytes?: unknown, dictName?: unknown, wrap?: unknown, notifySourceConsumed?: unknown, compressionExperiments?: import('dictionary-importer').ImportExperiments}} */ (rawData);
+    const data = /** @type {{id?: unknown, content?: unknown, source?: unknown, sourceOffsets?: unknown, sourceLengths?: unknown, contentBytes?: unknown, blockLengths?: unknown, dictName?: unknown, wrap?: unknown, notifySourceConsumed?: unknown, compressionExperiments?: import('dictionary-importer').ImportExperiments}} */ (rawData);
     const id = typeof data?.id === 'number' ? data.id : -1;
     let sourceConsumed = false;
     try {
         // eslint-disable-next-line @stylistic/semi
         if (initialization === null) { throw new Error('Compression worker is not initialized') }
-        const {compressTermContentZstd, compressWrappedTermContentZstd, finishWrappedTermContentZstdSpans, prepareWrappedTermContentZstdSpans} = await modulePromise;
+        const {
+            compressTermContentZstd,
+            compressWrappedTermContentZstd,
+            finishWrappedTermContentZstdSpans,
+            finishWrappedTermContentZstdSpansBatch,
+            prepareWrappedTermContentZstdSpans,
+            prepareWrappedTermContentZstdSpansBatch,
+        } = await modulePromise;
         await initialization;
         const dictName = typeof data.dictName === 'string' ? data.dictName : null;
         const options = data.compressionExperiments ?? {};
+        if (
+            data.source instanceof Uint8Array &&
+            data.sourceOffsets instanceof Uint32Array &&
+            data.sourceLengths instanceof Uint32Array &&
+            data.blockLengths instanceof Uint32Array
+        ) {
+            if (data.wrap !== true) { throw new TypeError('Batched span compression requires a wrapped output'); }
+            if (data.sourceOffsets.length !== data.sourceLengths.length || data.blockLengths.length === 0) {
+                throw new RangeError('Compression worker batched span input is invalid');
+            }
+            const prepared = prepareWrappedTermContentZstdSpansBatch(
+                data.source,
+                data.sourceOffsets,
+                data.sourceLengths,
+                data.blockLengths,
+                dictName,
+                options,
+            );
+            sourceConsumed = true;
+            if (data.notifySourceConsumed !== false) { self.postMessage({type: 'source-consumed', id}); }
+            const {bytes, blockCompressedLengths, envelopeMs} = finishWrappedTermContentZstdSpansBatch(prepared);
+            const compressed = (
+                bytes.buffer instanceof ArrayBuffer &&
+                bytes.byteOffset === 0 &&
+                bytes.byteLength === bytes.buffer.byteLength
+            ) ?
+                bytes.buffer :
+                Uint8Array.from(bytes).buffer;
+            self.postMessage({id, compressed, blockCompressedLengths, envelopeMs}, [compressed, blockCompressedLengths.buffer]);
+            return;
+        }
         /** @type {{bytes: Uint8Array, envelopeMs: number}} */
         let result;
         if (

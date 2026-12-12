@@ -375,7 +375,7 @@ describe('TermContentBlockStore', () => {
 
         database.setImportOptimizationFlags({termContentBlockTargetBytes: null});
         expect(database.getTermContentDiagnostics().blockStore).toMatchObject({
-            blockTargetBytes: 1024 * 1024,
+            blockTargetBytes: 256 * 1024,
         });
     });
     test('finishes a reserved checksum envelope without replacing its buffer', () => {
@@ -1642,5 +1642,131 @@ describe('compression flag storage propagation', () => {
         expect(db._termContentBlockStore.getDiagnostics().compressionExperiments).toMatchObject({experimentalGenericSpanCompression: false});
         db.setImportOptimizationFlags();
         expect(db._termContentBlockStore.getDiagnostics().compressionExperiments).toMatchObject({experimentalGenericSpanCompression: true});
+    });
+});
+
+describe('precompressed term content blocks', () => {
+    test('appends multi-batch contiguous MBC2 blocks directly and reads back entries', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore);
+        const e0 = new Uint8Array([10, 20, 30, 40]);
+        const e1 = new Uint8Array([50, 60]);
+        const e2 = new Uint8Array([70, 80, 90]);
+        const b0Raw = new Uint8Array([...e0, ...e1]);
+        const b0 = wrapCompressedTermContentBlock(b0Raw);
+        const b1 = wrapCompressedTermContentBlock(e2);
+        const batch0 = new Uint8Array(b0.byteLength + b1.byteLength);
+        batch0.set(b0, 0);
+        batch0.set(b1, b0.byteLength);
+        const result = await blockStore.tryAppendPrecompressedBlocks({
+            compressionDictName: null,
+            blockBatches: [batch0],
+            blockBatchCounts: new Uint32Array([2]),
+            blockCompressedLengths: new Uint32Array([b0.byteLength, b1.byteLength]),
+            blockUncompressedLengths: new Uint32Array([b0Raw.byteLength, e2.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 2, 3]),
+            uniqueLengths: new Uint32Array([e0.byteLength, e1.byteLength, e2.byteLength]),
+            uncompressedBytes: b0Raw.byteLength + e2.byteLength,
+            compressedBytes: batch0.byteLength,
+            packMs: 1,
+            compressMs: 2,
+            envelopeMs: 0,
+        }, true);
+        expect(result).not.toBeNull();
+        expect(result?.contentDictName).toBe('raw-block-v3');
+        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[0]), e0.byteLength, 'raw-block-v3')).toStrictEqual(e0);
+        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[1]), e1.byteLength, 'raw-block-v3')).toStrictEqual(e1);
+        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[2]), e2.byteLength, 'raw-block-v3')).toStrictEqual(e2);
+        const batch = await blockStore.readDetailedBatch([
+            {contentOffset: /** @type {number} */ (result?.contentOffsets[0]), contentLength: e0.byteLength, contentDictName: 'raw-block-v3'},
+            {contentOffset: /** @type {number} */ (result?.contentOffsets[2]), contentLength: e2.byteLength, contentDictName: 'raw-block-v3'},
+        ]);
+        expect(batch.map((item) => (item.status === 'ok' ? item.bytes : null))).toStrictEqual([e0, e2]);
+    });
+
+    test('keeps raw-block-v3 consistent when a session falls back from precompressed blocks to span appends', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const e0 = new TextEncoder().encode('precompressed-entry-0'.repeat(8));
+        const b0 = wrapCompressedTermContentBlock(e0);
+        const first = await session.appendPrecompressedBlocks('JMnedict', {
+            compressionDictName: null,
+            blockBatches: [b0],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([b0.byteLength]),
+            blockUncompressedLengths: new Uint32Array([e0.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([e0.byteLength]),
+            uncompressedBytes: e0.byteLength,
+            compressedBytes: b0.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        });
+        expect(first?.contentDictName).toBe('raw-block-v3');
+        const e1 = new TextEncoder().encode('fallback-entry-1'.repeat(8));
+        const second = await session.appendSpans(
+            'JMnedict',
+            e1,
+            new Uint32Array([0]),
+            new Uint32Array([e1.byteLength]),
+            null,
+        );
+        expect(second?.contentDictName).toBe('raw-block-v3');
+        expect(await blockStore.read(/** @type {number} */ (second?.contentOffsets[0]), e1.byteLength, 'raw-block-v3')).toStrictEqual(e1);
+        session.close();
+    });
+
+    test('returns null for small unforced inputs and rejects bad magic or length sums', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore);
+        const b0 = wrapCompressedTermContentBlock(new Uint8Array([1, 2, 3, 4]));
+        await expect(blockStore.tryAppendPrecompressedBlocks({
+            compressionDictName: null,
+            blockBatches: [b0],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([b0.byteLength]),
+            blockUncompressedLengths: new Uint32Array([4]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([4]),
+            uncompressedBytes: 4,
+            compressedBytes: b0.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        }, false)).resolves.toBeNull();
+
+        const corrupt = new Uint8Array(b0);
+        corrupt[0] ^= 0xff;
+        await expect(blockStore.tryAppendPrecompressedBlocks({
+            compressionDictName: null,
+            blockBatches: [corrupt],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([corrupt.byteLength]),
+            blockUncompressedLengths: new Uint32Array([4]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([4]),
+            uncompressedBytes: 4,
+            compressedBytes: corrupt.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        }, true)).rejects.toThrow('invalid envelope magic');
+
+        await expect(blockStore.tryAppendPrecompressedBlocks({
+            compressionDictName: null,
+            blockBatches: [b0],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([b0.byteLength]),
+            blockUncompressedLengths: new Uint32Array([5]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([4]),
+            uncompressedBytes: 5,
+            compressedBytes: b0.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        }, true)).rejects.toThrow('length mismatch');
     });
 });

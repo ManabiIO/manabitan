@@ -6422,6 +6422,21 @@ null;
      * @returns {Promise<void>}
      */
     async _setDictionaryImportMode(active, ownerId, frontendPending = false) {
+        if (
+            this._setDictionaryImportModePromise === null &&
+            !active &&
+            typeof ownerId === 'string' &&
+            !frontendPending &&
+            /^[a-zA-Z0-9:_-]{1,128}$/.test(ownerId) &&
+            this._dictionaryImportOwners?.has(ownerId) !== true &&
+            (this._dictionaryImportOwners?.size ?? 0) === 0 &&
+            !this._deferredDictionaryRefreshDuringImport &&
+            (this._pendingDatabaseUpdatedNotifications?.length ?? 0) === 0 &&
+            this._dictionaryImportOwnerPublications?.has(ownerId) !== true
+        ) {
+            this._setTermContentOptimizationHold(ownerId, false);
+            return;
+        }
         while (this._setDictionaryImportModePromise !== null) {
             try {
                 await this._setDictionaryImportModePromise;

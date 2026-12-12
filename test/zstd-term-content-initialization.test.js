@@ -370,12 +370,13 @@ describe('term content zstd initialization', () => {
                     compressWrappedTermContentZstdBatch(contents, 'jmdict');
                 return {sourceConsumed: Promise.resolve(), completion};
             }
+            const spanLength = 512 * 1024;
             return beginCompressWrappedTermContentZstdSpansBatch(
-                new Uint8Array(new SharedArrayBuffer(8)),
-                Uint32Array.of(0, 4),
-                Uint32Array.of(4, 4),
+                new Uint8Array(new SharedArrayBuffer(spanLength * 2)),
+                Uint32Array.of(0, spanLength),
+                Uint32Array.of(spanLength, spanLength),
                 Uint32Array.of(0, 1, 2),
-                Uint32Array.of(4, 4),
+                Uint32Array.of(spanLength, spanLength),
                 'jmdict',
             );
         };

@@ -119,7 +119,8 @@ describe('DictionaryImporter built-in bank prefix filtering', () => {
         expect(result.kanjiFiles).toEqual(['kanji_bank_1.json'])
         const entries = /** @type {Map<string, unknown>} */ (Reflect.get(map, '_entries'))
         for (const name of ['img/cc1.webp', 'img/cc2.webp', 'index.json']) {
-            expect(typeof entries.get(name)).toBe('number')
+            expect(map.hasUnmaterializedEntry(name)).toBe(true)
+            expect(entries.has(name)).toBe(false)
         }
     })
 

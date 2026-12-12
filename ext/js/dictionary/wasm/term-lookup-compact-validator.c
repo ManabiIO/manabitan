@@ -16,6 +16,9 @@
  */
 
 #include <stdint.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 enum { MISSING = UINT16_MAX };
 
@@ -101,8 +104,18 @@ static int validate_postings(const uint16_t *rows, unsigned postings_count,
     return 1;
 }
 
-// Compare four uint16_t slots at a time without requiring eight-byte alignment.
 static int all_u16_equal(const uint16_t *values, unsigned count, uint16_t value) {
+#ifdef __wasm_simd128__
+    const v128_t target = wasm_u16x8_splat(value);
+    while (count >= 8) {
+        const v128_t chunk = wasm_v128_load(values);
+        if (!wasm_i16x8_all_true(wasm_i16x8_eq(chunk, target))) {
+            return 0;
+        }
+        values += 8;
+        count -= 8;
+    }
+#endif
     const uint64_t repeated = UINT64_C(0x0001000100010001) * value;
     while (count >= 4) {
         uint64_t word;
@@ -121,6 +134,39 @@ static int all_u16_equal(const uint16_t *values, unsigned count, uint16_t value)
     return 1;
 }
 
+static unsigned count_u16_not_missing(const uint16_t *values, unsigned count) {
+    unsigned found = 0;
+    unsigned i = 0;
+#ifdef __wasm_simd128__
+    const v128_t missing = wasm_u16x8_splat(MISSING);
+    const v128_t ones = wasm_u16x8_splat(1);
+    const v128_t zero = wasm_i32x4_splat(0);
+    while (i + 8 <= count) {
+        // Accumulate up to 65535 per lane safely in chunks of 4096 vectors (32768 elements)
+        unsigned chunk_end = i + 32768;
+        if (chunk_end > count) { chunk_end = count; }
+        v128_t acc = zero;
+        for (; i + 8 <= chunk_end; i += 8) {
+            const v128_t chunk = wasm_v128_load(values + i);
+            const v128_t ne = wasm_i16x8_ne(chunk, missing);
+            acc = wasm_i16x8_add(acc, wasm_v128_and(ne, ones));
+        }
+        const v128_t sum32 = wasm_i32x4_add(
+            wasm_u32x4_extend_low_u16x8(acc),
+            wasm_u32x4_extend_high_u16x8(acc)
+        );
+        found += wasm_u32x4_extract_lane(sum32, 0) +
+            wasm_u32x4_extract_lane(sum32, 1) +
+            wasm_u32x4_extract_lane(sum32, 2) +
+            wasm_u32x4_extract_lane(sum32, 3);
+    }
+#endif
+    for (; i < count; ++i) {
+        found += values[i] != MISSING;
+    }
+    return found;
+}
+
 #define U16(field) ((const uint16_t *)(uintptr_t)index->field)
 
 int validateCompactIndex(const CompactIndex *index) {
@@ -128,53 +174,67 @@ int validateCompactIndex(const CompactIndex *index) {
     uint8_t *sequence_seen = key_seen + index->key_count;
     uint8_t *row_seen = sequence_seen + index->sequence_count;
     unsigned scratch_size = index->key_count + index->sequence_count + index->row_count;
-    for (unsigned i = 0; i < scratch_size; ++i) {
-        key_seen[i] = 0;
+    unsigned zi = 0;
+#ifdef __wasm_simd128__
+    const v128_t zvec = wasm_i32x4_splat(0);
+    for (; zi + 64 <= scratch_size; zi += 64) {
+        wasm_v128_store(key_seen + zi, zvec);
+        wasm_v128_store(key_seen + zi + 16, zvec);
+        wasm_v128_store(key_seen + zi + 32, zvec);
+        wasm_v128_store(key_seen + zi + 48, zvec);
+    }
+    for (; zi + 16 <= scratch_size; zi += 16) {
+        wasm_v128_store(key_seen + zi, zvec);
+    }
+#endif
+    for (; zi < scratch_size; ++zi) {
+        key_seen[zi] = 0;
     }
 
     const int no_reading_postings = index->reading_rows_count == 0;
+    const int omitted_readings = no_reading_postings && index->reading_keys == 0 && index->reading_offsets == 0;
+    const int uniform_sequence = index->sequence_slots == 0;
+    if (uniform_sequence &&
+        (index->sequence_count > 1 ||
+            (index->sequence_count == 1 && ((const int32_t *)(uintptr_t)index->sequence_keys)[0] < 0))) {
+        return 0;
+    }
     if (!validate_key_chains(
             U16(key_heads), index->key_slots, U16(key_next), index->key_count, key_seen) ||
         !validate_postings(
             U16(expression_rows), index->row_count, U16(expression_offsets),
             index->key_count, U16(expression_keys), index->row_count, row_seen, 1, 0) ||
-        !(no_reading_postings ?
-            all_u16_equal(U16(reading_offsets), index->key_count + 1, 0) :
-            validate_postings(
-                U16(reading_rows), index->reading_rows_count, U16(reading_offsets),
-                index->key_count, U16(reading_keys), index->row_count, row_seen, 2, 0)) ||
-        !validate_sequence_chains(
-            U16(sequence_heads), index->sequence_slots, U16(sequence_next),
-            (const int32_t *)(uintptr_t)index->sequence_keys, index->sequence_count, sequence_seen) ||
-        !validate_postings(
-            U16(sequence_rows), index->sequence_rows_count, U16(sequence_offsets),
-            index->sequence_count, U16(sequence_row_keys), index->row_count, row_seen, 3, 1)) {
+        !(omitted_readings ||
+            (no_reading_postings ?
+                all_u16_equal(U16(reading_offsets), index->key_count + 1, 0) :
+                validate_postings(
+                    U16(reading_rows), index->reading_rows_count, U16(reading_offsets),
+                    index->key_count, U16(reading_keys), index->row_count, row_seen, 2, 0))) ||
+        (!uniform_sequence &&
+            (!validate_sequence_chains(
+                U16(sequence_heads), index->sequence_slots, U16(sequence_next),
+                (const int32_t *)(uintptr_t)index->sequence_keys, index->sequence_count, sequence_seen) ||
+            !validate_postings(
+                U16(sequence_rows), index->sequence_rows_count, U16(sequence_offsets),
+                index->sequence_count, U16(sequence_row_keys), index->row_count, row_seen, 3, 1)))) {
         return 0;
     }
 
     if (no_reading_postings) {
         // The empty posting table is only valid when every row uses the
-        // expression as its reading. Verify the entire column incl. its tail.
-        if (!all_u16_equal(U16(reading_keys), index->row_count, MISSING)) {
+        // expression as its reading. Verify the entire column incl. its tail
+        // unless format v9 omitted the reading columns altogether.
+        if (!omitted_readings && !all_u16_equal(U16(reading_keys), index->row_count, MISSING)) {
             return 0;
         }
-        const uint16_t *sequence_keys = U16(sequence_row_keys);
-        unsigned has_sequence = 0;
-        for (unsigned row = 0; row < index->row_count; ++row) {
-            has_sequence += sequence_keys[row] != MISSING;
-        }
-        return has_sequence == index->sequence_rows_count;
+        return uniform_sequence || count_u16_not_missing(U16(sequence_row_keys), index->row_count) == index->sequence_rows_count;
     }
 
-    unsigned has_reading = 0;
-    unsigned has_sequence = 0;
-    const uint16_t *reading_keys = U16(reading_keys);
-    const uint16_t *sequence_keys = U16(sequence_row_keys);
-    for (unsigned row = 0; row < index->row_count; ++row) {
-        has_reading += reading_keys[row] != MISSING;
-        has_sequence += sequence_keys[row] != MISSING;
+    const unsigned has_reading = count_u16_not_missing(U16(reading_keys), index->row_count);
+    if (has_reading != index->reading_rows_count) {
+        return 0;
     }
-    return has_reading == index->reading_rows_count && has_sequence == index->sequence_rows_count;
+    return uniform_sequence || count_u16_not_missing(U16(sequence_row_keys), index->row_count) == index->sequence_rows_count;
 }
 
 /* The caller supplies aligned little-endian 16-byte stripes in validator scratch.
@@ -182,11 +242,840 @@ int validateCompactIndex(const CompactIndex *index) {
  * seed, tail and avalanche are shared with the ordinary JS reader. */
 void updateTermKeyHashStripes(uint32_t* lanes, const uint32_t* words, uint32_t count) {
     uint32_t a = lanes[0], b = lanes[1], c = lanes[2], d = lanes[3];
-    for (uint32_t i = 0; i < count; ++i, words += 4) {
+    uint32_t i = 0;
+    for (; i + 1 < count; i += 2, words += 8) {
+        a = __builtin_rotateleft32(a + words[0] * 2246822519u, 13) * 2654435761u;
+        b = __builtin_rotateleft32(b + words[1] * 2246822519u, 13) * 2654435761u;
+        c = __builtin_rotateleft32(c + words[2] * 2246822519u, 13) * 2654435761u;
+        d = __builtin_rotateleft32(d + words[3] * 2246822519u, 13) * 2654435761u;
+        a = __builtin_rotateleft32(a + words[4] * 2246822519u, 13) * 2654435761u;
+        b = __builtin_rotateleft32(b + words[5] * 2246822519u, 13) * 2654435761u;
+        c = __builtin_rotateleft32(c + words[6] * 2246822519u, 13) * 2654435761u;
+        d = __builtin_rotateleft32(d + words[7] * 2246822519u, 13) * 2654435761u;
+    }
+    if (i < count) {
         a = __builtin_rotateleft32(a + words[0] * 2246822519u, 13) * 2654435761u;
         b = __builtin_rotateleft32(b + words[1] * 2246822519u, 13) * 2654435761u;
         c = __builtin_rotateleft32(c + words[2] * 2246822519u, 13) * 2654435761u;
         d = __builtin_rotateleft32(d + words[3] * 2246822519u, 13) * 2654435761u;
     }
     lanes[0] = a; lanes[1] = b; lanes[2] = c; lanes[3] = d;
+}
+
+void bloomClear(uint32_t* words, uint32_t word_count) {
+    uint32_t i = 0;
+#ifdef __wasm_simd128__
+    const v128_t z = wasm_i32x4_splat(0);
+    for (; i + 16 <= word_count; i += 16) {
+        wasm_v128_store(words + i, z);
+        wasm_v128_store(words + i + 4, z);
+        wasm_v128_store(words + i + 8, z);
+        wasm_v128_store(words + i + 12, z);
+    }
+    for (; i + 4 <= word_count; i += 4) {
+        wasm_v128_store(words + i, z);
+    }
+#endif
+    for (; i < word_count; ++i) {
+        words[i] = 0;
+    }
+}
+
+void bloomProbe(
+    const uint32_t* words,
+    uint32_t word_count,
+    const uint32_t* hash1s,
+    const uint32_t* hash2s,
+    const uint32_t* lengths,
+    uint32_t count,
+    double* out_totals
+) {
+    const uint32_t pair_mask = (word_count - 1u) & ~1u;
+    uint64_t raw_bytes = 0;
+    uint64_t dup_bytes = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t length = lengths[i];
+        raw_bytes += length;
+        const uint32_t first = hash1s[i] ^ (length * 0x9e3779b1u);
+        const uint32_t second = hash2s[i] ^ (length * 0x85ebca6bu);
+        const uint32_t word_index = (first >> 5) & pair_mask;
+        const uint32_t mask0 = (1u << (first & 31u)) | (1u << (second & 31u));
+        if ((words[word_index] & mask0) == mask0) {
+            const uint32_t mask1 = (1u << ((second >> 5) & 31u)) | (1u << ((second >> 10) & 31u));
+            if ((words[word_index + 1u] & mask1) == mask1) {
+                dup_bytes += length;
+            }
+        }
+    }
+    out_totals[0] = (double)raw_bytes;
+    out_totals[1] = (double)dup_bytes;
+}
+
+void bloomInsert(
+    uint32_t* words,
+    uint32_t word_count,
+    const uint32_t* hash1s,
+    const uint32_t* hash2s,
+    const uint32_t* lengths,
+    uint32_t count
+) {
+    const uint32_t pair_mask = (word_count - 1u) & ~1u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t length = lengths[i];
+        const uint32_t first = hash1s[i] ^ (length * 0x9e3779b1u);
+        const uint32_t second = hash2s[i] ^ (length * 0x85ebca6bu);
+        const uint32_t word_index = (first >> 5) & pair_mask;
+        words[word_index] |= (1u << (first & 31u)) | (1u << (second & 31u));
+        words[word_index + 1u] |= (1u << ((second >> 5) & 31u)) | (1u << ((second >> 10) & 31u));
+    }
+}
+
+uint32_t lz4Decompress(const uint8_t* src, uint32_t src_len, uint8_t* dst, uint32_t dst_len) {
+    const uint8_t* ip = src;
+    const uint8_t* const iend = src + src_len;
+    uint8_t* op = dst;
+    uint8_t* const oend = dst + dst_len;
+    while (ip < iend) {
+        const uint32_t token = *ip++;
+        uint32_t lit_len = token >> 4u;
+        if (lit_len == 15u) {
+            uint8_t s;
+            do {
+                if (ip >= iend) { return 0xffffffffu; }
+                s = *ip++;
+                lit_len += s;
+                if (lit_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
+            } while (s == 255u);
+        }
+        if (lit_len > (uint32_t)(iend - ip) || lit_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
+        if (lit_len > 0u) {
+            __builtin_memcpy(op, ip, lit_len);
+            ip += lit_len;
+            op += lit_len;
+        }
+        if (ip >= iend) { break; }
+        if ((uint32_t)(iend - ip) < 2u) { return 0xffffffffu; }
+        const uint32_t offset = (uint32_t)ip[0] | ((uint32_t)ip[1] << 8u);
+        ip += 2u;
+        if (offset == 0u || offset > (uint32_t)(op - dst)) { return 0xffffffffu; }
+        uint32_t match_len = (token & 0x0fu) + 4u;
+        if ((token & 0x0fu) == 15u) {
+            uint8_t s;
+            do {
+                if (ip >= iend) { return 0xffffffffu; }
+                s = *ip++;
+                match_len += s;
+                if (match_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
+            } while (s == 255u);
+        }
+        if (match_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
+        const uint8_t* match = op - offset;
+        if (offset >= 8u && (uint32_t)(oend - op) >= match_len + 8u) {
+            uint8_t* const end = op + match_len;
+            while (op < end) {
+                __builtin_memcpy(op, match, 8u);
+                op += 8u;
+                match += 8u;
+            }
+            op = end;
+        } else if (offset >= match_len) {
+            __builtin_memcpy(op, match, match_len);
+            op += match_len;
+        } else {
+            for (uint32_t i = 0u; i < match_len; ++i) {
+                op[i] = match[i];
+            }
+            op += match_len;
+        }
+    }
+    return (uint32_t)(op - dst);
+}
+
+static inline uint32_t xxh32_load32(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t hash_term_key_bytes(const uint8_t* bytes, uint32_t length) {
+    const uint32_t seed = 0x811c9dc5u;
+    const uint32_t p1 = 0x9e3779b1u;
+    const uint32_t p2 = 0x85ebca77u;
+    const uint32_t p3 = 0xc2b2ae3du;
+    const uint32_t p4 = 0x27d4eb2fu;
+    const uint32_t p5 = 0x165667b1u;
+    const uint8_t* p = bytes;
+    const uint8_t* const end = bytes + length;
+    uint32_t hash;
+    if (length >= 16u) {
+        const uint8_t* const limit = end - 16u;
+        uint32_t v1 = seed + p1 + p2;
+        uint32_t v2 = seed + p2;
+        uint32_t v3 = seed;
+        uint32_t v4 = seed - p1;
+        do {
+            v1 = __builtin_rotateleft32(v1 + xxh32_load32(p) * p2, 13) * p1; p += 4;
+            v2 = __builtin_rotateleft32(v2 + xxh32_load32(p) * p2, 13) * p1; p += 4;
+            v3 = __builtin_rotateleft32(v3 + xxh32_load32(p) * p2, 13) * p1; p += 4;
+            v4 = __builtin_rotateleft32(v4 + xxh32_load32(p) * p2, 13) * p1; p += 4;
+        } while (p <= limit);
+        hash = __builtin_rotateleft32(v1, 1) + __builtin_rotateleft32(v2, 7) +
+            __builtin_rotateleft32(v3, 12) + __builtin_rotateleft32(v4, 18);
+    } else {
+        hash = seed + p5;
+    }
+    hash += length;
+    while (p + 4u <= end) {
+        hash = __builtin_rotateleft32(hash + xxh32_load32(p) * p3, 17) * p4;
+        p += 4;
+    }
+    while (p < end) {
+        hash = __builtin_rotateleft32(hash + ((uint32_t)(*p)) * p5, 11) * p1;
+        ++p;
+    }
+    hash ^= hash >> 15;
+    hash *= p2;
+    hash ^= hash >> 13;
+    hash *= p3;
+    hash ^= hash >> 16;
+    return hash;
+}
+
+typedef struct {
+    uint32_t key_bytes;
+    uint32_t key_bytes_len;
+    uint32_t key_lengths;
+    uint32_t key_count;
+    uint32_t use_u8_key_lengths;
+    uint32_t expression_keys;
+    uint32_t row_count;
+    uint32_t reading_keys;
+    uint32_t reading_rows_count;
+    uint32_t no_readings;
+    uint32_t sequence_keys;
+    uint32_t sequence_count;
+    uint32_t sequence_row_keys;
+    uint32_t uniform_sequence;
+    uint32_t key_offsets;
+    uint32_t key_heads;
+    uint32_t key_slots;
+    uint32_t key_next;
+    uint32_t expression_offsets;
+    uint32_t expression_rows;
+    uint32_t reading_offsets;
+    uint32_t reading_rows;
+    uint32_t sequence_heads;
+    uint32_t sequence_slots;
+    uint32_t sequence_next;
+    uint32_t sequence_offsets;
+    uint32_t sequence_rows;
+} BuildDerivedRequest;
+
+_Static_assert(sizeof(BuildDerivedRequest) == 27 * sizeof(uint32_t), "BuildDerivedRequest ABI");
+
+int32_t buildDerivedFromBase(const BuildDerivedRequest* req) {
+    const uint32_t key_count = req->key_count;
+    const uint32_t row_count = req->row_count;
+    const uint32_t key_bytes_len = req->key_bytes_len;
+    const uint32_t key_slots = req->key_slots;
+    const uint32_t key_slot_mask = key_slots - 1u;
+    const uint8_t* const key_bytes = (const uint8_t*)(uintptr_t)req->key_bytes;
+    uint32_t* const key_offsets = (uint32_t*)(uintptr_t)req->key_offsets;
+    uint16_t* const key_heads = (uint16_t*)(uintptr_t)req->key_heads;
+    uint16_t* const key_next = (uint16_t*)(uintptr_t)req->key_next;
+
+    for (uint32_t s = 0u; s < key_slots; ++s) { key_heads[s] = MISSING; }
+
+    uint32_t byte_off = 0u;
+    if (req->use_u8_key_lengths) {
+        const uint8_t* const lengths = (const uint8_t*)(uintptr_t)req->key_lengths;
+        for (uint32_t k = 0u; k < key_count; ++k) {
+            const uint32_t len = lengths[k];
+            if (len == 0u || len > key_bytes_len - byte_off) { return -1; }
+            key_offsets[k] = byte_off;
+            const uint32_t slot = hash_term_key_bytes(key_bytes + byte_off, len) & key_slot_mask;
+            key_next[k] = key_heads[slot];
+            key_heads[slot] = (uint16_t)k;
+            byte_off += len;
+        }
+    } else {
+        const uint16_t* const lengths = (const uint16_t*)(uintptr_t)req->key_lengths;
+        for (uint32_t k = 0u; k < key_count; ++k) {
+            const uint32_t len = lengths[k];
+            if (len == 0u || len > key_bytes_len - byte_off) { return -1; }
+            key_offsets[k] = byte_off;
+            const uint32_t slot = hash_term_key_bytes(key_bytes + byte_off, len) & key_slot_mask;
+            key_next[k] = key_heads[slot];
+            key_heads[slot] = (uint16_t)k;
+            byte_off += len;
+        }
+    }
+    if (byte_off != key_bytes_len) { return -1; }
+    key_offsets[key_count] = byte_off;
+
+    const int no_readings = req->no_readings != 0u;
+    const int uniform_sequence = req->uniform_sequence != 0u;
+    const uint32_t sequence_count = req->sequence_count;
+    const int32_t* const sequence_keys = (const int32_t*)(uintptr_t)req->sequence_keys;
+    uint16_t* const expression_offsets = (uint16_t*)(uintptr_t)req->expression_offsets;
+    uint16_t* const expression_rows = (uint16_t*)(uintptr_t)req->expression_rows;
+    uint16_t* const reading_offsets = no_readings ? (uint16_t*)0 : (uint16_t*)(uintptr_t)req->reading_offsets;
+    uint16_t* const reading_rows = no_readings ? (uint16_t*)0 : (uint16_t*)(uintptr_t)req->reading_rows;
+    uint16_t* const sequence_heads = uniform_sequence ? (uint16_t*)0 : (uint16_t*)(uintptr_t)req->sequence_heads;
+    uint16_t* const sequence_next = uniform_sequence ? (uint16_t*)0 : (uint16_t*)(uintptr_t)req->sequence_next;
+    uint16_t* const sequence_offsets = uniform_sequence ? (uint16_t*)0 : (uint16_t*)(uintptr_t)req->sequence_offsets;
+    uint16_t* const sequence_rows = uniform_sequence ? (uint16_t*)0 : (uint16_t*)(uintptr_t)req->sequence_rows;
+
+    if (uniform_sequence) {
+        if (sequence_count > 1u || (sequence_count == 1u && sequence_keys[0] < 0)) { return -1; }
+    } else {
+        const uint32_t seq_slots = req->sequence_slots;
+        const uint32_t seq_slot_mask = seq_slots - 1u;
+        for (uint32_t s = 0u; s < seq_slots; ++s) { sequence_heads[s] = MISSING; }
+        for (uint32_t k = 0u; k <= sequence_count; ++k) { sequence_offsets[k] = 0u; }
+        for (uint32_t k = 0u; k < sequence_count; ++k) {
+            const int32_t value = sequence_keys[k];
+            if (value < 0) { return -1; }
+            const uint32_t slot = hash_sequence((uint32_t)value) & seq_slot_mask;
+            for (uint32_t prev = sequence_heads[slot]; prev != MISSING; prev = sequence_next[prev]) {
+                if (sequence_keys[prev] == value) { return -1; }
+            }
+            sequence_next[k] = sequence_heads[slot];
+            sequence_heads[slot] = (uint16_t)k;
+        }
+    }
+
+    for (uint32_t k = 0u; k <= key_count; ++k) { expression_offsets[k] = 0u; }
+    if (!no_readings) {
+        for (uint32_t k = 0u; k <= key_count; ++k) { reading_offsets[k] = 0u; }
+    }
+
+    const uint16_t* const expression_keys = (const uint16_t*)(uintptr_t)req->expression_keys;
+    const uint16_t* const reading_keys = no_readings ? (const uint16_t*)0 : (const uint16_t*)(uintptr_t)req->reading_keys;
+    const uint16_t* const sequence_row_keys = uniform_sequence ? (const uint16_t*)0 : (const uint16_t*)(uintptr_t)req->sequence_row_keys;
+    uint32_t actual_reading_count = 0u;
+    uint32_t actual_seq_count = 0u;
+
+    for (uint32_t row = 0u; row < row_count; ++row) {
+        const uint32_t ek = expression_keys[row];
+        if (ek >= key_count) { return -1; }
+        ++expression_offsets[ek + 1u];
+        if (!no_readings) {
+            const uint32_t rk = reading_keys[row];
+            if (rk != MISSING) {
+                if (rk >= key_count) { return -1; }
+                ++reading_offsets[rk + 1u];
+                ++actual_reading_count;
+            }
+        }
+        if (!uniform_sequence) {
+            const uint32_t sk = sequence_row_keys[row];
+            if (sk != MISSING) {
+                if (sk >= sequence_count) { return -1; }
+                ++sequence_offsets[sk + 1u];
+                ++actual_seq_count;
+            }
+        }
+    }
+    if (actual_reading_count != req->reading_rows_count) { return -1; }
+
+    for (uint32_t k = 1u; k <= key_count; ++k) {
+        expression_offsets[k] = (uint16_t)(expression_offsets[k] + expression_offsets[k - 1u]);
+    }
+    if (!no_readings && actual_reading_count > 0u) {
+        for (uint32_t k = 1u; k <= key_count; ++k) {
+            reading_offsets[k] = (uint16_t)(reading_offsets[k] + reading_offsets[k - 1u]);
+        }
+    }
+    if (!uniform_sequence) {
+        for (uint32_t k = 0u; k < sequence_count; ++k) {
+            if (sequence_offsets[k + 1u] == 0u) { return -1; }
+        }
+        for (uint32_t k = 1u; k <= sequence_count; ++k) {
+            sequence_offsets[k] = (uint16_t)(sequence_offsets[k] + sequence_offsets[k - 1u]);
+        }
+    }
+
+    for (uint32_t row = row_count; row > 0u;) {
+        --row;
+        const uint32_t ek = expression_keys[row];
+        expression_rows[--expression_offsets[ek + 1u]] = (uint16_t)row;
+        if (!no_readings) {
+            const uint32_t rk = reading_keys[row];
+            if (rk != MISSING) {
+                reading_rows[--reading_offsets[rk + 1u]] = (uint16_t)row;
+            }
+        }
+        if (!uniform_sequence) {
+            const uint32_t sk = sequence_row_keys[row];
+            if (sk != MISSING) {
+                sequence_rows[sequence_offsets[sk]++] = (uint16_t)row;
+            }
+        }
+    }
+    // After the reverse fill, expression/reading offsets[k + 1] hold original offsets[k].
+    // Sequence postings are forward-filled in newest-first (descending row) order so
+    // sequence_offsets[k] now holds the end of bucket k; shift right by one.
+    for (uint32_t k = 0u; k < key_count; ++k) { expression_offsets[k] = expression_offsets[k + 1u]; }
+    expression_offsets[key_count] = (uint16_t)row_count;
+    if (!no_readings && actual_reading_count > 0u) {
+        for (uint32_t k = 0u; k < key_count; ++k) { reading_offsets[k] = reading_offsets[k + 1u]; }
+        reading_offsets[key_count] = (uint16_t)actual_reading_count;
+    }
+    if (!uniform_sequence && actual_seq_count > 0u) {
+        for (uint32_t k = sequence_count; k > 0u; --k) { sequence_offsets[k] = sequence_offsets[k - 1u]; }
+        sequence_offsets[0] = 0u;
+    }
+    return (int32_t)actual_seq_count;
+}
+
+typedef struct {
+    uint32_t stored_key_bytes;
+    uint32_t stored_key_bytes_len;
+    uint32_t key_bytes_out;
+    uint32_t key_bytes_len;
+    uint32_t use_lz4;
+    uint32_t key_lengths;
+    uint32_t key_count;
+    uint32_t use_u8_key_lengths;
+    uint32_t query_bytes;
+    uint32_t query_offsets;
+    uint32_t query_count;
+    uint32_t expression_keys;
+    uint32_t reading_keys;
+    uint32_t row_count;
+    uint32_t reading_rows_count;
+    uint32_t no_readings;
+    uint32_t sequence_keys;
+    uint32_t sequence_count;
+    uint32_t sequence_row_keys;
+    uint32_t uniform_sequence;
+    uint32_t skip_row_validation;
+    uint32_t out_key_offsets;
+    uint32_t out_matched_keys;
+    uint32_t out_matched_qidx;
+    uint32_t out_expr_rows;
+    uint32_t out_read_rows;
+    uint32_t out_counts;
+    uint32_t seq_scratch;
+} QueryBaseExactRequest;
+
+_Static_assert(sizeof(QueryBaseExactRequest) == 28 * sizeof(uint32_t), "QueryBaseExactRequest ABI");
+
+static inline int bytes_eq(const uint8_t* a, const uint8_t* b, uint32_t len) {
+    uint32_t i = 0u;
+    while (i + 4u <= len) {
+        if (xxh32_load32(a + i) != xxh32_load32(b + i)) { return 0; }
+        i += 4u;
+    }
+    while (i < len) {
+        if (a[i] != b[i]) { return 0; }
+        ++i;
+    }
+    return 1;
+}
+
+int32_t queryBaseExact(const QueryBaseExactRequest* req) {
+    const uint8_t* key_bytes;
+    const uint32_t key_bytes_len = req->key_bytes_len;
+    if (req->use_lz4) {
+        uint8_t* dst = (uint8_t*)(uintptr_t)req->key_bytes_out;
+        const uint32_t written = lz4Decompress(
+            (const uint8_t*)(uintptr_t)req->stored_key_bytes,
+            req->stored_key_bytes_len,
+            dst,
+            key_bytes_len
+        );
+        if (written != key_bytes_len) { return 0; }
+        key_bytes = dst;
+    } else {
+        key_bytes = (const uint8_t*)(uintptr_t)req->stored_key_bytes;
+    }
+
+    const uint32_t query_count = req->query_count;
+    const uint8_t* const query_bytes = (const uint8_t*)(uintptr_t)req->query_bytes;
+    const uint32_t* const query_offsets = (const uint32_t*)(uintptr_t)req->query_offsets;
+    uint64_t len_mask = 0u;
+    uint32_t has_long = 0u;
+    for (uint32_t q = 0u; q < query_count; ++q) {
+        const uint32_t qlen = query_offsets[q + 1u] - query_offsets[q];
+        if (qlen == 0u) { continue; }
+        if (qlen < 64u) {
+            len_mask |= UINT64_C(1) << qlen;
+        } else {
+            has_long = 1u;
+        }
+    }
+
+    const uint32_t key_count = req->key_count;
+    uint32_t* const key_offsets = (uint32_t*)(uintptr_t)req->out_key_offsets;
+    uint16_t* const matched_keys = (uint16_t*)(uintptr_t)req->out_matched_keys;
+    uint16_t* const matched_qidx = (uint16_t*)(uintptr_t)req->out_matched_qidx;
+    uint32_t matched_count = 0u;
+    uint32_t byte_off = 0u;
+
+    if (query_count == 1u) {
+        const uint32_t q0_start = query_offsets[0];
+        const uint32_t q0_len = query_offsets[1] - q0_start;
+        const uint8_t* const q0_ptr = query_bytes + q0_start;
+        const uint8_t q0_first = q0_len > 0u ? q0_ptr[0] : 0u;
+        if (req->use_u8_key_lengths) {
+            const uint8_t* const lengths = (const uint8_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                key_offsets[k] = byte_off;
+                if (len == q0_len && key_bytes[byte_off] == q0_first &&
+                    bytes_eq(key_bytes + byte_off, q0_ptr, len)) {
+                    if (matched_count >= 64u) { return -2; }
+                    matched_keys[matched_count] = (uint16_t)k;
+                    matched_qidx[matched_count] = 0u;
+                    ++matched_count;
+                }
+                byte_off += len;
+            }
+        } else {
+            const uint16_t* const lengths = (const uint16_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                key_offsets[k] = byte_off;
+                if (len == q0_len && key_bytes[byte_off] == q0_first &&
+                    bytes_eq(key_bytes + byte_off, q0_ptr, len)) {
+                    if (matched_count >= 64u) { return -2; }
+                    matched_keys[matched_count] = (uint16_t)k;
+                    matched_qidx[matched_count] = 0u;
+                    ++matched_count;
+                }
+                byte_off += len;
+            }
+        }
+    } else if (query_count > 1u) {
+        if (req->use_u8_key_lengths) {
+            const uint8_t* const lengths = (const uint8_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                key_offsets[k] = byte_off;
+                if ((len < 64u ? ((len_mask >> len) & 1u) : has_long) != 0u) {
+                    const uint8_t first = key_bytes[byte_off];
+                    for (uint32_t q = 0u; q < query_count; ++q) {
+                        const uint32_t qs = query_offsets[q];
+                        const uint32_t qlen = query_offsets[q + 1u] - qs;
+                        if (qlen == len && query_bytes[qs] == first &&
+                            bytes_eq(key_bytes + byte_off, query_bytes + qs, len)) {
+                            if (matched_count >= 64u) { return -2; }
+                            matched_keys[matched_count] = (uint16_t)k;
+                            matched_qidx[matched_count] = (uint16_t)q;
+                            ++matched_count;
+                            break;
+                        }
+                    }
+                }
+                byte_off += len;
+            }
+        } else {
+            const uint16_t* const lengths = (const uint16_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                key_offsets[k] = byte_off;
+                if ((len < 64u ? ((len_mask >> len) & 1u) : has_long) != 0u) {
+                    const uint8_t first = key_bytes[byte_off];
+                    for (uint32_t q = 0u; q < query_count; ++q) {
+                        const uint32_t qs = query_offsets[q];
+                        const uint32_t qlen = query_offsets[q + 1u] - qs;
+                        if (qlen == len && query_bytes[qs] == first &&
+                            bytes_eq(key_bytes + byte_off, query_bytes + qs, len)) {
+                            if (matched_count >= 64u) { return -2; }
+                            matched_keys[matched_count] = (uint16_t)k;
+                            matched_qidx[matched_count] = (uint16_t)q;
+                            ++matched_count;
+                            break;
+                        }
+                    }
+                }
+                byte_off += len;
+            }
+        }
+    } else {
+        if (req->use_u8_key_lengths) {
+            const uint8_t* const lengths = (const uint8_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                byte_off += len;
+            }
+        } else {
+            const uint16_t* const lengths = (const uint16_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                byte_off += len;
+            }
+        }
+    }
+    if (byte_off != key_bytes_len) { return 0; }
+    key_offsets[key_count] = byte_off;
+
+    const uint32_t row_count = req->row_count;
+    const int no_readings = req->no_readings != 0u;
+    const int uniform_sequence = req->uniform_sequence != 0u;
+    const int skip_validation = req->skip_row_validation != 0u;
+    const uint32_t sequence_count = req->sequence_count;
+    const int32_t* const sequence_keys = (const int32_t*)(uintptr_t)req->sequence_keys;
+    uint8_t* const seq_used = (!uniform_sequence && !skip_validation && sequence_count > 0u) ?
+        (uint8_t*)(uintptr_t)req->seq_scratch : (uint8_t*)0;
+
+    if (!skip_validation) {
+        if (uniform_sequence) {
+            if (sequence_count > 1u || (sequence_count == 1u && sequence_keys[0] < 0)) { return 0; }
+        } else if (sequence_count > 0u) {
+            // Check nonnegative and unique sequence keys using hash table in seq_scratch.
+            uint32_t seq_slots = 1u;
+            while (seq_slots < (sequence_count + 3u) / 4u) { seq_slots <<= 1u; }
+            for (uint32_t k = 0u; k < sequence_count; ++k) { seq_used[k] = 0u; }
+            const uint32_t heads_off = (sequence_count + 3u) & ~3u;
+            uint16_t* const seq_heads = (uint16_t*)(seq_used + heads_off);
+            uint16_t* const seq_next = seq_heads + seq_slots;
+            const uint32_t seq_mask = seq_slots - 1u;
+            for (uint32_t s = 0u; s < seq_slots; ++s) { seq_heads[s] = MISSING; }
+            for (uint32_t k = 0u; k < sequence_count; ++k) {
+                const int32_t value = sequence_keys[k];
+                if (value < 0) { return 0; }
+                const uint32_t slot = hash_sequence((uint32_t)value) & seq_mask;
+                for (uint32_t prev = seq_heads[slot]; prev != MISSING; prev = seq_next[prev]) {
+                    if (sequence_keys[prev] == value) { return 0; }
+                }
+                seq_next[k] = seq_heads[slot];
+                seq_heads[slot] = (uint16_t)k;
+            }
+        }
+    }
+
+    uint32_t* const out_counts = (uint32_t*)(uintptr_t)req->out_counts;
+    const uint16_t* const expression_keys = (const uint16_t*)(uintptr_t)req->expression_keys;
+    const uint16_t* const reading_keys = no_readings ? (const uint16_t*)0 : (const uint16_t*)(uintptr_t)req->reading_keys;
+    const uint16_t* const sequence_row_keys = uniform_sequence ? (const uint16_t*)0 : (const uint16_t*)(uintptr_t)req->sequence_row_keys;
+
+    if (matched_count == 0u) {
+        if (!skip_validation) {
+            uint32_t actual_reading_count = 0u;
+            for (uint32_t row = 0u; row < row_count; ++row) {
+                if (expression_keys[row] >= key_count) { return 0; }
+                if (!no_readings) {
+                    const uint32_t rk = reading_keys[row];
+                    if (rk != MISSING) {
+                        if (rk >= key_count) { return 0; }
+                        ++actual_reading_count;
+                    }
+                }
+                if (seq_used != (uint8_t*)0) {
+                    const uint32_t sk = sequence_row_keys[row];
+                    if (sk != MISSING) {
+                        if (sk >= sequence_count) { return 0; }
+                        seq_used[sk] = 1u;
+                    }
+                } else if (!uniform_sequence) {
+                    if (sequence_row_keys[row] != MISSING) { return 0; }
+                }
+            }
+            if (!no_readings && actual_reading_count != req->reading_rows_count) { return 0; }
+            if (seq_used != (uint8_t*)0) {
+                for (uint32_t k = 0u; k < sequence_count; ++k) {
+                    if (seq_used[k] == 0u) { return 0; }
+                }
+            }
+        }
+        out_counts[0] = 0u;
+        out_counts[1] = 0u;
+        out_counts[2] = 0u;
+        return 1;
+    }
+
+    uint32_t* const out_expr_rows = (uint32_t*)(uintptr_t)req->out_expr_rows;
+    uint32_t* const out_read_rows = (uint32_t*)(uintptr_t)req->out_read_rows;
+    uint32_t expr_matches = 0u;
+    uint32_t read_matches = 0u;
+    uint32_t actual_reading_count = 0u;
+
+    if (matched_count == 1u && skip_validation) {
+        const uint16_t target = matched_keys[0];
+        const uint32_t qtag = ((uint32_t)matched_qidx[0]) << 16u;
+        uint32_t row = 0u;
+#ifdef __wasm_simd128__
+        const v128_t tvec = wasm_u16x8_splat(target);
+        for (; row + 8u <= row_count; row += 8u) {
+            const uint32_t mask = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(wasm_v128_load(expression_keys + row), tvec));
+            if (mask != 0u) {
+                uint32_t m = mask;
+                while (m != 0u) {
+                    const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                    out_expr_rows[expr_matches++] = qtag | (row + bit);
+                    m &= m - 1u;
+                }
+            }
+        }
+#endif
+        for (; row < row_count; ++row) {
+            if (expression_keys[row] == target) {
+                out_expr_rows[expr_matches++] = qtag | row;
+            }
+        }
+        if (!no_readings) {
+            row = 0u;
+#ifdef __wasm_simd128__
+            for (; row + 8u <= row_count; row += 8u) {
+                const uint32_t mask = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(wasm_v128_load(reading_keys + row), tvec));
+                if (mask != 0u) {
+                    uint32_t m = mask;
+                    while (m != 0u) {
+                        const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                        out_read_rows[read_matches++] = qtag | (row + bit);
+                        m &= m - 1u;
+                    }
+                }
+            }
+#endif
+            for (; row < row_count; ++row) {
+                if (reading_keys[row] == target) {
+                    out_read_rows[read_matches++] = qtag | row;
+                }
+            }
+        }
+    } else if (matched_count == 1u) {
+        const uint32_t target = matched_keys[0];
+        const uint32_t qtag = ((uint32_t)matched_qidx[0]) << 16u;
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint32_t ek = expression_keys[row];
+            if (ek >= key_count) { return 0; }
+            if (ek == target) { out_expr_rows[expr_matches++] = qtag | row; }
+            if (!no_readings) {
+                const uint32_t rk = reading_keys[row];
+                if (rk != MISSING) {
+                    if (rk >= key_count) { return 0; }
+                    ++actual_reading_count;
+                    if (rk == target) { out_read_rows[read_matches++] = qtag | row; }
+                }
+            }
+            if (seq_used != (uint8_t*)0) {
+                const uint32_t sk = sequence_row_keys[row];
+                if (sk != MISSING) {
+                    if (sk >= sequence_count) { return 0; }
+                    seq_used[sk] = 1u;
+                }
+            } else if (!uniform_sequence) {
+                if (sequence_row_keys[row] != MISSING) { return 0; }
+            }
+        }
+    } else {
+        uint32_t min_k = matched_keys[0];
+        uint32_t max_k = matched_keys[0];
+        for (uint32_t m = 1u; m < matched_count; ++m) {
+            const uint32_t mk = matched_keys[m];
+            if (mk < min_k) { min_k = mk; }
+            if (mk > max_k) { max_k = mk; }
+        }
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint32_t ek = expression_keys[row];
+            if (!skip_validation && ek >= key_count) { return 0; }
+            if (ek >= min_k && ek <= max_k) {
+                for (uint32_t m = 0u; m < matched_count; ++m) {
+                    if (matched_keys[m] == ek) {
+                        out_expr_rows[expr_matches++] = (((uint32_t)matched_qidx[m]) << 16u) | row;
+                        break;
+                    }
+                }
+            }
+            if (!no_readings) {
+                const uint32_t rk = reading_keys[row];
+                if (rk != MISSING) {
+                    if (!skip_validation) {
+                        if (rk >= key_count) { return 0; }
+                        ++actual_reading_count;
+                    }
+                    if (rk >= min_k && rk <= max_k) {
+                        for (uint32_t m = 0u; m < matched_count; ++m) {
+                            if (matched_keys[m] == rk) {
+                                out_read_rows[read_matches++] = (((uint32_t)matched_qidx[m]) << 16u) | row;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!skip_validation) {
+                if (seq_used != (uint8_t*)0) {
+                    const uint32_t sk = sequence_row_keys[row];
+                    if (sk != MISSING) {
+                        if (sk >= sequence_count) { return 0; }
+                        seq_used[sk] = 1u;
+                    }
+                } else if (!uniform_sequence) {
+                    if (sequence_row_keys[row] != MISSING) { return 0; }
+                }
+            }
+        }
+    }
+
+    if (!skip_validation) {
+        if (!no_readings && actual_reading_count != req->reading_rows_count) { return 0; }
+        if (seq_used != (uint8_t*)0) {
+            for (uint32_t k = 0u; k < sequence_count; ++k) {
+                if (seq_used[k] == 0u) { return 0; }
+            }
+        }
+    }
+    out_counts[0] = matched_count;
+    out_counts[1] = expr_matches;
+    out_counts[2] = read_matches;
+    return 1;
+}
+
+int32_t decodeBaseColumns(
+    const uint8_t* src,
+    uint32_t src_len,
+    uint8_t* dst,
+    uint32_t dst_len,
+    uint32_t key_lengths_bytes,
+    uint32_t row_count,
+    uint32_t no_readings,
+    uint32_t uniform_sequence
+) {
+    const uint32_t col_count = 1u + (no_readings == 0u ? 1u : 0u) + (uniform_sequence == 0u ? 1u : 0u);
+    if ((key_lengths_bytes & 1u) != 0u || key_lengths_bytes > dst_len ||
+        row_count > (dst_len - key_lengths_bytes) / (2u * col_count)) {
+        return 0;
+    }
+    if (src_len != 0u) {
+        const uint32_t written = lz4Decompress(src, src_len, dst, dst_len);
+        if (written != dst_len) { return 0; }
+    }
+    uint32_t cur = key_lengths_bytes;
+    uint16_t* const expr = (uint16_t*)(dst + cur);
+    for (uint32_t i = 1u; i < row_count; ++i) {
+        expr[i] = (uint16_t)(expr[i] + expr[i - 1u]);
+    }
+    cur += row_count * 2u;
+    if (!no_readings) {
+        uint16_t* const read = (uint16_t*)(dst + cur);
+        uint16_t prev = 0u;
+        for (uint32_t i = 0u; i < row_count; ++i) {
+            const uint32_t v = read[i];
+            if (v != MISSING) {
+                uint32_t next = (uint32_t)prev + v;
+                if (next >= 65535u) { next -= 65535u; }
+                prev = (uint16_t)next;
+                read[i] = prev;
+            }
+        }
+        cur += row_count * 2u;
+    }
+    if (!uniform_sequence) {
+        uint16_t* const seq = (uint16_t*)(dst + cur);
+        for (uint32_t i = 1u; i < row_count; ++i) {
+            seq[i] = (uint16_t)(seq[i] + seq[i - 1u]);
+        }
+    }
+    return 1;
 }

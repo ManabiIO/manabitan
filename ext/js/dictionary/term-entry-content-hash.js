@@ -92,6 +92,7 @@ function hashContentXxh32Pair(bytes) {
     let h1
     let h2
     if (length >= 16) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, length)
         const limit = length - 16
         let a1 = (seed1 + 2654435761 + 2246822519) >>> 0
         let a2 = (seed1 + 2246822519) >>> 0
@@ -102,22 +103,22 @@ function hashContentXxh32Pair(bytes) {
         let b3 = seed2 >>> 0
         let b4 = (seed2 - 2654435761) >>> 0
         do {
-            const input1 = Math.imul(readUint32Le(bytes, offset), 2246822519)
+            const input1 = Math.imul(view.getUint32(offset, true), 2246822519)
             a1 = (a1 + input1) >>> 0
             b1 = (b1 + input1) >>> 0
             a1 = Math.imul((a1 << 13) | (a1 >>> 19), 2654435761) >>> 0
             b1 = Math.imul((b1 << 13) | (b1 >>> 19), 2654435761) >>> 0
-            const input2 = Math.imul(readUint32Le(bytes, offset + 4), 2246822519)
+            const input2 = Math.imul(view.getUint32(offset + 4, true), 2246822519)
             a2 = (a2 + input2) >>> 0
             b2 = (b2 + input2) >>> 0
             a2 = Math.imul((a2 << 13) | (a2 >>> 19), 2654435761) >>> 0
             b2 = Math.imul((b2 << 13) | (b2 >>> 19), 2654435761) >>> 0
-            const input3 = Math.imul(readUint32Le(bytes, offset + 8), 2246822519)
+            const input3 = Math.imul(view.getUint32(offset + 8, true), 2246822519)
             a3 = (a3 + input3) >>> 0
             b3 = (b3 + input3) >>> 0
             a3 = Math.imul((a3 << 13) | (a3 >>> 19), 2654435761) >>> 0
             b3 = Math.imul((b3 << 13) | (b3 >>> 19), 2654435761) >>> 0
-            const input4 = Math.imul(readUint32Le(bytes, offset + 12), 2246822519)
+            const input4 = Math.imul(view.getUint32(offset + 12, true), 2246822519)
             a4 = (a4 + input4) >>> 0
             b4 = (b4 + input4) >>> 0
             a4 = Math.imul((a4 << 13) | (a4 >>> 19), 2654435761) >>> 0

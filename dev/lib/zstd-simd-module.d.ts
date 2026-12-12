@@ -25,13 +25,25 @@ export interface ZstdModule {
     _ZSTD_createDCtx(): number;
     _ZSTD_freeCCtx(context: number): number;
     _ZSTD_freeDCtx(context: number): number;
+    _ZSTD_CCtx_reset?(context: number, resetDirective: number): number;
+    _ZSTD_CCtx_setParameter?(context: number, param: number, value: number): number;
+    _ZSTD_compress2?(context: number, destination: number, capacity: number, source: number, size: number): number;
+    _ZSTD_createCDict?(dictionary: number, dictionarySize: number, level: number): number;
+    _ZSTD_freeCDict?(cdict: number): number;
+    _ZSTD_createDDict?(dictionary: number, dictionarySize: number): number;
+    _ZSTD_freeDDict?(ddict: number): number;
     _ZSTD_compressBound(size: number): number;
     _ZSTD_compress(destination: number, capacity: number, source: number, size: number, level: number): number;
+    _ZSTD_compressCCtx?(context: number, destination: number, capacity: number, source: number, size: number, level: number): number;
     _ZSTD_compress_usingDict(context: number, destination: number, capacity: number, source: number, size: number, dictionary: number, dictionarySize: number, level: number): number;
+    _ZSTD_compress_usingCDict?(context: number, destination: number, capacity: number, source: number, size: number, cdict: number): number;
     _ZSTD_decompress(destination: number, capacity: number, source: number, size: number): number;
+    _ZSTD_decompressDCtx?(context: number, destination: number, capacity: number, source: number, size: number): number;
     _ZSTD_decompress_usingDict(context: number, destination: number, capacity: number, source: number, size: number, dictionary: number, dictionarySize: number): number;
+    _ZSTD_decompress_usingDDict?(context: number, destination: number, capacity: number, source: number, size: number, ddict: number): number;
     _ZSTD_getFrameContentSize(source: number, size: number): bigint;
     _manabitan_write_block_envelope(destination: number, size: number): number;
+    _manabitan_verify_block_envelope?(input: number, size: number, hashesOut: number): number;
 }
 
 export default function createZstdModule(options: {

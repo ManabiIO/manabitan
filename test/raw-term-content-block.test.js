@@ -101,7 +101,9 @@ describe('raw term content block references', () => {
         expect(getRawTermContentBlockReferenceBytes('raw-block-v2:jmdict')).toBe(RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
         expect(getRawTermContentBlockReferenceBytes('raw-block-v2:unknown-codec')).toBe(RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
         expect(getRawTermContentBlockReferenceBytes('raw-block-v2:')).toBe(RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
-        expect(getRawTermContentBlockReferenceBytes('raw-block-v3:jmdict')).toBeUndefined();
+        expect(getRawTermContentBlockReferenceBytes('raw-block-v3')).toBe(4);
+        expect(getRawTermContentBlockReferenceBytes('raw-block-v3:jmdict')).toBe(4);
+        expect(getRawTermContentBlockReferenceBytes('raw-block-v4:jmdict')).toBeUndefined();
         expect(getRawTermContentBlockReferenceBytes('raw-v2')).toBeUndefined();
         expect(getRawTermContentBlockReferenceBytes('')).toBeUndefined();
     });

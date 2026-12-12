@@ -148,9 +148,10 @@ test('cancels after the first split chunk without publishing the remainder', asy
 });
 
 test.each([
-    {sourceCount: 48, mediaHintFastScan: true, firstCount: 5, groupCount: 9},
-    {sourceCount: 24, mediaHintFastScan: false, firstCount: 2, groupCount: 12},
-])('retains media or already-small grouping: $sourceCount banks, media=$mediaHintFastScan', async ({sourceCount, mediaHintFastScan, firstCount, groupCount}) => {
+    {sourceCount: 48, mediaHintFastScan: true, firstCount: 2, groupCount: 10},
+    {sourceCount: 24, mediaHintFastScan: false, firstCount: 1, groupCount: 13},
+    {sourceCount: 12, mediaHintFastScan: false, firstCount: 1, groupCount: 12},
+])('splits multi-bank first groups and retains single-bank grouping: $sourceCount banks, media=$mediaHintFastScan', async ({sourceCount, mediaHintFastScan, firstCount, groupCount}) => {
     /** @type {string[][]} */
     const groups = [];
     await expect(parseTermBankWithWasmColumnChunksParallelCompressedLazy(

@@ -21,6 +21,7 @@ import {
     encodeRawTermContentSharedGlossaryBinary,
     RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
 } from '../ext/js/dictionary/raw-term-content.js';
 import {hashTermEntryContentBytes, hashTermEntryContentBytesPair} from '../ext/js/dictionary/term-entry-content-hash.js';
@@ -2940,6 +2941,7 @@ describe('DictionaryDatabase term lookup warming', () => {
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:jmdict'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v3:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v4:jmdict'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:unknown-codec'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-v2'},
@@ -2953,6 +2955,7 @@ describe('DictionaryDatabase term lookup warming', () => {
             {offset: 64_640, length: RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
+            {offset: 64_640, length: RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: logicalLength},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},

@@ -19,6 +19,7 @@ import {safePerformance} from '../core/safe-performance.js';
 import {
     encodePersistedTermLookupIndexFromPreinternedPlan,
     encodePersistedTermLookupIndexFromValidatedPreinternedPlan,
+    getNativeTermLookupEncoding,
 } from './term-lookup-index.js';
 import {
     compactTermRecordPreinternedPlan,
@@ -33,7 +34,7 @@ export const MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS = 30000;
 const MAX_PERSISTED_TERM_LOOKUP_INDEX_ITEMS = 0xffff - 1;
 
 /**
- * @typedef {{bytes: Uint8Array, routeFilter?: Uint32Array|null, nativeEncodingProof?: import('./term-lookup-index.js').NativeTermLookupEncodingProof, preinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan}} PreparedTermLookupIndex
+ * @typedef {{bytes: Uint8Array, routeFilter?: Uint32Array|null, nativeEncodingProof?: import('./term-lookup-index.js').NativeTermLookupEncodingProof, planOmittedForNativeIndex?: boolean, preinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan}} PreparedTermLookupIndex
  */
 
 /**
@@ -208,15 +209,23 @@ function validateReusableWholePlan(plan, rowCount, scratch, readingEqualsExpress
 function isCompletePreparedTermLookupIndex(value, rowCount, requireNonemptyStrings = false) {
     if (typeof value !== 'object' || value === null) { return false; }
     const bytes = /** @type {unknown} */ (Reflect.get(value, 'bytes'));
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) { return false; }
+    if (Reflect.get(value, 'planOmittedForNativeIndex') === true) {
+        if (bytes.byteLength < 48 || (bytes.byteOffset & 3) !== 0 || getNativeTermLookupEncoding(bytes) === null) {
+            return false;
+        }
+        const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + 16, 2);
+        return (
+            baseHeader[0] === rowCount &&
+            baseHeader[1] > 0 &&
+            baseHeader[1] <= MAX_PERSISTED_TERM_LOOKUP_INDEX_ITEMS
+        );
+    }
     const planValue = /** @type {unknown} */ (Reflect.get(value, 'preinternedPlan'));
     const plan = /** @type {import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null} */ (
         typeof planValue === 'object' && planValue !== null ? planValue : null
     );
-    return (
-        bytes instanceof Uint8Array &&
-        bytes.byteLength > 0 &&
-        hasCompletePreparedTermRecordPreinternedPlan(plan, rowCount, requireNonemptyStrings)
-    );
+    return hasCompletePreparedTermRecordPreinternedPlan(plan, rowCount, requireNonemptyStrings);
 }
 
 /**
@@ -233,7 +242,7 @@ export function hasCompletePreparedTermLookupIndexes(value, rowCount) {
         value.size === 1 &&
         rowCount <= MAX_PERSISTED_TERM_LOOKUP_INDEX_ITEMS &&
         isCompletePreparedTermLookupIndex(wholeChunk, rowCount, true) &&
-        wholeChunk.preinternedPlan.stringLengths.length <= MAX_PERSISTED_TERM_LOOKUP_INDEX_ITEMS
+        (wholeChunk.planOmittedForNativeIndex === true || wholeChunk.preinternedPlan.stringLengths.length <= MAX_PERSISTED_TERM_LOOKUP_INDEX_ITEMS)
     ) {
         return true;
     }

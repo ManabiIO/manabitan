@@ -8,6 +8,7 @@
  */
 
 import {describe, expect, test} from 'vitest';
+import {buildTermLookupFilterFromBase, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
     appendExactRowMatches,
@@ -969,4 +970,171 @@ test('prefix ID appending preserves prior results, offsets, duplicates and query
         {id: 70000, exact: true},
         {id: 70002, exact: true},
     ]);
+});
+
+describe('compact v9 persisted term lookup index', () => {
+    test('omits uniform sequence tables while preserving lookup semantics', () => {
+        const rows = Array.from({length: 80}, (_, row) => ({
+            expressionBytes: bytes(`expr-${String(row)}`),
+            readingBytes: row % 2 === 0 ? null : bytes(`read-${String(row)}`),
+            sequence: 0,
+        }));
+        const encoded = encodePersistedTermLookupIndex(rows);
+        const container = new Uint32Array(encoded.buffer, encoded.byteOffset, 4);
+        expect(container[1]).toBe(9);
+        const index = parsePersistedTermLookupIndex(encoded);
+        expect(index.uniformSequence).toBe(0);
+        expect(index.sequenceRowKeys.length).toBe(0);
+        expect(index.sequencePostingRows.length).toBe(0);
+        expect(getPersistedTermSequence(index, 0)).toBe(0);
+        expect(getPersistedTermSequence(index, 79)).toBe(0);
+        expect(findSequenceRows(index, 0)).toEqual(Array.from({length: 80}, (_, i) => 79 - i));
+        expect(findSequenceRows(index, 1)).toEqual([]);
+        expect(findExactRows(index, bytes('expr-42'), 'expression')).toEqual([42]);
+        expect(findExactRows(index, bytes('read-41'), 'reading')).toEqual([41]);
+        const {base, derived} = splitPersistedTermLookupIndex(encoded);
+        const rebuilt = splitPersistedTermLookupIndex(rebuildPersistedTermLookupIndexFromBase(base));
+        expect(rebuilt.base).toStrictEqual(base);
+        expect(rebuilt.derived).toStrictEqual(derived);
+    });
+
+    test('supports uniform null sequences and rejects invalid v9 header flags', () => {
+        const rows = Array.from({length: 80}, (_, row) => ({
+            expressionBytes: bytes(`nullseq-${String(row)}`),
+            readingBytes: null,
+            sequence: null,
+        }));
+        const encoded = encodePersistedTermLookupIndex(rows);
+        const index = parsePersistedTermLookupIndex(encoded);
+        expect(index.uniformSequence).toBe(-1);
+        expect(index.noReadings).toBe(true);
+        expect(index.readingKeys.length).toBe(0);
+        expect(index.readingPostingOffsets.length).toBe(0);
+        expect(getPersistedTermSequence(index, 5)).toBeNull();
+        expect(getPersistedTermKeyBytes(index, 5, 'reading')).toBeNull();
+        expect(findExactRows(index, bytes('nullseq-5'), 'expression')).toEqual([5]);
+        expect(findExactRows(index, bytes('nullseq-5'), 'reading')).toEqual([]);
+        expect(findSequenceRows(index, 0)).toEqual([]);
+        const {base, derived} = splitPersistedTermLookupIndex(encoded);
+        const rebuilt = splitPersistedTermLookupIndex(rebuildPersistedTermLookupIndexFromBase(base));
+        expect(rebuilt.base).toStrictEqual(base);
+        expect(rebuilt.derived).toStrictEqual(derived);
+
+        const badFlags = new Uint8Array(encoded);
+        new DataView(badFlags.buffer).setUint32(16 + 24, 0x80, true);
+        expect(() => parsePersistedTermLookupIndex(badFlags)).toThrow('Invalid persisted term lookup index dimensions');
+    });
+
+    test('encodes u8 key lengths, LZ4 keys, and omitted derived tables with full round-trip and exact-only lookup', () => {
+        const rows = Array.from({length: 600}, (_, row) => ({
+            expressionBytes: bytes(`character-entry-namespace-${String(row % 300).padStart(4, '0')}`),
+            readingBytes: row % 3 === 0 ? null : bytes(`reading-entry-namespace-${String(row).padStart(4, '0')}`),
+            sequence: row % 5 === 0 ? null : 1000 + (row % 200),
+        }));
+        const encoded = encodePersistedTermLookupIndex(rows);
+        const container = new Uint32Array(encoded.buffer, encoded.byteOffset, 4);
+        const baseHeader = new Uint32Array(encoded.buffer, encoded.byteOffset + 16, 8);
+        expect(container[1]).toBe(9);
+        expect(container[3]).toBe(0);
+        expect((baseHeader[6] & 8) !== 0).toBe(true);
+        expect((baseHeader[6] & 16) !== 0).toBe(true);
+        expect((baseHeader[6] & 32) !== 0).toBe(true);
+        expect(baseHeader[7]).toBeGreaterThan(0);
+        expect(baseHeader[7]).toBeLessThan(baseHeader[2]);
+
+        const fullIndex = parsePersistedTermLookupIndex(encoded);
+        expect(findExactRows(fullIndex, bytes('character-entry-namespace-0042'), 'expression')).toEqual([42, 342]);
+        expect(findExactRows(fullIndex, bytes('reading-entry-namespace-0041'), 'reading')).toEqual([41]);
+        expect(findSequenceRows(fullIndex, 1042)).toEqual([442, 242, 42]);
+        expect(getPersistedTermSequence(fullIndex, 42)).toBe(1042);
+        expect(getPersistedTermSequence(fullIndex, 5)).toBeNull();
+        expect(getPersistedTermKeyBytes(fullIndex, 42, 'expression')).toStrictEqual(bytes('character-entry-namespace-0042'));
+
+        const {base, derived} = splitPersistedTermLookupIndex(encoded);
+        expect(derived.byteLength).toBe(0);
+        const filter = buildTermLookupFilterFromBase(base);
+        expect(filter).not.toBeNull();
+        expect(termLookupFilterMayContain(/** @type {Uint32Array} */ (filter), hashTermLookupKeyBytes(bytes('character-entry-namespace-0042')))).toBe(true);
+
+        const rebuilt = splitPersistedTermLookupIndex(rebuildPersistedTermLookupIndexFromBase(base));
+        expect(rebuilt.base).toStrictEqual(base);
+        expect(rebuilt.derived.byteLength).toBe(0);
+
+        // Single-query exact-only lookup
+        const q1 = bytes('character-entry-namespace-0042');
+        const q1Hash = hashTermLookupKeyBytes(q1);
+        const exact1 = parseChecksummedPersistedTermLookupIndex(encoded, null, null, [{bytes: q1, hash: q1Hash}]);
+        /** @type {number[]} */
+        const exprOut = [];
+        /** @type {number[]} */
+        const readOut = [];
+        appendExactRowMatches(exact1, q1, exprOut, readOut, 1000, q1Hash);
+        expect(exprOut).toEqual([1042, 1342]);
+        expect(readOut).toEqual([]);
+        expect(getPersistedTermKeyBytes(exact1, 42, 'expression')).toStrictEqual(q1);
+        expect(getPersistedTermSequence(exact1, 42)).toBe(1042);
+
+        // Multi-query + miss exact-only lookup
+        const q2 = bytes('reading-entry-namespace-0041');
+        const q2Hash = hashTermLookupKeyBytes(q2);
+        const qMiss = bytes('missing-key');
+        const qMissHash = hashTermLookupKeyBytes(qMiss);
+        const exactMulti = parseChecksummedPersistedTermLookupIndex(encoded, null, null, [
+            {bytes: q1, hash: q1Hash},
+            {bytes: q2, hash: q2Hash},
+            {bytes: qMiss, hash: qMissHash},
+        ]);
+        expect(findExactRows(exactMulti, q1, 'expression', q1Hash)).toEqual([42, 342]);
+        expect(findExactRows(exactMulti, q2, 'reading', q2Hash)).toEqual([41]);
+        expect(findExactRows(exactMulti, qMiss, 'expression', qMissHash)).toEqual([]);
+
+        // Corrupt LZ4 payload is rejected
+        const corruptLz4 = new Uint8Array(encoded);
+        corruptLz4[48] ^= 0xff;
+        corruptLz4[49] ^= 0xff;
+        expect(() => parsePersistedTermLookupIndex(corruptLz4)).toThrow();
+    });
+
+    test('round-trips v9 LZ4 base columns including descending reading-key delta -1 without sentinel collision', () => {
+        const rows = [];
+        for (let i = 0; i < 640; ++i) {
+            // Descending readings exercise cur === prev - 1 (mod-65535 bijection, never colliding with 0xFFFF).
+            const exprIdx = i % 320;
+            const readIdx = i % 5 === 0 ? -1 : ((319 - (i % 320)) % 320);
+            rows.push({
+                expressionBytes: bytes(`entry-expr-key-${String(exprIdx).padStart(4, '0')}`),
+                readingBytes: readIdx < 0 ? null : bytes(`entry-read-key-${String(readIdx).padStart(4, '0')}`),
+                sequence: i % 4 === 0 ? null : 500 + (i % 64),
+            });
+        }
+        const encoded = encodePersistedTermLookupIndex(rows);
+        const baseHeader = new Uint32Array(encoded.buffer, encoded.byteOffset + 16, 8);
+        expect((baseHeader[6] & 32) !== 0).toBe(true);
+        expect((baseHeader[6] & 64) !== 0).toBe(true);
+
+        const full = parsePersistedTermLookupIndex(encoded);
+        for (let i = 0; i < rows.length; ++i) {
+            expect(getPersistedTermKeyBytes(full, i, 'expression')).toStrictEqual(rows[i].expressionBytes);
+            expect(getPersistedTermKeyBytes(full, i, 'reading')).toStrictEqual(rows[i].readingBytes);
+            expect(getPersistedTermSequence(full, i)).toBe(rows[i].sequence);
+        }
+        const qRead = bytes('entry-read-key-0318');
+        const qReadHash = hashTermLookupKeyBytes(qRead);
+        const exact = parseChecksummedPersistedTermLookupIndex(encoded, null, null, [{bytes: qRead, hash: qReadHash}]);
+        expect(findExactRows(exact, qRead, 'reading', qReadHash)).toEqual(findExactRows(full, qRead, 'reading', qReadHash));
+
+        const {base} = splitPersistedTermLookupIndex(encoded);
+        const filter = buildTermLookupFilterFromBase(base);
+        expect(filter).not.toBeNull();
+        expect(termLookupFilterMayContain(/** @type {Uint32Array} */ (filter), qReadHash)).toBe(true);
+        expect(splitPersistedTermLookupIndex(rebuildPersistedTermLookupIndexFromBase(base)).base).toStrictEqual(base);
+
+        // Corrupt LZ4 base columns stream token rejected
+        const corruptCols = new Uint8Array(encoded);
+        const storedKeyLen = (baseHeader[6] & 16) !== 0 ? baseHeader[7] : baseHeader[2];
+        const colsTokenOffset = 48 + Math.ceil(storedKeyLen / 4) * 4 + 4;
+        corruptCols[colsTokenOffset] = 0xff;
+        corruptCols[colsTokenOffset + 1] = 0xff;
+        expect(() => parsePersistedTermLookupIndex(corruptCols)).toThrow();
+    });
 });

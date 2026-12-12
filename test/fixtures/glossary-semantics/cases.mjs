@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* eslint @stylistic/semi: ["error", "never"] */
 
+import {decodeRawTermContentTokenBinary, isRawTermContentTokenBinary} from '../../../ext/js/dictionary/raw-term-content.js'
+
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', {ignoreBOM: true})
 
@@ -28,8 +30,13 @@ function token(value, mask) {
 }
 
 function decodeContent(bytes) {
-    const text = decoder.decode(Uint8Array.from(bytes))
-    return text.startsWith('MBR6') ? JSON.parse(text.split('\0').at(-1)) : JSON.parse(text).glossary
+    const owned = Uint8Array.from(bytes)
+    if (isRawTermContentTokenBinary(owned)) {
+        const decoded = decodeRawTermContentTokenBinary(owned, decoder)
+        if (decoded === null) { throw new Error('Invalid token binary content') }
+        return JSON.parse(decoded.glossaryJson)
+    }
+    return JSON.parse(decoder.decode(owned)).glossary
 }
 
 export function createCases(parser) {

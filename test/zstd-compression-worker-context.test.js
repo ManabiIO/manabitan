@@ -130,7 +130,7 @@ describe('compression worker native contexts', {timeout: 10_000}, () => {
         let expected
         let stock
         try {
-            expected = native.compressUsingDictWithPrefix(reference, content, dictionary, 12, -2, true)
+            expected = native.compressUsingDictWithPrefix(reference, content, dictionary, 12, 1, true)
             stock = native.compressUsingDictWithPrefix(reference, content, dictionary, 12, -1, true)
         } finally { native.freeCCtx(reference) }
         let compressed

@@ -249,25 +249,29 @@ function expectWholeOwnedPlan(chunk) {
     const plan = chunk.termRecordPreinternedPlan
     expect(prepared.preinternedPlan).toBe(plan)
     expect(prepared.bytes.buffer).toBeInstanceOf(ArrayBuffer)
-    expect(plan.stringsBuffer.buffer).toBe(prepared.bytes.buffer)
-    expect(plan.stringLengths.buffer).toBe(prepared.bytes.buffer)
+    const baseHeader = new Uint32Array(prepared.bytes.buffer, prepared.bytes.byteOffset + 16, 8)
+    const v9Flags = baseHeader[3] === 9 ? baseHeader[6] : 0
+    if ((v9Flags & 16) === 0) { expect(plan.stringsBuffer.buffer).toBe(prepared.bytes.buffer) }
+    if ((v9Flags & 8) === 0 && (v9Flags & 64) === 0) { expect(plan.stringLengths.buffer).toBe(prepared.bytes.buffer) }
     expect(plan.expressionIndexes).toBeInstanceOf(Uint16Array)
-    expect(plan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+    if ((v9Flags & 64) === 0) { expect(plan.expressionIndexes.buffer).toBe(prepared.bytes.buffer) }
     expect(plan.readingIndexes).toBeInstanceOf(Uint16Array)
     expect(plan.readingIndexes.byteLength).toBe(chunk.rowCount * 2)
     expect(plan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
     // Equal readings are represented by a sentinel only in the persisted index.
-    const persistedReadings = new Uint16Array(
-        prepared.bytes.buffer,
-        plan.expressionIndexes.byteOffset + plan.expressionIndexes.byteLength,
-        chunk.rowCount,
-    )
-    for (let i = 0; i < chunk.rowCount; ++i) {
-        if (chunk.readingEqualsExpressionList[i] === 1) {
-            expect(persistedReadings[i]).toBe(0xffff)
-            expect(plan.readingIndexes[i]).toBe(plan.expressionIndexes[i])
-        } else {
-            expect(persistedReadings[i]).toBe(plan.readingIndexes[i])
+    if ((v9Flags & 64) === 0) {
+        const persistedReadings = new Uint16Array(
+            prepared.bytes.buffer,
+            plan.expressionIndexes.byteOffset + plan.expressionIndexes.byteLength,
+            chunk.rowCount,
+        )
+        for (let i = 0; i < chunk.rowCount; ++i) {
+            if (chunk.readingEqualsExpressionList[i] === 1) {
+                expect(persistedReadings[i]).toBe(0xffff)
+                expect(plan.readingIndexes[i]).toBe(plan.expressionIndexes[i])
+            } else {
+                expect(persistedReadings[i]).toBe(plan.readingIndexes[i])
+            }
         }
     }
     return prepared.bytes
@@ -391,7 +395,11 @@ describe.each([
                 expect(prepared.preinternedPlan).not.toBe(segmented.chunk.termRecordPreinternedPlan)
                 expect(prepared.bytes.buffer).not.toBe(segmented.chunk.termRecordPreinternedPlan.stringsBuffer.buffer)
                 expect(prepared.preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
-                expect(prepared.preinternedPlan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+                const segBaseHeader = new Uint32Array(prepared.bytes.buffer, prepared.bytes.byteOffset + 16, 8)
+                const segV9Flags = segBaseHeader[3] === 9 ? segBaseHeader[6] : 0
+                if ((segV9Flags & 64) === 0) {
+                    expect(prepared.preinternedPlan.expressionIndexes.buffer).toBe(prepared.bytes.buffer)
+                }
                 expect(prepared.preinternedPlan.readingIndexes).toBeInstanceOf(Uint16Array)
                 expect(prepared.preinternedPlan.readingIndexes.buffer).not.toBe(prepared.bytes.buffer)
                 expect(prepared.preinternedPlan.readingIndexes.byteLength).toBe(prepared.preinternedPlan.expressionIndexes.length * 2)

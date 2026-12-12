@@ -25,6 +25,8 @@ import {DictionaryDatabase} from '../dictionary/dictionary-database.js';
 import {DictionaryImporter} from '../dictionary/dictionary-importer.js';
 import {DictionaryImporterMediaLoader} from '../dictionary/dictionary-importer-media-loader.js';
 import {TermContentIdleScheduler} from '../dictionary/term-content-idle-scheduler.js';
+import {prewarmParallelTermBankParser} from '../dictionary/term-bank-wasm-parser.js';
+import {loadNativeLookupChecks} from '../dictionary/term-lookup-native-validation.js';
 import {Translator} from '../language/translator.js';
 import {termContentOptimizationNotificationId, TermContentOptimizationControl} from './term-content-optimization-control.js';
 import {getDictionaryRuntimeActionPolicy} from './dictionary-runtime-action-policy.js';
@@ -113,6 +115,12 @@ export class OffscreenDictionaryWorkerHandler {
             }
             this._translator.prepare();
             this._databaseReady = true;
+            if (this._dictionaryDatabase.hasCommittedDictionaries?.() === false) {
+                // Match DictionaryDatabase's eager first-import worker prewarm
+                // on empty profiles so the initial import starts immediately.
+                void prewarmParallelTermBankParser();
+                void loadNativeLookupChecks();
+            }
             this._termContentIdleScheduler.setHold('!database-lifecycle', false);
             this._termContentIdleScheduler.wake();
         })();

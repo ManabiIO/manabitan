@@ -21,15 +21,17 @@ const TIMEOUT_MS = 60_000;
 const CHECK_CANCEL_MS = 50;
 
 /** @typedef {{blob: Blob, plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex, metrics: Omit<NonNullable<Awaited<ReturnType<typeof import('./source-zip-media-pack.js').preparePackedSourceZipMedia>>>, 'blob'|'records'>}} SpeculativeSourceMedia */
+/** @typedef {{count: number, metadata: Uint32Array<ArrayBuffer>, filenames: Uint8Array<ArrayBuffer>}} CompactDenseZipDirectory */
 
 /**
  * The worker only reads the immutable ZIP. It cannot publish or write to OPFS.
  * @param {Blob} archive
  * @param {() => boolean} isCancelled
- * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, blob: Blob) => void} [onPayloadRange]
+ * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => void} [onPayloadRange]
+ * @param {CompactDenseZipDirectory|null} [compactDirectory]
  * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void}|null}
  */
-export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange) {
+export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null) {
     if (typeof Worker !== 'function') { return null; }
     /** @type {Worker} */
     let worker;
@@ -66,17 +68,22 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
             finish(null);
             return;
         }
-        const message = /** @type {{type?: unknown, value?: unknown, geometry?: unknown, offset?: unknown, blob?: unknown}} */ (data);
+        const message = /** @type {{type?: unknown, value?: unknown, geometry?: unknown, offset?: unknown, blob?: unknown, bytes?: unknown, expectedTotalBytes?: unknown}} */ (data);
         if (message.type === 'payload-range') {
+            const payload = message.bytes instanceof Uint8Array ? message.bytes : (message.blob instanceof Blob ? message.blob : null);
+            const expectedTotalBytes = typeof message.expectedTotalBytes === 'number' && Number.isSafeInteger(message.expectedTotalBytes) && message.expectedTotalBytes > 0 ?
+                message.expectedTotalBytes :
+                void 0;
             if (
                 typeof message.offset === 'number' && Number.isSafeInteger(message.offset) && message.offset >= 0 &&
-                message.blob instanceof Blob && typeof onPayloadRange === 'function'
+                payload !== null && typeof onPayloadRange === 'function'
             ) {
                 try {
                     onPayloadRange(
                         /** @type {Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>} */ (message.geometry),
                         message.offset,
-                        message.blob,
+                        payload,
+                        expectedTotalBytes,
                     );
                 } catch (_) {
                     // A staging failure does not bypass ZIP validation or the ordinary media fallback.
@@ -97,7 +104,14 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
     };
     worker.onmessageerror = () => finish(null);
     try {
-        worker.postMessage(archive);
+        if (compactDirectory !== null) {
+            worker.postMessage(
+                {archive, compactDirectory},
+                [compactDirectory.metadata.buffer, compactDirectory.filenames.buffer],
+            );
+        } else {
+            worker.postMessage(archive);
+        }
     } catch (_) {
         finish(null);
     }

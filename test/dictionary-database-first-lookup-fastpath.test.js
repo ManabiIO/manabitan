@@ -66,6 +66,21 @@ function createMetadataFixture() {
 }
 
 describe('First-lookup fast paths', () => {
+    test('overlaps opening content with index validation and releases on a failed lookup', async () => {
+        const {database} = createMetadataFixture();
+        const release = vi.fn();
+        const begin = vi.spyOn(database._termContentStore, 'beginDirectReadSession').mockResolvedValue(release);
+        vi.spyOn(database._termRecordStore, 'getExactLookupRouteOwner').mockReturnValue('JMdict');
+        vi.spyOn(database._termRecordStore, 'prepareExactLookupView').mockImplementation(async (_name, _terms, onSelected) => {
+            onSelected?.();
+            expect(begin).toHaveBeenCalledTimes(1);
+            expect(release).not.toHaveBeenCalled();
+            throw new Error('index read failed');
+        });
+        await expect(database.findTermsBulk(['日本'], new Map([['JMdict', {}]]), 'exact')).rejects.toThrow('index read failed');
+        expect(release).toHaveBeenCalledTimes(1);
+    });
+
     test('findTermMetaBulk skips SQLite for dictionaries without termMeta and tracks bulkAdd updates', async () => {
         const {database} = createMetadataFixture();
         database._syncMetadataLookupCaches();
