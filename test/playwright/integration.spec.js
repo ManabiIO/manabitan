@@ -682,6 +682,64 @@ test('search accepts typing immediately after visible initialization', async ({p
     await expect(searchTextbox).toHaveValue('日本語');
 });
 
+test('search history restores the visited query after leaving an unsubmitted draft', async ({page, extensionId}) => {
+    await page.goto('chrome-extension://' + extensionId + '/search.html?query=' + encodeURIComponent('日本'));
+    await waitForSearchPageReady(page);
+    const input = page.locator('#search-textbox');
+    await expect(input).toHaveValue('日本');
+    await input.evaluate((node) => {
+        if (!(node instanceof HTMLTextAreaElement)) { throw new Error('Missing search box'); }
+        node.value = '猫';
+        document.querySelector('#search-button')?.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    });
+    await expect.poll(() => new URL(page.url()).searchParams.get('query')).toBe('猫');
+    await input.evaluate((node) => {
+        if (!(node instanceof HTMLTextAreaElement)) { throw new Error('Missing search box'); }
+        node.value = '途中';
+        node.dispatchEvent(new Event('input', {bubbles: true}));
+        history.back();
+    });
+    await expect(input).toHaveValue('日本');
+    await page.goForward();
+    await expect(input).toHaveValue('猫');
+    await page.goBack();
+    await expect(input).toHaveValue('日本');
+});
+
+test('audio sources and nested popup depth survive edits, reordering and reload', async ({page, extensionId}) => {
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await waitForSettingsPageReady(page);
+    const options = /** @type {import('settings').Options} */ (await invokeRuntimeApi(page, 'optionsGetFull'));
+    const profile = options.profiles[0].options;
+    profile.scanning.popupNestingMaxDepth = 2;
+    profile.audio.sources = [
+        {url: 'https://example.test/one', type: 'custom', voice: ''},
+        {url: 'https://example.test/two', type: 'custom', voice: ''},
+    ];
+    await invokeRuntimeApi(page, 'setAllSettings', {value: options, source: 'playwright-audio-sources'});
+    await page.reload();
+    await waitForSettingsPageReady(page);
+    const depth = page.locator('#nested-popups-count');
+    await depth.fill('4');
+    await depth.press('Tab');
+    await page.locator('.settings-item[data-modal-action="show,audio-sources"]').click();
+    const urls = page.locator('#audio-source-list input.audio-source-parameter');
+    await expect(urls.first()).toHaveValue('https://example.test/one');
+    await urls.first().fill('https://example.test/edited');
+    await urls.first().press('Tab');
+    await page.locator('#audio-source-list #audio-source-move-down').first().click();
+    const expected = [{url: 'https://example.test/two'}, {url: 'https://example.test/edited'}];
+    await expect.poll(async () => await invokeRuntimeApi(page, 'optionsGetFull')).toMatchObject({
+        profiles: [{options: {scanning: {popupNestingMaxDepth: 4}, audio: {sources: expected}}}],
+    });
+    await page.reload();
+    await waitForSettingsPageReady(page);
+    await expect(depth).toHaveValue('4');
+    await page.locator('.settings-item[data-modal-action="show,audio-sources"]').click();
+    await expect(urls.first()).toHaveValue(expected[0].url);
+    await expect(urls.nth(1)).toHaveValue(expected[1].url);
+});
+
 test('search clipboard', async ({page, extensionId}) => {
     await page.goto(`chrome-extension://${extensionId}/search.html`);
     await waitForSearchPageReady(page);
