@@ -642,6 +642,11 @@ test('MDX inline styles preserve functional roots, cascade and pseudo-elements w
     const entries = page.locator('#dictionary-entries');
     await expect(entries).toContainText('functional root', {timeout: 30_000});
     await expect(entries).toContainText('unscoped entry');
+    const senses = entries.locator('[data-sc-class~="document"]');
+    await expect(senses.first()).toHaveCSS('color', 'rgb(31, 42, 53)');
+    await expect(senses.first()).toHaveCSS('border-bottom-width', '2px');
+    await expect(senses.first()).toHaveCSS('font-weight', '700');
+    await expect(senses.nth(1)).toHaveCSS('color', 'rgb(43, 54, 65)');
     await expect(entries.locator('[data-sc-class~="functional"]').first()).toHaveCSS('color', 'rgb(11, 22, 33)');
     await expect(entries.locator('[data-sc-class~="where-root"]').first()).toHaveCSS('color', 'rgb(22, 33, 44)');
     await expect(entries.locator('[data-sc-class~="cascade"]').first()).toHaveCSS('color', 'rgb(33, 44, 55)');

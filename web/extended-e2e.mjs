@@ -218,6 +218,10 @@ export async function runExtended({context, page, origin, fixtures, check, impor
         assert.deepEqual(media.signature, [137, 80, 78, 71, 13, 10, 26, 10]);
         assert.deepEqual(media.decoded, {width: 1, height: 1}, JSON.stringify(media));
         const start = requests.length;
+        await page.evaluate(() => find('動画検査'));
+        const animation = page.locator('#result [data-path="pixel.apng"] .gloss-image');
+        await expect.poll(() => animation.evaluate((el) => el.complete && el.naturalWidth === 1)).toBe(true);
+        assert.equal(await page.evaluate(async () => (await runtime.media('Web Media', 'pixel.apng'))?.mediaType), 'image/apng');
         await page.evaluate(() => find('画像検査'));
         await expect(page.locator('#result .gloss-image')).toHaveCount(1);
         try {

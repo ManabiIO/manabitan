@@ -20,6 +20,11 @@ test('web media omits unsupported and empty content without exposing extra datab
     expect(webMediaResponse(media(new ArrayBuffer(1), 'image/svg+xml'))?.mediaType).toBe('image/svg+xml');
 });
 
+test.each(['image/apng', 'image/bmp', 'image/x-icon'])('web media passes through imported %s images', (mediaType) => {
+    const content = new ArrayBuffer(10);
+    expect(webMediaResponse(media(content, mediaType))).toEqual({content, mediaType});
+});
+
 test('web media limits the byte size before worker structured cloning', () => {
     expect(webMediaResponse(media(new ArrayBuffer(MAX_WEB_IMAGE_BYTES)))?.content.byteLength).toBe(MAX_WEB_IMAGE_BYTES);
     expect(() => webMediaResponse(media(new ArrayBuffer(MAX_WEB_IMAGE_BYTES + 1)))).toThrow('Dictionary image exceeds display size limit');

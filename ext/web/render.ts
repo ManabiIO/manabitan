@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 import {StructuredContentGenerator} from '../js/display/structured-content-generator.js';
 import {isValidText} from './protocol.js';
-import {MAX_WEB_IMAGE_BYTES} from './media-response.js';
+import {isWebImageMediaType, MAX_WEB_IMAGE_BYTES} from './media-response.js';
 import type {ManabiTanWebClient, LookupResult} from './client.js';
 import type {UrlContentManager} from '../../types/ext/structured-content';
 
@@ -70,7 +70,7 @@ export class ReaderMedia implements UrlContentManager {
                 if (this.disposed) {throw new Error('Dictionary media request cancelled');}
                 return this.client.media(dictionary, path, {signal: this.controller.signal});
             }).then((data) => {
-                if (this.disposed || !data || !/^image\/(?:png|jpeg|webp|gif|avif|svg\+xml)$/.test(data.mediaType)) {throw new Error('Dictionary image unavailable');}
+                if (this.disposed || !data || data.content.byteLength === 0 || !isWebImageMediaType(data.mediaType)) {throw new Error('Dictionary image unavailable');}
                 const blob = new Blob([data.content], {type: data.mediaType});
                 if (blob.size > MAX_WEB_IMAGE_BYTES) {throw new Error('Dictionary image exceeds display size limit');}
                 // Individual images are capped at 32 MiB, but 128 live object

@@ -15,6 +15,29 @@ function controlledMedia() {
     return {media, resolvers, requests};
 }
 
+test('Reader creates image URLs for APNG, BMP and ICO while refusing empty and non-image responses', async () => {
+    const requests = vi.fn((_dictionary, path) => Promise.resolve({
+        content: new ArrayBuffer(path === 'empty' ? 0 : 1),
+        mediaType: path === 'empty' ? 'image/png' : path,
+    }));
+    const client = /** @type {import('../ext/web/client.js').ManabiTanWebClient} */ (/** @type {unknown} */ ({media: requests}));
+    const manager = new ReaderMedia(client, () => {});
+    const created = vi.spyOn(URL, 'createObjectURL');
+    try {
+        const types = ['image/apng', 'image/bmp', 'image/x-icon'];
+        for (const type of [...types, 'empty', 'text/html']) {
+            const loaded = await new Promise((resolve) => {
+                manager.loadMediaUrl(type, 'A', () => resolve(true), () => resolve(false));
+            });
+            expect(loaded, type).toBe(types.includes(type));
+        }
+        expect(created.mock.calls.map(([blob]) => blob instanceof Blob && blob.type)).toEqual(types);
+    } finally {
+        manager.dispose();
+        created.mockRestore();
+    }
+});
+
 test('one render bounds concurrent media requests and preserves duplicate coalescing', async () => {
     const {media, resolvers, requests} = controlledMedia();
     const manager = new ReaderMedia(media, () => {});

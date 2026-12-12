@@ -33,6 +33,34 @@ test('text records and aliases retain an initial newline, CRLF, and literal HTML
     }
 });
 
+test('MDict document selectors address one glossary root without collapsing sibling or nested non-root selectors', async () => {
+    const mdx = makeMdictFixture([{key: 'word', value: '<p class="sense">definition</p>'}]);
+    const css = [
+        'HTML  >  body .sense { color: red }',
+        ':root body > p { color: blue }',
+        'html + body { color: green }',
+        'body body { color: teal }',
+        'html bodyguard { color: purple }',
+        'p/* , > */.sense[title="/* literal */"] { color: orange }',
+        'p:nth-last-child(2n + 1 of p.sense, em) { color: gray }',
+        'p:nth-child(2n + 1) { color: brown }',
+    ].join('\n');
+    const mdd = makeMdictFixture([{key: 'theme.css', value: css}], {mdd: true});
+    const {files} = await createMdxImportData('selectors.mdx', {}, mdx.bytes, [{name: 'selectors.mdd', bytes: mdd.bytes}]);
+    const styles = new TextDecoder().decode(files.get('styles.css'));
+    const root = '[data-sc-class~="mdict-yomitan-content"]';
+    const paragraph = '[data-sc-tag="p"]';
+    const sense = '[data-sc-class~="sense"]';
+    expect(styles).toContain(`${root}${root} ${sense}{ color: red }`);
+    expect(styles).toContain(`${root}${root} > ${paragraph}{ color: blue }`);
+    expect(styles).toContain(`${root} + ${root}{ color: green }`);
+    expect(styles).toContain(`${root} ${root}{ color: teal }`);
+    expect(styles).toContain(`${root} [data-sc-tag="bodyguard"]`);
+    expect(styles).toContain(`${paragraph}${sense}[title="/* literal */"]`);
+    expect(styles).toContain(`:nth-last-child(2n + 1 of ${paragraph}${sense}, [data-sc-tag="em"])`);
+    expect(styles).toContain(':nth-child(2n + 1)');
+});
+
 test('empty redirects are reported once and cannot match a punctuation key under StripKey', async () => {
     const mdx = makeMdictFixture([
         {key: '-', value: 'dash'},
