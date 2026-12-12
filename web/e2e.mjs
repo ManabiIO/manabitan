@@ -116,6 +116,12 @@ try {
     await check('frequency dictionary uses the same importer and appears in results', async () => {
         await importFile('web-frequency.zip'); const result = await page.evaluate(() => find('猫')); assert.ok(result.dictionaryEntries.some((e) => e.frequencies.some((f) => f.dictionary === 'Web Frequency' && f.frequency === 42))); await expect(page.locator('#result .frequency')).toContainText('42');
     });
+    await check('failed custom ZIP does not erase the committed dictionary', async () => {
+        const before = await page.evaluate(() => runtime.status()); const error = await page.evaluate(() => runtime.importDictionary(new Blob(['invalid zip'])).then(() => null, (e) => e.message)); assert.ok(error);
+        const after = await page.evaluate(() => runtime.status()); assert.deepEqual(after.dictionaries.map((d) => d.title), before.dictionaries.map((d) => d.title)); assert.ok((await page.evaluate(() => runtime.lookup('猫'))).dictionaryEntries.length);
+    });
+    await runExtended({context, page, origin, fixtures, check, importFile, dictionary, requests});
+    // The interrupted first-write check in runExtended needs untouched preferences.
     await check('active scanner retries the same word after a dictionary change', async () => {
         const target = await page.locator('#text').evaluate((el) => {
             const range = document.createRange();
@@ -144,11 +150,6 @@ try {
             await page.evaluate(() => scanner.stop());
         }
     });
-    await check('failed custom ZIP does not erase the committed dictionary', async () => {
-        const before = await page.evaluate(() => runtime.status()); const error = await page.evaluate(() => runtime.importDictionary(new Blob(['invalid zip'])).then(() => null, (e) => e.message)); assert.ok(error);
-        const after = await page.evaluate(() => runtime.status()); assert.deepEqual(after.dictionaries.map((d) => d.title), before.dictionaries.map((d) => d.title)); assert.ok((await page.evaluate(() => runtime.lookup('猫'))).dictionaryEntries.length);
-    });
-    await runExtended({context, page, origin, fixtures, check, importFile, dictionary, requests});
     await check('disable and re-enable persists explicit choice without reimport', async () => {
         await page.evaluate((t) => runtime.setEnabled(t, false), dictionary); assert.equal((await page.evaluate(() => runtime.lookup('猫'))).dictionaryEntries.length, 0);
         await page.evaluate(() => runtime.close()); await page.evaluate(async () => { window.runtime = createRuntime(); await runtime.open(); });
