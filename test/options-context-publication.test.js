@@ -57,6 +57,7 @@ function createOwner(kind) {
     const invoke = vi.fn().mockResolvedValue(void 0);
     const fields = {
         _application: {api: {optionsGet, optionsGetProfile}},
+        _options: null,
         _optionsProfileId: null,
         _optionsContext: null,
         _publicationGeneration: 0,
@@ -73,7 +74,7 @@ function createOwner(kind) {
         _hotkeyHelpController: {setOptions: vi.fn(), setupNode: vi.fn()},
         _displayGenerator: {updateHotkeys: vi.fn(), updateLanguage: vi.fn()},
         _elementOverflowController: {setOptions: vi.fn()},
-        _queryParser: {setOptions: vi.fn()},
+        _queryParser: {text: '', setOptions: vi.fn()},
         _updateNestedFrontend: vi.fn().mockResolvedValue(void 0),
         _updateContentTextScanner: vi.fn(),
         trigger: vi.fn(),
