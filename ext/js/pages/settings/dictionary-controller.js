@@ -24,7 +24,7 @@ import {ExtensionError} from '../../core/extension-error.js';
 import {parseJson, readResponseJson} from '../../core/json.js';
 import {log} from '../../core/log.js';
 import {deferPromise} from '../../core/utilities.js';
-import {getCompletedDictionaryReplacements, isRecognizedTransientUpdateTitle} from '../../data/dictionary-replacement.js';
+import {getCompletedDictionaryReplacements, getInstalledGeneration, isRecognizedTransientUpdateTitle} from '../../data/dictionary-replacement.js';
 import {compareRevisions} from '../../dictionary/dictionary-data-util.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {bindDictionaryRowOwnership, createDictionaryRowOwnership, getDictionaryRowOwnership} from './dictionary-row-ownership.js';
@@ -151,6 +151,11 @@ class DictionaryEntry {
     /** @type {string} */
     get dictionaryTitle() {
         return this._dictionaryInfo.title;
+    }
+
+    /** @type {string} */
+    get generationId() {
+        return getInstalledGeneration(this._dictionaryInfo);
     }
 
     /**
@@ -444,6 +449,7 @@ class DictionaryEntry {
         this._dictionaryController.updateDictionary(
             this.dictionaryTitle,
             normalizeOptionalDownloadUrl(this._updatesAvailable.dataset.downloadUrl),
+            this.generationId,
         );
     }
 
@@ -499,9 +505,9 @@ class DictionaryEntry {
             reimportButton.onclick = () => {
                 modal.setVisible(false);
                 if (hasDownloadUrl) {
-                    this._dictionaryController.updateDictionary(title, downloadUrl);
+                    this._dictionaryController.updateDictionary(title, downloadUrl, this.generationId);
                 } else {
-                    this._dictionaryController.reimportDictionaryFromFile(title);
+                    this._dictionaryController.reimportDictionaryFromFile(title, this.generationId);
                 }
             };
         }
@@ -591,7 +597,7 @@ class DictionaryEntry {
 
     /** */
     _delete() {
-        void this._dictionaryController.deleteDictionary(this.dictionaryTitle);
+        void this._dictionaryController.deleteDictionary(this.dictionaryTitle, this.generationId);
     }
 
     /**
@@ -929,8 +935,9 @@ export class DictionaryController {
 
     /**
      * @param {string} dictionaryTitle
+     * @param {string} [expectedGenerationId]
      */
-    async deleteDictionary(dictionaryTitle) {
+    async deleteDictionary(dictionaryTitle, expectedGenerationId) {
         const modal = /** @type {import('./modal.js').Modal} */ (this._deleteDictionaryModal);
         /** @type {HTMLElement | null} */
         const usedProfilesText = modal.node.querySelector('#dictionary-confirm-delete-used-profiles-text');
@@ -958,6 +965,11 @@ export class DictionaryController {
             usedProfilesList.hidden = true;
         }
         modal.node.dataset.dictionaryTitle = dictionaryTitle;
+        if (typeof expectedGenerationId === 'string') {
+            modal.node.dataset.expectedGenerationId = expectedGenerationId;
+        } else {
+            delete modal.node.dataset.expectedGenerationId;
+        }
         modal.setVisible(true);
     }
 
@@ -981,8 +993,9 @@ export class DictionaryController {
     /**
      * @param {string} dictionaryTitle
      * @param {string|undefined} downloadUrl
+     * @param {string} [expectedGenerationId]
      */
-    updateDictionary(dictionaryTitle, downloadUrl) {
+    updateDictionary(dictionaryTitle, downloadUrl, expectedGenerationId) {
         const modal = this._updateDictionaryModal;
         if (modal === null) { return; }
         /** @type {Element} */
@@ -994,13 +1007,19 @@ export class DictionaryController {
             delete modal.node.dataset.downloadUrl;
         }
         modal.node.dataset.dictionaryTitle = dictionaryTitle;
+        if (typeof expectedGenerationId === 'string') {
+            modal.node.dataset.expectedGenerationId = expectedGenerationId;
+        } else {
+            delete modal.node.dataset.expectedGenerationId;
+        }
         modal.setVisible(true);
     }
 
     /**
      * @param {string} dictionaryTitle
+     * @param {string} [expectedGenerationId]
      */
-    reimportDictionaryFromFile(dictionaryTitle) {
+    reimportDictionaryFromFile(dictionaryTitle, expectedGenerationId) {
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
         fileInput.accept = '.zip,.mdx,.mdd,application/zip';
@@ -1008,7 +1027,7 @@ export class DictionaryController {
         fileInput.addEventListener('change', () => {
             const files = fileInput.files === null ? [] : [...fileInput.files];
             if (files.length === 0) { return; }
-            this._enqueueTask({type: 'replaceFromFiles', dictionaryTitle, files});
+            this._enqueueTask({type: 'replaceFromFiles', dictionaryTitle, files, expectedGenerationId});
         }, {once: true});
         fileInput.click();
     }
@@ -1315,10 +1334,10 @@ export class DictionaryController {
         if (dictionaries === null) { return; }
         this._updateMainDictionarySelectOptions(dictionaries);
 
-        /** @type {Map<string, string | null>} */
+        /** @type {Map<string, {generationId: string, url: string|null}>} */
         const dictionaryUpdateDownloadUrlMap = new Map();
         for (const entry of this._dictionaryEntries) {
-            dictionaryUpdateDownloadUrlMap.set(entry.dictionaryTitle, entry.updateDownloadUrl);
+            dictionaryUpdateDownloadUrlMap.set(entry.dictionaryTitle, {generationId: entry.generationId, url: entry.updateDownloadUrl});
             entry.cleanup();
         }
         this._dictionaryEntries = [];
@@ -1358,8 +1377,9 @@ export class DictionaryController {
         for (let i = 0, ii = dictionaryOptionsArray.length; i < ii; ++i) {
             const {name} = dictionaryOptionsArray[i];
             const dictionaryInfo = dictionaryInfoMap.get(name);
-            const updateDownloadUrl = dictionaryUpdateDownloadUrlMap.get(name) ?? null;
             if (typeof dictionaryInfo === 'undefined') { continue; }
+            const prior = dictionaryUpdateDownloadUrlMap.get(name);
+            const updateDownloadUrl = prior?.generationId === getInstalledGeneration(dictionaryInfo) ? prior.url : null;
             this._createDictionaryEntry(i, optionsContext.profileId ?? '', dictionaryOptionsArray[i], dictionaryInfo, updateDownloadUrl, null);
         }
     }
@@ -1457,12 +1477,13 @@ export class DictionaryController {
         const modal = /** @type {import('./modal.js').Modal} */ (this._deleteDictionaryModal);
         modal.setVisible(false);
 
-        const dictionaryTitle = modal.node.dataset.dictionaryTitle;
+        const {dictionaryTitle, expectedGenerationId} = modal.node.dataset;
+        delete modal.node.dataset.expectedGenerationId;
         delete modal.node.dataset.dictionaryTitle;
         if (typeof dictionaryTitle !== 'string') { return; }
 
-        void this._enqueueTask({type: 'delete', dictionaryTitle});
         this._hideUpdatesAvailableButton(dictionaryTitle);
+        void this._enqueueTask({type: 'delete', dictionaryTitle, expectedGenerationId});
     }
 
     /**
@@ -1474,15 +1495,16 @@ export class DictionaryController {
         const modal = /** @type {import('./modal.js').Modal} */ (this._updateDictionaryModal);
         modal.setVisible(false);
 
-        const dictionaryTitle = modal.node.dataset.dictionaryTitle;
+        const {dictionaryTitle, expectedGenerationId} = modal.node.dataset;
+        delete modal.node.dataset.expectedGenerationId;
         const downloadUrlValue = modal.node.dataset.downloadUrl;
         delete modal.node.dataset.dictionaryTitle;
         delete modal.node.dataset.downloadUrl;
         if (typeof dictionaryTitle !== 'string') { return; }
         const downloadUrl = normalizeOptionalDownloadUrl(downloadUrlValue);
 
-        void this._enqueueTask({type: 'update', dictionaryTitle, downloadUrl});
         this._hideUpdatesAvailableButton(dictionaryTitle);
+        void this._enqueueTask({type: 'update', dictionaryTitle, downloadUrl, expectedGenerationId});
     }
 
     /**
@@ -1767,7 +1789,8 @@ export class DictionaryController {
         // retires it. Replacing that slot would silently discard the new task
         // when the running operation finishes and shifts the queue.
         const existingTaskIndex = this._dictionaryTaskQueue.findIndex((queueTask, index) => (
-            (!this._isTaskQueueRunning || index > 0) && queueTask.dictionaryTitle === task.dictionaryTitle
+            (!this._isTaskQueueRunning || index > 0) && queueTask.dictionaryTitle === task.dictionaryTitle &&
+            queueTask.expectedGenerationId === task.expectedGenerationId
         ));
         if (existingTaskIndex >= 0) {
             const existingTask = this._dictionaryTaskQueue[existingTaskIndex];
@@ -1797,9 +1820,17 @@ export class DictionaryController {
                 const task = this._dictionaryTaskQueue[0];
                 let taskFailed = false;
                 try {
+                    // A user-selected row must not fall back to shorthand title
+                    // matching if it disappears while the dialog or queue waits.
+                    if (typeof task.expectedGenerationId === 'string') {
+                        const current = this._dictionaries?.find(({title}) => title === task.dictionaryTitle);
+                        if (!current || getInstalledGeneration(current) !== task.expectedGenerationId) {
+                            throw new Error('The selected dictionary has changed. Please select it again.');
+                        }
+                    }
                     switch (task.type) {
                         case 'delete':
-                            await this._deleteDictionary(task.dictionaryTitle);
+                            await this._deleteDictionary(task.dictionaryTitle, task.expectedGenerationId);
                             break;
                         case 'update':
                             await this._updateDictionary(task.dictionaryTitle, task.downloadUrl);
@@ -1834,8 +1865,9 @@ export class DictionaryController {
 
     /**
      * @param {string} dictionaryTitle
+     * @param {string} [expectedGenerationId]
      */
-    async _deleteDictionary(dictionaryTitle) {
+    async _deleteDictionary(dictionaryTitle, expectedGenerationId) {
         if (this._checkingIntegrity) { return; }
 
         const index = this._dictionaryEntries.findIndex((entry) => entry.dictionaryTitle === dictionaryTitle);
@@ -1873,7 +1905,7 @@ export class DictionaryController {
             for (const label of infoLabels) { label.textContent = 'Deleting dictionary...'; }
             if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, true); }
 
-            await this._deleteDictionaryInternal(dictionaryTitle, onProgress);
+            await this._deleteDictionaryInternal(dictionaryTitle, onProgress, expectedGenerationId ?? this._dictionaryEntries[index].generationId);
             await this._deleteDictionarySettings(dictionaryTitle);
         } finally {
             prevention.end();
@@ -1892,11 +1924,10 @@ export class DictionaryController {
         if (this._checkingIntegrity || this._checkingUpdates) { return; }
 
         const dictionaryInfo = await this._getDictionaryInfoForTask(dictionaryTitle);
-        dictionaryTitle = dictionaryInfo.title;
         downloadUrl = downloadUrl ?? dictionaryInfo.downloadUrl;
         if (typeof downloadUrl !== 'string') { throw new Error('Attempted to update dictionary without download URL'); }
 
-        await this._runReplacement(dictionaryTitle, downloadUrl);
+        await this._runReplacement(dictionaryInfo, downloadUrl);
     }
 
     /**
@@ -1906,22 +1937,24 @@ export class DictionaryController {
     async _reimportDictionaryFromFiles(dictionaryTitle, files) {
         if (this._checkingIntegrity || this._checkingUpdates || files.length === 0) { return; }
         const dictionaryInfo = await this._getDictionaryInfoForTask(dictionaryTitle);
-        await this._runReplacement(dictionaryInfo.title, files);
+        await this._runReplacement(dictionaryInfo, files);
     }
 
     /**
-     * @param {string} dictionaryTitle
+     * @param {import('dictionary-importer').Summary} dictionaryInfo
      * @param {string|File[]} source
      * @throws {Error} If a replacement fails or its publication cannot be verified.
      */
-    async _runReplacement(dictionaryTitle, source) {
+    async _runReplacement(dictionaryInfo, source) {
+        const {title: dictionaryTitle} = dictionaryInfo;
+        const expectedGenerationId = getInstalledGeneration(dictionaryInfo);
         const options = await this._settingsController.getOptionsFull();
         this._clearMutationErrors();
         const profilesDictionarySettings = this._getProfilesDictionarySettingsForTitle(options.profiles, dictionaryTitle);
 
         const importToken = this._createUpdateImportToken();
         const stagedDictionaryTitle = `${dictionaryTitle} [update-staging ${importToken}]`;
-        const importResult = await this._importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle);
+        const importResult = await this._importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle, expectedGenerationId);
         if (!importResult.ok) {
             if (importResult.errors.some((error) => error instanceof DictionaryImportTimeoutError)) {
                 const recovered = await this._recoverTimedOutUpdateState(dictionaryTitle, importToken, stagedDictionaryTitle);
@@ -2016,11 +2049,13 @@ export class DictionaryController {
      * @param {import('settings-controller.js').ProfilesDictionarySettings} profilesDictionarySettings
      * @param {string} importToken
      * @param {string} stagedDictionaryTitle
+     * @param {string} [expectedGenerationId]
      * @returns {Promise<import('settings-controller').ImportDictionaryDoneResult>}
      */
-    async _importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle) {
+    async _importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle, expectedGenerationId) {
         const details = {
             dictionaryTitleOverride: stagedDictionaryTitle,
+            expectedGenerationId,
             replacementDictionaryTitle: dictionaryTitle,
             updateSessionToken: importToken,
             useImportSession: false,
@@ -2133,13 +2168,14 @@ export class DictionaryController {
         // Retry cleanup only for this operation's confirmed publication.
         const {updatedDictionary} = this._getPublishedReplacement(dictionaryInfo, dictionaryTitle, importToken);
         const backup = dictionaryTitle + ' [replaced ' + importToken + ']';
+        const backupInfo = dictionaryInfo.find(({title}) => title === backup);
         if (
             updatedDictionary?.importSuccess === true && importedTitles.includes(updatedDictionary.title) &&
             (updatedDictionary.title === dictionaryTitle || getCompletedDictionaryReplacements(dictionaryInfo).get(dictionaryTitle)?.includes(updatedDictionary)) &&
-            transientTitles.includes(backup)
+            backupInfo && transientTitles.includes(backup)
         ) {
             try {
-                await this._deleteDictionaryInternal(backup, () => {});
+                await this._deleteDictionaryInternal(backup, () => {}, getInstalledGeneration(backupInfo));
                 await this._deleteDictionarySettings(backup);
             } catch (error) {
                 log.error(error);
@@ -2174,10 +2210,11 @@ export class DictionaryController {
     /**
      * @param {string} dictionaryTitle
      * @param {import('dictionary-worker').DeleteProgressCallback} onProgress
+     * @param {string} [expectedGenerationId]
      */
-    async _deleteDictionaryInternal(dictionaryTitle, onProgress) {
+    async _deleteDictionaryInternal(dictionaryTitle, onProgress, expectedGenerationId) {
         onProgress({processed: 0, count: 1, storeCount: 1, storesProcesed: 0});
-        await this._settingsController.application.api.deleteDictionaryByTitle(dictionaryTitle);
+        await this._settingsController.application.api.deleteDictionaryByTitle(dictionaryTitle, expectedGenerationId);
         onProgress({processed: 1, count: 1, storeCount: 1, storesProcesed: 1});
         await this._awaitDictionaryRefresh(dictionaryTitle, 'delete');
     }

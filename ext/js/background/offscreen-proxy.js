@@ -677,10 +677,11 @@ export class DictionaryDatabaseProxy {
      * @param {string} dictionaryTitle
      * @param {number} [_progressRate]
      * @param {import('dictionary-database').DeleteDictionaryProgressCallback} [_onProgress]
+     * @param {string} [expectedGenerationId]
      * @returns {Promise<void>}
      */
-    async deleteDictionary(dictionaryTitle, _progressRate = 1000, _onProgress = () => {}) {
-        await this._offscreen.sendMessagePromise({action: 'deleteDictionaryOffscreen', params: {dictionaryTitle}});
+    async deleteDictionary(dictionaryTitle, _progressRate = 1000, _onProgress = () => {}, expectedGenerationId) {
+        await this._offscreen.sendMessagePromise({action: 'deleteDictionaryOffscreen', params: {dictionaryTitle, expectedGenerationId}});
     }
 
     /**
@@ -688,9 +689,10 @@ export class DictionaryDatabaseProxy {
      * @param {string} toDictionaryTitle
      * @param {import('dictionary-importer').Summary|null} [summaryOverride]
      * @param {string|null} [replacedDictionaryTitle]
+     * @param {string} [expectedGenerationId]
      * @returns {Promise<void>}
      */
-    async replaceDictionaryTitle(fromDictionaryTitle, toDictionaryTitle, summaryOverride = null, replacedDictionaryTitle = null) {
+    async replaceDictionaryTitle(fromDictionaryTitle, toDictionaryTitle, summaryOverride = null, replacedDictionaryTitle = null, expectedGenerationId) {
         await this._offscreen.sendMessagePromise({
             action: 'replaceDictionaryTitleOffscreen',
             params: {
@@ -698,6 +700,7 @@ export class DictionaryDatabaseProxy {
                 toDictionaryTitle,
                 summaryOverride,
                 replacedDictionaryTitle,
+                expectedGenerationId,
             },
         });
     }

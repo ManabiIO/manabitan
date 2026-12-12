@@ -18,7 +18,7 @@
 
 import {ExtensionError} from '../core/extension-error.js';
 import {log} from '../core/log.js';
-import {isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
+import {getInstalledGeneration, isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {DictionaryDatabase} from './dictionary-database.js';
 import {DictionaryImporter} from './dictionary-importer.js';
 import {DictionaryWorkerMediaLoader} from './dictionary-worker-media-loader.js';
@@ -300,6 +300,7 @@ export class DictionaryWorkerHandler {
                         sourceDictionaryTitle,
                         {...result, title: sourceDictionaryTitle},
                         replacementDictionaryTitle,
+                        details.expectedGenerationId,
                     );
                     result.title = sourceDictionaryTitle;
                     result.sourceTitle = sourceDictionaryTitle;
@@ -409,7 +410,7 @@ export class DictionaryWorkerHandler {
             // Sharing a suffix with the failed operation is insufficient.
             if (!isRecognizedTransientUpdateTitle(dictionaryTitleOverride, staged)) { return; }
             try {
-                await dictionaryDatabase.deleteDictionary(dictionaryTitleOverride, 1000, () => {});
+                await dictionaryDatabase.deleteDictionary(dictionaryTitleOverride, 1000, () => {}, getInstalledGeneration(staged));
             } catch (error) {
                 log.warn(new Error(
                     'Could not remove transient dictionary ' + dictionaryTitleOverride + '; preserving its record shards',

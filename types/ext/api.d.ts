@@ -332,6 +332,7 @@ type ApiSurface = {
     deleteDictionaryByTitle: {
         params: {
             dictionaryTitle: string;
+            expectedGenerationId?: string;
         };
         return: void;
     };
@@ -341,6 +342,7 @@ type ApiSurface = {
             toDictionaryTitle: string;
             summary: DictionaryImporter.Summary | null;
             replacedDictionaryTitle: string | null;
+            expectedGenerationId?: string;
         };
         return: void;
     };

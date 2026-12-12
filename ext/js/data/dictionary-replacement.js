@@ -16,6 +16,15 @@
  */
 
 /**
+ * Match DictionaryDatabase's fallback for installations predating generation IDs.
+ * @param {import('dictionary-importer').Summary} info
+ * @returns {string}
+ */
+export function getInstalledGeneration(info) {
+    return info.storageGenerationId || info.termRecordStorageName || info.title;
+}
+
+/**
  * Identify completed storage cutovers whose page-side settings migration may
  * have been interrupted. A display-title match alone is not a receipt.
  * Multiple candidates stay explicit so callers preserve preferences rather

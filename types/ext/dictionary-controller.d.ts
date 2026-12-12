@@ -32,4 +32,6 @@ type DictionaryFileReplacementTask = {
     files: File[];
 };
 
-export type DictionaryTask = DictionaryDeleteTask | DictionaryUpdateTask | DictionaryFileReplacementTask;
+export type DictionaryTask = (DictionaryDeleteTask | DictionaryUpdateTask | DictionaryFileReplacementTask) & {
+    expectedGenerationId?: string;
+};

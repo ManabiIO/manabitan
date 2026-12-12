@@ -2020,8 +2020,9 @@ export class DictionaryDatabase {
      * @param {string} dictionaryName
      * @param {number} progressRate
      * @param {import('dictionary-database').DeleteDictionaryProgressCallback} onProgress
+     * @param {string} [expectedGenerationId]
      */
-    async deleteDictionary(dictionaryName, progressRate, onProgress) {
+    async deleteDictionary(dictionaryName, progressRate, onProgress, expectedGenerationId) {
         this._assertImportJournalReleasedForMutation();
         const db = this._requireDb();
 
@@ -2064,6 +2065,10 @@ export class DictionaryDatabase {
 
         await this._beginImmediateTransaction(db);
         try {
+            if (typeof expectedGenerationId !== 'undefined') {
+                const row = db.selectObject('SELECT summaryJson FROM dictionaries WHERE title = $title', {$title: dictionaryName});
+                this._assertDictionaryGeneration(dictionaryName, row, expectedGenerationId);
+            }
             let countIndex = 1;
             for (let i = 0; i < targets.length; ++i) {
                 const [table, keyColumn] = targets[i];
@@ -2164,9 +2169,10 @@ export class DictionaryDatabase {
      * @param {string} toDictionaryTitle
      * @param {import('dictionary-importer').Summary|null} [summaryOverride]
      * @param {string|null} [replacedDictionaryTitle]
+     * @param {string} [expectedGenerationId]
      * @returns {Promise<void>}
      */
-    async replaceDictionaryTitle(fromDictionaryTitle, toDictionaryTitle, summaryOverride = null, replacedDictionaryTitle = null) {
+    async replaceDictionaryTitle(fromDictionaryTitle, toDictionaryTitle, summaryOverride = null, replacedDictionaryTitle = null, expectedGenerationId) {
         this._assertImportJournalReleasedForMutation();
         const fromTitle = `${fromDictionaryTitle}`;
         const toTitle = `${toDictionaryTitle}`;
@@ -2371,6 +2377,13 @@ null;
                     throw new Error(`Dictionary replacement backup already exists: ${temporaryReplacedTitle}`);
                 }
                 const replacedSummaryRow = getSummaryRowByTitle(replacedTitle);
+                if (typeof expectedGenerationId !== 'undefined') {
+                    this._assertDictionaryGeneration(replacedTitle, replacedSummaryRow, expectedGenerationId);
+                    // The staging name can also be reused between import and publication.
+                    if (typeof summaryOverride?.storageGenerationId === 'string') {
+                        this._assertDictionaryGeneration(fromTitle, summaryRow, summaryOverride.storageGenerationId);
+                    }
+                }
                 if (!(replacedSummaryRow && typeof replacedSummaryRow === 'object')) {
                     throw new Error(`Dictionary title not found for replacement delete stage: ${replacedTitle}`);
                 }
@@ -2424,9 +2437,10 @@ null;
         this._termsVirtualTableDirty = true;
         this._clearBulkImportRuntimeCaches();
         this._clearSharedGlossaryArtifactCaches();
-        if (temporaryReplacedTitle !== null) {
+        const backup = metadataRenames.find(({targetTitle}) => targetTitle === temporaryReplacedTitle);
+        if (temporaryReplacedTitle !== null && backup) {
             try {
-                await this.deleteDictionary(temporaryReplacedTitle, 1000, () => {});
+                await this.deleteDictionary(temporaryReplacedTitle, 1000, () => {}, backup.generationId);
             } catch (error) {
                 this._lastReplaceDictionaryTitleDebug = {
                     ...this._lastReplaceDictionaryTitleDebug,
@@ -2795,6 +2809,21 @@ null;
      */
     _getDictionaryNameForTermRecordStorage(storageName) {
         return this._dictionaryNameByTermRecordStorage.get(storageName) ?? storageName;
+    }
+
+    /**
+     * Check after acquiring the SQLite write transaction. A picker, download
+     * or worker wait may outlive the generation the user actually selected.
+     * @param {string} title
+     * @param {Record<string, unknown>|undefined} row
+     * @param {string} expectedGenerationId
+     * @throws {Error} If the selected installation is no longer current.
+     */
+    _assertDictionaryGeneration(title, row, expectedGenerationId) {
+        const summary = row ? this._safeParseJson(this._asString(row.summaryJson), null) : null;
+        if (!summary || this._getSummaryStorageGenerationId(summary, title) !== expectedGenerationId) {
+            throw new Error('The selected dictionary has changed. Please select it again.');
+        }
     }
 
     /**

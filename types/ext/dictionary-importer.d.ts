@@ -91,6 +91,7 @@ export type ImportDetails = ImportExperiments & {
     finalizeImportSession?: boolean;
     dictionaryTitleOverride?: string;
     replacementDictionaryTitle?: string;
+    expectedGenerationId?: string;
     forceMemoryOnly?: boolean;
     skipImageMetadata?: boolean;
     mediaResolutionConcurrency?: number;

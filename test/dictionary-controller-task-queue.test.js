@@ -53,6 +53,50 @@ describe('DictionaryController active and pending tasks', () => {
         expect(value.isDictionaryInTaskQueue('Book')).toBe(false);
     });
 
+    test.each(['Book', 'Book Plus'])('queued actions never retarget a new installation of %s', async (title) => {
+        const value = controller();
+        const mutate = vi.fn();
+        const showError = vi.fn();
+        Object.assign(value, {
+            _dictionaryTaskQueue: [],
+            _dictionaryEntries: [],
+            _checkingUpdates: true,
+            _dictionaries: [{title: 'Book', storageGenerationId: 'original'}],
+            _showMutationError: showError,
+            _updateDictionary: mutate,
+            _deleteDictionary: mutate,
+            _reimportDictionaryFromFiles: mutate,
+        });
+        for (const type of /** @type {const} */ (['update', 'delete', 'replaceFromFiles'])) {
+            Reflect.set(value, '_checkingUpdates', true);
+            value._enqueueTask({type, dictionaryTitle: 'Book', expectedGenerationId: 'original', files: [], downloadUrl: 'old'});
+            Reflect.set(value, '_dictionaries', [{title, storageGenerationId: 'new'}]);
+            Reflect.set(value, '_checkingUpdates', false);
+            await value._runTaskQueue();
+        }
+        expect(mutate).not.toHaveBeenCalled();
+        expect(showError).toHaveBeenCalledTimes(3);
+        expect(value.isDictionaryInTaskQueue('Book')).toBe(false);
+    });
+
+    test('a stale pending delete cannot swallow a valid update for a different generation', async () => {
+        const value = controller();
+        const update = vi.fn();
+        Object.assign(value, {
+            _dictionaryTaskQueue: [],
+            _dictionaryEntries: [],
+            _checkingUpdates: true,
+            _dictionaries: [{title: 'Book', storageGenerationId: 'new'}],
+            _showMutationError: vi.fn(),
+            _updateDictionary: update,
+        });
+        value._enqueueTask({type: 'delete', dictionaryTitle: 'Book', expectedGenerationId: 'old'});
+        value._enqueueTask({type: 'update', dictionaryTitle: 'Book', expectedGenerationId: 'new', downloadUrl: 'latest'});
+        Reflect.set(value, '_checkingUpdates', false);
+        await value._runTaskQueue();
+        expect(update).toHaveBeenCalledExactlyOnceWith('Book', 'latest');
+    });
+
     test('runs a delete queued while the same dictionary update is active', async () => {
         const value = controller();
         /** @type {() => void} */
@@ -78,7 +122,7 @@ describe('DictionaryController active and pending tasks', () => {
         finishUpdate();
         await running;
 
-        expect(remove).toHaveBeenCalledExactlyOnceWith('JMdict');
+        expect(remove).toHaveBeenCalledExactlyOnceWith('JMdict', void 0);
         expect(value.isDictionaryInTaskQueue('JMdict')).toBe(false);
         expect(Reflect.get(value, '_isTaskQueueRunning')).toBe(false);
     });

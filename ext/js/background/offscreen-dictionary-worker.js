@@ -675,7 +675,7 @@ export class OffscreenDictionaryWorkerHandler {
                 await this._termContentIdleScheduler.preemptAndJoin();
                 await this._ensureDatabasePrepared();
                 try {
-                    await this._dictionaryDatabase.deleteDictionary(/** @type {string} */ (params.dictionaryTitle ?? ''), 1000, () => {});
+                    await this._dictionaryDatabase.deleteDictionary(/** @type {string} */ (params.dictionaryTitle ?? ''), 1000, () => {}, /** @type {string|undefined} */ (params.expectedGenerationId));
                 } finally {
                     // A successful or partially failed mutation can change dictionary
                     // metadata; make the next lookup observe the new generation.
@@ -691,6 +691,7 @@ export class OffscreenDictionaryWorkerHandler {
                         /** @type {string} */ (params.toDictionaryTitle ?? ''),
                         /** @type {import('dictionary-importer').Summary|null} */ (params.summaryOverride ?? null),
                         /** @type {string|null} */ (params.replacedDictionaryTitle ?? null),
+                        /** @type {string|undefined} */ (params.expectedGenerationId),
                     );
                 } finally {
                     this._translator.clearDatabaseCaches();

@@ -79,6 +79,7 @@ type ApiSurface = {
     deleteDictionaryOffscreen: {
         params: {
             dictionaryTitle: string;
+            expectedGenerationId?: string;
         };
         return: void;
     };
@@ -88,6 +89,7 @@ type ApiSurface = {
             toDictionaryTitle: string;
             summaryOverride: DictionaryImporter.Summary | null;
             replacedDictionaryTitle: string | null;
+            expectedGenerationId?: string;
         };
         return: void;
     };

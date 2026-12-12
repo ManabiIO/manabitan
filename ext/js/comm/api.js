@@ -482,10 +482,11 @@ export class API {
 
     /**
      * @param {import('api').ApiParam<'deleteDictionaryByTitle', 'dictionaryTitle'>} dictionaryTitle
+     * @param {string} [expectedGenerationId]
      * @returns {Promise<import('api').ApiReturn<'deleteDictionaryByTitle'>>}
      */
-    deleteDictionaryByTitle(dictionaryTitle) {
-        return this._invoke('deleteDictionaryByTitle', {dictionaryTitle});
+    deleteDictionaryByTitle(dictionaryTitle, expectedGenerationId) {
+        return this._invoke('deleteDictionaryByTitle', {dictionaryTitle, expectedGenerationId});
     }
 
     /**
@@ -493,13 +494,7 @@ export class API {
      * @returns {Promise<import('api').ApiReturn<'replaceDictionaryTitle'>>}
      */
     replaceDictionaryTitle(details) {
-        const {
-            fromDictionaryTitle,
-            toDictionaryTitle,
-            summary,
-            replacedDictionaryTitle,
-        } = details;
-        return this._invoke('replaceDictionaryTitle', {fromDictionaryTitle, toDictionaryTitle, summary, replacedDictionaryTitle});
+        return this._invoke('replaceDictionaryTitle', details);
     }
 
     /**

@@ -152,7 +152,7 @@ describe('real dictionary settings controls', () => {
                 const file = new window.File(['dictionary'], 'jmdict.zip', {type: 'application/zip'});
                 Object.defineProperty(fileInput, 'files', {configurable: true, value: [file]});
                 fileInput.dispatchEvent(new window.Event('change'));
-                expect(enqueue).toHaveBeenCalledWith({type: 'replaceFromFiles', dictionaryTitle: 'JMdict', files: [file]});
+                expect(enqueue).toHaveBeenCalledWith({type: 'replaceFromFiles', dictionaryTitle: 'JMdict', files: [file], expectedGenerationId: 'JMdict'});
                 expect(update).not.toHaveBeenCalled();
                 expect(buttonNode.textContent).toBe('Choose file...');
             } finally {
@@ -182,14 +182,14 @@ describe('real dictionary settings controls', () => {
             if (!(button instanceof window.HTMLButtonElement)) { throw new Error('Expected recovery button'); }
             expect(button.textContent).toBe('Download again');
             button.click();
-            expect(update).toHaveBeenCalledWith('JMdict', 'https://example.invalid/newer.zip');
+            expect(update).toHaveBeenCalledWith('JMdict', 'https://example.invalid/newer.zip', 'JMdict');
             expect(reimport).not.toHaveBeenCalled();
 
             update.mockClear();
             Reflect.set(entry, '_updateDownloadUrl', null);
             entry._showDetails();
             button.click();
-            expect(update).toHaveBeenCalledWith('JMdict', 'https://example.invalid/current.zip');
+            expect(update).toHaveBeenCalledWith('JMdict', 'https://example.invalid/current.zip', 'JMdict');
 
             info.storageHealth = 'available';
             entry._showDetails();
@@ -224,7 +224,7 @@ describe('real dictionary settings controls', () => {
             const updateButton = /** @type {HTMLButtonElement} */ (window.document.querySelector('.dictionary-update-available'));
             updateButton.click();
             expect(confirmModal.node.hidden).toBe(false);
-            expect(confirmModal.node.dataset).toMatchObject({dictionaryTitle: 'JMdict', downloadUrl: updateUrl});
+            expect(confirmModal.node.dataset).toMatchObject({dictionaryTitle: 'JMdict', downloadUrl: updateUrl, expectedGenerationId: 'JMdict'});
 
             const confirmButton = /** @type {HTMLButtonElement} */ (confirmModal.node.querySelector('#dictionary-confirm-update-button'));
             confirmButton.addEventListener('click', (event) => h.dictionary._onDictionaryConfirmUpdate(event));

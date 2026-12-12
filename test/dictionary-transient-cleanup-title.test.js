@@ -27,7 +27,7 @@ test('update cleanup never deletes a healthy dictionary because its literal titl
     Reflect.set(controller, '_deleteDictionaryInternal', remove);
     Reflect.set(controller, '_deleteDictionarySettings', removeSettings);
     const result = await controller._getDictionaryInfoAfterTransientCleanup('Updating dictionary', 'owned-token', ['Updating dictionary']);
-    expect(remove).toHaveBeenCalledExactlyOnceWith(owned.title, expect.any(Function));
+    expect(remove).toHaveBeenCalledExactlyOnceWith(owned.title, expect.any(Function), owned.title);
     expect(removeSettings).toHaveBeenCalledExactlyOnceWith(owned.title);
     expect(result.dictionaryInfo).toEqual(healthy);
     expect(result.transientTitles).toEqual([]);
