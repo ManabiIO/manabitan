@@ -21,7 +21,9 @@ domTest('discovery combines inline and active pseudo-element resources without m
          * @returns {string}
          */
         getPropertyValue(property) {
-            return pseudo === '::before' && property === 'content' ? 'url("mdict-media/b.png")' : 'none';
+            if (pseudo === '::before' && property === 'content') { return 'url("mdict-media/b.png") "blob:decoy"'; }
+            if (pseudo === '::after' && property === 'background-image') { return 'url("blob:shared"), url(mdict-media/b.png)'; }
+            return property === 'mask-image' ? 'url(blob:mask)' : 'none';
         },
     }));
     vi.stubGlobal('getComputedStyle', getStyle);
@@ -35,6 +37,7 @@ domTest('discovery combines inline and active pseudo-element resources without m
             {dictionary: 'A', path: 'mdict-media/a.png'},
             {dictionary: 'A', path: 'mdict-media/b.png'},
         ]);
+        expect(result.activeBlobUrls).toStrictEqual(new Set(['blob:shared', 'blob:mask']));
         expect(result.inlineStyleElements).toStrictEqual([{element, dictionary: 'A'}]);
         expect(element.style.cssText).toBe(before);
         expect(getStyle.mock.calls.map(([, pseudo]) => pseudo)).toStrictEqual([null, '::before', '::after']);
@@ -88,7 +91,7 @@ domTest('discovery skips computed-style reads without enabled dictionary media C
     try {
         for (const styles of ['', '.sense{color:red}']) {
             const result = collectDictionaryCssMediaTargets(container, [{name: 'A', enabled: true, styles}], 'chrome-extension://example/search.html');
-            expect(result).toStrictEqual({targets: [], inlineStyleElements: []});
+            expect(result).toStrictEqual({targets: [], activeBlobUrls: new Set(), inlineStyleElements: []});
         }
         expect(getStyle).not.toHaveBeenCalled();
     } finally {

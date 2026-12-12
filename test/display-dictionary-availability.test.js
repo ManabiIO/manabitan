@@ -63,6 +63,7 @@ function createDisplay(document) {
         _dictionaryInfo: [],
         _dictionaryInfoRefreshGeneration: 0,
         _dictionaryInfoRefreshPending: false,
+        _dictionaryCssMediaResolver: {clear: vi.fn()},
         _contentManager: {executeMediaRequests: async () => {}, unloadAll() {}},
         _elementOverflowController: {addElements() {}, clearElements() {}},
         _displayGenerator: {createTermEntry},

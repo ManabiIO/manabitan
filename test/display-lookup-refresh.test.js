@@ -83,6 +83,7 @@ describe('Display lookup refresh', () => {
             },
         }));
         display._dictionaryInfo = [];
+        display._resolveDictionaryCssMedia = vi.fn().mockResolvedValue(void 0);
         display._setQuery = vi.fn();
         display._setOptionsContextIfDifferent = vi.fn().mockResolvedValue(void 0);
         display.updateOptions = vi.fn().mockImplementation(async () => {

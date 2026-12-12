@@ -35,6 +35,31 @@ function item(dictionary = 'A', path = 'mdict-media/a.png') {
     return {dictionary, path, content: 'AA==', mediaType: 'image/png'};
 }
 
+test('render changes retain shared blobs and paths and drop obsolete in-flight media', async () => {
+    const cached = [item(), item('B'), item('C')];
+    const requested = [item('D'), item('E')];
+    /** @type {PromiseWithResolvers<MediaResult[]>} */
+    const deferred = Promise.withResolvers();
+    let calls = 0;
+    const {resolver, created, revoked} = harness(async () => (++calls === 1 ? cached : deferred.promise));
+    await resolver.resolve(cached);
+    const pending = resolver.resolve(requested);
+    const active = [item('B'), item('D')];
+    assert.equal(resolver.retainActive(active, new Set(['blob:media-1'])), true);
+    assert.deepEqual(revoked, ['blob:media-3']);
+    const joined = resolver.resolve(active);
+    deferred.resolve(requested);
+    assert.equal(await pending, true);
+    assert.equal(await joined, true);
+    assert.equal(calls, 2);
+    assert.equal(created.length, 4);
+    assert.equal(resolver.rewriteStyles('D', 'url(mdict-media/a.png)'), 'url("blob:media-4")');
+    assert.equal(resolver.retainActive(active, new Set(['blob:media-1'])), false);
+    assert.equal(resolver.retainActive([], new Set()), true);
+    assert.deepEqual(revoked, ['blob:media-3', 'blob:media-1', 'blob:media-2', 'blob:media-4']);
+    assert.equal(resolver.clear(), false);
+});
+
 test('disable with an empty cache rejects late delivery', async () => {
     /** @type {PromiseWithResolvers<MediaResult[]>} */
     const deferred = Promise.withResolvers();

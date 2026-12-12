@@ -539,6 +539,74 @@ test('MDX stylesheet media preserves special filename identities after import an
     await reopened.close();
 });
 
+test('MDX CSS releases unused images and restores them on Back without dropping shared images', async ({page, extensionId}) => {
+    const title = 'MDict CSS navigation';
+    const base = `chrome-extension://${extensionId}`;
+    const mdx = makeMdictFixture([
+        {key: '猫', value: '<span class="shared">shared</span><span class="cat">cat</span>'},
+        {key: '犬', value: '<span class="shared">shared</span><span class="dog">dog</span>'},
+        {key: '鳥', value: '<span>bird</span>'},
+    ], {title});
+    const mdd = makeMdictFixture([
+        {key: 'theme.css', value: '.shared{background:url(shared.png)}.cat{background:url(cat.png)}.dog{background:image-set("one.png" 1x,"two.png" 2x)}'},
+        ...['shared', 'cat', 'one', 'two'].map((name, index) => ({key: `${name}.png`, value: makeFixturePng([index * 40, 0, 0, 255])})),
+    ], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'History.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'History.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.goto(base + '/search.html');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    /** @param {string} query */
+    const search = async (query) => {
+        await page.evaluate((text) => {
+            window.dispatchEvent(new CustomEvent('manabitan-e2e-trigger-search', {detail: {query: text}}));
+        }, query);
+    };
+    /**
+     * @param {string} name
+     * @returns {Promise<string[]>}
+     */
+    const backgrounds = async (name) => page.locator(`#dictionary-entries [data-sc-class~="${name}"]`).first().evaluate((element) => (
+        [...getComputedStyle(element).backgroundImage.matchAll(/url\("(blob:[^"]+)"\)/gu)].map((match) => match[1])
+    ));
+    /**
+     * @param {string[]} urls
+     * @returns {Promise<boolean[]>}
+     */
+    const available = async (urls) => page.evaluate(async (values) => Promise.all(values.map(async (value) => {
+        try {
+            return (await fetch(value)).ok;
+        } catch {
+            return false;
+        }
+    })), urls);
+    await search('猫');
+    await expect.poll(() => backgrounds('cat')).toHaveLength(1);
+    const cat = await backgrounds('cat');
+    const shared = await backgrounds('shared');
+    expect(shared).toHaveLength(1);
+    await search('犬');
+    await expect(page.locator('#dictionary-entries')).toContainText('dog');
+    await expect.poll(() => available([...cat, ...shared])).toEqual([false, true]);
+    expect(await backgrounds('shared')).toEqual(shared);
+    await expect.poll(() => backgrounds('dog')).toHaveLength(2);
+    const dog = await backgrounds('dog');
+    expect(await available(dog)).toEqual([true, true]);
+    await search('鳥');
+    await expect(page.locator('#dictionary-entries')).toContainText('bird');
+    await expect.poll(() => available([...dog, ...shared])).toEqual([false, false, false]);
+    await page.evaluate(() => history.back());
+    await expect.poll(() => backgrounds('dog')).toHaveLength(2);
+    expect(await available(await backgrounds('dog'))).toEqual([true, true]);
+    await page.evaluate(() => history.back());
+    await expect.poll(() => backgrounds('cat')).toHaveLength(1);
+    const restored = await backgrounds('cat');
+    expect(await available(restored)).toEqual([true]);
+    await page.locator('#clear-button').click();
+    await expect.poll(() => available(restored)).toEqual([false]);
+});
+
 test('MDX bare tags and ID-only elements retain stylesheet rules and CSS media after reopening', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict bare tag regression';

@@ -23,6 +23,7 @@ for (const attribute of ['data-sc-id', 'data-sc-tag']) {
         Reflect.set(display, '_setContentToken', token);
         Reflect.set(display, '_container', container);
         Reflect.set(display, '_dictionaryCssMediaResolver', {
+            retainActive: vi.fn(),
             resolve,
             /**
              * @param {string} _dictionary
@@ -68,6 +69,7 @@ test.each([
     Reflect.set(display, '_setContentToken', token);
     Reflect.set(display, '_container', {querySelectorAll: () => [element]});
     Reflect.set(display, '_dictionaryCssMediaResolver', {
+        retainActive: vi.fn(),
         resolve,
         /**
          * @param {string} _dictionary
@@ -115,6 +117,7 @@ test('display preserves distinct dictionary/path pairs before resolver batching'
     Reflect.set(display, '_setContentToken', token);
     Reflect.set(display, '_container', {querySelectorAll});
     Reflect.set(display, '_dictionaryCssMediaResolver', {
+        retainActive: vi.fn(),
         resolve,
         /**
          * @param {string} _dictionary

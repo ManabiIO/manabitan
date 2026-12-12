@@ -76,11 +76,16 @@ export function getMdictMediaPathFromComputedUrl(value, baseUrl) {
  * @param {string} css
  * @param {string} baseUrl
  * @param {Map<string, string[]>} [declaredPaths]
+ * @param {Set<string>} [activeBlobUrls] Already resolved images still in use by this render.
  * @returns {string[]}
  */
-export function getMdictMediaPathsFromComputedCss(css, baseUrl, declaredPaths) {
+export function getMdictMediaPathsFromComputedCss(css, baseUrl, declaredPaths, activeBlobUrls) {
     const result = [];
     for (const {path: value} of getCssUrlTokens(css)) {
+        if (value.startsWith('blob:')) {
+            activeBlobUrls?.add(value);
+            continue;
+        }
         if (typeof declaredPaths !== 'undefined') {
             try {
                 const paths = declaredPaths.get(new URL(value, baseUrl).href);
@@ -132,13 +137,22 @@ export class DictionaryCssMediaResolver {
         this._enabledDictionaries = null;
     }
 
-    /** */
+    /** @returns {boolean} Whether cached URLs were revoked. */
     clear() {
-        this._pending.clear();
-        for (const {url} of this._cache.values()) {
-            this._revokeObjectURL(url);
-        }
-        this._cache.clear();
+        return this._retain(() => false);
+    }
+
+    /**
+     * A new render can reference both original paths and shared URLs already
+     * published in the stylesheet. Drop ownership of obsolete requests too.
+     * @param {Array<{dictionary: string, path: string}>} targets
+     * @param {Set<string>} activeBlobUrls
+     * @returns {boolean} Whether cached URLs were revoked.
+     */
+    retainActive(targets, activeBlobUrls) {
+        if (this._cache.size === 0 && this._pending.size === 0) { return false; }
+        const keys = new Set(targets.map(({dictionary, path}) => getCacheKey(dictionary, path)));
+        return this._retain((key, _dictionary, url) => keys.has(key) || (typeof url !== 'undefined' && activeBlobUrls.has(url)));
     }
 
     /**
@@ -154,14 +168,24 @@ export class DictionaryCssMediaResolver {
                 .map(({name}) => name),
         );
         this._enabledDictionaries = enabled;
+        this._retain((_key, dictionary) => enabled.has(dictionary));
+    }
+
+    /**
+     * @param {(key: string, dictionary: string, url?: string) => boolean} keep
+     * @returns {boolean}
+     */
+    _retain(keep) {
         for (const [key, {dictionary}] of this._pending) {
-            if (!enabled.has(dictionary)) { this._pending.delete(key); }
+            if (!keep(key, dictionary)) { this._pending.delete(key); }
         }
-        for (const [key, value] of this._cache) {
-            if (enabled.has(value.dictionary)) { continue; }
-            this._revokeObjectURL(value.url);
+        const size = this._cache.size;
+        for (const [key, {dictionary, url}] of this._cache) {
+            if (keep(key, dictionary, url)) { continue; }
+            this._revokeObjectURL(url);
             this._cache.delete(key);
         }
+        return this._cache.size !== size;
     }
 
     /**
