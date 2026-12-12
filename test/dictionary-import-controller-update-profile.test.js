@@ -95,9 +95,15 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         await expect(controller._getAllFileEntries(items(1000))).rejects.toThrow('item count');
     });
 
-    test('a drop keeps identically named files from separate directories paired by entry path', async () => {
+    function createDropController() {
         const controller = createControllerForInternalTests();
         vi.stubGlobal('document', {querySelectorAll: () => []});
+        Reflect.set(controller, '_activeImportRunGeneration', 0);
+        return controller;
+    }
+
+    test('a drop keeps identically named files from separate directories paired by entry path', async () => {
+        const controller = createDropController();
         const files = ['a/Book.mdx', 'b/Book.mdd', 'b/Book.mdx', 'a/Book.mdd'].map((path) => {
             const file = new File([path], path.slice(2));
             return {file, entry: {isFile: true, name: file.name, fullPath: path, file: (/** @type {Function} */ resolve) => resolve(file)}};
@@ -121,7 +127,7 @@ describe('DictionaryImportController staged update profile rewrites', () => {
     });
 
     test('a failed drop read cannot reassign the unreadable dictionary’s exact resources as a volume', async () => {
-        const controller = createControllerForInternalTests();
+        const controller = createDropController();
         const showErrors = vi.fn();
         const importFiles = vi.fn(async () => {});
         Object.assign(controller, {
@@ -145,12 +151,13 @@ describe('DictionaryImportController staged update profile rewrites', () => {
             }),
         }));
         await controller._onFileDrop(/** @type {DragEvent} */ (/** @type {unknown} */ ({preventDefault: vi.fn(), dataTransfer: {items}})));
+        expect(controller._modifying).toBe(false);
         expect(importFiles).not.toHaveBeenCalled();
         expect(showErrors).toHaveBeenCalledWith([expect.objectContaining({message: expect.stringMatching(/Book\.1\.mdx.*File unavailable/u)})]);
     });
 
     test.each(['items', 'files'])('a browser without the directory API can supply a complete dictionary through %s', async (mode) => {
-        const controller = createControllerForInternalTests();
+        const controller = createDropController();
         const mdx = new File(['definition'], 'Book.mdx');
         const mdd = new File(['media'], 'Book.mdd');
         const files = [mdx, mdd];
@@ -196,7 +203,7 @@ describe('DictionaryImportController staged update profile rewrites', () => {
     });
 
     test('surfaces directory enumeration failures instead of leaving a rejected drop event', async () => {
-        const controller = createControllerForInternalTests();
+        const controller = createDropController();
         const expectedError = new DOMException('Directory became unavailable', 'NotReadableError');
         const remove = vi.fn();
         const setVisible = vi.fn();

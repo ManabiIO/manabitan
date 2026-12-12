@@ -121,6 +121,26 @@ export function getAudioMediaTypeFromFileName(path) {
 }
 
 /**
+ * Video containers used by MDict media links. The audio classifier also
+ * accepts MP4 and WebM, so use this first for files without an audio suffix.
+ * @param {string} path
+ * @returns {string|null}
+ */
+export function getVideoMediaTypeFromFileName(path) {
+    switch (getFileNameExtension(path).toLowerCase()) {
+        case '.mp4':
+        case '.m4v':
+            return 'video/mp4';
+        case '.webm':
+            return 'video/webm';
+        case '.ogv':
+            return 'video/ogg';
+        default:
+            return null;
+    }
+}
+
+/**
  * Gets a file's media type using a file path.
  * @param {string} path The path to the file.
  * @returns {string} The media type string.

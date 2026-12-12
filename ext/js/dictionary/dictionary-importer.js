@@ -31,7 +31,7 @@ import {parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
 import {stringReverse} from '../core/utilities.js';
-import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName} from '../media/media-util.js';
+import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName, getVideoMediaTypeFromFileName} from '../media/media-util.js';
 import {
     decodeRawTermContentBinary,
     decodeRawTermContentTokenBinary,
@@ -4297,7 +4297,7 @@ export class DictionaryImporter {
     }
 
     /**
-     * MDX conversion materializes referenced images and audio, including assets
+     * MDX conversion materializes images, audio and video, including assets
      * with no term-record image requirement. Import those in bounded batches
      * after term media drains, without rereading already stored images.
      * @param {import('dictionary-importer').ArchiveFileMap} fileMap
@@ -4325,7 +4325,7 @@ export class DictionaryImporter {
                     return;
                 }
                 const file = fileMap.get(path);
-                if (typeof file === 'undefined') { throw new Error(`Could not find MDict audio: ${path}`); }
+                if (typeof file === 'undefined') { throw new Error(`Could not find MDict media: ${path}`); }
                 const bytes = await this._getData(file, new Uint8ArrayWriter());
                 const content = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ?
                     bytes.buffer :
@@ -4342,7 +4342,7 @@ export class DictionaryImporter {
             fileMap.keys();
         for (const path of candidatePaths) {
             if (!path.startsWith('mdict-media/') || importedPaths.has(path) || this._imageMetadataByPath.has(path)) { continue; }
-            const mediaType = getAudioMediaTypeFromFileName(path);
+            const mediaType = getVideoMediaTypeFromFileName(path) ?? getAudioMediaTypeFromFileName(path);
             if (mediaType === null && getImageMediaTypeFromFileName(path) === null) { continue; }
             paths.push({path, mediaType});
             if (paths.length >= 128) { await flush(); }

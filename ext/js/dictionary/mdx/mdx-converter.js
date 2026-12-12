@@ -23,7 +23,7 @@ import {
 import * as parse5 from '../../../lib/parse5.js';
 import {base64ToArrayBuffer} from '../../data/array-buffer-util.js';
 import {getCssUrlTokens, readCssEscape} from '../../data/css-url.js';
-import {getFileExtensionFromAudioMediaType, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName} from '../../media/media-util.js';
+import {getAudioMediaTypeFromFileName, getFileExtensionFromAudioMediaType, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName, getVideoMediaTypeFromFileName} from '../../media/media-util.js';
 import {MDX} from './vendor/js-mdict/mdx.js';
 import {MDD} from './vendor/js-mdict/mdd.js';
 import mdictCommon from './vendor/js-mdict/utils.js';
@@ -231,6 +231,10 @@ const INLINE_STYLE_PROPERTY_MAP = new Map([
 // Preserve the converter's existing file names and common MDX MIME aliases.
 const EMBEDDED_ASSET_EXTENSION_MAP = new Map([
     ['audio/mp4', '.m4a'],
+    ['audio/webm', '.weba'],
+    ['video/mp4', '.mp4'],
+    ['video/webm', '.webm'],
+    ['video/ogg', '.ogv'],
     ['image/jpeg', '.jpg'],
     ['image/jpg', '.jpg'],
     ['image/pjpeg', '.jpg'],
@@ -319,14 +323,14 @@ class EmbeddedAssetCollector {
 
     /**
      * @param {string} dataUrl
+     * @param {((path: string) => string|null)|null} [classify]
      * @returns {string|null}
      */
-    registerDataUrl(dataUrl) {
+    registerDataUrl(dataUrl, classify = null) {
         const probe = getEmbeddedAssetDataUrlProbe(dataUrl);
         const localPath = findEmbeddedAssetDataUrlPath(this._dataUrlCacheEntries, dataUrl, probe);
-        if (typeof localPath === 'string') { return localPath; }
-        const sharedPath = findEmbeddedAssetDataUrlPath(this._sharedDataUrlCache.entries, dataUrl, probe);
-        if (typeof sharedPath === 'string') { return sharedPath; }
+        const cachedPath = localPath ?? findEmbeddedAssetDataUrlPath(this._sharedDataUrlCache.entries, dataUrl, probe);
+        if (typeof cachedPath === 'string') { return classify?.(cachedPath) === null ? null : cachedPath; }
 
         const decoded = decodeDataUrl(dataUrl);
         if (decoded === null || decoded.data.byteLength === 0) { return null; }
@@ -335,6 +339,9 @@ class EmbeddedAssetCollector {
             EMBEDDED_ASSET_EXTENSION_MAP.get(mediaType) ?? getFileExtensionFromImageMediaType(mediaType) ??
             getFileExtensionFromAudioMediaType(mediaType) ?? '.bin'
         );
+        // Unsupported alternatives must not allocate an archive path or mask
+        // the next playable source. Apply the same rule on cache hits above.
+        if (classify?.(extension) === null) { return null; }
         const type = mediaType.split('/', 1)[0].trim().toLowerCase();
         const category = /^[a-z0-9][a-z0-9.+_-]*$/u.test(type) ? type : 'asset';
         // Source resources and generated assets share the archive media root.
@@ -1721,19 +1728,21 @@ function convertLegacyFontSize(value) {
 /**
  * @param {string} href
  * @param {{assetPrefix: string, assetResolver: MddAssetResolver|null, enableAudio: boolean, embeddedAssets: EmbeddedAssetCollector, assetReferences: Set<string>}} details
+ * @param {((path: string) => string|null)|null} [classify] Require a playable local resource for audio/video elements.
  * @returns {string}
  */
-function convertLinkHref(href, {assetPrefix, assetResolver, enableAudio, embeddedAssets, assetReferences}) {
+function convertLinkHref(href, {assetPrefix, assetResolver, enableAudio, embeddedAssets, assetReferences}, classify = null) {
     const value = trimCssWhitespace(href);
     const lowered = value.toLowerCase();
-    if (lowered.startsWith('entry://')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(8))); }
-    if (lowered.startsWith('bword://')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(8))); }
-    if (lowered.startsWith('d:') || lowered.startsWith('x:')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(2))); }
-    if (lowered.startsWith('http://') || lowered.startsWith('https://') || lowered.startsWith('mailto:') || lowered.startsWith('tel:')) {
-        return value;
+    if (classify === null) {
+        if (lowered.startsWith('mailto:') || lowered.startsWith('tel:')) { return value; }
+        if (lowered.startsWith('entry://')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(8))); }
+        if (lowered.startsWith('bword://')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(8))); }
+        if (lowered.startsWith('d:') || lowered.startsWith('x:')) { return createSearchHref(decodePercentEncodedPathSegments(value.slice(2))); }
     }
+    if (lowered.startsWith('http://') || lowered.startsWith('https://')) { return value; }
     if (lowered.startsWith('data:')) {
-        const assetPath = embeddedAssets.registerDataUrl(value);
+        const assetPath = embeddedAssets.registerDataUrl(value, classify);
         return assetPath !== null ? `media:${encodeMediaPath(assetPath)}` : '#';
     }
     if (lowered.startsWith('javascript:') || lowered.startsWith('vbscript:') || lowered.startsWith('about:') || value.startsWith('#')) {
@@ -1742,7 +1751,7 @@ function convertLinkHref(href, {assetPrefix, assetResolver, enableAudio, embedde
     const sound = lowered.startsWith('sound://');
     if (sound && !enableAudio) { return '#'; }
     const assetKey = normalizeReferencedAssetKey(sound ? value.slice(8) : value, assetPrefix, null);
-    if (assetKey === null) { return '#'; }
+    if (assetKey === null || classify?.(assetKey) === null) { return '#'; }
     assetReferences.add(assetKey);
     if (assetResolver === null || assetResolver.getBytes(assetKey) === null) { return '#'; }
     return `media:${encodeMediaPath(assetPrefix + assetKey)}`;
@@ -1809,7 +1818,23 @@ function getDirectTextContent(parent) {
 }
 
 /**
- * A structured link can represent one media source. An explicit src wins,
+ * @param {Parse5ElementNode} element
+ * @param {Record<string, string>} attrs
+ * @yields {string}
+ */
+function *getMediaSources(element, attrs) {
+    if (attrs.src) { yield attrs.src; }
+    for (const child of element.childNodes ?? []) {
+        if (!parse5.defaultTreeAdapter.isElementNode(child)) { continue; }
+        const source = /** @type {Parse5ElementNode} */ (child);
+        if (source.tagName !== 'source') { continue; }
+        const {src} = getElementAttributes(source);
+        if (src) { yield src; }
+    }
+}
+
+/**
+ * A structured link can represent one media source. A usable explicit src wins,
  * followed by the first usable direct source child in document order.
  * @param {Parse5ElementNode} element
  * @param {Record<string, string>} attrs
@@ -1818,18 +1843,13 @@ function getDirectTextContent(parent) {
  */
 function convertMediaHref(element, attrs, details) {
     if (element.tagName === 'audio' && !details.enableAudio) { return '#'; }
-    if (typeof attrs.src === 'string' && trimCssWhitespace(attrs.src).length > 0) { return convertLinkHref(attrs.src, details); }
+    const classify = element.tagName === 'audio' ? getAudioMediaTypeFromFileName : getVideoMediaTypeFromFileName;
     /** @type {Set<string>} */
     const missing = new Set();
-    for (const child of element.childNodes ?? []) {
-        if (!parse5.defaultTreeAdapter.isElementNode(child)) { continue; }
-        const source = /** @type {Parse5ElementNode} */ (child);
-        if (source.tagName !== 'source') { continue; }
-        const src = getElementAttributes(source).src;
-        if (typeof src !== 'string' || trimCssWhitespace(src).length === 0) { continue; }
+    for (const src of getMediaSources(element, attrs)) {
         /** @type {Set<string>} */
         const assetReferences = new Set();
-        const href = convertLinkHref(src, {...details, assetReferences});
+        const href = convertLinkHref(src, {...details, assetReferences}, classify);
         if (href === '#') {
             for (const key of assetReferences) { missing.add(key); }
             continue;

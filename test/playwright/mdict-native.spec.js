@@ -179,6 +179,49 @@ test('ZIP images with skipped metadata render pixels after import and reopening'
     await reopened.close();
 });
 
+test('MDX folder drop reserves Settings through the last MDD read and imports the pair once', async ({page, extensionId}) => {
+    const title = 'MDict folder reservation';
+    const png = makeFixturePng([20, 90, 180, 255]);
+    const mdx = makeMdictFixture([{key: '辞書', value: '<div>paired illustration<img src="icon.png"></div>'}], {title});
+    const mdd = makeMdictFixture([{key: 'icon.png', value: png}], {mdd: true});
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    const button = page.locator('#dictionary-import-button');
+    await button.click();
+    const locked = await page.locator('#dictionary-drop-file-zone').evaluate(async (zone, sources) => {
+        const items = sources.map(({name, bytes}) => ({
+            webkitGetAsEntry: () => ({
+                name,
+                fullPath: '/folder/' + name,
+                isFile: true,
+                file: (/** @type {(value: File) => void} */ resolve) => {
+                    const file = new File([new Uint8Array(bytes)], name);
+                    if (name.endsWith('.mdd')) {
+                        document.addEventListener('release-mdd', () => resolve(file), {once: true});
+                        document.dispatchEvent(new Event('reading-mdd'));
+                    } else {
+                        resolve(file);
+                    }
+                },
+            }),
+        }));
+        const reading = new Promise((resolve) => { document.addEventListener('reading-mdd', resolve, {once: true}); });
+        const event = new Event('drop', {cancelable: true});
+        Object.defineProperty(event, 'dataTransfer', {value: {items}});
+        zone.dispatchEvent(event);
+        await reading;
+        const disabled = document.querySelector('#dictionary-import-button:disabled') !== null;
+        document.dispatchEvent(new Event('release-mdd'));
+        return disabled;
+    }, [{name: 'Book.mdx', bytes: [...mdx.bytes]}, {name: 'Book.mdd', bytes: [...mdd.bytes]}]);
+    expect(locked).toBe(true);
+    await expect(page.locator('id=dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 30_000});
+    await expect(button).toBeEnabled();
+    await assertStoredMedia(page, title, 'mdict-media/icon.png', png);
+    expect(JSON.stringify(await lookup(page, '辞書'))).toContain('paired illustration');
+});
+
 test('MDX audio-only resources survive import, reopening and a real media-link click', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict audio regression';
@@ -252,6 +295,48 @@ test('MDX audio-only resources survive import, reopening and a real media-link c
     expect(playback.readyState, JSON.stringify(playback)).toBeGreaterThanOrEqual(1);
     await mediaTab.close();
     await reopened.close();
+});
+
+test('MDX playable embedded video survives a missing primary and unsupported alternate source', async ({page, context, extensionId}) => {
+    const title = 'MDict video fallback';
+    const extensionBaseUrl = 'chrome-extension://' + extensionId;
+    // One 16x16 green VP8 frame generated with FFmpeg, streamed as WebM.
+    const webm = [
+        'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwH/////////EU2bdKtNu4tTq4QVSalmU6yBoU27i1Or',
+        'hBZUrmtTrIG7TbuMU6uEElTDZ1OsggEI7AEAAAAAAABoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmlSrX',
+        'sYMPQkBNgIRMYXZmV0GETGF2ZhZUrmvIrgEAAAAAAAA/14EBc8WIAAAAAAAAAAGcgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPj',
+        'g4Q7msoA4JCwgRC6gRCagQJVsIRVuYEBElTDZ6xzc6ljwItjxYgAAAAAAAAAAWfImEWjh0VOQ09ERVJEh4tMYXZjIGxpYnZw',
+        'eB9DtnXB54EAo7yBAACA8AIAnQEqEAAQAABHCIWFiJmEiAICAnWqA/gD+gINTbYA/v1u8//hx9RhQf+HKf/SVLiKqv/SAAA=',
+    ].join('');
+    const mdx = makeMdictFixture([{
+        key: '動画',
+        value: '<video src="missing.mp4"><source src="unused.avi"><source src="data:video/webm;base64,' + webm + '">watch clip</video>',
+    }], {title});
+    const mdd = makeMdictFixture([{key: 'unused.avi', value: Uint8Array.of(1, 2)}], {mdd: true});
+    await importFiles(page, extensionBaseUrl, [
+        {name: 'Video.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'Video.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.goto(extensionBaseUrl + '/search.html');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await assertStoredMedia(page, title, 'mdict-media/embedded/video/000001.webm', Buffer.from(webm, 'base64'));
+    await page.locator('#search-textbox').fill('動画');
+    await page.locator('#search-button').click();
+    const link = page.locator('#dictionary-entries [data-sc-tag="video"]');
+    await expect(link).toHaveText('watch clip', {timeout: 30_000});
+    const opened = context.waitForEvent('page');
+    await link.click();
+    const mediaTab = await opened;
+    try {
+        await mediaTab.waitForURL(/^blob:/u);
+        await expect.poll(() => mediaTab.locator('video').evaluate((video) => {
+            const player = /** @type {HTMLVideoElement} */ (video);
+            return [player.videoWidth, player.videoHeight, player.error?.message ?? null];
+        })).toEqual([16, 16, null]);
+    } finally {
+        await mediaTab.close();
+    }
 });
 
 test('MDX definition lists and alternate MDD links survive import and Search rendering', async ({page, extensionId}) => {
