@@ -179,6 +179,49 @@ test('ZIP images with skipped metadata render pixels after import and reopening'
     await reopened.close();
 });
 
+test('MDX folder drop reserves Settings through the last MDD read and imports the pair once', async ({page, extensionId}) => {
+    const title = 'MDict folder reservation';
+    const png = makeFixturePng([20, 90, 180, 255]);
+    const mdx = makeMdictFixture([{key: '辞書', value: '<div>paired illustration<img src="icon.png"></div>'}], {title});
+    const mdd = makeMdictFixture([{key: 'icon.png', value: png}], {mdd: true});
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    const button = page.locator('#dictionary-import-button');
+    await button.click();
+    const locked = await page.locator('#dictionary-drop-file-zone').evaluate(async (zone, sources) => {
+        const items = sources.map(({name, bytes}) => ({
+            webkitGetAsEntry: () => ({
+                name,
+                fullPath: '/folder/' + name,
+                isFile: true,
+                file: (/** @type {(value: File) => void} */ resolve) => {
+                    const file = new File([new Uint8Array(bytes)], name);
+                    if (name.endsWith('.mdd')) {
+                        document.addEventListener('release-mdd', () => resolve(file), {once: true});
+                        document.dispatchEvent(new Event('reading-mdd'));
+                    } else {
+                        resolve(file);
+                    }
+                },
+            }),
+        }));
+        const reading = new Promise((resolve) => { document.addEventListener('reading-mdd', resolve, {once: true}); });
+        const event = new Event('drop', {cancelable: true});
+        Object.defineProperty(event, 'dataTransfer', {value: {items}});
+        zone.dispatchEvent(event);
+        await reading;
+        const disabled = document.querySelector('#dictionary-import-button:disabled') !== null;
+        document.dispatchEvent(new Event('release-mdd'));
+        return disabled;
+    }, [{name: 'Book.mdx', bytes: [...mdx.bytes]}, {name: 'Book.mdd', bytes: [...mdd.bytes]}]);
+    expect(locked).toBe(true);
+    await expect(page.locator('id=dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 30_000});
+    await expect(button).toBeEnabled();
+    await assertStoredMedia(page, title, 'mdict-media/icon.png', png);
+    expect(JSON.stringify(await lookup(page, '辞書'))).toContain('paired illustration');
+});
+
 test('MDX audio-only resources survive import, reopening and a real media-link click', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict audio regression';

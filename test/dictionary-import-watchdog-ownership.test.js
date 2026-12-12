@@ -79,6 +79,19 @@ describe('progress-aware import watchdog ownership', () => {
         pending.resolve();
     });
 
+    test.each(['superseded', 'released'])('an old deadline cannot force recovery after ownership is %s', async (state) => {
+        const {controller, recover} = fixture();
+        Reflect.set(controller, '_activeImportRunGeneration', 1);
+        Reflect.set(controller, '_activeImportOwnerId', 'old');
+        const result = controller._runImportWithWatchdog(new Promise(() => {}), 'Old import').catch((error) => error);
+        Reflect.set(controller, '_activeImportOwnerId', state === 'released' ? undefined : 'new');
+        if (state === 'superseded') { Reflect.set(controller, '_activeImportRunGeneration', 2); }
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect((await result).message).toContain('without progress');
+        expect(recover).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
     test('forward progress renews the idle budget', async () => {
         const {controller, recover} = fixture();
         const pending = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());

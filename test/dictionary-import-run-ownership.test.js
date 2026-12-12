@@ -229,6 +229,89 @@ test('a replacement honors its explicit standalone import setting', async () => 
     expect(done).toHaveBeenCalledExactlyOnceWith({ok: true, errors: [], importedTitles: ['Test']});
 });
 
+function delayedDrop() {
+    const {controller, mode, importZip, showErrors} = setup();
+    const entered = barrier();
+    const resume = barrier();
+    const mdx = new File(['definition'], 'Book.mdx');
+    const mdd = new File(['illustration'], 'Book.mdd');
+    const importMdx = vi.fn().mockResolvedValue({errors: [], importedTitle: 'Book'});
+    const button = {disabled: false};
+    const info = {textContent: 'Reading folder'};
+    vi.stubGlobal('document', {querySelectorAll: (/** @type {string} */ selector) => {
+        if (selector === '.dictionary-database-mutating-input') { return [button]; }
+        return selector.endsWith(' .progress-info') ? [info] : [];
+    }});
+    Object.assign(controller, {
+        _importModal: {setVisible: vi.fn()},
+        _importFileDrop: {classList: {remove: vi.fn()}},
+        _importDictionaryFromMdx: importMdx,
+    });
+    const items = [mdx, mdd].map((file) => ({
+        webkitGetAsEntry: () => ({
+            isFile: true,
+            name: file.name,
+            fullPath: '/set/' + file.name,
+            file: (/** @type {(value: File) => void} */ resolve) => {
+                entered.resolve();
+                void resume.promise.then(() => resolve(file));
+            },
+        }),
+    }));
+    const drop = controller._onFileDrop(/** @type {DragEvent} */ (/** @type {unknown} */ ({preventDefault: vi.fn(), dataTransfer: {items}})));
+    return {controller, mode, showErrors, importZip, importMdx, mdx, mdd, button, info, drop, entered, resume};
+}
+
+test('a pending folder read reserves the import action and hands off one complete MDX group', async () => {
+    const {controller, importZip, importMdx, mdx, mdd, button, info, drop, entered, resume} = delayedDrop();
+    await entered.promise;
+    const done = vi.fn();
+    const locked = button.disabled;
+    await controller.importFiles([new File(['other'], 'Other.zip')], null, done);
+    await controller.importFilesFromURLs('https://example.org/other.zip', null, done);
+    const label = info.textContent;
+    resume.resolve();
+    await drop;
+    await vi.waitFor(() => expect(controller._modifying).toBe(false));
+    expect(locked).toBe(true);
+    expect(label).toBe('Reading folder');
+    expect(done).toHaveBeenCalledTimes(2);
+    for (const [result] of done.mock.calls) { expect(result.errors[0].message).toMatch(/in progress/u); }
+    expect(importZip).not.toHaveBeenCalled();
+    expect(importMdx).toHaveBeenCalledOnce();
+    expect(importMdx.mock.calls[0][0]).toMatchObject({mdxFile: mdx, mddFiles: [mdd]});
+    expect(button.disabled).toBe(false);
+});
+
+test('a cached page discards a delayed drop without releasing a subsequent import', async () => {
+    const {controller, mode, importMdx, drop, entered, resume} = delayedDrop();
+    await entered.promise;
+    controller._onPageHide(/** @type {PageTransitionEvent} */ ({persisted: true}));
+    expect(controller._modifying).toBe(false);
+    expect(mode).not.toHaveBeenCalled();
+    controller._setModifying(true);
+    resume.resolve();
+    await drop;
+    expect(importMdx).not.toHaveBeenCalled();
+    expect(controller._modifying).toBe(true);
+});
+
+test('a stalled file callback releases the import controls and cannot start a late import', async () => {
+    vi.useFakeTimers();
+    const {controller, mode, showErrors, drop, entered, resume} = delayedDrop();
+    try {
+        await entered.promise;
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(controller._modifying).toBe(false);
+        expect(showErrors).toHaveBeenCalledWith([expect.objectContaining({message: expect.stringMatching(/timed out/iu)})]);
+    } finally {
+        resume.resolve();
+        await drop;
+        vi.useRealTimers();
+    }
+    expect(mode).not.toHaveBeenCalled();
+});
+
 test('busy and empty URL requests settle without modifying the running import', async () => {
     const {controller, mode, showErrors} = setup();
     Reflect.set(controller, '_modifying', true);

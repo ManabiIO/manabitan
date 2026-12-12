@@ -403,6 +403,26 @@ function getExtensionBuildStamp() {
     }
 }
 
+/**
+ * A browser filesystem callback can stall if a dropped folder goes away.
+ * Bound each read separately so a progressing folder keeps its full budget.
+ * @template T
+ * @param {(resolve: (value: T) => void, reject: (error: Error) => void) => void} read
+ * @returns {Promise<T>}
+ */
+async function readDroppedEntry(read) {
+    /** @type {import('core').Timeout|null} */
+    let timer = null;
+    try {
+        return await new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('Timed out reading dropped files. Please select the files again.')), 180_000);
+            read(resolve, reject);
+        });
+    } finally {
+        if (timer !== null) { clearTimeout(timer); }
+    }
+}
+
 export class DictionaryImportController {
     /**
      * @param {import('./settings-controller.js').SettingsController} settingsController
@@ -1241,41 +1261,44 @@ export class DictionaryImportController {
     async _onFileDrop(e) {
         e.preventDefault();
         this._importFileDrop.classList.remove('drag-over');
-        if (e.dataTransfer === null) { return; }
-        /** @type {import('./modal.js').Modal} */ (this._importModal).setVisible(false);
+        if (e.dataTransfer === null || this._modifying) { return; }
+        // Reserve the controls before directory enumeration yields to another
+        // import. No backend owner exists until the complete group is ready.
+        const generation = ++this._activeImportRunGeneration;
+        this._setModifying(true);
         /** @type {File[]} */
         const fileArray = [];
-        // Files returned by FileSystemFileEntry.file() typically have no
-        // webkitRelativePath. Keep the entry path until companion pairing.
+        // FileSystemFileEntry.file() typically loses webkitRelativePath.
         /** @type {Map<File, string>} */
         const dropPaths = new Map();
-        let fileEntries;
         try {
-            fileEntries = await this._getAllFileEntries(e.dataTransfer.items, e.dataTransfer.files);
+            /** @type {import('./modal.js').Modal} */ (this._importModal).setVisible(false);
+            const entries = await this._getAllFileEntries(e.dataTransfer.items, e.dataTransfer.files);
+            for (const entry of entries) {
+                if (!this._isImportRunCurrent(generation)) { return; }
+                if (!('file' in entry)) {
+                    fileArray.push(entry);
+                    continue;
+                }
+                try {
+                    /** @type {File} */
+                    const file = await readDroppedEntry((resolve, reject) => entry.file(resolve, reject));
+                    fileArray.push(file);
+                    if (entry.fullPath) { dropPaths.set(file, entry.fullPath.replace(/^\//u, '')); }
+                } catch (error) {
+                    // Omitting an unreadable Book.1.mdx could silently assign
+                    // Book.1.mdd to Book.mdx as a numbered volume.
+                    throw new Error(`Could not read dropped file "${entry.fullPath || entry.name}". No files from this drop were imported. ${toError(error).message}`, {cause: error});
+                }
+            }
         } catch (error) {
-            const normalizedError = toError(error);
-            log.error(normalizedError);
-            this._showErrors([normalizedError]);
+            if (this._isImportRunCurrent(generation)) { this._showErrors([toError(error)]); }
             return;
+        } finally {
+            if (this._isImportRunCurrent(generation)) { this._setModifying(false); }
         }
-        for (const fileEntry of fileEntries) {
-            if (!('file' in fileEntry)) {
-                fileArray.push(fileEntry);
-                continue;
-            }
-            try {
-                /** @type {File} */
-                const file = await new Promise((resolve, reject) => { fileEntry.file(resolve, reject); });
-                fileArray.push(file);
-                if (fileEntry.fullPath) { dropPaths.set(file, fileEntry.fullPath.replace(/^\//u, '')); }
-            } catch (error) {
-                // Omitting an unreadable Book.1.mdx could silently assign
-                // Book.1.mdd to Book.mdx as a numbered volume.
-                this._showErrors([new Error(`Could not read dropped file "${fileEntry.fullPath || fileEntry.name}". No files from this drop were imported. ${toError(error).message}`)]);
-                return;
-            }
-        }
-        if (fileArray.length === 0) { return; }
+        // importFiles claims the next generation synchronously, before yielding.
+        if (fileArray.length === 0 || !this._isImportRunCurrent(generation)) { return; }
         this._observeImportTask(this.importFiles(fileArray, null, null, null, dropPaths));
     }
 
@@ -1343,13 +1366,7 @@ export class DictionaryImportController {
      * @returns {Promise<FileSystemEntry[]>}
      */
     _readDirectoryEntries(directoryReader) {
-        return new Promise((resolve, reject) => {
-            try {
-                directoryReader.readEntries(resolve, reject);
-            } catch (error) {
-                reject(error);
-            }
-        });
+        return readDroppedEntry((resolve, reject) => directoryReader.readEntries(resolve, reject));
     }
 
     /**
@@ -1461,6 +1478,10 @@ export class DictionaryImportController {
             return;
         }
 
+        if (this._modifying) {
+            await this._rejectBusyImport(onImportDone);
+            return;
+        }
         const importProgressTracker = new ImportProgressTracker(this._getUrlImportSteps(), urls.length);
         const onProgress = importProgressTracker.onProgress.bind(importProgressTracker);
         await this._runImportWithWatchdog(
@@ -1507,6 +1528,10 @@ export class DictionaryImportController {
         /** @type {Partial<import('dictionary-importer').ImportDetails>|null} */ importDetailsOverrides = null,
         dropPaths,
     ) {
+        if (this._modifying) {
+            await this._rejectBusyImport(onImportDone);
+            return;
+        }
         const {sources, errors} = this._createImportSourcesFromFiles(files, dropPaths);
         if (sources.length === 0) {
             if (errors.length > 0) {
@@ -1624,6 +1649,20 @@ export class DictionaryImportController {
     }
 
     /**
+     * Reject before creating a progress tracker, which immediately updates
+     * the current import's labels. Busy requests must never arm a watchdog.
+     * @param {import('settings-controller').ImportDictionaryDoneCallback} onImportDone
+     */
+    async _rejectBusyImport(onImportDone) {
+        const errors = [new Error('A dictionary operation is already in progress')];
+        if (onImportDone === null) {
+            this._showErrors(errors);
+        } else {
+            await onImportDone({ok: false, errors, importedTitles: []});
+        }
+    }
+
+    /**
      * Settings actions wait for the callback even if setup or the watchdog
      * rejects the import promise. Publish only the first result.
      * @param {(done: import('settings-controller').ImportDictionaryDoneCallback) => Promise<void>} start
@@ -1668,6 +1707,8 @@ export class DictionaryImportController {
      * @returns {Promise<void>}
      */
     async _runImportWithWatchdog(importPromise, label, progressTracker = null) {
+        const generation = this._activeImportRunGeneration;
+        const ownerId = this._activeImportOwnerId;
         const timeoutMs = 180_000;
         const absoluteTimeoutMs = 2 * 60 * 60 * 1000;
         const startedAt = safePerformance.now();
@@ -1697,7 +1738,9 @@ export class DictionaryImportController {
             await Promise.race([importPromise, watchdogPromise]);
         } catch (error) {
             const normalizedError = toError(error);
-            if (error === idleError || error === absoluteError) {
+            // A completion callback can outlive the import that started it.
+            // Its deadline must never tear down the next owner's worker or UI.
+            if ((error === idleError || error === absoluteError) && this._isImportRunCurrent(generation) && this._activeImportOwnerId === ownerId) {
                 this._forceRecoverHungImportSession(normalizedError, label);
             }
             throw normalizedError;
@@ -1748,6 +1791,7 @@ export class DictionaryImportController {
         if (statusFooter !== null) {
             statusFooter.setTaskActive(progressSelector, false);
         }
+        if (typeof ownerId === 'undefined') { return; }
         void this._settingsController.application.api.setDictionaryImportMode(false, ownerId).catch((importModeError) => {
             const normalizedImportModeError = toError(importModeError);
             reportDiagnostics('dictionary-import-watchdog-import-mode-exit-failed', {
@@ -2347,7 +2391,7 @@ export class DictionaryImportController {
         /** @type {Error[]} */ initialErrors = [],
     ) {
         if (this._modifying) {
-            await onImportDone?.({ok: false, errors: [new Error('A dictionary operation is already in progress')], importedTitles: []});
+            await this._rejectBusyImport(onImportDone);
             return;
         }
         // One replacement token owns exactly one complete source, including
