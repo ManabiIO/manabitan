@@ -70,6 +70,29 @@ describe('Anki batched duplicate search integration', () => {
         expect(invoke).toHaveBeenCalledTimes(2);
     });
 
+    test.each([
+        {rows: [[22]]},
+        {rows: [[11], [22], [33]]},
+    ])('rejects positional ambiguity in a duplicate batch with rows $rows', async ({rows}) => {
+        const invoke = vi.fn().mockResolvedValueOnce({Basic: 101}).mockResolvedValueOnce([11, 22])
+            .mockResolvedValueOnce(rows);
+        await expect(client(invoke).findNoteIds([note('猫'), note('犬')])).rejects.toThrow('Unexpected number of Anki duplicate search results');
+    });
+
+    test('rejects an overwrite target outside the candidate filter', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce({Basic: 101}).mockResolvedValueOnce([11, 22])
+            .mockResolvedValueOnce([[11], [33]]);
+        await expect(client(invoke).findNoteIds([note('猫'), note('犬')])).rejects.toThrow('Unexpected Anki duplicate note ID');
+    });
+
+    test.each([-1, 0, 1.25, Number.MAX_SAFE_INTEGER + 1])('rejects invalid duplicate ID %s for direct and batched searches', async (id) => {
+        const direct = vi.fn().mockResolvedValueOnce({Basic: 101}).mockResolvedValueOnce([[id]]);
+        await expect(client(direct).findNoteIds([note('猫')])).rejects.toThrow('Unexpected Anki duplicate note ID');
+        const batch = vi.fn().mockResolvedValueOnce({Basic: 101}).mockResolvedValueOnce([id]);
+        await expect(client(batch).findNoteIds([note('猫'), note('犬')])).rejects.toThrow('Unexpected Anki duplicate note ID');
+        expect(batch).toHaveBeenCalledTimes(2);
+    });
+
     test('single unique query keeps the direct batched path', async () => {
         const value = note('猫');
         const invoke = vi.fn().mockResolvedValueOnce({Basic: 101}).mockResolvedValueOnce([[11]]);
