@@ -141,6 +141,21 @@ export function getVideoMediaTypeFromFileName(path) {
 }
 
 /**
+ * Font formats supported by the browser's FontFace API.
+ * @param {string} path
+ * @returns {string|null}
+ */
+export function getFontMediaTypeFromFileName(path) {
+    switch (getFileNameExtension(path).toLowerCase()) {
+        case '.woff2': return 'font/woff2';
+        case '.woff': return 'font/woff';
+        case '.ttf': return 'font/ttf';
+        case '.otf': return 'font/otf';
+        default: return null;
+    }
+}
+
+/**
  * Gets a file's media type using a file path.
  * @param {string} path The path to the file.
  * @returns {string} The media type string.

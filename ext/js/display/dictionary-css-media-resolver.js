@@ -18,6 +18,7 @@
 import {base64ToArrayBuffer} from '../data/array-buffer-util.js';
 import {getCssUrlTokens} from '../data/css-url.js';
 import {deferPromise} from '../core/utilities.js';
+import {DictionaryFontResolver} from './dictionary-font-resolver.js';
 
 const MDICT_MEDIA_PREFIX = 'mdict-media/';
 
@@ -125,6 +126,8 @@ export class DictionaryCssMediaResolver {
     constructor(api, urlApi = {}) {
         /** @type {{getMedia: (targets: Array<{dictionary: string, path: string}>) => Promise<Array<{dictionary: string, path: string, mediaType: string, content: string}>>}} */
         this._api = api;
+        /** @type {DictionaryFontResolver} */
+        this.fonts = new DictionaryFontResolver(api);
         /** @type {typeof URL.createObjectURL} */
         this._createObjectURL = urlApi.createObjectURL ?? ((blob) => URL.createObjectURL(blob));
         /** @type {typeof URL.revokeObjectURL} */
@@ -139,6 +142,7 @@ export class DictionaryCssMediaResolver {
 
     /** @returns {boolean} Whether cached URLs were revoked. */
     clear() {
+        this.fonts.clear();
         return this._retain(() => false);
     }
 
@@ -162,6 +166,7 @@ export class DictionaryCssMediaResolver {
      * @param {Array<{name: string, enabled: boolean, styles?: string}>} dictionaries
      */
     prune(dictionaries) {
+        this.fonts.configure(dictionaries);
         const enabled = new Set(
             dictionaries
                 .filter(({enabled: value}) => value)

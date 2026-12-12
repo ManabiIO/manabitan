@@ -1562,7 +1562,8 @@ export class Display extends EventDispatcher {
         for (const {name, enabled, styles = ''} of dictionaries) {
             if (enabled) {
                 const escapedTitle = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-                const resolvedStyles = this._dictionaryCssMediaResolver.rewriteStyles(name, styles);
+                const {fonts} = this._dictionaryCssMediaResolver;
+                const resolvedStyles = this._dictionaryCssMediaResolver.rewriteStyles(name, fonts.getStyles(name, styles));
                 customCss += '\n' + addScopeToCss(resolvedStyles, `[data-dictionary="${escapedTitle}"]`);
             }
         }
@@ -1581,7 +1582,12 @@ export class Display extends EventDispatcher {
         if (options === null || this._setContentToken !== token) { return; }
 
         try {
-            const {targets, activeBlobUrls, inlineStyleElements} = collectDictionaryCssMediaTargets(this._container, options.dictionaries, window.location.href);
+            const {fonts} = this._dictionaryCssMediaResolver;
+            fonts?.scopeInline(this._container);
+            /** @type {Map<string, Set<string>>} */
+            const activeFamilies = new Map();
+            const {targets, activeBlobUrls, inlineStyleElements} = collectDictionaryCssMediaTargets(this._container, options.dictionaries, window.location.href, activeFamilies);
+            void fonts?.resolve(activeFamilies).catch((error) => { log.error(error); });
             if (this._dictionaryCssMediaResolver.retainActive(targets, activeBlobUrls)) {
                 // Restore original paths before another render can read revoked URLs.
                 this.setCustomCss(this._getCustomCss(options));

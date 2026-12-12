@@ -31,6 +31,7 @@ test('MDX help is reachable, keyboard accessible and clear about import limits',
     await troubleshooting.locator('summary').focus();
     await page.keyboard.press('Enter');
     await expect(troubleshooting).toHaveAttribute('open', '');
+    await expect(troubleshooting).toContainText('WOFF, WOFF2, TTF, and OTF');
     await expect(page.getByRole('heading', {name: 'Conversion times out', exact: true})).toBeVisible();
     for (const width of [390, 320]) {
         await page.setViewportSize({width, height: 844});

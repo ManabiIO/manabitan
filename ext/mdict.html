@@ -57,6 +57,8 @@ Dictionary.2.mdd</pre>
             <summary>Show troubleshooting steps</summary>
             <h3>Missing images or styling</h3>
             <p>Check that the original matching MDD files were selected with the MDX. Adding them in a second import will not update an installed dictionary. Also check whether the original dictionary depends on separate files that are not in its MDD resources. Even a complete set can contain unsupported presentation features.</p>
+            <h3>Symbols appear as empty boxes</h3>
+            <p>Some dictionaries draw symbols using a font bundled in an MDD. Search and popup definitions can use local WOFF, WOFF2, TTF, and OTF files referenced by the dictionary stylesheet. If you installed the dictionary before bundled font support, reimport its complete set to restore those files.</p>
             <h3>Files do not match</h3>
             <p>Import one dictionary set at a time and remove duplicate selections. Keep the original filenames. Report a pairing failure with the exact MDX/MDD names rather than renaming unrelated files.</p>
             <h3>Truncated data or an integrity error</h3>

@@ -31,7 +31,7 @@ import {parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
 import {stringReverse} from '../core/utilities.js';
-import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName, getVideoMediaTypeFromFileName} from '../media/media-util.js';
+import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getFontMediaTypeFromFileName, getImageMediaTypeFromFileName, getVideoMediaTypeFromFileName} from '../media/media-util.js';
 import {
     decodeRawTermContentBinary,
     decodeRawTermContentTokenBinary,
@@ -4344,7 +4344,7 @@ export class DictionaryImporter {
             if (!path.startsWith('mdict-media/') || importedPaths.has(path) || this._imageMetadataByPath.has(path)) { continue; }
             const mediaType = /\.txt$/iu.test(path) ?
                 'text/plain;charset=utf-8' :
-                getVideoMediaTypeFromFileName(path) ?? getAudioMediaTypeFromFileName(path);
+                getVideoMediaTypeFromFileName(path) ?? getAudioMediaTypeFromFileName(path) ?? getFontMediaTypeFromFileName(path);
             if (mediaType === null && getImageMediaTypeFromFileName(path) === null) { continue; }
             paths.push({path, mediaType});
             if (paths.length >= 128) { await flush(); }
