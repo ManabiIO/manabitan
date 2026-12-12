@@ -496,6 +496,31 @@ describe('ProfileController condition modal ownership', () => {
 });
 
 describe('ProfileController profile modal identity', () => {
+    test('duplicating a profile keeps the non-first default selected', async () => {
+        const controller = createControllerForInternalTests();
+        const dom = new JSDOM();
+        vi.stubGlobal('document', dom.window.document);
+        try {
+            const active = dom.window.document.createElement('select');
+            Reflect.set(controller, '_profileActiveSelect', active);
+            Reflect.set(controller, '_profileCopySourceSelect', dom.window.document.createElement('select'));
+            Reflect.set(controller, '_profiles', [{id: 'a', name: 'First'}, {id: 'b', name: 'Second'}]);
+            Reflect.set(controller, '_profileCurrent', 1);
+            Reflect.set(controller, '_settingsController', {modifyGlobalSettings: vi.fn().mockResolvedValue([{result: true}])});
+            controller._updateProfileSelectOptions();
+            active.value = '1';
+
+            await controller.duplicateProfile(0);
+
+            expect(active.options).toHaveLength(3);
+            expect(active.value).toBe('1');
+            expect(active.selectedOptions[0].textContent).toBe('Second');
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
+    });
+
     test('reset confirmation follows the selected profile after it is reordered', () => {
         const controller = createControllerForInternalTests();
         const profiles = [
@@ -643,7 +668,7 @@ describe('ProfileController profile modal identity', () => {
         vi.unstubAllGlobals();
     });
 
-    test('copy source selection and renamed label survive a source-options rebuild', () => {
+    test('copy source selection, renamed label and disabled destination survive a reorder', () => {
         const controller = createControllerForInternalTests();
         const destination = {id: 'destination', name: 'Destination'};
         const source = {id: 'source', name: 'Source'};
@@ -660,12 +685,19 @@ describe('ProfileController profile modal identity', () => {
         controller.openCopyProfileModal(0);
         expect(select.value).toBe('id:source');
 
-        const renamedProfiles = [{...destination}, {...source, name: 'Renamed source'}];
+        const renamedProfiles = [{...source, name: 'Renamed source'}, {...destination}];
         Reflect.set(controller, '_profiles', renamedProfiles);
         controller._updateProfileSelectOptions();
 
         expect(select.value).toBe('id:source');
-        expect(select.options[1].textContent).toBe('Renamed source');
+        expect(select.options[0].textContent).toBe('Renamed source');
+        expect(select.options[0].disabled).toBe(false);
+        expect(select.options[1].disabled).toBe(true);
+        const copyProfile = vi.fn();
+        Reflect.set(controller, 'copyProfile', copyProfile);
+        select.value = 'id:destination';
+        controller._onCopyConfirm();
+        expect(copyProfile).not.toHaveBeenCalled();
         vi.unstubAllGlobals();
     });
 

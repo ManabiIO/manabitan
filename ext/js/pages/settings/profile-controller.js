@@ -713,7 +713,7 @@ export class ProfileController {
         if (validDestinationProfileIndex === null) { return; }
 
         const sourceProfileIndex = this._getProfileIndexFromSelectValue(/** @type {HTMLSelectElement} */ (this._profileCopySourceSelect).value);
-        if (sourceProfileIndex === null) { return; }
+        if (sourceProfileIndex === null || sourceProfileIndex === validDestinationProfileIndex) { return; }
 
         void this.copyProfile(sourceProfileIndex, validDestinationProfileIndex);
     }
@@ -751,23 +751,24 @@ export class ProfileController {
 
     /** */
     _updateProfileSelectOptions() {
+        const destination = this._getCurrentProfileIndex(this._profileCopyDestinationTarget ?? null);
         for (const select of this._getAllProfileSelects()) {
-            const previousValue = (select === this._profileCopySourceSelect ? select.value : null);
+            const isCopySource = select === this._profileCopySourceSelect;
+            const selectedValue = isCopySource ? select.value : `${this._profileCurrent}`;
             const fragment = document.createDocumentFragment();
             for (let i = 0; i < this._profiles.length; ++i) {
                 const profile = this._profiles[i];
                 const option = document.createElement('option');
-                option.value = (select === this._profileCopySourceSelect ? this._getProfileSelectValue(profile, i) : `${i}`);
+                option.value = isCopySource ? this._getProfileSelectValue(profile, i) : `${i}`;
+                option.disabled = isCopySource && i === destination;
                 option.textContent = profile.name;
                 fragment.appendChild(option);
             }
             select.textContent = '';
             select.appendChild(fragment);
-            if (previousValue !== null && [...select.options].some(({value}) => value === previousValue)) {
-                select.value = previousValue;
-            } else if (previousValue !== null) {
-                select.value = '';
-            }
+            // A removed source leaves the copy selector empty. The default
+            // selector follows the current profile even after a local rebuild.
+            select.value = selectedValue;
         }
     }
 
