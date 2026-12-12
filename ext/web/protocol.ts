@@ -87,17 +87,25 @@ export function record(value: unknown): value is Record<string, unknown> {
  * @param value
  * @param maximum
  */
-export function text(value: unknown, maximum = 256): string {
-    if (typeof value !== 'string' || value.length === 0 || value.includes('\0')) {
-        throw new WebRuntimeError('invalid_request', 'Invalid dictionary request text');
-    }
+export function isValidText(value: unknown, maximum = 256): value is string {
+    if (typeof value !== 'string' || value.length === 0 || value.length > maximum * 2 || value.includes('\0')) {return false;}
+    if (value.length <= maximum) {return true;}
     let characters = 0;
     for (let index = 0; index < value.length;) {
         const codePoint = value.codePointAt(index);
         index += typeof codePoint === 'number' && codePoint > 0xffff ? 2 : 1;
-        if (++characters > maximum) {
-            throw new WebRuntimeError('invalid_request', 'Invalid dictionary request text');
-        }
+        if (++characters > maximum) {return false;}
+    }
+    return true;
+}
+
+/**
+ * @param value
+ * @param maximum
+ */
+export function text(value: unknown, maximum = 256): string {
+    if (!isValidText(value, maximum)) {
+        throw new WebRuntimeError('invalid_request', 'Invalid dictionary request text');
     }
     return value;
 }

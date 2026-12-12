@@ -4,12 +4,12 @@ import {DictionaryImporter} from '../js/dictionary/dictionary-importer.js';
 import {DictionaryImporterMediaLoader} from '../js/dictionary/dictionary-importer-media-loader.js';
 import {Translator} from '../js/language/translator.js';
 import {findJapaneseSearch} from '../js/search/japanese-search.js';
-import {preferencesAfterDeletion, reconcilePreferences} from './preferences.js';
+import {encodePreferences, MAX_PREFERENCE_BYTES, preferencesAfterDeletion, reconcilePreferences, validatePreferences} from './preferences.js';
 import {webMediaResponse} from './media-response.js';
 import {webStorageDiagnostics} from './storage-diagnostics.js';
 import {dictionaryPreview} from '../js/search/dictionary-preview.js';
 import {parseJson} from '../js/core/json.js';
-import {API_VERSION, STORAGE_LOCK, MAX_ARCHIVE_BYTES, WebRuntimeError, isRequest, record, text, type Preferences, type Request, type Reply, type Status} from './protocol.js';
+import {API_VERSION, STORAGE_LOCK, MAX_ARCHIVE_BYTES, WebRuntimeError, isRequest, isValidText, record, text, type Preferences, type Request, type Reply, type Status} from './protocol.js';
 import type {TermEnabledDictionaryMap, FindTermsOptions} from '../../types/ext/translation';
 
 const host = self as unknown as DedicatedWorkerGlobalScope;
@@ -43,10 +43,11 @@ function abortIfCancelled() {
  */
 async function writePreferences(next: Preferences) {
     if (!preferenceDirectory) {throw new Error('Dictionary settings are not open');}
+    const bytes = encodePreferences(next);
     const file = await preferenceDirectory.getFileHandle('preferences.json', {create: true});
     const writer = await file.createWritable();
     try {
-        await writer.write(JSON.stringify(next));
+        await writer.write(bytes);
         await writer.close();
     } catch (error) {
         await writer.abort().catch(() => {});
@@ -62,19 +63,10 @@ async function initializeStorage() {
     preferenceDirectory = await root.getDirectoryHandle('manabitan-web', {create: true});
     try {
         const file = await (await preferenceDirectory.getFileHandle('preferences.json')).getFile();
-        if (file.size > 1024 * 1024) {throw new Error('Dictionary settings are too large');}
+        if (file.size > MAX_PREFERENCE_BYTES) {throw new Error('Dictionary settings are too large');}
         const value: unknown = parseJson(await file.text());
-        let validDefaultTitle = record(value) && value.defaultTitle === null;
-        if (record(value) && typeof value.defaultTitle === 'string') {
-            validDefaultTitle = value.defaultTitle.length <= 256;
-        }
-        if (!record(value) || value.version !== 1 || !Array.isArray(value.disabled) || value.disabled.length > 4096 ||
-            !value.disabled.every((name) => typeof name === 'string' && name.length <= 256) ||
-            !['unasked', 'declined', 'installed', 'deleted'].includes(String(value.defaultChoice)) ||
-            !validDefaultTitle) {
-            throw new Error('Invalid dictionary settings; restore or reset them explicitly');
-        }
-        preferences = value as unknown as Preferences;
+        validatePreferences(value);
+        preferences = value;
     } catch (error) {
         if (!(error instanceof DOMException && error.name === 'NotFoundError')) {throw error;}
     }
@@ -224,7 +216,7 @@ async function dispatch(request: Request): Promise<unknown> {
                 prefix,
                 glossary,
                 dictionaryCount: options.enabledDictionaryMap.size,
-                preview: dictionaryPreview(entries),
+                preview: dictionaryPreview(entries, result?.dictionaryAvailability),
                 ...p.full ? {lookup: {...result ?? {originalTextLength: 0}, dictionaryEntries: entries.slice(0, 100)}} : {}};
         }
         case 'import': {
@@ -254,7 +246,13 @@ async function dispatch(request: Request): Promise<unknown> {
             return {summary: imported.result, warnings: imported.errors.map((error) => error.message).slice(0, 8), cancelledAfterCommit: !!current?.cancelled, status: await status()};
         }
         case 'delete': {
-            const title = text(p.title);
+            // Imports may have longer titles than preferences allow. Never
+            // shorten one to a different dictionary's name when removing it.
+            const title = p.title;
+            if (!isValidText(title) && (typeof title !== 'string' || !title || title.includes('\0') ||
+                !(await database.getDictionaryInfo()).some((d) => d.title === title))) {
+                throw new WebRuntimeError('invalid_request', 'Invalid dictionary title');
+            }
             await database.deleteDictionary(title, 1000, (progress) => reply(request.id, {progress}));
             translator.clearDatabaseCaches();
             // Only change deletion preferences after storage commits. A
@@ -279,7 +277,7 @@ async function dispatch(request: Request): Promise<unknown> {
             return status();
         }
         case 'default': {
-            if (!['declined', 'installed', 'deleted'].includes(String(p.choice))) {throw new Error('Invalid default-dictionary choice');}
+            if (typeof p.choice !== 'string' || !['declined', 'installed', 'deleted'].includes(p.choice)) {throw new Error('Invalid default-dictionary choice');}
             const title = p.choice === 'installed' ? text(p.title) : preferences.defaultTitle;
             if (p.choice === 'installed' && !(await database.getDictionaryInfo()).some((d) => d.title === title)) {throw new Error('Default dictionary has not committed');}
             await writePreferences({...preferences, defaultChoice: p.choice as Preferences['defaultChoice'], defaultTitle: title});
