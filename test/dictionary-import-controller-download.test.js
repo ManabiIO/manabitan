@@ -283,3 +283,42 @@ describe('settings MDX directory redirects', () => {
         expect(fetch).toHaveBeenCalledExactlyOnceWith('https://example.com/releases/', {signal});
     });
 });
+
+describe('standalone MDD URL imports', () => {
+    test('rejects a resource link before downloading it as a ZIP', async () => {
+        const fetch = vi.fn().mockResolvedValue(new Response('media'));
+        vi.stubGlobal('fetch', fetch);
+        await expect(createController()._createImportSourceFromUrl('https://example.com/Book.2%2EMDD?version=1', 120_000, vi.fn(), new AbortController().signal)).rejects.toThrow(/MDD.*MDX/u);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test('a generic URL redirected to an MDD cancels the unused body', async () => {
+        const response = new Response('media');
+        Object.defineProperty(response, 'url', {value: 'https://example.com/Book.mdd'});
+        const cancel = vi.spyOn(/** @type {ReadableStream} */ (response.body), 'cancel');
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+        await expect(createController()._createImportSourceFromUrl('https://example.com/download', 120_000, vi.fn(), new AbortController().signal)).rejects.toThrow(/MDD.*MDX/u);
+        expect(cancel).toHaveBeenCalledOnce();
+    });
+});
+
+test.each(['Book.zip', 'Book.mdx'])('a %s link redirected to a standalone MDD is rejected', async (name) => {
+    vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+    const task = createController()._createImportSourceFromUrl(`https://example.com/${name}`, 120_000, vi.fn(), new AbortController().signal);
+    const request = DownloadRequest.instances[0];
+    Reflect.set(request, 'responseURL', 'https://example.com/Book.MDD');
+    request.onload?.();
+    await expect(task).rejects.toThrow(/MDD.*MDX/u);
+});
+
+test('leaving Settings cancels a pending URL download and releases its listener', async () => {
+    vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+    const batch = new AbortController();
+    const remove = vi.spyOn(batch.signal, 'removeEventListener');
+    const files = createController()._generateFilesFromUrls(['https://example.com/Book.mdx'], vi.fn(), batch.signal);
+    const task = files.next();
+    batch.abort(new Error('Leaving Settings'));
+    await expect(task).rejects.toThrow('Leaving Settings');
+    expect(DownloadRequest.instances[0].abort).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+});

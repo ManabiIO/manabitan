@@ -31,6 +31,7 @@ import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiment
 import {DictionaryController, DictionaryImportTimeoutError} from './dictionary-controller.js';
 
 const OPFS_REQUIRED_USER_MESSAGE = 'Manabitan requires OPFS storage support.';
+const STANDALONE_MDD_ERROR = 'MDD resources cannot be imported alone. Add the matching MDX URL or directory listing.';
 const MAX_DROP_ENTRIES = 1000;
 const MDX_CONVERSION_PROGRESS_TOTAL = 1000;
 const MDX_UPLOAD_PROGRESS_RATIO = 0.45;
@@ -127,6 +128,14 @@ function getDictionaryFileNameFromUrl(url) {
     } catch (_error) {
         return null;
     }
+}
+
+/**
+ * @param {string} url
+ * @returns {boolean}
+ */
+function isMddUrl(url) {
+    return getDictionaryFileNameFromUrl(url)?.toLowerCase().endsWith('.mdd') ?? false;
 }
 
 /**
@@ -482,8 +491,12 @@ export class DictionaryImportController {
         this._activeImportRunGeneration = 0;
         /** @type {string|undefined} */
         this._activeImportOwnerId = void 0;
-        /** @type {DictionaryImportSource[]} */
-        this._pendingImportSources = [];
+        /** @type {Map<string, DictionaryImportSource>} */
+        this._pendingImportSources = new Map();
+        /** @type {AbortController|null} */
+        this._urlDownload = null;
+        /** @type {HTMLElement} */
+        this._urlError = querySelectorNotNull(document, '#dictionary-import-url-error');
         /** @type {(event: MouseEvent) => void} */
         this._onDocumentClickCaptureBind = this._onDocumentClickCapture.bind(this);
         /** @type {(event: Event) => void} */
@@ -570,6 +583,7 @@ export class DictionaryImportController {
      * @param {PageTransitionEvent} event
      */
     _onPageHide(event) {
+        this._urlDownload?.abort();
         // beforeunload only requests a confirmation: choosing Stay must not
         // cancel an import or consume its eventual page-departure cleanup.
         if (event.persisted && this._modifying) {
@@ -1347,8 +1361,8 @@ export class DictionaryImportController {
      */
     _onImportConfirm(e) {
         e.preventDefault();
-        if (this._pendingImportSources.length === 0) { return; }
-        this._importSelectedSources([...this._pendingImportSources]);
+        if (this._urlDownload || this._importButton.disabled || this._pendingImportSources.size === 0) { return; }
+        this._importSelectedSources([...this._pendingImportSources.values()]);
     }
 
     /**
@@ -1387,26 +1401,41 @@ export class DictionaryImportController {
      */
     async _onImportFromURL(e) {
         e.preventDefault();
-        const text = this._importURLText.value.trim();
-        if (!text) { return; }
+        if (this._urlDownload || this._importButton.disabled) { return; }
+        const text = this._importURLText.value;
         const urls = this._normalizeImportUrls(text);
-        /** @type {DictionaryImportSource[]} */
-        const sources = [];
-        /** @type {Error[]} */
+        if (urls.length === 0) { return; }
+
+        const batch = new AbortController();
+        this._urlDownload = batch;
+        this._updateUrlButtons();
+        this._urlError.hidden = true;
+        this._urlError.textContent = '';
+        const failed = [];
         const errors = [];
-        const importProgressTracker = new ImportProgressTracker(this._getUrlImportSteps(), urls.length);
-        const onProgress = importProgressTracker.onProgress.bind(importProgressTracker);
-        for await (const source of this._generateFilesFromUrls(urls, onProgress, (error) => {
-            errors.push(error);
-        })) {
-            sources.push(source);
+        try {
+            for (const url of urls) {
+                if (this._pendingImportSources.has(url)) { continue; }
+                try {
+                    // Staging is independent of any local import and its progress bar.
+                    for await (const source of this._generateFilesFromUrls([url], () => {}, batch.signal)) {
+                        if (batch.signal.aborted) { return; }
+                        this._pendingImportSources.set(url, source);
+                    }
+                } catch (error) {
+                    if (batch.signal.aborted) { return; }
+                    failed.push(url);
+                    errors.push(this._errorToString(toError(error)));
+                }
+            }
+            // A user may have pasted the next batch while these downloads ran.
+            if (this._importURLText.value === text) { this._importURLText.value = failed.join('\n'); }
+            this._urlError.textContent = errors.join('\n');
+            this._urlError.hidden = errors.length === 0;
+        } finally {
+            this._urlDownload = null;
+            this._renderPendingImportSources();
         }
-        if (sources.length === 0) {
-            if (errors.length > 0) { this._showErrors(errors); }
-            return;
-        }
-        this._importURLText.value = '';
-        this._appendPendingImportSources(sources, errors);
     }
 
     /**
@@ -1498,17 +1527,12 @@ export class DictionaryImportController {
         );
     }
 
-    /**
-     * @param {DictionaryImportSource[]} sources
-     * @param {Error[]} errors
-     */
-    _appendPendingImportSources(sources, errors = []) {
-        this._pendingImportSources.push(...sources);
-        this._renderPendingImportSources();
-        this._hideErrors();
-        if (errors.length > 0) {
-            this._showErrors(errors);
-        }
+    /** */
+    _updateUrlButtons() {
+        const downloading = this._urlDownload !== null;
+        this._importURLButton.textContent = downloading ? 'Downloading…' : 'Add URLs';
+        this._importURLButton.disabled = downloading || this._importButton.disabled;
+        this._importConfirmButton.disabled = this._importURLButton.disabled || this._pendingImportSources.size === 0;
     }
 
     /**
@@ -1539,25 +1563,38 @@ export class DictionaryImportController {
 
     /** */
     _clearPendingImportSources() {
-        this._pendingImportSources = [];
+        this._pendingImportSources.clear();
         this._renderPendingImportSources();
     }
 
     /** */
     _renderPendingImportSources() {
         this._importSourceList.textContent = '';
-        const hasSources = this._pendingImportSources.length > 0;
+        const hasSources = this._pendingImportSources.size > 0;
         this._importSourceEmpty.hidden = hasSources;
-        this._importConfirmButton.disabled = !hasSources;
+        this._updateUrlButtons();
         if (!hasSources) { return; }
 
         const fragment = document.createDocumentFragment();
-        for (const source of this._pendingImportSources) {
+        for (const [url, source] of this._pendingImportSources) {
             const node = /** @type {HTMLElement} */ (this._settingsController.instantiateTemplate('dictionary-import-source'));
             const title = querySelectorNotNull(node, '.dictionary-import-source-title');
             const description = querySelectorNotNull(node, '.dictionary-import-source-description');
-            title.textContent = this._getPendingImportSourceLabel(source);
+            const remove = querySelectorNotNull(node, '.dictionary-import-source-remove');
+            const label = this._getPendingImportSourceLabel(source);
+            title.textContent = label;
             description.textContent = this._getPendingImportSourceDescription(source);
+            querySelectorNotNull(node, '.dictionary-import-source-url').textContent = summarizeUrlForDiagnostics(url);
+            remove.setAttribute('aria-label', `Remove ${label} from pending imports`);
+            remove.addEventListener('click', () => {
+                const next = node.nextElementSibling ?? node.previousElementSibling;
+                this._pendingImportSources.delete(url);
+                node.remove();
+                this._importSourceEmpty.hidden = this._pendingImportSources.size > 0;
+                this._updateUrlButtons();
+                const focus = /** @type {HTMLElement|null} */ (next?.querySelector('.dictionary-import-source-remove') ?? null);
+                (focus ?? this._importURLText).focus();
+            });
             fragment.appendChild(node);
         }
         this._importSourceList.appendChild(fragment);
@@ -1743,11 +1780,11 @@ export class DictionaryImportController {
     /**
      * @param {string[]} urls
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
-     * @param {(error: Error) => void} [onError]
+     * @param {AbortSignal} [batchSignal]
      * @yields {Promise<DictionaryImportSource>}
      * @returns {AsyncGenerator<DictionaryImportSource, void, void>}
      */
-    async *_generateFilesFromUrls(urls, onProgress, onError = void 0) {
+    async *_generateFilesFromUrls(urls, onProgress, batchSignal) {
         const downloadTimeoutMs = 120_000;
         for (const url of urls) {
             onProgress({nextStep: true, index: 0, count: 0});
@@ -1781,6 +1818,9 @@ export class DictionaryImportController {
                 }
 
                 const abortController = new AbortController();
+                const cancel = () => abortController.abort(batchSignal?.reason);
+                batchSignal?.throwIfAborted();
+                batchSignal?.addEventListener('abort', cancel, {once: true});
                 const timeoutId = globalThis.setTimeout(() => {
                     abortController.abort(new Error(`Timed out fetching URL after ${String(downloadTimeoutMs)}ms: ${trimmedUrl}`));
                 }, downloadTimeoutMs);
@@ -1806,6 +1846,7 @@ export class DictionaryImportController {
                     }
                     throw toError(error);
                 } finally {
+                    batchSignal?.removeEventListener('abort', cancel);
                     globalThis.clearTimeout(timeoutId);
                 }
             } catch (error) {
@@ -1816,11 +1857,6 @@ export class DictionaryImportController {
                     elapsedMs: Math.max(0, downloadEndTime - downloadStartTime),
                     message: toError(error).message,
                 });
-                if (typeof onError === 'function') {
-                    log.error(error);
-                    onError(toError(error));
-                    continue;
-                }
                 throw toError(error);
             }
         }
@@ -1884,6 +1920,12 @@ export class DictionaryImportController {
                     fail(new Error(`Failed to fetch dictionary archive: ${url} (status=${String(request.status)})`));
                     return;
                 }
+                // Companion downloads are expected to resolve to MDD files. An
+                // archive or dictionary redirecting to one is never installable.
+                if (request.responseURL && isMddUrl(request.responseURL) && !isMddUrl(url)) {
+                    fail(new Error(STANDALONE_MDD_ERROR));
+                    return;
+                }
                 const response = /** @type {unknown} */ (request.response);
                 const contentBytes = response instanceof ArrayBuffer ? new Uint8Array(response) : new Uint8Array(0);
                 if (contentBytes.byteLength === 0) {
@@ -1930,6 +1972,7 @@ export class DictionaryImportController {
      * @returns {Promise<DictionaryImportSource>}
      */
     async _createImportSourceFromUrl(url, timeoutMs, onProgress, abortSignal) {
+        if (isMddUrl(url)) { throw new Error(STANDALONE_MDD_ERROR); }
         const directFileName = getDictionaryFileNameFromUrl(url);
         if (directFileName !== null && isZipDictionaryFileName(directFileName)) {
             return {type: 'zip', file: await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal)};
@@ -1952,12 +1995,16 @@ export class DictionaryImportController {
             return await this._downloadMdxImportSourceFromListing(listing, timeoutMs, onProgress, abortSignal);
         }
 
+        const deliveredUrl = response.url || url;
+        if (isMddUrl(deliveredUrl)) {
+            void response.body?.cancel().catch(() => {});
+            throw new Error(STANDALONE_MDD_ERROR);
+        }
+        const deliveredName = getDictionaryFileNameFromUrl(deliveredUrl);
         const content = await response.arrayBuffer();
         if (content.byteLength === 0) {
             throw new Error(`Fetched dictionary archive had no content: ${url}`);
         }
-        const deliveredUrl = response.url || url;
-        const deliveredName = getDictionaryFileNameFromUrl(deliveredUrl);
         if (deliveredName !== null && isMdxDictionaryFileName(deliveredName)) {
             const mdxFile = new File([content], deliveredName, {type: contentType || 'application/octet-stream'});
             return await this._attachMdxCompanions(deliveredUrl, mdxFile, timeoutMs, onProgress, abortSignal);

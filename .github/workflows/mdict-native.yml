@@ -11,6 +11,7 @@ on:
       - 'ext/js/display/display.js'
       - 'ext/js/display/search-display-controller.js'
       - 'ext/templates-modals.html'
+      - 'ext/templates-settings.html'
       - 'ext/css/settings.css'
       - 'types/ext/display.d.ts'
       - 'test/util/search-refresh-cases.js'
@@ -79,7 +80,7 @@ jobs:
           mkdir -p builds/mdict-browser
           git rev-parse HEAD > builds/mdict-browser/commit.txt
           tar -czf builds/mdict-browser/extension.tar.gz ext
-          xvfb-run -a node dev/bin/run-playwright.js test integration.spec.js mdict-native.spec.js mdict-inline-style.spec.js mdict-help.spec.js mdict-import-feedback.spec.js --project=chromium --workers=1 --retries=0 --reporter=line --grep MDX 2>&1 | tee builds/mdict-browser/tests.log
+          xvfb-run -a node dev/bin/run-playwright.js test integration.spec.js mdict-native.spec.js mdict-inline-style.spec.js mdict-help.spec.js mdict-import-feedback.spec.js mdict-url-queue.spec.js --project=chromium --workers=1 --retries=0 --reporter=line --grep MDX 2>&1 | tee builds/mdict-browser/tests.log
       - name: Retain MDict browser results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

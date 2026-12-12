@@ -2698,8 +2698,13 @@ button.hotkey-list-item-enabled-button[data-scope-count='0'] {
     border-top: none;
 }
 
-.dictionary-import-source-description {
+.dictionary-import-source .settings-item-left,
+#dictionary-import-url-error {
     overflow-wrap: anywhere;
+}
+
+#dictionary-import-url-error {
+    white-space: pre-line;
 }
 
 .dictionary-import-empty-state {

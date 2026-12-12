@@ -64,8 +64,7 @@ test.describe('settings', () => {
         await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
         await page.locator('button[id="dictionary-import-button"]').click();
         await page.locator('input[id="dictionary-import-file-input"]').setInputFiles(localJmdictEnglishPath);
-        await expect(page.locator('#dictionary-import-source-list .dictionary-import-source')).toHaveCount(1, {timeout: 30_000});
-        await page.locator('button[id="dictionary-import-confirm-button"]').click();
+        await expect(page.locator('#dictionary-import-modal')).toBeHidden();
         await expect(page.locator('id=dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 5 * 60 * 1000});
 
         // Take a screenshot of the settings page with jmdict loaded
@@ -137,8 +136,7 @@ test.describe('popup', () => {
             mimeType: 'application/x-zip',
             buffer: Buffer.from(dictionary),
         });
-        await expect(page.locator('#dictionary-import-source-list .dictionary-import-source')).toHaveCount(1, {timeout: 30_000});
-        await page.locator('button[id="dictionary-import-confirm-button"]').click();
+        await expect(page.locator('#dictionary-import-modal')).toBeHidden();
         await expect(page.locator('id=dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 1 * 60 * 1000});
 
         console.log('Open popup-tests.html');
