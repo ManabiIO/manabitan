@@ -310,6 +310,36 @@ test('media links skip missing alternatives, keep fallback labels and disable un
     expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(2);
 });
 
+test('embedded and MDD plain text links keep their bytes through import', async () => {
+    const mdx = makeMdictFixture([{
+        key: 'word',
+        value: [
+            '<a href="data:text/plain;charset=utf-8,Reading%20%E7%8C%AB">notes</a>',
+            '<a href="data:,Brief%20note">brief</a><a href="notes.TXT">file</a>',
+        ].join(''),
+    }]);
+    const mdd = makeMdictFixture([
+        {key: 'notes.TXT', value: new TextEncoder().encode('猫の読み')},
+    ], {mdd: true});
+    const {files} = await createMdxImportData('notes.mdx', {}, mdx.bytes, [{name: 'notes.mdd', bytes: mdd.bytes}]);
+    const paths = ['mdict-media/embedded/text/000001.txt', 'mdict-media/embedded/text/000002.txt', 'mdict-media/notes.TXT'];
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: paths.map((path) => ({tag: 'a', href: 'media:' + path}))}});
+    const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+    /** @type {import('dictionary-importer').ArchiveFileMap} */
+    const fileMap = new Map();
+    for (const [filename, bytes] of files) { fileMap.set(filename, {filename, bytes}); }
+    /** @type {Map<string, string>} */
+    const stored = new Map();
+    await importer._importMdictMediaFiles(fileMap, 'Notes', [], async (items) => {
+        for (const {path, mediaType, content} of items) {
+            expect(mediaType).toBe('text/plain;charset=utf-8');
+            stored.set(path, new TextDecoder().decode(content));
+        }
+    });
+    expect(stored.size).toBe(3);
+    expect(paths.map((path) => stored.get(path))).toEqual(['Reading 猫', 'Brief note', '猫の読み']);
+});
+
 test('media fallbacks select compatible, storable data and retain their MIME types through import', async () => {
     const mdx = makeMdictFixture([{key: 'word',
         value: [

@@ -16,6 +16,7 @@
  */
 
 import JSZip from 'jszip';
+import {createServer} from 'node:http';
 import {makeFixturePng, makeMdictFixture} from '../util/mdict-binary-fixture.js';
 import {INLINE_STYLE_SCOPE_TITLE, makeInlineStyleScopeFixture} from '../util/mdict-inline-style-fixture.js';
 import {expect, test} from './playwright-util.js';
@@ -787,6 +788,95 @@ test('MDX imports every key from many small blocks and retains boundary lookups 
     }
 });
 
+/**
+ * @param {import('@playwright/test').Page} page
+ * @param {string} extension
+ * @param {string} url
+ */
+async function stageDictionaryUrl(page, extension, url) {
+    await page.goto(`${extension}/settings.html`);
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('#advanced-checkbox').evaluate((/** @type {HTMLInputElement} */ input) => {
+        if (!input.checked) { input.click(); }
+    });
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-url-text').fill(url);
+    await page.locator('#dictionary-import-url-button').click();
+}
+
+test('a ZIP URL redirected to MDX imports text notes and opens them as plain text', async ({page, context, extensionId}) => {
+    test.setTimeout(120_000);
+    const title = 'MDict text notes';
+    const book = 'Book%FF%20%E7%8C%AB.mdx';
+    const companion = 'Book%25FF%20%E7%8C%AB.mdd';
+    const mdx = makeMdictFixture([{
+        key: '注釈',
+        value: [
+            '<a href="data:text/plain;charset=utf-8,Reading%20%E7%8C%AB">inline note</a>',
+            '<a href="notes.TXT">file note</a>',
+        ].join(''),
+    }], {title});
+    const note = '猫の読み <b>ねこ</b>';
+    const mdd = makeMdictFixture([{key: 'notes.TXT', value: new TextEncoder().encode(note)}], {mdd: true});
+    /** @type {string[]} */
+    const requests = [];
+    const extension = 'chrome-extension://' + extensionId;
+    const server = createServer((request, response) => {
+        const path = request.url ?? '';
+        requests.push(path);
+        response.setHeader('Access-Control-Allow-Origin', '*');
+        switch (path) {
+            case '/latest.zip':
+                response.writeHead(302, {location: '/sets/' + book});
+                response.end();
+                break;
+            case '/sets/':
+                response.writeHead(200, {'Content-Type': 'text/html'});
+                response.end('<a href="' + book + '">MDX</a><a href="' + companion + '">MDD</a>');
+                break;
+            case '/sets/' + book:
+                response.end(mdx.bytes);
+                break;
+            case '/sets/' + companion:
+                response.end(mdd.bytes);
+                break;
+            default:
+                response.writeHead(404);
+                response.end();
+        }
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => resolve(void 0));
+        });
+        const address = server.address();
+        if (!address || typeof address === 'string') { throw new Error('Missing dictionary server address'); }
+        await stageDictionaryUrl(page, extension, 'http://127.0.0.1:' + address.port + '/latest.zip');
+        await expect(page.locator('.dictionary-import-source')).toContainText('1 matching MDD file', {timeout: 30_000});
+        expect(requests).toEqual(['/latest.zip', '/sets/' + book, '/sets/', '/sets/' + companion]);
+    } finally {
+        await new Promise((resolve) => { server.close(resolve); });
+    }
+    await page.locator('#dictionary-import-confirm-button').click();
+    await expect(page.locator('#dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 60_000});
+    await page.goto(extension + '/search.html?query=注釈');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    for (const [label, expected] of [['inline note', 'Reading 猫'], ['file note', note]]) {
+        const opened = context.waitForEvent('page');
+        await page.locator('#dictionary-entries a.gloss-link').filter({hasText: label}).click();
+        const tab = await opened;
+        try {
+            await tab.waitForURL(/^blob:/u);
+            await expect(tab.locator('body')).toHaveText(expected);
+            expect(await tab.evaluate(() => document.contentType)).toBe('text/plain');
+        } finally {
+            await tab.close();
+        }
+    }
+});
+
 test('explicit MDX URL retains companion images and fallback text through alias lookup', async ({page, extensionId}) => {
     test.setTimeout(120_000);
     const title = 'MDict URL selection';
@@ -815,15 +905,7 @@ test('explicit MDX URL retains companion images and fallback text through alias 
         }
     });
     const extension = `chrome-extension://${extensionId}`;
-    await page.goto(`${extension}/settings.html`);
-    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
-    await page.locator('#advanced-checkbox').evaluate((/** @type {HTMLInputElement} */ input) => {
-        if (!input.checked) { input.click(); }
-    });
-    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
-    await page.locator('#dictionary-import-button').click();
-    await page.locator('#dictionary-import-url-text').fill(url);
-    await page.locator('#dictionary-import-url-button').click();
+    await stageDictionaryUrl(page, extension, url);
     await expect(page.locator('.dictionary-import-source')).toContainText('1 matching MDD file');
     expect(requests).toEqual([url, base, base + 'Book.mdd']);
     await page.locator('#dictionary-import-confirm-button').click();

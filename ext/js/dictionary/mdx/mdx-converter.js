@@ -24,6 +24,7 @@ import * as parse5 from '../../../lib/parse5.js';
 import {base64ToArrayBuffer} from '../../data/array-buffer-util.js';
 import {getCssUrlTokens, readCssEscape} from '../../data/css-url.js';
 import {getAudioMediaTypeFromFileName, getFileExtensionFromAudioMediaType, getFileExtensionFromImageMediaType, getImageMediaTypeFromFileName, getVideoMediaTypeFromFileName} from '../../media/media-util.js';
+import {decodePercentEncodedPathSegments} from '../mdict-url.js';
 import {MDX} from './vendor/js-mdict/mdx.js';
 import {MDD} from './vendor/js-mdict/mdd.js';
 import mdictCommon from './vendor/js-mdict/utils.js';
@@ -230,6 +231,7 @@ const INLINE_STYLE_PROPERTY_MAP = new Map([
 ]);
 // Preserve the converter's existing file names and common MDX MIME aliases.
 const EMBEDDED_ASSET_EXTENSION_MAP = new Map([
+    ['text/plain', '.txt'],
     ['audio/mp4', '.m4a'],
     ['audio/webm', '.weba'],
     ['video/mp4', '.mp4'],
@@ -575,36 +577,6 @@ function collapsePosixPath(path) {
         parts.push(part);
     }
     return parts.join('/');
-}
-
-/**
- * @param {string} path
- * @param {boolean} [preserveEncodedSeparators]
- * @returns {string}
- */
-function decodePercentEncodedPathSegments(path, preserveEncodedSeparators = false) {
-    const decodedParts = [];
-    for (const part of path.split('/')) {
-        const encodedPart = preserveEncodedSeparators ?
-            part.replace(/%(?:2f|5c)/giu, (match) => `%25${match.slice(1)}`) :
-            part;
-        try {
-            // A literal percent sign should not prevent decoding a valid
-            // escaped space or Unicode character in the same filename.
-            decodedParts.push(decodeURIComponent(encodedPart.replace(/%(?![\da-f]{2})/giu, '%25')));
-        } catch (_error) {
-            // An invalid UTF-8 byte can be part of the literal key. Recover
-            // each complete encoded character independently, exactly once.
-            decodedParts.push(encodedPart.replace(/%(?:[0-7][\da-f]|[cd][\da-f]%[89ab][\da-f]|e[\da-f](?:%[89ab][\da-f]){2}|f[0-4](?:%[89ab][\da-f]){3})/giu, (sequence) => {
-                try {
-                    return decodeURIComponent(sequence);
-                } catch {
-                    return sequence;
-                }
-            }));
-        }
-    }
-    return decodedParts.join('/');
 }
 
 /**

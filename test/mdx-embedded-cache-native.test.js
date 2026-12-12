@@ -122,7 +122,7 @@ test('failed definition cannot publish a cached path without asset bytes', async
      * @returns {Map<unknown, unknown>}
      */
     function setWithFailure(key, value) {
-        if (!injected && key === 'mdict-media/embedded/text/000002.bin') {
+        if (!injected && key === 'mdict-media/embedded/text/000002.txt') {
             injected = true
             throw new Error('injected asset registration failure after one local cache admission')
         }
@@ -135,7 +135,7 @@ test('failed definition cannot publish a cached path without asset bytes', async
     assert.equal(result.rows.length, 1)
     assert.equal(result.details.skippedEntryErrorCount, 1)
     assert.equal(result.assets.length, 1)
-    assert.equal(result.references[0], 'mdict-media/embedded/text/000003.bin')
+    assert.equal(result.references[0], 'mdict-media/embedded/text/000003.txt')
     assert.equal(decoder.decode(result.assets[0][1]), 'shared')
     assert.equal(result.details.embeddedAssetDataUrlCacheEntries, 1)
 })
