@@ -745,7 +745,7 @@ export class Display extends EventDispatcher {
         /** @type {import('display').ContentDetails} */
         const details = {
             focus: false,
-            historyMode: 'clear',
+            historyMode: updateOptionsContext ? 'clear' : 'overwrite',
             params: this._createSearchParams(type, query, this._wildcardsEnabled, this._queryOffset, lookup, this._primaryReading),
             state: newState,
             content: {
@@ -1686,11 +1686,8 @@ export class Display extends EventDispatcher {
         this._setNoContentVisible(false);
         this._setNoDictionariesVisible(false);
 
-        // Scanner results skip the initial lookup, but history eviction must
-        // make that result reproducible when the user navigates back.
-        const lookup = (urlSearchParams.get('lookup') !== 'false' || this._history.content?.dictionaryEntriesEvicted === true);
         const wildcardsEnabled = (urlSearchParams.get('wildcards') !== 'off');
-        this._lookup = lookup;
+        this._lookup = urlSearchParams.get('lookup') !== 'false';
         this._wildcardsEnabled = wildcardsEnabled;
 
         // Set query
@@ -1737,7 +1734,6 @@ export class Display extends EventDispatcher {
             delete content.preserveSearchInput;
             changeHistory = true;
         }
-        let {dictionaryEntries, dictionaryAvailability} = content;
 
         let contentOriginValid = false;
         const {contentOrigin} = content;
@@ -1767,6 +1763,11 @@ export class Display extends EventDispatcher {
         if (this._setContentToken !== token) { return; }
         const hasEnabledDictionaries = this._options ? this._options.dictionaries.some(({enabled}) => enabled) : false;
 
+        // A dictionary/settings event can evict the supplied result while the
+        // destination profile loads. Never write the old object back to history.
+        content = this._history.content ?? content;
+        const lookup = this._lookup || content.dictionaryEntriesEvicted === true;
+        let {dictionaryEntries, dictionaryAvailability} = content;
         if (lookup && Array.isArray(dictionaryEntries)) {
             dictionaryEntries = void 0;
             content.dictionaryEntries = void 0;
@@ -2653,6 +2654,7 @@ export class Display extends EventDispatcher {
      */
     _onDatabaseUpdated({type}) {
         if (type !== 'dictionary') { return; }
+        this._history.invalidateDictionaryEntries();
         this._queryParser?.invalidateText();
         this._dictionaryCssMediaResolver?.clear();
         const options = this._options;
@@ -2666,6 +2668,7 @@ export class Display extends EventDispatcher {
      * @returns {void}
      */
     _onOptionsUpdated() {
+        this._history.invalidateDictionaryEntries();
         if (this._pageType === 'search') {
             if (this._contentType !== 'clear') { return; }
             void this._refreshSearchEmptyStateAfterOptionsUpdate();
@@ -2679,8 +2682,12 @@ export class Display extends EventDispatcher {
      * @returns {Promise<void>}
      */
     async _refreshAfterOptionsUpdate() {
+        const token = this._setContentToken;
         try {
-            await this.updateOptions();
+            const pending = this.updateOptions();
+            const request = this._optionsContextRequest;
+            await pending;
+            if (token !== this._setContentToken || request !== this._optionsContextRequest) { return; }
             this.searchLast(false);
         } catch (error) {
             if (!this._application.webExtension.unloaded) {
@@ -2729,8 +2736,10 @@ export class Display extends EventDispatcher {
      * @returns {Promise<void>}
      */
     async _refreshAfterDictionaryDatabaseUpdate() {
+        const token = this._setContentToken;
         try {
             await this._refreshDictionaryInfo();
+            if (token !== this._setContentToken) { return; }
             if (this._pageType === 'search' && this._contentType === 'clear') {
                 await this.updateOptions();
                 if (this._contentType !== 'clear') { return; }
@@ -2738,8 +2747,7 @@ export class Display extends EventDispatcher {
                 this._setNoContentVisible(false);
                 this._setNoDictionariesVisible(!hasEnabledDictionaries);
             } else if (this._pageType !== 'search' && this._contentType !== 'clear' && this._contentType !== 'unloaded') {
-                await this.updateOptions();
-                this.searchLast(false);
+                await this._refreshAfterOptionsUpdate();
             }
         } catch (error) {
             if (!this._application.webExtension.unloaded) {

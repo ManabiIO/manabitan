@@ -20,11 +20,16 @@ import {createDictionaryImportBusyError} from '../ext/js/core/dictionary-import-
 import {ExtensionError} from '../ext/js/core/extension-error.js';
 import {Display} from '../ext/js/display/display.js';
 
+/** @returns {Display} */
+function createDisplay() {
+    return Object.assign(Object.create(Display.prototype), {_history: {invalidateDictionaryEntries: vi.fn()}});
+}
+
 describe('Display dictionary update handling', () => {
     for (const method of /** @type {const} */ (['_refreshSearchEmptyStateAfterOptionsUpdate', '_refreshAfterDictionaryDatabaseUpdate'])) {
         test.each(['terms', 'kanji', 'unloaded', 'clear'])(`${method} only updates a still-empty search page after options load (%s)`, async (type) => {
             const pending = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
-            const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+            const display = createDisplay();
             const updateOptions = vi.fn().mockReturnValue(pending.promise);
             const setNoContentVisible = vi.fn();
             const setNoDictionariesVisible = vi.fn();
@@ -55,7 +60,7 @@ describe('Display dictionary update handling', () => {
 
     test('dictionary database updates refresh cached dictionary info', async () => {
         const getDictionaryInfo = vi.fn().mockResolvedValue([{title: 'JMdict'}]);
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_dictionaryInfo', []);
         Reflect.set(display, '_dictionaryInfoRefreshGeneration', 0);
         Reflect.set(display, '_pageType', 'popup');
@@ -81,7 +86,7 @@ describe('Display dictionary update handling', () => {
         const getDictionaryInfo = vi.fn().mockResolvedValue([{title: 'JMdict'}]);
         const updateOptions = vi.fn().mockResolvedValue(void 0);
         const searchLast = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_dictionaryInfo', []);
         Reflect.set(display, '_dictionaryInfoRefreshGeneration', 0);
         Reflect.set(display, '_pageType', 'popup');
@@ -107,7 +112,7 @@ describe('Display dictionary update handling', () => {
     test('dictionary database updates do not double-rerun the dedicated search page', async () => {
         const getDictionaryInfo = vi.fn().mockResolvedValue([{title: 'JMdict'}]);
         const searchLast = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_dictionaryInfo', []);
         Reflect.set(display, '_dictionaryInfoRefreshGeneration', 0);
         Reflect.set(display, '_pageType', 'search');
@@ -131,7 +136,7 @@ describe('Display dictionary update handling', () => {
         const getDictionaryInfo = vi.fn().mockResolvedValue([{title: 'JMdict'}]);
         const updateOptions = vi.fn().mockResolvedValue(void 0);
         const searchLast = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_dictionaryInfo', []);
         Reflect.set(display, '_dictionaryInfoRefreshGeneration', 0);
         Reflect.set(display, '_pageType', 'popup');
@@ -161,7 +166,7 @@ describe('Display dictionary update handling', () => {
         });
         const setNoContentVisible = vi.fn();
         const setNoDictionariesVisible = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_dictionaryInfo', []);
         Reflect.set(display, '_dictionaryInfoRefreshGeneration', 0);
         Reflect.set(display, '_pageType', 'search');
@@ -193,7 +198,7 @@ describe('Display dictionary update handling', () => {
         const getDictionaryInfo = vi.fn()
             .mockImplementationOnce(() => firstRefreshDeferred.promise)
             .mockImplementationOnce(() => secondRefreshDeferred.promise);
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_dictionaryInfo', []);
         Reflect.set(display, '_dictionaryInfoRefreshGeneration', 0);
         Reflect.set(display, '_application', {
@@ -213,7 +218,7 @@ describe('Display dictionary update handling', () => {
     test('options updates rerun visible popup results outside the search page', async () => {
         const updateOptions = vi.fn().mockResolvedValue(void 0);
         const searchLast = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_pageType', 'popup');
         Reflect.set(display, '_contentType', 'terms');
         Reflect.set(display, 'updateOptions', updateOptions);
@@ -238,7 +243,7 @@ describe('Display dictionary update handling', () => {
         const searchLast = vi.fn();
         const setNoContentVisible = vi.fn();
         const setNoDictionariesVisible = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_pageType', 'search');
         Reflect.set(display, '_contentType', 'clear');
         Reflect.set(display, 'updateOptions', updateOptions);
@@ -263,7 +268,7 @@ describe('Display dictionary update handling', () => {
     test('options updates do not rerun search results directly when the dedicated search page is already showing content', async () => {
         const updateOptions = vi.fn().mockResolvedValue(void 0);
         const searchLast = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_pageType', 'search');
         Reflect.set(display, '_contentType', 'terms');
         Reflect.set(display, 'updateOptions', updateOptions);
@@ -283,7 +288,7 @@ describe('Display dictionary update handling', () => {
     test('options updates do not rerun non-search displays in unloaded state', async () => {
         const updateOptions = vi.fn().mockResolvedValue(void 0);
         const searchLast = vi.fn();
-        const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+        const display = createDisplay();
         Reflect.set(display, '_pageType', 'popup');
         Reflect.set(display, '_contentType', 'unloaded');
         Reflect.set(display, 'updateOptions', updateOptions);
@@ -306,7 +311,7 @@ describe('Display dictionary update handling', () => {
  * @returns {{display: Display, listeners: Map<string, (details: unknown) => void>}}
  */
 function createPreparingDisplay(getDictionaryInfo) {
-    const display = /** @type {Display} */ (/** @type {unknown} */ (Object.create(Display.prototype)));
+    const display = createDisplay();
     /** @type {Map<string, (details: unknown) => void>} */
     const listeners = new Map();
     vi.stubGlobal('document', {documentElement: {dataset: {}, addEventListener: vi.fn()}, addEventListener: vi.fn()});
@@ -316,7 +321,7 @@ function createPreparingDisplay(getDictionaryInfo) {
         _hotkeyHelpController: {prepare: vi.fn().mockResolvedValue(void 0)},
         _displayGenerator: {prepare: vi.fn().mockResolvedValue(void 0)},
         _queryParser: {prepare: vi.fn(), on: vi.fn(), invalidateText: vi.fn()},
-        _history: {prepare: vi.fn(), on: vi.fn()},
+        _history: {prepare: vi.fn(), on: vi.fn(), invalidateDictionaryEntries: vi.fn()},
         _optionToggleHotkeyHandler: {prepare: vi.fn()},
         _progressIndicatorVisible: {on: vi.fn()},
         _contentScrollElement: null,

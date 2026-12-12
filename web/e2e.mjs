@@ -121,6 +121,35 @@ try {
         const after = await page.evaluate(() => runtime.status()); assert.deepEqual(after.dictionaries.map((d) => d.title), before.dictionaries.map((d) => d.title)); assert.ok((await page.evaluate(() => runtime.lookup('猫'))).dictionaryEntries.length);
     });
     await runExtended({context, page, origin, fixtures, check, importFile, dictionary, requests});
+    // The interrupted first-write check in runExtended needs untouched preferences.
+    await check('active scanner retries the same word after a dictionary change', async () => {
+        const target = await page.locator('#text').evaluate((el) => {
+            const range = document.createRange();
+            range.setStart(el.firstChild, 0);
+            range.setEnd(el.firstChild, 1);
+            const rect = range.getBoundingClientRect();
+            return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+        });
+        await page.evaluate(() => scan());
+        try {
+            for (const enabled of [true, false, true]) {
+                await page.evaluate(async (value) => {
+                    await runtime.setEnabled('Web Frequency', value);
+                    window.disposeRender?.();
+                    document.querySelector('#result').replaceChildren();
+                }, enabled);
+                await page.mouse.move(0, 0);
+                await page.keyboard.down('Shift');
+                try { await page.mouse.move(target.x, target.y); } finally { await page.keyboard.up('Shift'); }
+                await expect(page.locator('#result .headword').first()).toContainText('猫');
+                const frequency = page.locator('#result .frequency');
+                await expect(frequency).toHaveCount(enabled ? 1 : 0);
+                if (enabled) { await expect(frequency).toContainText('42'); }
+            }
+        } finally {
+            await page.evaluate(() => scanner.stop());
+        }
+    });
     await check('disable and re-enable persists explicit choice without reimport', async () => {
         await page.evaluate((t) => runtime.setEnabled(t, false), dictionary); assert.equal((await page.evaluate(() => runtime.lookup('猫'))).dictionaryEntries.length, 0);
         await page.evaluate(() => runtime.close()); await page.evaluate(async () => { window.runtime = createRuntime(); await runtime.open(); });

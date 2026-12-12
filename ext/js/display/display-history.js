@@ -100,6 +100,11 @@ export class DisplayHistory extends EventDispatcher {
         return this._current.previous !== null;
     }
 
+    /** Keep navigation and lookup intent, but discard results from the previous dictionaries. */
+    invalidateDictionaryEntries() {
+        this._pruneHistoryContent(0);
+    }
+
     /** */
     clear() {
         if (!this._clearable) { return; }
@@ -315,12 +320,12 @@ export class DisplayHistory extends EventDispatcher {
         this._pruneHistoryContent();
     }
 
-    /** */
-    _pruneHistoryContent() {
+    /** @param {number} [limit] */
+    _pruneHistoryContent(limit = this._maxContentEntries) {
         // Replacing results after going back leaves forward entries reachable.
         // Share one result budget across both directions, favoring recent back
         // navigation and retaining recovery metadata for every evicted entry.
-        let remaining = this._maxContentEntries;
+        let remaining = limit;
         for (const forward of [false, true]) {
             /** @type {import('display-history').Entry|null} */
             let entry = forward ? this._current.next : this._current;
@@ -328,10 +333,11 @@ export class DisplayHistory extends EventDispatcher {
             while (entry !== null) {
                 const {content} = entry;
                 if (Array.isArray(content?.dictionaryEntries)) {
-                    if (remaining > 0 && (forward || depth < this._maxContentEntries)) {
+                    if (remaining > 0 && (forward || depth < limit)) {
                         --remaining;
                     } else {
                         entry.content = {...content, dictionaryEntries: void 0, dictionaryEntriesEvicted: true};
+                        delete entry.content.dictionaryAvailability;
                     }
                 }
                 entry = forward ? entry.next : entry.previous;

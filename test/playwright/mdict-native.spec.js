@@ -179,6 +179,48 @@ test('ZIP images with skipped metadata render pixels after import and reopening'
     await reopened.close();
 });
 
+test('MDX search keeps both navigation directions across dictionary toggles', async ({page, extensionId}) => {
+    const title = 'MDict navigation';
+    const extensionBaseUrl = `chrome-extension://${extensionId}`;
+    const entries = [{key: '犬', value: 'dog'}, {key: '猫', value: 'cat'}, {key: '鳥', value: 'bird'}];
+    const mdx = makeMdictFixture(entries, {title});
+    await importFiles(page, extensionBaseUrl, [
+        {name: 'Navigation.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+    ], title);
+    await page.goto(extensionBaseUrl + '/search.html');
+    const root = page.locator('html');
+    await expect(root).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    const results = page.locator('#dictionary-entries');
+    for (const {key, value} of entries) {
+        await page.evaluate((query) => {
+            window.dispatchEvent(new CustomEvent('manabitan-e2e-trigger-search', {detail: {query}}));
+        }, key);
+        await expect(results).toContainText(value);
+    }
+    await page.evaluate(() => history.back());
+    await expect(results).toContainText('cat');
+    for (const enabled of [false, true]) {
+        await api(page, 'modifySettings', {
+            targets: [{
+                action: 'set',
+                path: 'dictionaries[0].enabled',
+                value: enabled,
+                scope: 'profile',
+                optionsContext: {depth: 0, url: page.url()},
+            }],
+            source: 'mdict-history-test',
+        });
+        await expect(page.locator('#no-dictionaries')).toBeVisible({visible: !enabled});
+        if (enabled) { await expect(results).toContainText('cat'); }
+        await expect(root).toHaveAttribute('data-has-navigation-previous', 'true');
+        await expect(root).toHaveAttribute('data-has-navigation-next', 'true');
+    }
+    await page.evaluate(() => history.forward());
+    await expect(results).toContainText('bird');
+    await page.evaluate(() => history.go(-2));
+    await expect(results).toContainText('dog');
+});
+
 test('MDX folder drop reserves Settings through the last MDD read and imports the pair once', async ({page, extensionId}) => {
     const title = 'MDict folder reservation';
     const png = makeFixturePng([20, 90, 180, 255]);
