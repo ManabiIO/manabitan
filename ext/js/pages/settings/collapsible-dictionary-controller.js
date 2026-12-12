@@ -21,7 +21,7 @@ import {isDictionaryStorageUnavailableError} from '../../core/dictionary-storage
 import {EventListenerCollection} from '../../core/event-listener-collection.js';
 import {log} from '../../core/log.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
-import {createDictionaryRowOwnership} from './dictionary-row-ownership.js';
+import {createDictionaryRowOwnership, getDictionaryRowOwnership} from './dictionary-row-ownership.js';
 
 export class CollapsibleDictionaryController {
     /**
@@ -107,7 +107,7 @@ export class CollapsibleDictionaryController {
 
         const fragment = document.createDocumentFragment();
 
-        this._setupAllSelect(fragment, options);
+        this._setupAllSelect(fragment);
 
         const {dictionaries} = options;
         const profileId = optionsProfileId ?? '';
@@ -118,7 +118,6 @@ export class CollapsibleDictionaryController {
             if (!dictionaryInfo?.counts?.terms?.total && !dictionaryInfo?.counts?.kanji?.total) {
                 continue;
             }
-            if (typeof dictionaryInfo === 'undefined') { continue; }
 
             const select = this._addSelect(fragment, name, `rev.${dictionaryInfo.revision}`);
             select.dataset.setting = `dictionaries[${i}].definitionsCollapsible`;
@@ -128,6 +127,7 @@ export class CollapsibleDictionaryController {
             this._selects.push(select);
         }
 
+        this._updateAllSelect(options);
         const container = /** @type {HTMLElement} */ (this._container);
         container.textContent = '';
         container.appendChild(fragment);
@@ -177,9 +177,8 @@ export class CollapsibleDictionaryController {
 
     /**
      * @param {DocumentFragment} fragment
-     * @param {import('settings').ProfileOptions} options
      */
-    _setupAllSelect(fragment, options) {
+    _setupAllSelect(fragment) {
         const select = this._addSelect(fragment, 'All', '');
 
         const option = document.createElement('option');
@@ -191,7 +190,6 @@ export class CollapsibleDictionaryController {
         this._eventListeners.addEventListener(select, 'change', this._onAllSelectChange.bind(this), false);
 
         this._allSelect = select;
-        this._updateAllSelect(options);
     }
 
     /**
@@ -238,7 +236,14 @@ export class CollapsibleDictionaryController {
     _updateAllSelect(options) {
         let value = null;
         let varies = false;
-        for (const {definitionsCollapsible} of options.dictionaries) {
+        // Frequency-only dictionaries and unavailable settings rows have no
+        // control in this dialog. Keep their saved preferences independent.
+        for (const select of this._selects) {
+            const owner = getDictionaryRowOwnership(select);
+            if (!owner) { continue; }
+            const row = options.dictionaries[owner.index];
+            if (!row || row.name !== owner.expectedEntry.name) { continue; }
+            const {definitionsCollapsible} = row;
             if (value === null) {
                 value = definitionsCollapsible;
             } else if (value !== definitionsCollapsible) {
@@ -248,6 +253,7 @@ export class CollapsibleDictionaryController {
         }
 
         if (this._allSelect !== null) {
+            this._allSelect.disabled = value === null;
             this._allSelect.value = (varies || value === null ? 'varies' : value);
         }
     }
@@ -256,23 +262,28 @@ export class CollapsibleDictionaryController {
      * @param {import('settings').DictionaryDefinitionsCollapsible} value
      */
     async _setDefinitionsCollapsibleAll(value) {
+        const selects = this._selects;
         const optionsContext = this._settingsController.getOptionsContext();
         const options = await this._settingsController.getOptions();
-        if (this._settingsController.getOptionsContext().index !== optionsContext.index || this._settingsController.getOptionsContext().profileId !== optionsContext.profileId) { return; }
+        if (selects !== this._selects || this._settingsController.getOptionsContext().index !== optionsContext.index || this._settingsController.getOptionsContext().profileId !== optionsContext.profileId) { return; }
         /** @type {import('settings-modifications').Modification[]} */
         const targets = [];
-        const {dictionaries} = options;
-        for (let i = 0, ii = dictionaries.length; i < ii; ++i) {
+        for (const select of selects) {
+            const owner = getDictionaryRowOwnership(select);
+            if (!owner || owner.profileId !== (optionsContext.profileId ?? '') || JSON.stringify(owner.expectedEntry) !== JSON.stringify(options.dictionaries[owner.index])) {
+                await this._settingsController.refresh();
+                return;
+            }
             targets.push({
                 action: 'setDictionaryField',
-                profileId: optionsContext.profileId ?? '',
-                index: i,
-                expectedEntry: structuredClone(dictionaries[i]),
+                profileId: owner.profileId,
+                index: owner.index,
+                expectedEntry: structuredClone(owner.expectedEntry),
                 field: 'definitionsCollapsible',
                 value,
             });
         }
-        const selects = this._selects;
+        if (targets.length === 0) { return; }
         try {
             const results = await this._settingsController.modifyProfileSettings(targets);
             if (results.some(({error, result}) => typeof error !== 'undefined' || (result !== null && typeof result === 'object' && /** @type {{stale?: unknown}} */ (result).stale === true))) {
@@ -294,6 +305,8 @@ export class CollapsibleDictionaryController {
         ) {
             return;
         }
+        ++this._allSelectRefreshRequest;
+        if (this._allSelect !== null) { this._allSelect.value = value; }
         for (const select of selects) {
             select.value = value;
         }

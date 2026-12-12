@@ -491,3 +491,24 @@ test('options changes update dictionary warnings without a second preview refres
     expect(trigger).toHaveBeenCalledOnce();
     expect(trigger).toHaveBeenCalledWith('dictionaryEnabled', {});
 });
+
+test('a late enabled-count refresh cannot overwrite a newer dictionary toggle', async () => {
+    const previous = deferPromise();
+    const current = deferPromise();
+    const render = vi.fn();
+    const controller = Object.assign(Object.create(DictionaryController.prototype), {
+        _settingsController: {
+            getOptionsContext: () => ({index: 0, profileId: 'profile-a'}),
+            getOptions: vi.fn().mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise),
+        },
+        _updateDictionariesEnabledWarnings: render,
+    });
+    const pending = controller.updateDictionariesEnabled();
+    const fresh = controller.updateDictionariesEnabled();
+    const latest = {dictionaries: [{name: 'Book', enabled: true}]};
+    current.resolve(latest);
+    await fresh;
+    previous.resolve({dictionaries: [{name: 'Book', enabled: false}]});
+    await pending;
+    expect(render).toHaveBeenCalledExactlyOnceWith(latest);
+});

@@ -16,6 +16,7 @@
  */
 
 import path from 'path';
+import JSZip from 'jszip';
 import {createServer} from 'node:http';
 import {readFileSync} from 'fs';
 import {createDictionaryArchiveData} from '../../dev/dictionary-archive-util.js';
@@ -1076,6 +1077,55 @@ test('settings restore preserves custom templates and rejects a damaged second p
     await input.setInputFiles({name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({version: 0, options: damaged}))});
     await expect(page.locator('#settings-import-error-message')).toContainText('profile 2');
     expect(await invokeRuntimeApi(page, 'optionsGetFull')).toMatchObject(restored);
+});
+
+test('bulk dictionary settings reflect installed rows and preserve frequency-only preferences', async ({page, extensionId}) => {
+    await page.goto(`chrome-extension://${extensionId}/settings.html`);
+    await waitForSettingsPageReady(page);
+    await importValidationDictionariesFromSettings(page, ['Definitions']);
+    const zip = new JSZip();
+    zip.file('index.json', JSON.stringify({title: 'Ranks', revision: '1', format: 3}));
+    zip.file('term_meta_bank_1.json', JSON.stringify([['読む', 'freq', 42]]));
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-file-input').setInputFiles({
+        name: 'ranks.zip', mimeType: 'application/zip', buffer: await zip.generateAsync({type: 'nodebuffer'}),
+    });
+    await expect(page.locator('#dictionary-install-count')).toHaveText('2', {timeout: 60_000});
+    const all = page.locator('#all-dictionaries-enabled');
+    await expect(all).toBeChecked();
+    await page.locator('#dictionary-list .dictionary-enabled').first().evaluate((/** @type {HTMLInputElement} */ input) => input.click());
+    await expect(all).toHaveJSProperty('indeterminate', true);
+    await expect(page.locator('#dictionary-enabled-count')).toHaveText('1');
+    await all.evaluate((/** @type {HTMLInputElement} */ input) => input.click());
+    await expect(page.locator('#dictionary-enabled-count')).toHaveText('2');
+    await expect(all).toHaveJSProperty('indeterminate', false);
+    await all.evaluate((/** @type {HTMLInputElement} */ input) => input.click());
+    await expect(page.locator('#dictionary-enabled-count')).toHaveText('0');
+    await expect(page.locator('#dictionary-list .dictionary-item-title-container[data-enabled="false"]')).toHaveCount(2);
+    await all.evaluate((/** @type {HTMLInputElement} */ input) => input.click());
+    await expect(page.locator('#dictionary-enabled-count')).toHaveText('2');
+    await page.locator('#dictionaries-modal .modal-footer [data-modal-action="hide"]').click();
+    await page.locator('#advanced-checkbox').evaluate((/** @type {HTMLInputElement} */ input) => {
+        if (!input.checked) { input.click(); }
+    });
+    const open = page.locator('.settings-item[data-modal-action="show,collapsible-dictionaries"]');
+    await open.click();
+    const selects = page.locator('#collapsible-dictionary-list .definitions-collapsible');
+    await expect(selects).toHaveCount(2);
+    await selects.last().selectOption('collapsed');
+    await expect(selects.first()).toHaveValue('collapsed');
+    await selects.first().selectOption('force-expanded');
+    await expect(selects.last()).toHaveValue('force-expanded');
+    await page.reload();
+    await waitForSettingsPageReady(page);
+    await open.click();
+    await expect(selects.first()).toHaveValue('force-expanded');
+    const options = /** @type {import('settings').Options} */ (await invokeRuntimeApi(page, 'optionsGetFull'));
+    expect(options.profiles[0].options.dictionaries).toEqual(expect.arrayContaining([
+        expect.objectContaining({name: 'Definitions', definitionsCollapsible: 'force-expanded'}),
+        expect.objectContaining({name: 'Ranks', definitionsCollapsible: 'not-collapsible'}),
+    ]));
 });
 
 test('dictionary checks stay available after a no-updates result', async ({page, extensionId}) => {
