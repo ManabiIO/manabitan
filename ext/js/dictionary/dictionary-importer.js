@@ -2110,7 +2110,38 @@ export class DictionaryImporter {
                         /** @type {import('dictionary-importer').ImportRequirementContext} */
                         const context = {fileMap, media: mediaByPath, rawMediaBytesByPath};
                         for (const req of batchRequirements) {
-                            await this._getImageMedia(context, req.source.path, req);
+                            const path = req.source.path;
+                            const rawBytes = rawMediaBytesByPath.get(path);
+                            if (
+                                this._skipImageMetadata &&
+                                typeof rawBytes !== 'undefined' &&
+                                !mediaByPath.has(path) &&
+                                !this._pendingImageMediaByPath.has(path) &&
+                                !this._imageMetadataByPath.has(path)
+                            ) {
+                                const mediaType = getImageMediaTypeFromFileName(path);
+                                if (mediaType !== null) {
+                                    const content = (
+                                        rawBytes.buffer instanceof ArrayBuffer &&
+                                        rawBytes.byteOffset === 0 &&
+                                        rawBytes.byteLength === rawBytes.buffer.byteLength
+                                    ) ?
+                                        rawBytes.buffer :
+                                        new Uint8Array(rawBytes).buffer;
+                                    const created = {
+                                        dictionary: req.dictionary,
+                                        path,
+                                        mediaType,
+                                        width: 0,
+                                        height: 0,
+                                        content,
+                                    };
+                                    this._imageMetadataByPath.set(path, {mediaType, width: 0, height: 0});
+                                    mediaByPath.set(path, created);
+                                    continue;
+                                }
+                            }
+                            await this._getImageMedia(context, path, req);
                         }
                         if (!acceptMediaPrefetch || importSession.failed || this._isCancelled()) { return; }
                         prefetchedNoMetadataMedia.push(...mediaByPath.values());
@@ -2511,7 +2542,7 @@ export class DictionaryImporter {
                                 --mediaPrefetchRemainingEntries;
                                 prefetchRequirements.push(requirement);
                             }
-                            if (pendingCachedMediaPrefetch.length >= 32) {
+                            if (pendingCachedMediaPrefetch.length >= 64) {
                                 enqueueCachedMediaPrefetchBatch();
                             }
                             if (prefetchRequirements.length > 0) {
@@ -2846,17 +2877,6 @@ export class DictionaryImporter {
                                 termListChunk.length = 0;
                                 if (requirementsChunk !== null) {
                                     requirementsChunk.length = 0;
-                                }
-                                if (
-                                    canPrefetchCachedArchiveImages &&
-                                    sourceMediaPreparation === null &&
-                                    prefetchedNoMetadataMedia.length >= 32
-                                ) {
-                                    const readyMedia = prefetchedNoMetadataMedia.splice(0);
-                                    const tMediaWriteStart = Date.now();
-                                    await bulkAdd('media', readyMedia, {trackProgress: false});
-                                    step4TimingBreakdown.mediaWriteMs += Math.max(0, Date.now() - tMediaWriteStart);
-                                    counts.media.total += readyMedia.length;
                                 }
                                 await eventLoopYielder.yield();
                             },

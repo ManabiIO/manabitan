@@ -214,6 +214,49 @@ describe('zstd wasm wrapper', () => {
         expect(compressUsingDict(31, new Uint8Array(2), new Uint8Array([1]), 1)).toHaveLength(3);
         expect(module._malloc).toHaveBeenCalledTimes(5);
     });
+
+    test('uses the fast dictless ZSTD_compress2 context for negative level -1 and caches setup across batches', async () => {
+        const module = createMockModule();
+        module._ZSTD_CCtx_reset = vi.fn(() => 0);
+        module._ZSTD_CCtx_setParameter = vi.fn(() => 0);
+        module._ZSTD_compressCCtx = vi.fn((context, destination) => {
+            module.HEAPU8.set([1, 2, 3], destination);
+            return 3;
+        });
+        module._ZSTD_compress2 = vi.fn((context, destination) => {
+            module.HEAPU8.set([4, 5, 6], destination);
+            return 3;
+        });
+        mockState.createModule.mockResolvedValue(module);
+        const {
+            finishPreparedBatchSpanCompression,
+            init,
+            prepareBatchSpanCompression,
+        } = await import('../dev/lib/zstd-wasm.js');
+        await init();
+
+        const source = new Uint8Array([10, 20, 30, 40]);
+        const offsets = new Uint32Array([0, 2]);
+        const lengths = new Uint32Array([2, 2]);
+        const blocks = new Uint32Array([2, 2]);
+        const emptyDict = new Uint8Array(0);
+
+        const p1 = prepareBatchSpanCompression(41, source, offsets, lengths, blocks, emptyDict, 12, -1, true);
+        const r1 = finishPreparedBatchSpanCompression(p1);
+        expect(r1.blockCompressedLengths).toEqual(new Uint32Array([15, 15]));
+        expect(module._ZSTD_CCtx_reset).toHaveBeenCalledTimes(1);
+        expect(module._ZSTD_compress2).toHaveBeenCalledTimes(2);
+        expect(module._ZSTD_compressCCtx).not.toHaveBeenCalled();
+
+        const p2 = prepareBatchSpanCompression(41, source, offsets, lengths, blocks, emptyDict, 12, -1, true);
+        finishPreparedBatchSpanCompression(p2);
+        expect(module._ZSTD_CCtx_reset).toHaveBeenCalledTimes(1);
+        expect(module._ZSTD_compress2).toHaveBeenCalledTimes(4);
+
+        const p3 = prepareBatchSpanCompression(41, source, offsets, lengths, blocks, emptyDict, 12, 1, true);
+        finishPreparedBatchSpanCompression(p3);
+        expect(module._ZSTD_compressCCtx).toHaveBeenCalledTimes(2);
+    });
 });
 
 /**

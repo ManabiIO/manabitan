@@ -610,6 +610,9 @@ export class RawZipPayloadReader {
         const result = [];
         let rangeReadCount = 0;
         let rangeReadBytes = 0;
+        const useRangedBlob = this._archiveContent instanceof Blob && archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES;
+        /** @type {Uint8Array|null} */
+        let cachedArchiveBytes = null;
         for (let startIndex = 0; startIndex < entries.length;) {
             signal.throwIfAborted();
             if (isCancelled()) { throw new Error('Dictionary import was cancelled'); }
@@ -654,9 +657,12 @@ export class RawZipPayloadReader {
             const initialLength = tightRange ? minimumRangeEnd - firstOffset : rangeLength
             let bytes
             if (window === null) {
-                bytes = this._archiveContent instanceof Blob && archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ?
-                    await this._readBlobRange(firstOffset, initialLength, signal) :
-                    (await this._getArchiveBytes()).subarray(firstOffset, boundedEnd)
+                if (useRangedBlob) {
+                    bytes = await this._readBlobRange(firstOffset, initialLength, signal)
+                } else {
+                    cachedArchiveBytes ??= await this._getArchiveBytes()
+                    bytes = cachedArchiveBytes.subarray(firstOffset, boundedEnd)
+                }
                 ++rangeReadCount
                 rangeReadBytes += initialLength
             } else {
