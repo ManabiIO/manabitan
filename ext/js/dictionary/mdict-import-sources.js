@@ -22,7 +22,7 @@
  * @param {File} file
  * @returns {string}
  */
-function getPath(file) {
+function getFilePath(file) {
     const path = typeof file.webkitRelativePath === 'string' && file.webkitRelativePath.length > 0 ? file.webkitRelativePath : file.name;
     return normalizeMdictImportPath(path);
 }
@@ -81,9 +81,18 @@ export function compareMddImportPaths(nameA, nameB, mdxKey) {
  * deterministic, does not read file bytes, and never mutates the input array.
  * Invalid/ambiguous groups are omitted; unrelated valid sources remain usable.
  * @param {File[]} files
+ * @param {ReadonlyMap<File, string>} [dropPaths]
  * @returns {{sources: DictionaryImportSource[], errors: Error[]}}
  */
-export function createMdictImportSources(files) {
+export function createMdictImportSources(files, dropPaths) {
+    /**
+     * @param {File} file
+     * @returns {string}
+     */
+    const getPath = (file) => {
+        const path = dropPaths?.get(file);
+        return typeof path === 'string' ? normalizeMdictImportPath(path) : getFilePath(file);
+    };
     /** @type {Map<string, {file: File, firstIndex: number, resources: File[], resourcePaths: Set<string>, invalid: boolean}>} */
     const groups = new Map();
     /** @type {Array<{firstIndex: number, source: DictionaryImportSource}>} */
