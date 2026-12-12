@@ -138,8 +138,7 @@ describe('AudioController source write rollback', () => {
                 `;
                 return /** @type {HTMLElement} */ (node.firstElementChild);
             }),
-            modifyProfileSettings: vi.fn(),
-            setProfileSetting,
+            modifyProfileSettings: setProfileSetting,
             on: vi.fn(),
         };
         const modalController = {getModal: vi.fn(() => ({node: window.document.createElement('div'), setVisible() {}}))};

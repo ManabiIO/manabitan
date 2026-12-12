@@ -19,6 +19,8 @@
 import {convertElementValueToNumber} from '../../dom/document-util.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
 import {log} from '../../core/log.js';
+import {ExtensionError} from '../../core/extension-error.js';
+import {deepEqual} from '../../core/utilities.js';
 
 export class NestedPopupsController {
     /**
@@ -29,6 +31,12 @@ export class NestedPopupsController {
         this._settingsController = settingsController;
         /** @type {number} */
         this._popupNestingMaxDepth = 0;
+        /** @type {{context: import('settings').OptionsContext, savedDepth: number, request: number} | null} */
+        this._view = null;
+        /** @type {Promise<void>} */
+        this._saveTail = Promise.resolve();
+        /** @type {number} */
+        this._generation = 0;
         /** @type {HTMLInputElement} */
         this._nestedPopupsEnabled = querySelectorNotNull(document, '#nested-popups-enabled');
         /** @type {HTMLInputElement} */
@@ -43,11 +51,12 @@ export class NestedPopupsController {
         this._nestedPopupsCount.addEventListener('change', this._onNestedPopupsCountChange.bind(this), false);
         this._settingsController.on('optionsChanged', this._onOptionsChanged.bind(this));
 
+        this._settingsController.on('optionsContextChanged', this._invalidateView.bind(this));
+        this._invalidateView();
+        const generation = this._generation;
         const optionsContext = this._settingsController.getOptionsContext();
         const options = await this._settingsController.getOptions();
-        if (this._settingsController.getOptionsContext().index === optionsContext.index) {
-            this._onOptionsChanged({options, optionsContext});
-        }
+        if (this._generation === generation) { this._onOptionsChanged({options, optionsContext}); }
     }
 
     // Private
@@ -55,8 +64,22 @@ export class NestedPopupsController {
     /**
      * @param {import('settings-controller').EventArgument<'optionsChanged'>} details
      */
-    _onOptionsChanged({options}) {
-        this._updatePopupNestingMaxDepth(options.scanning.popupNestingMaxDepth);
+    _onOptionsChanged({options, optionsContext}) {
+        if (!deepEqual(optionsContext, this._settingsController.getOptionsContext())) { return; }
+        ++this._generation;
+        const savedDepth = options.scanning.popupNestingMaxDepth;
+        this._view = {context: optionsContext, savedDepth, request: 0};
+        this._nestedPopupsEnabled.disabled = false;
+        this._nestedPopupsCount.disabled = false;
+        this._updatePopupNestingMaxDepth(savedDepth);
+    }
+
+    /** */
+    _invalidateView() {
+        ++this._generation;
+        this._view = null;
+        this._nestedPopupsEnabled.disabled = true;
+        this._nestedPopupsCount.disabled = true;
     }
 
     /**
@@ -97,13 +120,25 @@ export class NestedPopupsController {
      * @param {number} value
      */
     async _setPopupNestingMaxDepth(value) {
-        const previousValue = this._popupNestingMaxDepth;
+        const view = this._view;
+        if (view === null) { return; }
+        const current = () => this._view === view && deepEqual(view.context, this._settingsController.getOptionsContext());
+        if (!current()) { return; }
+        const request = ++view.request;
         this._updatePopupNestingMaxDepth(value);
-        try {
-            await this._settingsController.setProfileSetting('scanning.popupNestingMaxDepth', value);
-        } catch (e) {
-            this._updatePopupNestingMaxDepth(previousValue);
-            throw e;
-        }
+        const save = this._saveTail.then(async () => {
+            if (!current()) { return; }
+            try {
+                const [result] = await this._settingsController.setProfileSetting('scanning.popupNestingMaxDepth', value);
+                if (!result) { throw new Error('Missing popup depth save result'); }
+                if (result.error) { throw ExtensionError.deserialize(result.error); }
+                view.savedDepth = value;
+            } catch (error) {
+                if (current() && view.request === request) { this._updatePopupNestingMaxDepth(view.savedDepth); }
+                throw error;
+            }
+        });
+        this._saveTail = save.catch(() => {});
+        await save;
     }
 }

@@ -33,12 +33,26 @@ function resolveEncoding(value) {
             return {encoding: UTF8, decoder: UTF_8_DECODER};
         case 'utf16':
         case 'utf16le':
+        case 'utf16-le':
         case 'utf-16':
         case 'utf-16le':
+        case 'utf-16-le':
             return {encoding: UTF16, decoder: UTF_16LE_DECODER};
         case 'utf16be':
+        case 'utf16-be':
         case 'utf-16be':
+        case 'utf-16-be':
             return {encoding: UTF16, decoder: new TextDecoder('utf-16be', {fatal: true})};
+        // Windows Japanese dictionary writers also use code-page labels
+        // outside TextDecoder's alias list. The web Shift_JIS mapping
+        // includes the Windows-31J extensions.
+        case 'cp932':
+        case 'cp-932':
+        case 'windows932':
+        case 'windows-932':
+        case 'windows31j':
+        case 'shiftjis':
+            return {encoding: 'SHIFT_JIS', decoder: new TextDecoder('shift_jis', {fatal: true})};
         case 'gbk':
         case 'gb2312':
         case 'gb18030':

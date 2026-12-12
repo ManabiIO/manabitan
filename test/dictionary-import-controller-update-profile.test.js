@@ -120,6 +120,69 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         expect(imported.mock.calls[1][0].mddFiles[0]).toBe(files[1].file);
     });
 
+    test('a failed drop read cannot reassign the unreadable dictionary’s exact resources as a volume', async () => {
+        const controller = createControllerForInternalTests();
+        const showErrors = vi.fn();
+        const importFiles = vi.fn(async () => {});
+        Object.assign(controller, {
+            _importFileDrop: {classList: {remove: vi.fn()}},
+            _importModal: {setVisible: vi.fn()},
+            _showErrors: showErrors,
+            importFiles,
+        });
+        const items = ['Book.mdx', 'Book.1.mdd', 'Book.1.mdx'].map((name) => ({
+            webkitGetAsEntry: () => ({
+                isFile: true,
+                name,
+                fullPath: `/set/${name}`,
+                file: (/** @type {(file: File) => void} */ resolve, /** @type {(reason: Error) => void} */ reject) => {
+                    if (name === 'Book.1.mdx') {
+                        reject(new Error('File unavailable'));
+                        return;
+                    }
+                    resolve(new File(['fixture'], name));
+                },
+            }),
+        }));
+        await controller._onFileDrop(/** @type {DragEvent} */ (/** @type {unknown} */ ({preventDefault: vi.fn(), dataTransfer: {items}})));
+        expect(importFiles).not.toHaveBeenCalled();
+        expect(showErrors).toHaveBeenCalledWith([expect.objectContaining({message: expect.stringMatching(/Book\.1\.mdx.*File unavailable/u)})]);
+    });
+
+    test.each(['items', 'files'])('a browser without the directory API can supply a complete dictionary through %s', async (mode) => {
+        const controller = createControllerForInternalTests();
+        const mdx = new File(['definition'], 'Book.mdx');
+        const mdd = new File(['media'], 'Book.mdd');
+        const files = [mdx, mdd];
+        const items = mode === 'items' ? files.map((file) => ({kind: 'file', getAsFile: () => file})) : [];
+        const importFiles = vi.fn(async () => {});
+        const showErrors = vi.fn();
+        Object.assign(controller, {
+            _importFileDrop: {classList: {remove: vi.fn()}},
+            _importModal: {setVisible: vi.fn()},
+            _showErrors: showErrors,
+            importFiles,
+        });
+        const dataTransfer = mode === 'items' ? {items, files} : {files};
+        const task = controller._onFileDrop(/** @type {DragEvent} */ (/** @type {unknown} */ ({preventDefault: vi.fn(), dataTransfer})));
+        // DataTransfer is no longer available once the drop event returns.
+        items.length = 0;
+        files.length = 0;
+        await task;
+        expect(showErrors).not.toHaveBeenCalled();
+        expect(importFiles).toHaveBeenCalledExactlyOnceWith([mdx, mdd], null, null, null, new Map());
+    });
+
+    test('an empty file-picker change leaves the import dialog available', async () => {
+        const controller = createControllerForInternalTests();
+        const setVisible = vi.fn();
+        Reflect.set(controller, '_importModal', {setVisible});
+        const importFiles = vi.spyOn(controller, 'importFiles');
+        await controller._onImportFileChange(/** @type {Event} */ (/** @type {unknown} */ ({currentTarget: {files: [], value: ''}})));
+        expect(setVisible).not.toHaveBeenCalled();
+        expect(importFiles).not.toHaveBeenCalled();
+    });
+
     test('rejects directory enumeration when the browser reports a read error', async () => {
         const controller = createControllerForInternalTests();
         const expectedError = new DOMException('Directory became unavailable', 'NotReadableError');
