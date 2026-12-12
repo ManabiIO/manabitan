@@ -11599,6 +11599,7 @@ this._readTermContentSignature(
         }
         let meta;
         if (
+            chunk.contentMetaByUniqueIndex === true &&
             chunk.contentMetaList.length === 0 &&
             precompressed.uniqueHash1s instanceof Uint32Array &&
             precompressed.uniqueHash2s instanceof Uint32Array &&
@@ -11614,7 +11615,6 @@ this._readTermContentSignature(
                 meta[m + 2] = uniqueHash1s[u];
                 meta[m + 3] = uniqueHash2s[u];
             }
-            chunk.contentMetaByUniqueIndex = true;
         } else {
             meta = new Uint32Array(chunk.contentMetaList);
             if (chunk.contentMetaByUniqueIndex === true) {
