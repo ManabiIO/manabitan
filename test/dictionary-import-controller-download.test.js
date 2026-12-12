@@ -155,12 +155,54 @@ describe('settings dictionary unused response cleanup', () => {
         const parse = vi.fn().mockReturnValue(listing);
         Reflect.set(controller, '_parseMdxListingDocument', parse);
         await expect(Reflect.get(controller, '_getMdxListingForUrl').call(controller, listing.mdxLink.url, listing.mdxLink.fileName, new AbortController().signal)).resolves.toBe(listing);
-        expect(parse).toHaveBeenCalledExactlyOnceWith('https://example.com/', '<html>directory</html>', 'dictionary.mdx');
+        expect(parse).toHaveBeenCalledExactlyOnceWith('https://example.com/', '<html>directory</html>', 'dictionary.mdx', listing.mdxLink.url);
         expect(cancel).not.toHaveBeenCalled();
     });
 });
 
 describe('settings MDX directory redirects', () => {
+    test('an explicit query selects the matching MDX link without guessing between MDD files', async () => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        const controller = createController();
+        const directory = 'https://example.com/sets/';
+        const html = '<a href="Book.mdx">preview</a><a href="Book.mdx?download=1#note">download</a><a href="Book.mdd">media</a>';
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(html, {headers: {'Content-Type': 'text/html'}})));
+        const signal = new AbortController().signal;
+        const url = directory + 'Book.mdx?download=1';
+        const listing = await controller._getMdxListingForUrl(url + '#other', 'Book.mdx', signal);
+        expect(listing?.mdxLink.url).toBe(url);
+        expect(listing?.mddLinks.map(({fileName}) => fileName)).toEqual(['Book.mdd']);
+        expect(await controller._getMdxListingForUrl(directory + 'Book.mdx?download=2', 'Book.mdx', signal)).toBeNull();
+        expect(controller._parseMdxListingDocument(directory, html, null)).toBeNull();
+        expect(() => controller._parseMdxListingDocument(directory, html + '<a href="Book.mdd?v=2">other</a>', 'Book.mdx', url)).toThrow('Ambiguous MDD');
+    });
+
+    test.each([
+        ['https://example.com/new/Book.mdx', 'https://example.com/new/', 'Book.mdx', 'Book.mdd'],
+        ['https://example.com/old/New.mdx', 'https://example.com/old/', 'New.mdx', 'New.mdd'],
+    ])('a listing MDX redirected to %s discovers the delivered dictionary’s own companions', async (responseUrl, directory, name, resource) => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+        const controller = createController();
+        const fetch = vi.fn(async () => new Response(`<a href="${name}">book</a><a href="${resource}">media</a>`, {headers: {'Content-Type': 'text/html'}}));
+        vi.stubGlobal('fetch', fetch);
+        const download = vi.spyOn(controller, '_downloadListingFiles').mockResolvedValue([new File(['media'], resource)]);
+        const progress = vi.fn();
+        const signal = new AbortController().signal;
+        const task = controller._downloadMdxImportSourceFromListing({
+            mdxLink: {url: 'https://example.com/old/Book.mdx', fileName: 'Book.mdx'},
+            mddLinks: [{url: 'https://example.com/old/Book.mdd', fileName: 'Book.mdd'}],
+        }, 120_000, progress, signal);
+        const request = DownloadRequest.instances[0];
+        Reflect.set(request, 'responseURL', responseUrl);
+        request.onload?.();
+        const source = await task;
+        expect(source.mdxFile.name).toBe(name);
+        expect(fetch).toHaveBeenCalledExactlyOnceWith(directory, {signal});
+        expect(download).toHaveBeenCalledExactlyOnceWith([{url: directory + resource, fileName: resource}], 120_000, progress, signal);
+        expect(DownloadRequest.instances).toHaveLength(1);
+    });
+
     test.each([
         ['https://cdn.example.org/sets/Book%202.MDX', 'https://cdn.example.org/sets/', 'Book 2.MDX', 'Book 2.mdd'],
         ['https://cdn.example.org/opaque/download.bin', 'https://example.com/old/', 'Book.mdx', 'Book.mdd'],

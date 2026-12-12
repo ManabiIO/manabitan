@@ -329,7 +329,7 @@ class EmbeddedAssetCollector {
         if (typeof sharedPath === 'string') { return sharedPath; }
 
         const decoded = decodeDataUrl(dataUrl);
-        if (decoded === null) { return null; }
+        if (decoded === null || decoded.data.byteLength === 0) { return null; }
         const {mediaType, data} = decoded;
         const extension = (
             EMBEDDED_ASSET_EXTENSION_MAP.get(mediaType) ?? getFileExtensionFromImageMediaType(mediaType) ??
@@ -471,7 +471,10 @@ class MddAssetResolver {
         // that exact result when writing files, including failed lookups.
         if (typeof entry.bytes !== 'undefined') { return entry.bytes; }
         try {
-            entry.bytes = this._dictionaries[entry.dictionaryIndex]?.lookupRecordByKeyBlock(entry.item) ?? null;
+            // A zero-byte placeholder cannot render or play. Treat it like
+            // missing media so alt text and later source elements still work.
+            const bytes = this._dictionaries[entry.dictionaryIndex]?.lookupRecordByKeyBlock(entry.item);
+            entry.bytes = bytes && bytes.byteLength > 0 ? bytes : null;
         } catch (_error) {
             this._lookupErrorCount += 1;
             entry.bytes = null;

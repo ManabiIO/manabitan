@@ -485,6 +485,56 @@ test('MDX imports every key from many small blocks and retains boundary lookups 
     }
 });
 
+test('explicit MDX URL retains companion images and fallback text through alias lookup', async ({page, extensionId}) => {
+    test.setTimeout(120_000);
+    const title = 'MDict URL selection';
+    const base = 'https://example.test/sets/';
+    const url = base + 'Book.mdx?download=1';
+    const png = makeFixturePng([70, 110, 230, 255]);
+    const mdx = makeMdictFixture([
+        {key: '猫', value: '<img src="cat.png"><img src="zero.png" alt="caption for missing image">'},
+        {key: 'ねこ', value: '@@@LINK=猫'},
+    ], {title});
+    const mdd = makeMdictFixture([
+        {key: 'cat.png', value: png},
+        {key: 'zero.png', value: new Uint8Array(0)},
+    ], {mdd: true});
+    /** @type {string[]} */
+    const requests = [];
+    await page.route(base + '**', async (route) => {
+        const link = route.request().url();
+        requests.push(link);
+        if (link === base) {
+            await route.fulfill({contentType: 'text/html', body: '<a href="Book.mdx">preview</a><a href="Book.mdx?download=1#book">download</a><a href="Book.mdd">images</a>'});
+        } else if (link === url || link === base + 'Book.mdd') {
+            await route.fulfill({body: Buffer.from(link === url ? mdx.bytes : mdd.bytes)});
+        } else {
+            await route.fulfill({status: 404});
+        }
+    });
+    const extension = `chrome-extension://${extensionId}`;
+    await page.goto(`${extension}/settings.html`);
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('#advanced-checkbox').evaluate((/** @type {HTMLInputElement} */ input) => {
+        if (!input.checked) { input.click(); }
+    });
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-url-text').fill(url);
+    await page.locator('#dictionary-import-url-button').click();
+    await expect(page.locator('.dictionary-import-source')).toContainText('1 matching MDD file');
+    expect(requests).toEqual([url, base, base + 'Book.mdd']);
+    await page.locator('#dictionary-import-confirm-button').click();
+    await expect(page.locator('#dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 60_000});
+    await page.goto(`${extension}/search.html`);
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await assertStoredMedia(page, title, 'mdict-media/cat.png', png);
+    await page.locator('#search-textbox').fill('ねこ');
+    await page.locator('#search-button').click();
+    await expect(page.locator('#dictionary-entries')).toContainText('caption for missing image', {timeout: 30_000});
+    await expect(page.locator('#dictionary-entries canvas.gloss-image')).toHaveCount(1);
+});
+
 test('MDX native cross-block import preserves aliases, senses and media through reload and reimport', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const extensionBaseUrl = `chrome-extension://${extensionId}`;
