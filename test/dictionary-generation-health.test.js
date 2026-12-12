@@ -5,6 +5,7 @@
 
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import {afterEach, beforeAll, describe, expect, test, vi} from 'vitest';
+import {getCompletedDictionaryReplacements} from '../ext/js/data/dictionary-replacement.js';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {log} from '../ext/js/core/log.js';
 
@@ -69,6 +70,37 @@ describe('generation-owned durable dictionary health', () => {
         const summary = (await reopen(connection).getDictionaryInfo()).find((entry) => entry.title === title);
         expect(summary).toMatchObject({title, updateSessionToken: 'current-operation', storageGenerationId: 'new-generation'});
         expect(summary).not.toHaveProperty('transientUpdateStage');
+    });
+
+    test('renamed replacement retains its settings migration receipt after reopening the database', async () => {
+        const {database, connection, newSummary} = createDatabase();
+        const title = 'New JMdict';
+        await database.replaceDictionaryTitle(stagingTitle, title, {
+            ...newSummary, sourceTitle: title, title, updateSessionToken: 'health-test',
+        }, 'JMdict');
+        const installed = await reopen(connection).getDictionaryInfo();
+        expect(getCompletedDictionaryReplacements(installed).get('JMdict')).toEqual([
+            expect.objectContaining({title, storageGenerationId: 'new-generation', updateSessionToken: 'health-test'}),
+        ]);
+    });
+
+    test.each([true, false])('recovery checks the exact renamed generation before discarding a backup (matching token=%s)', async (matches) => {
+        const {database, connection, newSummary} = createDatabase();
+        const title = 'New JMdict';
+        vi.spyOn(database, 'deleteDictionary').mockRejectedValue(new Error('storage busy'));
+        await database.replaceDictionaryTitle(stagingTitle, title, {
+            ...newSummary, sourceTitle: title, title, replacedDictionaryTitle: 'JMdict', updateSessionToken: 'health-test',
+        }, 'JMdict');
+        if (!matches) {
+            connection.exec({sql: "UPDATE dictionaries SET summaryJson = json_set(summaryJson, '$.updateSessionToken', 'different') WHERE title = ?", bind: [title]});
+        }
+        const restarted = reopen(connection);
+        const result = await restarted._cleanupIncompleteImports();
+        expect(result.failedTitles).toEqual([]);
+        expect(result.restoredTitles).toEqual(matches ? [] : ['JMdict']);
+        const installed = await reopen(connection).getDictionaryInfo();
+        expect(installed.map((item) => item.title).sort()).toEqual(matches ? [title] : ['JMdict', title]);
+        expect(installed.find((item) => item.title === title)?.termRecordStorageName).toBe('new-storage');
     });
 
     test('a healthy replacement does not inherit old quarantine on reopen', async () => {

@@ -249,6 +249,19 @@ export class PopupFactory {
         return true;
     }
 
+    /**
+     * Only the host frame knows the complete popup hierarchy. A proxy forwards
+     * this check to its host instead of relying on local pointer events.
+     * @param {import('popup').PopupAny} popup
+     * @returns {Promise<boolean>}
+     */
+    async isPointerOverHierarchy(popup) {
+        if (!(popup instanceof Popup)) { return await popup.isPointerOver(); }
+        let root = popup;
+        while (root.parent !== null) { root = root.parent; }
+        return root.isPointerOverSelfOrChildren();
+    }
+
     // API message handlers
 
     /** @type {import('cross-frame-api').ApiHandler<'popupFactoryGetOrCreatePopup'>} */
@@ -416,8 +429,7 @@ export class PopupFactory {
 
     /** @type {import('cross-frame-api').ApiHandler<'popupFactoryIsPointerOver'>} */
     async _onApiIsPointerOver({id}) {
-        const popup = this._getPopup(id);
-        return popup.isPointerOver();
+        return await this.isPointerOverHierarchy(this._getPopup(id));
     }
 
     // Private functions

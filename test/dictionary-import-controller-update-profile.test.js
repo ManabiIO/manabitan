@@ -548,7 +548,7 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         Reflect.set(controller, '_showErrors', showErrors);
         Reflect.set(controller, '_recordImportDebugSnapshot', vi.fn());
         Reflect.set(controller, '_tryImportDictionaryOffscreen', vi.fn().mockResolvedValue({
-            result: {title: 'Jitendex staged [update-staging token123]', sourceTitle: newTitle},
+            result: {title: 'Jitendex staged [update-staging token123]', sourceTitle: newTitle, transientUpdateStage: 'update-staging', importSuccess: true, storageGenerationId: 'generation'},
             errors: [],
             debug: {importerDebug: {phaseTimings: []}},
         }));
@@ -581,13 +581,17 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         expect(result.errors).toHaveLength(0);
         expect(result.importedTitle).toBe(newTitle);
         expect(replaceDictionaryTitle).toHaveBeenCalledTimes(1);
-        expect(replaceDictionaryTitle).toHaveBeenCalledWith(expect.objectContaining({toDictionaryTitle: newTitle, replacedDictionaryTitle: oldTitle}));
+        const receipt = {title: newTitle, sourceTitle: newTitle, replacedDictionaryTitle: oldTitle, updateSessionToken: 'token123', importSuccess: true, storageGenerationId: 'generation'};
+        expect(replaceDictionaryTitle).toHaveBeenCalledWith(expect.objectContaining({
+            toDictionaryTitle: newTitle, replacedDictionaryTitle: oldTitle, summary: receipt,
+        }));
         expect(triggerDatabaseUpdated).toHaveBeenCalledTimes(1);
         expect(verifyImportedDictionaryVisible).toHaveBeenCalledWith(newTitle, false);
         expect(addDictionarySettings).toHaveBeenCalledTimes(1);
-        expect(addDictionarySettings).toHaveBeenCalledWith(expect.objectContaining({title: newTitle}), expect.objectContaining({
+        expect(addDictionarySettings).toHaveBeenCalledWith(receipt, expect.objectContaining({
             'profile-1': [expect.objectContaining({name: oldTitle})],
         }));
+        expect(removeDictionarySettingsByName).not.toHaveBeenCalled();
         expect(showErrors).not.toHaveBeenCalled();
     });
 });

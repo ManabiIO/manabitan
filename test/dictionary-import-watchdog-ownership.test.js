@@ -5,6 +5,8 @@
 
 import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 import {DictionaryImportController} from '../ext/js/pages/settings/dictionary-import-controller.js';
+import {DictionaryController} from '../ext/js/pages/settings/dictionary-controller.js';
+import {SettingsController} from '../ext/js/pages/settings/settings-controller.js';
 import {deferPromise} from '../ext/js/core/utilities.js';
 
 /** @returns {{controller: DictionaryImportController, recover: ReturnType<typeof vi.fn>}} */
@@ -25,6 +27,28 @@ describe('progress-aware import watchdog ownership', () => {
         vi.clearAllTimers();
         vi.useRealTimers();
         vi.restoreAllMocks();
+    });
+
+    test('missing and superseded import handlers settle their settings requests', async () => {
+        const {controller} = fixture();
+        const settings = new SettingsController(/** @type {import('../ext/js/application.js').Application} */ ({}));
+        await expect(settings.importDictionaryFromFile([], null)).resolves.toMatchObject({ok: false, importedTitles: []});
+        await expect(settings.importDictionaryFromUrl('unused', null)).resolves.toMatchObject({ok: false, importedTitles: []});
+        await expect(settings.downloadDictionaryFromUrl('unused')).resolves.toBeNull();
+        settings.on('importDictionaryFromFile', controller._onEventImportDictionaryFromFile.bind(controller));
+        controller.importFiles = async () => {};
+        await expect(settings.importDictionaryFromFile([], null)).resolves.toMatchObject({ok: false, importedTitles: []});
+    });
+
+    test('delete deadline covers a hung notification and releases the listener', async () => {
+        const queue = /** @type {DictionaryController} */ (Object.create(DictionaryController.prototype));
+        const triggerDatabaseUpdated = vi.fn(() => new Promise(() => {}));
+        Reflect.set(queue, '_settingsController', {application: {api: {triggerDatabaseUpdated}}});
+        const outcome = expect(queue._awaitDictionaryRefresh('Book', 'delete')).rejects.toThrow('Timed out waiting');
+        await vi.advanceTimersByTimeAsync(180_000);
+        await outcome;
+        expect(queue._onDictionariesUpdate).toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
     });
 
     test('success releases the pending watchdog timer', async () => {
@@ -66,6 +90,42 @@ describe('progress-aware import watchdog ownership', () => {
         expect(recover).not.toHaveBeenCalled();
         pending.resolve();
         await result;
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test.each(['url', 'file'])('replacement by %s waits through sustained progress past three minutes', async (source) => {
+        const {controller, recover} = fixture();
+        const settings = new SettingsController(/** @type {import('../ext/js/application.js').Application} */ ({}));
+        const queue = /** @type {DictionaryController} */ (Object.create(DictionaryController.prototype));
+        const pending = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());
+        const tracker = {lastActivityTime: 0, lastForwardProgressTime: 0};
+        const validate = vi.fn();
+        Object.assign(queue, {
+            _settingsController: settings,
+            _dictionaries: [{title: 'Book'}],
+            _clearMutationErrors: vi.fn(),
+            _validateUpdatedDictionaryState: validate,
+            _recoverTimedOutUpdateState: vi.fn().mockResolvedValue(false),
+        });
+        Reflect.set(settings, 'getOptionsFull', async () => ({profiles: []}));
+        settings.on('importDictionaryFromFile', controller._onEventImportDictionaryFromFile.bind(controller));
+        settings.on('importDictionaryFromUrl', controller._onEventImportDictionaryFromUrl.bind(controller));
+        const run = async (/** @type {unknown} */ _source, /** @type {unknown} */ _profiles, /** @type {import('settings-controller').ImportDictionaryDoneCallback} */ done) => {
+            await controller._runImportWithWatchdog(pending.promise, 'Replacement', tracker);
+            await done?.({ok: true, errors: [], importedTitles: ['Book']});
+        };
+        Object.assign(controller, {importFiles: run, importFilesFromURLs: run});
+        const work = source === 'url' ?
+queue._updateDictionary('Book', 'https://example.invalid/book.zip') :
+            queue._reimportDictionaryFromFiles('Book', [new File([], 'Book.zip')]);
+        const outcome = work.catch((error) => error);
+        await vi.advanceTimersByTimeAsync(150_000);
+        tracker.lastForwardProgressTime = Date.now();
+        await vi.advanceTimersByTimeAsync(60_000);
+        pending.resolve();
+        expect(await outcome).toBeUndefined();
+        expect(recover).not.toHaveBeenCalled();
+        expect(validate).toHaveBeenCalledOnce();
         expect(vi.getTimerCount()).toBe(0);
     });
 

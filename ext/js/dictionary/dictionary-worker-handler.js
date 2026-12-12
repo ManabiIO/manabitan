@@ -18,6 +18,7 @@
 
 import {ExtensionError} from '../core/extension-error.js';
 import {log} from '../core/log.js';
+import {isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {DictionaryDatabase} from './dictionary-database.js';
 import {DictionaryImporter} from './dictionary-importer.js';
 import {DictionaryWorkerMediaLoader} from './dictionary-worker-media-loader.js';
@@ -302,6 +303,8 @@ export class DictionaryWorkerHandler {
                     );
                     result.title = sourceDictionaryTitle;
                     result.sourceTitle = sourceDictionaryTitle;
+                    result.replacedDictionaryTitle = replacementDictionaryTitle;
+                    delete result.transientUpdateStage;
                 }
                 return {result, errors, importerDebug, outcome};
             };
@@ -396,96 +399,26 @@ export class DictionaryWorkerHandler {
      * @returns {Promise<void>}
      */
     async _cleanupTransientReplacementTitles(dictionaryDatabase, dictionaryTitleOverride) {
-        /** @type {Set<string>} */
-        const transientTitleCandidates = new Set();
-        /** @type {Set<string>} */
-        const installedTitles = new Set();
-        /** @type {Set<string>} */
-        const recoveryTitles = new Set();
-        /** @type {Set<string>} */
-        const shardCleanupTitles = new Set();
-        const transientTitlePattern = /\[(?:update-staging|cutover|replaced) [^\]]+\]/;
-        const transientTokenMatch = (
-            dictionaryTitleOverride !== null &&
-            transientTitlePattern.test(dictionaryTitleOverride)
-        ) ?
-            dictionaryTitleOverride.match(/\[(?:update-staging|cutover|replaced) ([^\]]+)\]$/) :
-            null;
-        const transientSessionToken = Array.isArray(transientTokenMatch) && typeof transientTokenMatch[1] === 'string' && transientTokenMatch[1].length > 0 ?
-            transientTokenMatch[1] :
-            null;
-        if (dictionaryTitleOverride !== null && transientTitlePattern.test(dictionaryTitleOverride)) {
-            transientTitleCandidates.add(dictionaryTitleOverride);
-        }
+        if (dictionaryTitleOverride === null || parseTransientUpdateTitleInfo(dictionaryTitleOverride)?.stage !== 'update-staging') { return; }
         const dictionaryInfos = await dictionaryDatabase.getDictionaryInfo();
-        for (const dictionaryInfo of dictionaryInfos) {
-            const titleRaw = /** @type {unknown} */ (Reflect.get(dictionaryInfo, 'title'));
-            const title = (
-                dictionaryInfo &&
-                typeof dictionaryInfo === 'object' &&
-                typeof titleRaw === 'string'
-            ) ?
-                titleRaw :
-                '';
-            if (title.length === 0) { continue; }
-            installedTitles.add(title);
-            const infoTokenRaw = /** @type {unknown} */ (Reflect.get(dictionaryInfo, 'updateSessionToken'));
-            const infoToken = (
-                dictionaryInfo &&
-                typeof dictionaryInfo === 'object' &&
-                typeof infoTokenRaw === 'string'
-            ) ?
-                infoTokenRaw.trim() :
-                '';
-            const infoStageRaw = /** @type {unknown} */ (Reflect.get(dictionaryInfo, 'transientUpdateStage'));
-            const infoStage = typeof infoStageRaw === 'string' ? infoStageRaw.trim() : '';
-            if (
-                transientTitlePattern.test(title) &&
-                (
-                    title === dictionaryTitleOverride ||
-                    (transientSessionToken !== null && infoToken === transientSessionToken) ||
-                    (transientSessionToken !== null && title.endsWith(` ${transientSessionToken}]`))
-                )
-            ) {
-                if (infoStage === 'replaced') {
-                    // This can be the only authoritative old generation after a
-                    // failed cutover rollback. Startup recovery knows how to
-                    // restore it; generic failed-import cleanup must not delete it.
-                    recoveryTitles.add(title);
-                } else {
-                    transientTitleCandidates.add(title);
-                }
-            }
-        }
-        for (const transientTitle of transientTitleCandidates) {
-            if (recoveryTitles.has(transientTitle)) { continue; }
+        const staged = dictionaryInfos.find(({title}) => title === dictionaryTitleOverride);
+        // A completed rename retains its immutable physical storage name.
+        if (dictionaryInfos.some((info) => info !== staged && info.termRecordStorageName === dictionaryTitleOverride)) { return; }
+        if (typeof staged !== 'undefined') {
+            // A literal title or a backup can be the only copy of a dictionary.
+            // Sharing a suffix with the failed operation is insufficient.
+            if (!isRecognizedTransientUpdateTitle(dictionaryTitleOverride, staged)) { return; }
             try {
-                await dictionaryDatabase.deleteDictionary(transientTitle, 1000, () => {});
-                installedTitles.delete(transientTitle);
-                shardCleanupTitles.add(transientTitle);
+                await dictionaryDatabase.deleteDictionary(dictionaryTitleOverride, 1000, () => {});
             } catch (error) {
                 log.warn(new Error(
-                    `Could not remove transient dictionary ${transientTitle}; preserving its record shards`,
+                    'Could not remove transient dictionary ' + dictionaryTitleOverride + '; preserving its record shards',
                     {cause: error},
                 ));
+                return;
             }
         }
-        await dictionaryDatabase.cleanupTransientTermRecordShards((dictionaryName) => {
-            const title = String(dictionaryName || '');
-            if (title.length === 0) {
-                return false;
-            }
-            if (recoveryTitles.has(title)) {
-                return false;
-            }
-            if (shardCleanupTitles.has(title)) {
-                return true;
-            }
-            return !installedTitles.has(title) && transientTitlePattern.test(title) && (
-                transientSessionToken !== null &&
-                title.endsWith(` ${transientSessionToken}]`)
-            );
-        });
+        await dictionaryDatabase.cleanupTransientTermRecordShards((name) => name === dictionaryTitleOverride);
     }
 
     /**

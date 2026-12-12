@@ -26,7 +26,7 @@ import {createApiMap, invokeApiMapHandler} from '../core/api-map.js';
 import {isDevDiagnosticsBuild, reportDiagnostics, reportDiagnosticsLazy} from '../core/diagnostics-reporter.js';
 import {ExtensionError} from '../core/extension-error.js';
 import {parseJson} from '../core/json.js';
-import {isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
+import {getCompletedDictionaryReplacements, isRecognizedTransientUpdateTitle, parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {log} from '../core/log.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
@@ -2306,6 +2306,13 @@ null;
                     nextSummary.updateSessionToken = explicitTransientSessionToken;
                 } else {
                     delete nextSummary.updateSessionToken;
+                }
+                // Persist the source of this cutover in the same transaction as
+                // its new title. Settings may never receive the import callback.
+                if (explicitTransientSessionToken !== null && replacedTitle && replacedTitle !== targetTitle && replacedTitle !== fromTitle) {
+                    nextSummary.replacedDictionaryTitle = replacedTitle;
+                } else {
+                    delete nextSummary.replacedDictionaryTitle;
                 }
             }
             const termRecordStorageName = this._getSummaryTermRecordStorageName(
@@ -7202,7 +7209,9 @@ db.selectObjects(`
         const dictionaryTitlesToDelete = new Set();
         /** @type {Set<string>} */
         const installedTitles = new Set();
-        /** @type {{title: string, originalTitle: string, summary: Record<string, unknown>}[]} */
+        /** @type {import('dictionary-importer').Summary[]} */
+        const publishedReplacements = [];
+        /** @type {{title: string, originalTitle: string, token: string, summary: Record<string, unknown>}[]} */
         const restorableReplacedTitles = [];
         /** @type {number} */
         let removedEmptyTitleRows = 0;
@@ -7234,6 +7243,9 @@ db.selectObjects(`
             const validSummary = summaryObject !== null && Reflect.get(summaryObject, 'importSuccess') !== false;
             if (title.length > 0 && !isRecognizedTransientUpdateTitle(title, summary) && validSummary) {
                 installedTitles.add(title);
+                if (summaryObject !== null && Reflect.get(summaryObject, 'title') === title && typeof Reflect.get(summaryObject, 'replacedDictionaryTitle') === 'string') {
+                    publishedReplacements.push(/** @type {import('dictionary-importer').Summary} */ (summaryObject));
+                }
             }
             if (title.length > 0 && isRecognizedTransientUpdateTitle(title, summary)) {
                 const transientInfo = parseTransientUpdateTitleInfo(title);
@@ -7248,7 +7260,7 @@ db.selectObjects(`
                     const restoredSummary = {...summaryObject, title: originalTitle};
                     delete restoredSummary.transientUpdateStage;
                     delete restoredSummary.updateSessionToken;
-                    restorableReplacedTitles.push({title, originalTitle, summary: restoredSummary});
+                    restorableReplacedTitles.push({title, originalTitle, token: transientInfo.token, summary: restoredSummary});
                 }
                 dictionaryTitlesToDelete.add(title);
                 continue;
@@ -7271,8 +7283,13 @@ db.selectObjects(`
         const failedTitles = [];
         /** @type {string[]} */
         const removedTitles = [];
-        for (const {title, originalTitle, summary} of restorableReplacedTitles) {
+        const completed = getCompletedDictionaryReplacements(publishedReplacements);
+        for (const {title, originalTitle, token, summary} of restorableReplacedTitles) {
             if (installedTitles.has(originalTitle)) { continue; }
+            // A renamed replacement can leave its old backup behind after commit.
+            // Only a unique receipt for this operation makes that backup obsolete.
+            const candidates = completed.get(originalTitle);
+            if (candidates?.length === 1 && candidates[0].updateSessionToken === token) { continue; }
             const discardIncompleteReplacement = dictionaryTitlesToDelete.delete(originalTitle);
             try {
                 if (discardIncompleteReplacement) {

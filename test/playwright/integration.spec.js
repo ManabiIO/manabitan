@@ -16,6 +16,7 @@
  */
 
 import path from 'path';
+import {createServer} from 'node:http';
 import {readFileSync} from 'fs';
 import {createDictionaryArchiveData} from '../../dev/dictionary-archive-util.js';
 import {startAnkiMockHttpServer} from '../e2e/anki-mock-http-server.js';
@@ -999,6 +1000,58 @@ test('chromium settings drag and drop imports both local MDX fixtures in one bat
         const dictionaryNames = await getResultDictionaryNames(page);
         expect(dictionaryNames).toContain(localEnglishMdxDictionaryTitle);
     }).toPass({timeout: 30_000});
+});
+
+test('a renamed dictionary update preserves its alias and selectors after settings reload', async ({page, extensionId}) => {
+    const before = 'Reader Dictionary 1';
+    const after = 'Reader Dictionary 2';
+    const alias = 'My reading dictionary';
+    await page.goto('chrome-extension://' + extensionId + '/settings.html');
+    await waitForSettingsPageReady(page);
+    await importValidationDictionariesFromSettings(page, [before]);
+    const options = /** @type {import('settings').Options} */ (await invokeRuntimeApi(page, 'optionsGetFull'));
+    const {general, dictionaries} = options.profiles[0].options;
+    const entry = dictionaries.find(({name}) => name === before);
+    if (!entry) { throw new Error('Initial dictionary is missing'); }
+    entry.alias = alias;
+    general.mainDictionary = before;
+    general.sortFrequencyDictionary = before;
+    general.popupBlurByFrequencyDictionary = before;
+    await invokeRuntimeApi(page, 'setAllSettings', {value: options, source: 'playwright-renamed-update'});
+    await page.reload();
+    await waitForSettingsPageReady(page);
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+
+    const [{file}] = await getImportValidationDictionaryArchives([after]);
+    const server = createServer((_request, response) => {
+        response.writeHead(200, {'Content-Type': 'application/zip', 'Content-Length': file.buffer.length, 'Access-Control-Allow-Origin': '*'});
+        response.end(file.buffer);
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => resolve(void 0));
+        });
+        const address = server.address();
+        if (!address || typeof address === 'string') { throw new Error('Missing dictionary server address'); }
+        await page.locator('#dictionary-confirm-update-modal').evaluate((modal, {title, url}) => {
+            modal.dataset.dictionaryTitle = title;
+            modal.dataset.downloadUrl = url;
+            modal.querySelector('button#dictionary-confirm-update-button')?.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+        }, {title: before, url: 'http://127.0.0.1:' + address.port + '/book.zip'});
+        await verifyImportedDictionariesEnabled(page, [after]);
+        await expect(page.locator('.dictionary-import-progress:visible')).toHaveCount(0);
+        await page.reload();
+        await waitForSettingsPageReady(page);
+        const [installed] = /** @type {import('dictionary-importer').Summary[]} */ (await invokeRuntimeApi(page, 'getDictionaryInfo'));
+        expect(installed).toMatchObject({title: after, replacedDictionaryTitle: before, sourceTitle: after, importSuccess: true});
+        expect(installed.transientUpdateStage).toBeUndefined();
+        const saved = /** @type {import('settings').Options} */ (await invokeRuntimeApi(page, 'optionsGetFull'));
+        expect(saved.profiles[0].options.dictionaries).toMatchObject([{name: after, alias, enabled: true}]);
+        expect(saved.profiles[0].options.general).toMatchObject({mainDictionary: after, sortFrequencyDictionary: after, popupBlurByFrequencyDictionary: after});
+    } finally {
+        await new Promise((resolve) => { server.close(resolve); });
+    }
 });
 
 test('chromium happy path covers multi-dictionary import, lookup scroll, and Anki add', async ({page, extensionId}) => {

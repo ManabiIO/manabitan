@@ -22,6 +22,29 @@ import {isObjectNotArray} from '../core/object-utilities.js';
 import {generateId} from '../core/utilities.js';
 import {createAnkiNoteNativeDuplicateSearchDetails, getAnkiNotePrimaryField, normalizeAnkiDuplicateScope} from '../data/anki-note-query-util.js';
 
+/** @returns {ExtensionError} */
+function createConnectionChangedError() {
+    const error = new ExtensionError('Anki connection settings changed during request');
+    error.data = {code: 'ankiConnectionChanged'};
+    return error;
+}
+
+/**
+ * Bind a sequence of Anki calls to one client and configuration, including
+ * when the owner replaces the client between calls.
+ * @param {() => AnkiConnect} getClient
+ * @returns {() => void}
+ */
+export function createAnkiConnectionGuard(getClient) {
+    const client = getClient();
+    const {connectionIdentity} = client;
+    return () => {
+        if (getClient() !== client || client.connectionIdentity !== connectionIdentity) {
+            throw createConnectionChangedError();
+        }
+    };
+}
+
 /**
  * This class controls communication with Anki via the AnkiConnect plugin.
  */
@@ -58,7 +81,7 @@ export class AnkiConnect {
      * @throws {ExtensionError} The caller's destination is no longer current.
      */
     assertConnectionIdentity(identity) {
-        if (identity !== this._connectionIdentity) { throw this._createConnectionChangedError(); }
+        if (identity !== this._connectionIdentity) { throw createConnectionChangedError(); }
     }
 
     /**
@@ -421,6 +444,7 @@ export class AnkiConnect {
         if (queries.length === 0) { return allNoteIds; }
 
         let actions;
+        let candidates = null;
         const hasEmptyQuery = queries.some((query) => query.length === 0);
         if (queries.length === 1 || hasEmptyQuery) {
             actions = queries.map((query) => ({action: 'findNotes', params: {query}}));
@@ -429,9 +453,10 @@ export class AnkiConnect {
             const unionQuery = queries.map((query) => `(${query})`).join(' or ');
             const unionResult = await this._invoke('findNotes', {query: unionQuery}, generation);
             this._assertConnectionGeneration(generation);
-            const candidateNoteIds = /** @type {number[]} */ (this._normalizeArray(unionResult, -1, 'number'));
+            const candidateNoteIds = this._normalizeDuplicateNoteIds(unionResult);
             if (candidateNoteIds.length === 0) { return allNoteIds; }
 
+            candidates = new Set(candidateNoteIds);
             const candidateFilter = `nid:${candidateNoteIds.join(',')}`;
             actions = queries.map((query) => ({
                 action: 'findNotes',
@@ -441,8 +466,13 @@ export class AnkiConnect {
 
         const result = await this._invokeMulti(actions, generation);
         this._assertConnectionGeneration(generation);
-        for (let i = 0, ii = Math.min(result.length, actionsTargetsList.length); i < ii; ++i) {
-            const noteIds = /** @type {number[]} */ (this._normalizeArray(result[i], -1, 'number'));
+        // Each response identifies its note solely by its position. A missing
+        // row could otherwise turn a later note into the wrong overwrite target.
+        if (result.length !== actionsTargetsList.length) {
+            throw this._createError('Unexpected number of Anki duplicate search results', result);
+        }
+        for (let i = 0; i < result.length; ++i) {
+            const noteIds = this._normalizeDuplicateNoteIds(result[i], candidates);
             for (const actionsTargets of actionsTargetsList[i]) {
                 for (const noteId of noteIds) {
                     actionsTargets.push(noteId);
@@ -550,6 +580,22 @@ export class AnkiConnect {
 
     // Private
 
+    /**
+     * @param {unknown} result
+     * @param {Set<number>|null} [candidates]
+     * @returns {number[]}
+     * @throws {ExtensionError} Invalid or unrelated IDs cannot identify an overwrite target.
+     */
+    _normalizeDuplicateNoteIds(result, candidates = null) {
+        const ids = /** @type {number[]} */ (this._normalizeArray(result, -1, 'number'));
+        for (const id of ids) {
+            if (!Number.isSafeInteger(id) || id <= 0 || (candidates !== null && !candidates.has(id))) {
+                throw this._createError('Unexpected Anki duplicate note ID', id);
+            }
+        }
+        return ids;
+    }
+
     /** */
     _invalidateVersionCheck() {
         ++this._connectionGeneration;
@@ -564,15 +610,8 @@ export class AnkiConnect {
      */
     _assertConnectionGeneration(generation) {
         if (generation !== this._connectionGeneration) {
-            throw this._createConnectionChangedError();
+            throw createConnectionChangedError();
         }
-    }
-
-    /** @returns {ExtensionError} */
-    _createConnectionChangedError() {
-        const error = new ExtensionError('Anki connection settings changed during request');
-        error.data = {code: 'ankiConnectionChanged'};
-        return error;
     }
 
     /**

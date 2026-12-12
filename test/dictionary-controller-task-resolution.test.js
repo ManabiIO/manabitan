@@ -39,8 +39,7 @@ function getDictionaryControllerMethod(name) {
 
 describe('DictionaryController task dictionary resolution', () => {
     const getDictionaryInfoForTask = /** @type {(this: DictionaryController, dictionaryTitle: string) => Promise<unknown>} */ (getDictionaryControllerMethod('_getDictionaryInfoForTask'));
-    const importReplacementDictionary = /** @type {(this: DictionaryController, dictionaryTitle: string, downloadUrl: string, profilesDictionarySettings: import('settings-controller').ProfilesDictionarySettings, importToken: string, stagedDictionaryTitle: string) => Promise<import('settings-controller').ImportDictionaryDoneResult>} */ (getDictionaryControllerMethod('_importReplacementDictionary'));
-    const importReplacementDictionaryFromFiles = /** @type {(this: DictionaryController, dictionaryTitle: string, files: File[], profilesDictionarySettings: import('settings-controller').ProfilesDictionarySettings, importToken: string, stagedDictionaryTitle: string) => Promise<import('settings-controller').ImportDictionaryDoneResult>} */ (getDictionaryControllerMethod('_importReplacementDictionaryFromFiles'));
+    const importReplacementDictionary = /** @type {(this: DictionaryController, dictionaryTitle: string, source: string|File[], profilesDictionarySettings: import('settings-controller').ProfilesDictionarySettings, importToken: string, stagedDictionaryTitle: string) => Promise<import('settings-controller').ImportDictionaryDoneResult>} */ (getDictionaryControllerMethod('_importReplacementDictionary'));
     const recoverTimedOutUpdateState = /** @type {(this: DictionaryController, dictionaryTitle: string, importToken: string, stagedDictionaryTitle: string) => Promise<boolean>} */ (getDictionaryControllerMethod('_recoverTimedOutUpdateState'));
     const validateUpdatedDictionaryState = /** @type {(this: DictionaryController, dictionaryTitle: string, importToken: string, stagedDictionaryTitle: string, importedTitles: string[]) => Promise<void>} */ (getDictionaryControllerMethod('_validateUpdatedDictionaryState'));
 
@@ -68,7 +67,6 @@ describe('DictionaryController task dictionary resolution', () => {
         const result = {ok: true, errors: [], importedTitles: ['Jitendex']};
         const importDictionaryFromUrl = vi.fn().mockResolvedValue(result);
         Reflect.set(controller, '_settingsController', {importDictionaryFromUrl});
-        Reflect.set(controller, '_getMutationCallbackTimeoutMs', vi.fn(() => 10_000));
 
         await expect(importReplacementDictionary.call(
             controller,
@@ -98,9 +96,8 @@ describe('DictionaryController task dictionary resolution', () => {
         const result = {ok: true, errors: [], importedTitles: ['JMdict']};
         const importDictionaryFromFile = vi.fn().mockResolvedValue(result);
         Reflect.set(controller, '_settingsController', {importDictionaryFromFile});
-        Reflect.set(controller, '_getMutationCallbackTimeoutMs', vi.fn(() => 10_000));
 
-        await expect(importReplacementDictionaryFromFiles.call(
+        await expect(importReplacementDictionary.call(
             controller,
             'JMdict',
             files,
@@ -146,6 +143,32 @@ describe('DictionaryController task dictionary resolution', () => {
         expect(deleteDictionarySettings).not.toHaveBeenCalled();
     });
 
+    test('foreign backups stay available for startup recovery and do not block a completed update', async () => {
+        const controller = createControllerForInternalTests();
+        const getDictionaryInfo = vi.fn().mockResolvedValue([
+            {title: 'New', updateSessionToken: 'own', importSuccess: true},
+            {title: 'Other [replaced foreign]', updateSessionToken: 'foreign', transientUpdateStage: 'replaced'},
+        ]);
+        const remove = vi.fn();
+        Object.assign(controller, {_settingsController: {application: {api: {getDictionaryInfo}}}, _deleteDictionaryInternal: remove, _deleteDictionarySettings: remove});
+        await validateUpdatedDictionaryState.call(controller, 'Old', 'own', 'Old [update-staging own]', ['New']);
+        await expect(recoverTimedOutUpdateState.call(controller, 'Old', 'own', 'Old [update-staging own]')).resolves.toBe(true);
+        expect(remove).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        [{title: 'New', updateSessionToken: 'own', importSuccess: false}],
+        [{title: 'New', updateSessionToken: 'own', transientUpdateStage: 'cutover'}],
+        [{title: 'New', updateSessionToken: 'own', replacedDictionaryTitle: 'Wrong'}],
+        [{title: 'New', updateSessionToken: 'own'}, {title: 'Ambiguous', updateSessionToken: 'own'}],
+    ].map((rows) => ({rows})))('rejects incomplete or conflicting replacement receipts ($rows)', async ({rows}) => {
+        const controller = createControllerForInternalTests();
+        const getDictionaryInfo = vi.fn().mockResolvedValue(rows);
+        Reflect.set(controller, '_settingsController', {application: {api: {getDictionaryInfo}}});
+        await expect(validateUpdatedDictionaryState.call(controller, 'Old', 'own', 'Old [update-staging own]', ['New'])).rejects.toThrow('requires repair');
+        await expect(recoverTimedOutUpdateState.call(controller, 'Old', 'own', 'Old [update-staging own]')).resolves.toBe(false);
+    });
+
     test('accepts a timed-out update only when its final token is installed', async () => {
         const controller = createControllerForInternalTests();
         const getDictionaryInfo = vi.fn().mockResolvedValue([
@@ -168,10 +191,6 @@ describe('DictionaryController task dictionary resolution', () => {
             {title: newTitle, updateSessionToken: 'token123'},
         ]);
         Reflect.set(controller, '_settingsController', {application: {api: {getDictionaryInfo}}});
-        Reflect.set(controller, '_getDictionaryInfoAfterTransientCleanup', async () => ({
-            dictionaryInfo: await getDictionaryInfo(),
-            transientTitles: [],
-        }));
 
         await expect(validateUpdatedDictionaryState.call(
             controller,
@@ -190,7 +209,6 @@ describe('DictionaryController task dictionary resolution', () => {
             {title: newTitle, updateSessionToken: 'token123'},
         ]);
         Reflect.set(controller, '_settingsController', {application: {api: {getDictionaryInfo}}});
-        Reflect.set(controller, '_getDictionaryInfoAfterTransientCleanup', async () => ({dictionaryInfo: await getDictionaryInfo(), transientTitles: []}));
 
         await expect(validateUpdatedDictionaryState.call(
             controller,
@@ -206,7 +224,6 @@ describe('DictionaryController task dictionary resolution', () => {
         const title = 'JMdict';
         const getDictionaryInfo = vi.fn().mockResolvedValue([{title, updateSessionToken: 'token123'}]);
         Reflect.set(controller, '_settingsController', {application: {api: {getDictionaryInfo}}});
-        Reflect.set(controller, '_getDictionaryInfoAfterTransientCleanup', async () => ({dictionaryInfo: await getDictionaryInfo(), transientTitles: []}));
 
         await expect(validateUpdatedDictionaryState.call(controller, title, 'token123', 'JMdict [update-staging token123]', [title])).resolves.toBeUndefined();
         await expect(validateUpdatedDictionaryState.call(controller, title, 'token123', 'JMdict [update-staging token123]', ['Other'])).rejects.toThrow('requires repair');

@@ -43,16 +43,11 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
 
     test('preserves record shards when deleting installed metadata fails', async () => {
         const handler = new DictionaryWorkerHandler();
-        const title = 'JMdict [replaced update-token]';
-        /** @type {((dictionaryName: string) => boolean)|undefined} */
-        let shardPredicate;
+        const title = 'JMdict [update-staging update-token]';
         const database = {
-            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'update-token'}]),
+            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'update-token', transientUpdateStage: 'update-staging'}]),
             deleteDictionary: vi.fn().mockRejectedValue(new Error('database is busy')),
-            cleanupTransientTermRecordShards: vi.fn(async (predicate) => {
-                shardPredicate = predicate;
-                return [];
-            }),
+            cleanupTransientTermRecordShards: vi.fn(),
         };
 
         await Reflect.get(handler, '_cleanupTransientReplacementTitles').call(
@@ -62,16 +57,16 @@ describe('DictionaryWorkerHandler transient update cleanup', () => {
         );
 
         expect(database.deleteDictionary).toHaveBeenCalledWith(title, 1000, expect.any(Function));
-        expect(shardPredicate?.(title)).toBe(false);
+        expect(database.cleanupTransientTermRecordShards).not.toHaveBeenCalled();
     });
 
     test('cleans record shards after installed metadata is deleted', async () => {
         const handler = new DictionaryWorkerHandler();
-        const title = 'JMdict [replaced update-token]';
+        const title = 'JMdict [update-staging update-token]';
         /** @type {((dictionaryName: string) => boolean)|undefined} */
         let shardPredicate;
         const database = {
-            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'update-token'}]),
+            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'update-token', transientUpdateStage: 'update-staging'}]),
             deleteDictionary: vi.fn(async () => {}),
             cleanupTransientTermRecordShards: vi.fn(async (predicate) => {
                 shardPredicate = predicate;
@@ -297,13 +292,52 @@ describe('DictionaryWorkerHandler import database cleanup', () => {
 
 
 describe('DictionaryWorkerHandler exact cleanup identity', () => {
+    test('failed cleanup preserves literal titles, unrelated staging rows and published storage using a prior staging name', async () => {
+        const handler = new DictionaryWorkerHandler();
+        const title = 'Book [update-staging id]';
+        const other = 'Other [update-staging id]';
+        const database = {
+            getDictionaryInfo: vi.fn(async () => [
+                {title},
+                {title: other, updateSessionToken: 'id', transientUpdateStage: 'update-staging'},
+                {title: 'Renamed', termRecordStorageName: 'Published [update-staging id]'},
+            ]),
+            deleteDictionary: vi.fn(async () => {}),
+            cleanupTransientTermRecordShards: vi.fn(async (predicate) => {
+                for (const name of [title, other, 'Published [update-staging id]']) { expect(predicate(name)).toBe(false); }
+                return [];
+            }),
+        };
+        await handler._cleanupTransientReplacementTitles(
+            /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
+            title,
+        );
+        expect(database.deleteDictionary).not.toHaveBeenCalled();
+    });
+
+    test('a committed rename can still own storage under the exact staging name', async () => {
+        const handler = new DictionaryWorkerHandler();
+        const title = 'Book [update-staging id]';
+        const database = {
+            getDictionaryInfo: vi.fn(async () => [{title: 'Renamed', termRecordStorageName: title}]),
+            deleteDictionary: vi.fn(),
+            cleanupTransientTermRecordShards: vi.fn(),
+        };
+        await handler._cleanupTransientReplacementTitles(
+            /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
+            title,
+        );
+        expect(database.deleteDictionary).not.toHaveBeenCalled();
+        expect(database.cleanupTransientTermRecordShards).not.toHaveBeenCalled();
+    });
+
     test('does not trim persisted names when deleting transient metadata or selecting its shards', async () => {
         const handler = new DictionaryWorkerHandler();
         const title = ' \ufeffJMdict [update-staging identity-token]';
         const sibling = title.trim();
         let predicate = (/** @type {string} */ _name) => false;
         const database = {
-            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'identity-token'}, {title: sibling, updateSessionToken: 'identity-token'}]),
+            getDictionaryInfo: vi.fn(async () => [{title, updateSessionToken: 'identity-token', transientUpdateStage: 'update-staging'}, {title: sibling, updateSessionToken: 'identity-token', transientUpdateStage: 'update-staging'}]),
             deleteDictionary: vi.fn(async (name) => {
                 if (name !== title) { throw new Error('wrong identity'); }
             }),
@@ -313,7 +347,7 @@ describe('DictionaryWorkerHandler exact cleanup identity', () => {
             /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ (database)),
             title,
         );
-        expect(database.deleteDictionary).toHaveBeenCalledWith(title, 1000, expect.any(Function));
+        expect(database.deleteDictionary).toHaveBeenCalledExactlyOnceWith(title, 1000, expect.any(Function));
         expect(predicate(title)).toBe(true);
         // A differently spelled installed dictionary must never inherit permission to delete.
         expect(predicate(sibling)).toBe(false);

@@ -23,7 +23,7 @@ import {EventListenerCollection} from '../../core/event-listener-collection.js';
 import {ExtensionError} from '../../core/extension-error.js';
 import {parseJson, readResponseJson} from '../../core/json.js';
 import {log} from '../../core/log.js';
-import {deferPromise, promiseTimeout} from '../../core/utilities.js';
+import {deferPromise} from '../../core/utilities.js';
 import {getCompletedDictionaryReplacements, isRecognizedTransientUpdateTitle} from '../../data/dictionary-replacement.js';
 import {compareRevisions} from '../../dictionary/dictionary-data-util.js';
 import {querySelectorNotNull} from '../../dom/query-selector.js';
@@ -36,6 +36,16 @@ const DICTIONARY_UPDATE_CHECK_TIMEOUT_MS = 15_000;
 const dictionaryModalGenerationByNode = new WeakMap();
 let nextDictionaryModalGeneration = 0;
 const MUTATION_CALLBACK_TIMEOUT_MS = 180_000;
+
+// Only the progress-aware import watchdog can declare a replacement timed out.
+export class DictionaryImportTimeoutError extends Error {
+    /** @param {string} message */
+    constructor(message) {
+        super(message);
+        /** @type {string} */
+        this.name = 'DictionaryImportTimeoutError';
+    }
+}
 
 /**
  * @param {unknown} downloadUrl
@@ -61,7 +71,8 @@ function profileReferencesDictionary(profileOptions, dictionaryTitle) {
     return (
         dictionaries.some((dict) => dict.name === dictionaryTitle) ||
         general.mainDictionary === dictionaryTitle ||
-        general.sortFrequencyDictionary === dictionaryTitle
+        general.sortFrequencyDictionary === dictionaryTitle ||
+        general.popupBlurByFrequencyDictionary === dictionaryTitle
     );
 }
 
@@ -926,7 +937,10 @@ export class DictionaryController {
         /** @type {HTMLElement | null} */
         const usedProfilesList = modal.node.querySelector('#dictionary-confirm-delete-used-profiles');
         if (usedProfilesText === null || usedProfilesList === null) { return; }
+        const generation = ++nextDictionaryModalGeneration;
+        dictionaryModalGenerationByNode.set(modal.node, generation);
         const usedProfileNames = await this.getProfileNamesUsingDictionary(dictionaryTitle);
+        if (dictionaryModalGenerationByNode.get(modal.node) !== generation) { return; }
         /** @type {Element} */
         const nameElement = querySelectorNotNull(modal.node, '#dictionary-confirm-delete-name');
         nameElement.textContent = dictionaryTitle;
@@ -1251,6 +1265,7 @@ export class DictionaryController {
     async _onDatabaseUpdated(databaseUpdate) {
         /** @type {?import('core').TokenObject} */
         const token = {};
+        const onDictionariesUpdate = this._onDictionariesUpdate;
         this._databaseStateToken = token;
         this._entriesUpdateToken = token;
         try {
@@ -1269,10 +1284,11 @@ export class DictionaryController {
             this._entriesUpdateToken = token;
 
             await this._updateEntries(token);
-            if (this._databaseStateToken !== token || !this._isEntriesUpdateCurrent(token)) { return; }
-
-            if (this._onDictionariesUpdate) {
-                this._onDictionariesUpdate();
+            // Reconciliation can itself start a newer options-only render.
+            // Only a newer database read can supersede the metadata refresh.
+            if (this._databaseStateToken !== token) { return; }
+            if (onDictionariesUpdate && onDictionariesUpdate === this._onDictionariesUpdate) {
+                onDictionariesUpdate();
             }
         } catch (error) {
             if (this._databaseStateToken === token) {
@@ -1880,36 +1896,7 @@ export class DictionaryController {
         downloadUrl = downloadUrl ?? dictionaryInfo.downloadUrl;
         if (typeof downloadUrl !== 'string') { throw new Error('Attempted to update dictionary without download URL'); }
 
-        const options = await this._settingsController.getOptionsFull();
-        this._clearMutationErrors();
-        const profilesDictionarySettings = this._getProfilesDictionarySettingsForTitle(options.profiles, dictionaryTitle);
-
-        const importToken = this._createUpdateImportToken();
-        const stagedDictionaryTitle = `${dictionaryTitle} [update-staging ${importToken}]`;
-        let importResult;
-        try {
-            importResult = await this._importReplacementDictionary(
-                dictionaryTitle,
-                downloadUrl,
-                profilesDictionarySettings,
-                importToken,
-                stagedDictionaryTitle,
-            );
-        } catch (error) {
-            const normalizedError = error instanceof Error ? error : new Error(String(error));
-            if (normalizedError.message.includes('Timed out importing replacement dictionary')) {
-                const recovered = await this._recoverTimedOutUpdateState(dictionaryTitle, importToken, stagedDictionaryTitle);
-                if (recovered) { return; }
-            }
-            throw normalizedError;
-        }
-        if (!importResult.ok) {
-            throw new Error(
-                `Replacement dictionary import failed for ${dictionaryTitle}: ` +
-                importResult.errors.map((error) => error.message).join('; '),
-            );
-        }
-        await this._validateUpdatedDictionaryState(dictionaryTitle, importToken, stagedDictionaryTitle, importResult.importedTitles);
+        await this._runReplacement(dictionaryTitle, downloadUrl);
     }
 
     /**
@@ -1918,33 +1905,28 @@ export class DictionaryController {
      */
     async _reimportDictionaryFromFiles(dictionaryTitle, files) {
         if (this._checkingIntegrity || this._checkingUpdates || files.length === 0) { return; }
-
         const dictionaryInfo = await this._getDictionaryInfoForTask(dictionaryTitle);
-        dictionaryTitle = dictionaryInfo.title;
+        await this._runReplacement(dictionaryInfo.title, files);
+    }
+
+    /**
+     * @param {string} dictionaryTitle
+     * @param {string|File[]} source
+     * @throws {Error} If a replacement fails or its publication cannot be verified.
+     */
+    async _runReplacement(dictionaryTitle, source) {
         const options = await this._settingsController.getOptionsFull();
         this._clearMutationErrors();
         const profilesDictionarySettings = this._getProfilesDictionarySettingsForTitle(options.profiles, dictionaryTitle);
 
         const importToken = this._createUpdateImportToken();
         const stagedDictionaryTitle = `${dictionaryTitle} [update-staging ${importToken}]`;
-        let importResult;
-        try {
-            importResult = await this._importReplacementDictionaryFromFiles(
-                dictionaryTitle,
-                files,
-                profilesDictionarySettings,
-                importToken,
-                stagedDictionaryTitle,
-            );
-        } catch (error) {
-            const normalizedError = error instanceof Error ? error : new Error(String(error));
-            if (normalizedError.message.includes('Timed out importing replacement dictionary')) {
+        const importResult = await this._importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle);
+        if (!importResult.ok) {
+            if (importResult.errors.some((error) => error instanceof DictionaryImportTimeoutError)) {
                 const recovered = await this._recoverTimedOutUpdateState(dictionaryTitle, importToken, stagedDictionaryTitle);
                 if (recovered) { return; }
             }
-            throw normalizedError;
-        }
-        if (!importResult.ok) {
             throw new Error(
                 `Replacement dictionary import failed for ${dictionaryTitle}: ` +
                 importResult.errors.map((error) => error.message).join('; '),
@@ -2030,68 +2012,25 @@ export class DictionaryController {
 
     /**
      * @param {string} dictionaryTitle
-     * @param {string} downloadUrl
+     * @param {string|File[]} source
      * @param {import('settings-controller.js').ProfilesDictionarySettings} profilesDictionarySettings
      * @param {string} importToken
      * @param {string} stagedDictionaryTitle
      * @returns {Promise<import('settings-controller').ImportDictionaryDoneResult>}
      */
-    async _importReplacementDictionary(dictionaryTitle, downloadUrl, profilesDictionarySettings, importToken, stagedDictionaryTitle) {
-        return await this._awaitPromiseResult(
-            this._settingsController.importDictionaryFromUrl(
-                downloadUrl,
-                profilesDictionarySettings,
-                {
-                    dictionaryTitleOverride: stagedDictionaryTitle,
-                    replacementDictionaryTitle: dictionaryTitle,
-                    updateSessionToken: importToken,
-                    useImportSession: false,
-                    finalizeImportSession: false,
-                },
-            ),
-            `Timed out importing replacement dictionary for ${dictionaryTitle}`,
-        );
-    }
-
-    /**
-     * @param {string} dictionaryTitle
-     * @param {File[]} files
-     * @param {import('settings-controller.js').ProfilesDictionarySettings} profilesDictionarySettings
-     * @param {string} importToken
-     * @param {string} stagedDictionaryTitle
-     * @returns {Promise<import('settings-controller').ImportDictionaryDoneResult>}
-     */
-    async _importReplacementDictionaryFromFiles(dictionaryTitle, files, profilesDictionarySettings, importToken, stagedDictionaryTitle) {
-        return await this._awaitPromiseResult(
-            this._settingsController.importDictionaryFromFile(
-                files,
-                profilesDictionarySettings,
-                {
-                    dictionaryTitleOverride: stagedDictionaryTitle,
-                    replacementDictionaryTitle: dictionaryTitle,
-                    updateSessionToken: importToken,
-                    useImportSession: false,
-                    finalizeImportSession: false,
-                },
-            ),
-            `Timed out importing replacement dictionary for ${dictionaryTitle}`,
-        );
-    }
-
-    /**
-     * @template T
-     * @param {Promise<T>} promise
-     * @param {string} timeoutMessage
-     * @returns {Promise<T>}
-     */
-    async _awaitPromiseResult(promise, timeoutMessage) {
-        const mutationCallbackTimeoutMs = this._getMutationCallbackTimeoutMs();
-        return await Promise.race([
-            promise,
-            promiseTimeout(mutationCallbackTimeoutMs).then(() => {
-                throw new Error(`${timeoutMessage} after ${String(mutationCallbackTimeoutMs)}ms`);
-            }),
-        ]);
+    async _importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle) {
+        const details = {
+            dictionaryTitleOverride: stagedDictionaryTitle,
+            replacementDictionaryTitle: dictionaryTitle,
+            updateSessionToken: importToken,
+            useImportSession: false,
+            finalizeImportSession: false,
+        };
+        // Keep the queue locked while a long import is still making progress.
+        // The import controller observes both inactivity and absolute deadlines.
+        return typeof source === 'string' ?
+            await this._settingsController.importDictionaryFromUrl(source, profilesDictionarySettings, details) :
+            await this._settingsController.importDictionaryFromFile(source, profilesDictionarySettings, details);
     }
 
     /**
@@ -2102,14 +2041,9 @@ export class DictionaryController {
      * @returns {Promise<void>}
      */
     async _validateUpdatedDictionaryState(dictionaryTitle, importToken, stagedDictionaryTitle, importedTitles) {
-        const {dictionaryInfo, transientTitles} = await this._getDictionaryInfoAfterTransientCleanup();
-        const updatedDictionaries = dictionaryInfo.filter((dictionary) => (
-            importedTitles.includes(dictionary.title) &&
-            typeof dictionary.updateSessionToken === 'string' &&
-            dictionary.updateSessionToken === importToken
-        ));
-        const updatedDictionary = updatedDictionaries.length === 1 ? updatedDictionaries[0] : null;
-        const importedDictionaryPresent = updatedDictionary !== null;
+        const {dictionaryInfo, transientTitles} = await this._getDictionaryInfoAfterTransientCleanup(dictionaryTitle, importToken, importedTitles);
+        const {updatedDictionary, matchingUpdateCount} = this._getPublishedReplacement(dictionaryInfo, dictionaryTitle, importToken);
+        const importedDictionaryPresent = updatedDictionary !== null && importedTitles.includes(updatedDictionary.title);
         const updateTokenApplied = importedDictionaryPresent;
         const originalDictionaryRemoved = dictionaryTitle === updatedDictionary?.title || !dictionaryInfo.some((dictionary) => dictionary.title === dictionaryTitle);
         const stagedDictionaryRemoved = !dictionaryInfo.some((dictionary) => dictionary.title === stagedDictionaryTitle);
@@ -2121,7 +2055,7 @@ export class DictionaryController {
             importedDictionaryPresent,
             updateTokenApplied,
             updatedDictionaryTitle: updatedDictionary?.title ?? null,
-            matchingUpdateCount: updatedDictionaries.length,
+            matchingUpdateCount,
             originalDictionaryRemoved,
             stagedDictionaryRemoved,
             transientTitles,
@@ -2130,7 +2064,7 @@ export class DictionaryController {
             throw new Error(
                 `Dictionary update requires repair for "${dictionaryTitle}" ` +
                 `(imported=${String(importedDictionaryPresent)} tokenApplied=${String(updateTokenApplied)} ` +
-                `originalRemoved=${String(originalDictionaryRemoved)} matchingUpdates=${String(updatedDictionaries.length)} ` +
+                `originalRemoved=${String(originalDictionaryRemoved)} matchingUpdates=${String(matchingUpdateCount)} ` +
                 `stagedRemoved=${String(stagedDictionaryRemoved)} ` +
                 `transientTitles=${JSON.stringify(transientTitles)})`,
             );
@@ -2147,12 +2081,8 @@ export class DictionaryController {
         // Promise.race does not cancel the underlying import. Inspect state without
         // deleting staging rows which may still be owned by that import.
         const dictionaryInfo = await this._settingsController.application.api.getDictionaryInfo();
-        const transientTitles = this._getTransientDictionaryTitles(dictionaryInfo);
-        const updatedDictionaries = dictionaryInfo.filter((dictionary) => (
-            typeof dictionary.updateSessionToken === 'string' &&
-            dictionary.updateSessionToken === importToken
-        ));
-        const updatedDictionary = updatedDictionaries.length === 1 ? updatedDictionaries[0] : null;
+        const transientTitles = this._getTransientDictionaryTitles(dictionaryInfo, importToken);
+        const {updatedDictionary, matchingUpdateCount} = this._getPublishedReplacement(dictionaryInfo, dictionaryTitle, importToken);
         const updateTokenApplied = updatedDictionary !== null;
         const originalDictionaryRemoved = dictionaryTitle === updatedDictionary?.title || !dictionaryInfo.some((dictionary) => dictionary.title === dictionaryTitle);
         const stagedDictionaryRemoved = !dictionaryInfo.some((dictionary) => dictionary.title === stagedDictionaryTitle);
@@ -2162,7 +2092,7 @@ export class DictionaryController {
             stagedDictionaryTitle,
             updateTokenApplied,
             updatedDictionaryTitle: updatedDictionary?.title ?? null,
-            matchingUpdateCount: updatedDictionaries.length,
+            matchingUpdateCount,
             originalDictionaryRemoved,
             stagedDictionaryRemoved,
             transientTitles,
@@ -2172,33 +2102,62 @@ export class DictionaryController {
     }
 
     /**
+     * A token can belong to both the backup and the new row. Verify the
+     * unique final owner before filtering by titles reported by the caller.
+     * @param {import('dictionary-importer').Summary[]} dictionaryInfo
+     * @param {string} dictionaryTitle
+     * @param {string} importToken
+     * @returns {{updatedDictionary: import('dictionary-importer').Summary|null, matchingUpdateCount: number}}
+     */
+    _getPublishedReplacement(dictionaryInfo, dictionaryTitle, importToken) {
+        const owners = dictionaryInfo.filter((item) => item.updateSessionToken === importToken && !isRecognizedTransientUpdateTitle(item.title, item));
+        const [owner] = owners;
+        const valid = owners.length === 1 && owner.importSuccess !== false && !owner.transientUpdateStage &&
+        (!owner.replacedDictionaryTitle || owner.replacedDictionaryTitle === dictionaryTitle) &&
+        (!owner.sourceTitle || owner.sourceTitle === owner.title);
+        return {updatedDictionary: valid ? owner : null, matchingUpdateCount: owners.length};
+    }
+
+    /**
+     * @param {string} dictionaryTitle
+     * @param {string} importToken
+     * @param {string[]} importedTitles
      * @returns {Promise<{dictionaryInfo: import('dictionary-importer').Summary[], transientTitles: string[]}>}
      */
-    async _getDictionaryInfoAfterTransientCleanup() {
+    async _getDictionaryInfoAfterTransientCleanup(dictionaryTitle, importToken, importedTitles) {
         let dictionaryInfo = await this._settingsController.application.api.getDictionaryInfo();
-        let transientTitles = this._getTransientDictionaryTitles(dictionaryInfo);
-        for (const transientTitle of transientTitles) {
+        let transientTitles = this._getTransientDictionaryTitles(dictionaryInfo, importToken);
+        if (transientTitles.length === 0) { return {dictionaryInfo, transientTitles}; }
+
+        // A failed update can leave the only usable generation in a backup.
+        // Retry cleanup only for this operation's confirmed publication.
+        const {updatedDictionary} = this._getPublishedReplacement(dictionaryInfo, dictionaryTitle, importToken);
+        const backup = dictionaryTitle + ' [replaced ' + importToken + ']';
+        if (
+            updatedDictionary?.importSuccess === true && importedTitles.includes(updatedDictionary.title) &&
+            (updatedDictionary.title === dictionaryTitle || getCompletedDictionaryReplacements(dictionaryInfo).get(dictionaryTitle)?.includes(updatedDictionary)) &&
+            transientTitles.includes(backup)
+        ) {
             try {
-                await this._deleteDictionaryInternal(transientTitle, () => {});
-                await this._deleteDictionarySettings(transientTitle);
+                await this._deleteDictionaryInternal(backup, () => {});
+                await this._deleteDictionarySettings(backup);
             } catch (error) {
                 log.error(error);
             }
-        }
-        if (transientTitles.length > 0) {
             dictionaryInfo = await this._settingsController.application.api.getDictionaryInfo();
-            transientTitles = this._getTransientDictionaryTitles(dictionaryInfo);
+            transientTitles = this._getTransientDictionaryTitles(dictionaryInfo, importToken);
         }
         return {dictionaryInfo, transientTitles};
     }
 
     /**
      * @param {import('dictionary-importer').Summary[]} dictionaryInfo
+     * @param {string} importToken
      * @returns {string[]}
      */
-    _getTransientDictionaryTitles(dictionaryInfo) {
+    _getTransientDictionaryTitles(dictionaryInfo, importToken) {
         return dictionaryInfo
-            .filter((dictionary) => typeof dictionary.title === 'string' && isRecognizedTransientUpdateTitle(dictionary.title, dictionary))
+            .filter((dictionary) => dictionary.updateSessionToken === importToken && isRecognizedTransientUpdateTitle(dictionary.title, dictionary))
             .map((dictionary) => dictionary.title);
     }
 
@@ -2232,16 +2191,19 @@ export class DictionaryController {
         /** @type {import('core').DeferredPromiseDetails<void>} */
         const {promise: dictionariesUpdatePromise, resolve} = deferPromise();
         this._onDictionariesUpdate = resolve;
+        /** @type {?import('core').Timeout} */
+        let timer = null;
         try {
             const mutationCallbackTimeoutMs = this._getMutationCallbackTimeoutMs();
-            await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', cause);
-            await Promise.race([
-                dictionariesUpdatePromise,
-                promiseTimeout(mutationCallbackTimeoutMs).then(() => {
-                    throw new Error(`Timed out waiting for dictionary ${cause} refresh for ${dictionaryTitle} after ${String(mutationCallbackTimeoutMs)}ms`);
-                }),
-            ]);
+            const deadline = new Promise((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new Error(`Timed out waiting for dictionary ${cause} refresh for ${dictionaryTitle} after ${String(mutationCallbackTimeoutMs)}ms`));
+                }, mutationCallbackTimeoutMs);
+            });
+            const trigger = this._settingsController.application.api.triggerDatabaseUpdated('dictionary', cause);
+            await Promise.race([Promise.all([trigger, dictionariesUpdatePromise]), deadline]);
         } finally {
+            if (timer !== null) { clearTimeout(timer); }
             this._onDictionariesUpdate = null;
         }
     }

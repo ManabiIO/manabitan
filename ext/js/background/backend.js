@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 import {AccessibilityController} from '../accessibility/accessibility-controller.js';
-import {AnkiConnect} from '../comm/anki-connect.js';
+import {AnkiConnect, createAnkiConnectionGuard} from '../comm/anki-connect.js';
 import {ClipboardMonitor} from '../comm/clipboard-monitor.js';
 import {ClipboardReader} from '../comm/clipboard-reader.js';
 import {Mecab} from '../comm/mecab.js';
@@ -1776,6 +1776,7 @@ export class Backend {
      * @returns {Promise<import('backend').CanAddResults>}
      */
     async partitionAddibleNotes(notes) {
+        const assertCurrent = createAnkiConnectionGuard(() => this._anki);
         // strip all fields except the first from notes before dupe checking
         // minimizes the amount of data being sent and reduce network latency and AnkiConnect latency
         const strippedNotes = this._stripNotesArray(notes);
@@ -1784,21 +1785,24 @@ export class Backend {
         // to check which notes are duplicates.
         const notesNoDuplicatesAllowed = strippedNotes.map((note) => ({...note, options: {...note.options, allowDuplicate: false}}));
 
+        let result;
         try {
-            return await this._findDuplicates(notes, notesNoDuplicatesAllowed);
+            result = await this._findDuplicates(notes, notesNoDuplicatesAllowed);
         } catch (e) {
             // User has older anki-connect that does not support canAddNotesWithErrorDetail
-            if (e instanceof ExtensionError && e.message.includes('Anki error: unsupported action')) {
-                return await this._findDuplicatesFallback(notes, notesNoDuplicatesAllowed, strippedNotes);
-            }
-
-            throw e;
+            assertCurrent();
+            if (!(e instanceof ExtensionError && e.message.includes('Anki error: unsupported action'))) { throw e; }
+            result = await this._findDuplicatesFallback(notes, notesNoDuplicatesAllowed, strippedNotes);
         }
+        assertCurrent();
+        return result;
     }
 
     /** @type {import('api').ApiHandler<'getAnkiNoteInfo'>} */
     async _onApiGetAnkiNoteInfo({notes, fetchAdditionalInfo}) {
+        const assertCurrent = createAnkiConnectionGuard(() => this._anki);
         const canAddArray = await this.partitionAddibleNotes(notes);
+        assertCurrent();
 
         /** @type {import('anki').NoteInfoWrapper[]} */
         const results = [];
@@ -1821,25 +1825,26 @@ export class Backend {
             duplicateNotes.length > 0 ?
                 await this._anki.findNoteIds(duplicateNotes) :
                 [];
+        assertCurrent();
 
         for (let i = 0; i < canAddArray.length; ++i) {
             const {note, isDuplicate} = canAddArray[i];
 
             const valid = isNoteDataValid(note);
 
-            if (isDuplicate && duplicateNoteIds[originalIndices.indexOf(i)].length === 0) {
-                duplicateNoteIds[originalIndices.indexOf(i)] = [INVALID_NOTE_ID];
-            }
-
             const noteIds = isDuplicate ? duplicateNoteIds[originalIndices.indexOf(i)] : null;
-            const noteInfos = (fetchAdditionalInfo && noteIds !== null && noteIds.length > 0) ? await this._notesCardsInfo(noteIds) : null;
+            let noteInfos = null;
+            if (fetchAdditionalInfo && noteIds !== null && noteIds.length > 0) {
+                noteInfos = await this._notesCardsInfo(noteIds);
+                assertCurrent();
+            }
 
             const info = {
                 canAdd: valid,
                 valid,
                 isDuplicate,
-                noteIds: noteIds,
-                noteInfos: noteInfos,
+                noteIds: noteIds?.length === 0 ? [INVALID_NOTE_ID] : noteIds,
+                noteInfos,
             };
 
             results.push(info);
@@ -1853,11 +1858,14 @@ export class Backend {
      * @returns {Promise<(?import('anki').NoteInfo)[]>}
      */
     async _notesCardsInfo(noteIds) {
+        const assertCurrent = createAnkiConnectionGuard(() => this._anki);
         const notesInfo = await this._anki.notesInfo(noteIds);
+        assertCurrent();
         /** @type {number[]} */
         // @ts-expect-error - ts is not smart enough to realize that filtering !!x removes null and undefined
         const cardIds = notesInfo.flatMap((x) => x?.cards).filter((x) => !!x);
         const cardsInfo = await this._anki.cardsInfo(cardIds);
+        assertCurrent();
         /** @type {Map<number, import('anki').CardInfo[]>} */
         const cardsInfoByNoteId = new Map();
         for (const cardInfo of cardsInfo) {
@@ -1920,11 +1928,14 @@ export class Backend {
 
     /** @type {import('api').ApiHandler<'viewNotes'>} */
     async _onApiViewNotes({noteIds, mode, allowFallback}) {
+        const assertCurrent = createAnkiConnectionGuard(() => this._anki);
         if (noteIds.length === 1 && mode === 'edit') {
             try {
                 await this._anki.guiEditNote(noteIds[0]);
+                assertCurrent();
                 return 'edit';
             } catch (e) {
+                assertCurrent();
                 if (!(e instanceof Error && this._anki.isErrorUnsupportedAction(e))) {
                     throw e;
                 } else if (!allowFallback) {
@@ -1933,6 +1944,7 @@ export class Backend {
             }
         }
         await this._anki.guiBrowseNotes(noteIds);
+        assertCurrent();
         return 'browse';
     }
 
