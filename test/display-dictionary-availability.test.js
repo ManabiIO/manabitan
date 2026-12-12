@@ -102,6 +102,41 @@ async function showSuppliedContent(display, content) {
 }
 
 describe('Display incomplete lookup rendering', () => {
+    test('replacement lookup retires old definitions before a delayed failure', async ({window}) => {
+        const {display, termsFind} = createDisplay(window.document);
+        await showSuppliedContent(display, {dictionaryEntries: [healthyEntry]});
+        expect(display._container.textContent).toBe('Healthy sibling');
+        const lookup = Promise.withResolvers();
+        termsFind.mockReturnValueOnce(lookup.promise);
+        const pending = display._setContentTermsOrKanji('terms', new URLSearchParams({query: '別'}), /** @type {import('core').TokenObject} */ (display._setContentToken));
+        await vi.waitFor(() => { expect(termsFind).toHaveBeenCalledOnce(); });
+        expect(display._container.textContent).toBe('');
+        lookup.reject(new Error('Lookup failed'));
+        await expect(pending).rejects.toThrow('Lookup failed');
+        expect(display._container.textContent).toBe('');
+        expect(window.document.querySelector('#no-results')?.hasAttribute('hidden')).toBe(true);
+    });
+
+    test('empty queries and cleared history never retain an earlier No results label', async ({window}) => {
+        const {display} = createDisplay(window.document);
+        const token = /** @type {import('core').TokenObject} */ (display._setContentToken);
+        const noResults = window.document.querySelector('#no-results');
+        await display._setContentTermsOrKanji('terms', new URLSearchParams({query: '日本'}), token);
+        expect(noResults?.hasAttribute('hidden')).toBe(false);
+        display._clearContent();
+        expect(noResults?.hasAttribute('hidden')).toBe(true);
+        await display._setContentTermsOrKanji('terms', new URLSearchParams({query: ''}), token);
+        expect(noResults?.hasAttribute('hidden')).toBe(true);
+    });
+
+    test('navigation from a content-start listener cannot create obsolete entries', async ({window}) => {
+        const {display, createTermEntry} = createDisplay(window.document);
+        display._triggerContentUpdateStart = () => { display._setContentToken = {}; };
+        await showSuppliedContent(display, {dictionaryEntries: [healthyEntry]});
+        expect(createTermEntry).not.toHaveBeenCalled();
+        expect(display._dictionaryEntryNodes).toEqual([]);
+    });
+
     test('incomplete empty search hides ordinary No results and shows repair notice', async ({window}) => {
         const {display, termsFind, kanjiFind, notification} = createDisplay(window.document);
         termsFind.mockResolvedValue({dictionaryEntries: [], originalTextLength: 0, dictionaryAvailability: degraded});

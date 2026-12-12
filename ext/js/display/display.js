@@ -1675,6 +1675,14 @@ export class Display extends EventDispatcher {
      * @param {import('core').TokenObject} token
      */
     async _setContentTermsOrKanji(type, urlSearchParams, token) {
+        if (this._setContentToken !== token) { return; }
+        // The previous lookup's handlers and media are already gone. Retire its
+        // visible definitions and status before a slow or failed replacement.
+        const container = this._container;
+        container.textContent = '';
+        this._setNoContentVisible(false);
+        this._setNoDictionariesVisible(false);
+
         // Scanner results skip the initial lookup, but history eviction must
         // make that result reproducible when the user navigates back.
         const lookup = (urlSearchParams.get('lookup') !== 'false' || this._history.content?.dictionaryEntriesEvicted === true);
@@ -1750,6 +1758,10 @@ export class Display extends EventDispatcher {
             await this.updateOptions();
             if (this._setContentToken !== token) { return; }
         }
+        // Parsing depends on the destination profile and scan settings. A
+        // parse started before the options wait would use the previous lookup.
+        if (this._isQueryParserVisible()) { this._updateQueryParser(); }
+        if (this._setContentToken !== token) { return; }
         const hasEnabledDictionaries = this._options ? this._options.dictionaries.some(({enabled}) => enabled) : false;
 
         if (lookup && Array.isArray(dictionaryEntries)) {
@@ -1794,14 +1806,12 @@ export class Display extends EventDispatcher {
         safePerformance.measure('display:updateNavigationAuto', 'display:updateNavigationAuto:start', 'display:updateNavigationAuto:end');
 
         this._updateDictionaryAvailability(dictionaryAvailability, token);
-        this._setNoContentVisible(hasEnabledDictionaries && dictionaryEntries.length === 0 && lookup && !dictionaryAvailability?.length);
+        this._setNoContentVisible(hasEnabledDictionaries && query.length > 0 && dictionaryEntries.length === 0 && lookup && !dictionaryAvailability?.length);
         this._setNoDictionariesVisible(!hasEnabledDictionaries);
-
-        const container = this._container;
-        container.textContent = '';
 
         safePerformance.mark('display:contentUpdate:start');
         this._triggerContentUpdateStart(preserveSearchInput);
+        if (this._setContentToken !== token) { return; }
 
         let i = 0;
         for (const dictionaryEntry of dictionaryEntries) {
@@ -1887,6 +1897,8 @@ export class Display extends EventDispatcher {
     _clearContent() {
         this._dictionaryAvailabilityNotification?.close(false);
         this._container.textContent = '';
+        this._setNoContentVisible(false);
+        this._setNoDictionariesVisible(this._options !== null && !this._options.dictionaries.some(({enabled}) => enabled));
         this._updateNavigationAuto();
         this._setQuery('', '', 0);
 
@@ -1963,17 +1975,27 @@ export class Display extends EventDispatcher {
         this._query = query;
         this._fullQuery = fullQuery;
         this._queryOffset = queryOffset;
-        this._updateQueryParser();
+        this._updateQueryParser(true);
         this._setTitleText(query);
     }
 
-    /** */
-    _updateQueryParser() {
+    /**
+     * @param {boolean} [previewOnly] Show the new text while its profile is being resolved.
+     */
+    _updateQueryParser(previewOnly = false) {
         const text = this._fullQuery;
         const visible = this._isQueryParserVisible();
         this._queryParserContainer.hidden = !visible || text.length === 0;
-        if (this._queryParserContainer.hidden) { this._queryParser.cancelPendingSearches(); }
-        if (visible && (this._queryParser.text !== text || this._queryParser.needsTextUpdate)) {
+        if (this._queryParserContainer.hidden) {
+            this._queryParser.cancelPendingSearches();
+            if (this._queryParser.text.length > 0 && this._queryParser.text !== text) { this._queryParser.invalidateText(''); }
+            return;
+        }
+        if (previewOnly) {
+            if (this._queryParser.text !== text) { this._queryParser.invalidateText(text); }
+            return;
+        }
+        if (this._queryParser.text !== text || this._queryParser.needsTextUpdate) {
             void this._setQueryParserText(text);
         }
     }

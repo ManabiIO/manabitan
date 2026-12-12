@@ -221,3 +221,20 @@ test('real lazy-loaded converter refreshes kana readings to romaji', async ({win
     await vi.dynamicImportSettled();
     expect(parser._queryParser.querySelector('rt')?.textContent).toBe('nihon');
 });
+
+test('romaji uses kana surfaces without an explicit reading and leaves previews unannotated', async ({window}) => {
+    const {parser, api} = setup(window);
+    parser.setOptions(options('romaji'));
+    await vi.dynamicImportSettled();
+    const parse = /** @type {PromiseWithResolvers<import('api').ParseTextResultItem[]>} */ (Promise.withResolvers());
+    api.parseText.mockReturnValueOnce(parse.promise);
+    const pending = parser.setText('ねこ');
+    expect(parser._queryParser.querySelector('ruby')).toBeNull();
+    parse.resolve([{id: 'scanner', source: 'scanning-parser', dictionary: null, index: 0, content: [[{text: 'ねこ', reading: ''}]]}]);
+    await pending;
+    expect(parser._queryParser.querySelector('rt')?.textContent).toBe('neko');
+    expect(parser._queryParser.querySelector('.query-parser-segment-text')?.textContent).toBe('ねこ');
+    parser.setOptions(options('none'));
+    expect(parser._queryParser.querySelector('ruby')).toBeNull();
+    expect(parser._queryParser.textContent).toBe('ねこ');
+});
