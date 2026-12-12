@@ -4,6 +4,7 @@
  */
 
 import {describe, expect, test, vi} from 'vitest';
+import {ClipboardMonitor} from '../ext/js/comm/clipboard-monitor.js';
 import {ClipboardReader} from '../ext/js/comm/clipboard-reader.js';
 
 /**
@@ -37,6 +38,61 @@ function createReader() {
 }
 
 describe('ClipboardReader temporary paste targets', () => {
+    test('a denied paste between successful polls cannot replay unchanged text', async () => {
+        const {reader, plain, execCommand} = createReader();
+        let clipboard = 'initial';
+        execCommand.mockImplementation(() => {
+            plain.value = clipboard;
+            return true;
+        });
+        const monitor = new ClipboardMonitor(reader);
+        const change = vi.fn();
+        monitor.on('change', change);
+        vi.useFakeTimers();
+        try {
+            monitor.start();
+            await vi.advanceTimersByTimeAsync(0);
+            execCommand.mockReturnValueOnce(false);
+            await vi.advanceTimersByTimeAsync(500);
+            expect(change).not.toHaveBeenCalled();
+            clipboard = 'new';
+            await vi.advanceTimersByTimeAsync(250);
+            expect(change).toHaveBeenCalledExactlyOnceWith({text: 'new'});
+        } finally {
+            monitor.stop();
+            vi.useRealTimers();
+        }
+    });
+
+    test('an aborted image read settles so Firefox can try the next clipboard item', async () => {
+        const {reader} = createReader();
+        reader.browser = 'firefox';
+        const getType = vi.fn().mockResolvedValueOnce(new Blob(['first'])).mockResolvedValueOnce(new Blob(['second']));
+        const item = {types: ['image/png'], getType};
+        const read = vi.fn().mockResolvedValue([item, item]);
+        let attempt = 0;
+        vi.stubGlobal('navigator', {clipboard: {read}});
+        vi.stubGlobal('FileReader', class {
+            result = 'data:image/png;base64,NEW';
+            onabort = vi.fn();
+            onload = vi.fn();
+            /** */
+            readAsDataURL() {
+                if (++attempt === 1) {
+                    this.onabort();
+                } else {
+                    this.onload();
+                }
+            }
+        });
+        try {
+            expect(await reader.getImage()).toBe('data:image/png;base64,NEW');
+            expect(getType).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     test('failed rich paste cannot return text left over in its target', async () => {
         const {reader, rich, attributes, execCommand} = createReader();
 

@@ -243,6 +243,45 @@ describe('Keyboard Event Handling', () => {
         expect(searchLastSpy).toHaveBeenCalledWith(false, true);
     });
 
+    test('overlapping dictionary and options refreshes rerun the active query only once', async () => {
+        const options = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
+        vi.spyOn(display, 'updateOptions').mockReturnValueOnce(options.promise).mockResolvedValue(void 0);
+        const searchLast = vi.spyOn(display, 'searchLast').mockImplementation(() => {});
+        Reflect.set(display, '_contentType', 'terms');
+        const pending = searchDisplayController._refreshAfterDictionaryDatabaseUpdate();
+        await searchDisplayController._refreshAfterOptionsUpdate();
+        options.resolve();
+        await pending;
+        expect(searchLast).toHaveBeenCalledExactlyOnceWith(false, true);
+    });
+
+    test('a delayed refresh cannot clear history after a newer navigation', async () => {
+        const options = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
+        vi.spyOn(display, 'updateOptions').mockReturnValueOnce(options.promise);
+        const searchLast = vi.spyOn(display, 'searchLast').mockImplementation(() => {});
+        Reflect.set(display, '_contentType', 'terms');
+        const pending = searchDisplayController._refreshAfterOptionsUpdate();
+        Reflect.set(display, '_setContentToken', {});
+        options.resolve();
+        await pending;
+        expect(searchLast).not.toHaveBeenCalled();
+    });
+
+    test('automatic refresh does not resurrect the previous lookup while a long paste awaits submission', async () => {
+        vi.spyOn(display, 'updateOptions').mockResolvedValue(void 0);
+        vi.spyOn(display, 'invalidateSearchDraft').mockImplementation(() => {});
+        const searchLast = vi.spyOn(display, 'searchLast').mockImplementation(() => {});
+        Reflect.set(display, '_contentType', 'terms');
+        queryInput.value = '日'.repeat(257);
+        try {
+            searchDisplayController._scheduleLiveSearch();
+            await searchDisplayController._refreshAfterOptionsUpdate();
+            expect(searchLast).not.toHaveBeenCalled();
+        } finally {
+            searchDisplayController._cancelLiveSearch();
+        }
+    });
+
     test('options updates rerun visible results even if the textbox has been cleared locally', async () => {
         const updateOptionsSpy = vi.spyOn(display, 'updateOptions').mockResolvedValue(void 0);
         const searchLastSpy = vi.spyOn(display, 'searchLast').mockImplementation(() => {});
