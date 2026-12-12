@@ -31,13 +31,12 @@ import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {prepareTermLookupIndexesFromPreinternedPlan} from './term-lookup-index-preparation.js';
 import {shouldBorrowProjectedTermContent, shouldOwnTermContentBytes} from './term-content-ownership.js';
 import {
-    compressTermContentZstd,
     finishWrappedTermContentZstdSpansBatch,
     initializeTermContentZstd,
     prepareWrappedTermContentZstdSpansBatch,
 } from './zstd-term-content.js';
 
-const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 1024 * 1024;
+const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 256 * 1024;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
 const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
 const PRECOMPRESS_MAX_GROUP_ROWS = 262_144;
@@ -517,7 +516,6 @@ async function parse(data) {
             {
                 ...options,
                 ...experiments,
-                ...(zstdReady ? {compressLookupKeys: compressTermContentZstd} : {}),
                 batchProjectFusedMedia: options.projectImagePaths === true && options.deduplicateProjectedMedia === true,
                 maxPendingChunks: 1,
                 singleChunk: true,

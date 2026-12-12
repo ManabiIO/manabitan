@@ -8918,6 +8918,9 @@ null,
      * @returns {Promise<void>}
      */
     async _finalizeShardWritable(state) {
+        if (await this._tryFinalizeFreshShardWithSyncAccess(state)) {
+            return;
+        }
         /** @type {Error[]} */
         const errors = [];
         try {
@@ -8939,6 +8942,77 @@ null,
                 errors,
                 `Failed to finalize term-record file ${state.fileName}`,
             );
+        }
+    }
+
+    /**
+     * Writes and flushes a fresh empty shard's pending header/chunks via a
+     * scoped SyncAccessHandle so import finalization avoids slow
+     * FileSystemWritableFileStream temp-file close overhead.
+     * @param {TermRecordShardState} state
+     * @returns {Promise<boolean>}
+     */
+    async _tryFinalizeFreshShardWithSyncAccess(state) {
+        if (
+            state.initialFileLength !== 0 ||
+            state.writable !== null ||
+            state.queuedWritePromise !== null ||
+            state.queuedWriteError !== null ||
+            state.pendingWriteBytes <= 0 ||
+            state.pendingWriteChunks.length === 0 ||
+            state.pendingWriteBytes !== state.fileLength ||
+            typeof state.fileHandle.createSyncAccessHandle !== 'function'
+        ) {
+            return false;
+        }
+        /** @type {FileSystemSyncAccessHandle} */
+        let access;
+        try {
+            access = await state.fileHandle.createSyncAccessHandle();
+        } catch (error) {
+            if (error instanceof Error && error.name === 'NotSupportedError') {
+                return false;
+            }
+            throw error;
+        }
+        try {
+            if (access.getSize() !== 0) {
+                return false;
+            }
+            const chunks = this._coalescePendingChunks(state.pendingWriteChunks);
+            state.pendingWriteChunks = [];
+            state.pendingWriteBytes = 0;
+            state.importWriteStarted = true;
+            ++this._writeDrainMetrics.drainCycleCount;
+            let offset = 0;
+            for (const chunk of chunks) {
+                let chunkOffset = 0;
+                while (chunkOffset < chunk.byteLength) {
+                    const written = access.write(
+                        chunkOffset === 0 ? chunk : chunk.subarray(chunkOffset),
+                        {at: offset + chunkOffset},
+                    );
+                    if (!Number.isFinite(written) || written <= 0) {
+                        throw new Error(`Short SyncAccessHandle write for ${state.fileName}`);
+                    }
+                    chunkOffset += written;
+                }
+                offset += chunk.byteLength;
+                ++this._writeDrainMetrics.writeCallCount;
+                ++this._writeDrainMetrics.singleChunkWriteCount;
+                this._writeDrainMetrics.totalWriteBytes += chunk.byteLength;
+                this._writeDrainMetrics.maxWriteBytes = Math.max(this._writeDrainMetrics.maxWriteBytes, chunk.byteLength);
+                this._writeDrainMetrics.minWriteBytes = this._writeDrainMetrics.minWriteBytes === 0 ?
+                    chunk.byteLength :
+                    Math.min(this._writeDrainMetrics.minWriteBytes, chunk.byteLength);
+            }
+            if (access.getSize() !== state.fileLength) {
+                throw new Error(`SyncAccessHandle final size mismatch for ${state.fileName}`);
+            }
+            access.flush();
+            return true;
+        } finally {
+            access.close();
         }
     }
 

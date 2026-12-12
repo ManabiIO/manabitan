@@ -7529,4 +7529,82 @@ describe('TermRecordOpfsStore persisted reference-table fields', () => {
             expect(records.get(id)?.score).toBe(75);
         }
     });
+
+    test('finalizes fresh shard headers via SyncAccessHandle and falls back to createWritable on NotSupportedError', async () => {
+        const writeViaSync = async (/** @type {boolean} */ throwNotSupported) => {
+            const files = new Map();
+            const directory = createFakeDirectoryHandle(files);
+            let syncWrites = 0;
+            let syncFlushes = 0;
+            let syncCloses = 0;
+            let writableCreates = 0;
+            const originalGetFileHandle = directory.getFileHandle.bind(directory);
+            directory.getFileHandle = async (name, options) => {
+                const handle = await originalGetFileHandle(name, options);
+                if (!name.endsWith('.mbtr')) { return handle; }
+                const origCreateWritable = handle.createWritable.bind(handle);
+                handle.createWritable = async (opts) => {
+                    ++writableCreates;
+                    return await origCreateWritable(opts);
+                };
+                Reflect.set(handle, 'createSyncAccessHandle', async () => {
+                    if (throwNotSupported) {
+                        const err = new Error('SyncAccessHandle unsupported');
+                        err.name = 'NotSupportedError';
+                        throw err;
+                    }
+                    let buffer = files.get(name) instanceof Uint8Array ? new Uint8Array(files.get(name)) : new Uint8Array(0);
+                    return {
+                        getSize: () => buffer.byteLength,
+                        write: (/** @type {Uint8Array} */ data, /** @type {{at?: number}} */ opts = {}) => {
+                            ++syncWrites;
+                            const at = opts.at ?? 0;
+                            const end = at + data.byteLength;
+                            if (end > buffer.byteLength) {
+                                const next = new Uint8Array(end);
+                                next.set(buffer, 0);
+                                buffer = next;
+                            }
+                            buffer.set(data, at);
+                            files.set(name, new Uint8Array(buffer));
+                            return data.byteLength;
+                        },
+                        flush: () => { ++syncFlushes; },
+                        close: () => { ++syncCloses; },
+                    };
+                });
+                return handle;
+            };
+            const store = new TermRecordOpfsStore();
+            store._recordsDirectoryHandle = directory;
+            await store.beginImportSession();
+            await store.appendBatch([{
+                dictionary: 'SyncFinalDict',
+                expression: '日本',
+                reading: 'にほん',
+                expressionReverse: null,
+                readingReverse: null,
+                entryContentOffset: 0,
+                entryContentLength: 4,
+                entryContentDictName: 'raw',
+                score: 0,
+                sequence: 1,
+            }]);
+            await store.endImportSession();
+            const shardEntry = [...files.entries()].find(([n]) => n.endsWith('.mbtr'));
+            return {shardBytes: shardEntry?.[1], syncWrites, syncFlushes, syncCloses, writableCreates};
+        };
+
+        const syncResult = await writeViaSync(false);
+        expect(syncResult.syncWrites).toBeGreaterThan(0);
+        expect(syncResult.syncFlushes).toBe(1);
+        expect(syncResult.syncCloses).toBe(1);
+        expect(syncResult.writableCreates).toBe(0);
+        expect(syncResult.shardBytes?.byteLength).toBeGreaterThan(0);
+
+        const fallbackResult = await writeViaSync(true);
+        expect(fallbackResult.syncWrites).toBe(0);
+        expect(fallbackResult.writableCreates).toBe(1);
+        expect(fallbackResult.shardBytes?.byteLength).toBe(syncResult.shardBytes?.byteLength);
+    });
 });
