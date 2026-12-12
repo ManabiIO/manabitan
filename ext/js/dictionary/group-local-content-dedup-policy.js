@@ -358,9 +358,10 @@ export class GroupLocalContentDedupPolicy {
      * @param {number[]|Float64Array} offsets
      * @param {number[]|Uint32Array} lengths
      * @param {string|string[]} dictNames
+     * @param {{ownedValidatedOffsets?: boolean}} [options]
      * @throws {Error} If the reservation or persistence coordinates are invalid.
      */
-    commit(token, offsets, lengths, dictNames) {
+    commit(token, offsets, lengths, dictNames, options = void 0) {
         const prepared = this._getPrepared(token);
         const count = prepared.lengths.length;
         const isArrayDictNames = Array.isArray(dictNames);
@@ -371,9 +372,21 @@ export class GroupLocalContentDedupPolicy {
             throw new TypeError('Group-local journal codec is invalid');
         }
         const preparedLengths = prepared.lengths;
-        const ownedOffsets = offsets instanceof Float64Array ? new Float64Array(offsets) : new Float64Array(count);
         const sameLengths = lengths === preparedLengths;
-        if (isArrayDictNames) {
+        const adoptOwnedValidatedOffsets = (
+            options?.ownedValidatedOffsets === true &&
+            offsets instanceof Float64Array &&
+            offsets.buffer instanceof ArrayBuffer &&
+            Reflect.get(offsets.buffer, 'resizable') !== true &&
+            sameLengths &&
+            !isArrayDictNames
+        );
+        const ownedOffsets = adoptOwnedValidatedOffsets ?
+            offsets :
+            (offsets instanceof Float64Array ? new Float64Array(offsets) : new Float64Array(count));
+        if (adoptOwnedValidatedOffsets) {
+            // Freshly created, validated Float64Array owned by this journal group.
+        } else if (isArrayDictNames) {
             for (let index = 0; index < count; ++index) {
                 const offset = offsets[index];
                 if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || (!sameLengths && lengths[index] !== preparedLengths[index])) {

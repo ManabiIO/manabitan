@@ -27,6 +27,7 @@ import {afterAll, beforeAll, describe, expect, test} from 'vitest'
 import {bundleTermBankParserWorker} from '../dev/bundle-term-bank-parser-worker.js'
 import {
     copyWasmBackedColumnChunk,
+    copyWasmBackedColumnChunkForWorker,
     parseTermBankWithWasmColumnChunks,
     setTermBankWasmModule,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
@@ -447,5 +448,20 @@ describe.each([
             expectRows(result.chunk, rows)
             expectPreparedParity(result.chunk)
         } finally { await worker.terminate() }
+    })
+
+    test('omits contentMetaList with a distinct empty buffer when content bytes are precompressed', async () => {
+        let calls = 0
+        await parseTermBankWithWasmColumnChunks(encoder.encode(JSON.stringify(makeRows(6))), 3, (chunk) => {
+            ++calls
+            const copied = copyWasmBackedColumnChunkForWorker(chunk, false, false, false, void 0, true, true, false, false)
+            expect(copied.contentBytesBuffer?.byteLength).toBe(0)
+            expect(copied.contentMetaList).toBeInstanceOf(Uint32Array)
+            expect(copied.contentMetaList?.length).toBe(0)
+            expect(copied.contentMetaByUniqueIndex).toBe(true)
+            expect(copied.contentMetaList?.buffer).not.toBe(copied.contentBytesBuffer?.buffer)
+            expect(copied.contentMetaList?.buffer).not.toBe(copied.contentDedupPlan?.resolvedLengths.buffer)
+        }, 64, parserOptions)
+        expect(calls).toBe(1)
     })
 })
