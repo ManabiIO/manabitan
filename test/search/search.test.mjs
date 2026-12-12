@@ -33,6 +33,19 @@ test('unfinished syllables and English are not stripped into misleading partial 
     assert.throws(() => japaneseSearchQueries('𠮷'.repeat(257)), RangeError);
     assert.throws(() => japaneseSearchQueries('a\0'), RangeError);
 });
+test('literal links prefer significant spaces and fall back to ordinary spellings on a miss', async () => {
+    const target = '\u00a0猫\u00a0';
+    assert.deepEqual(japaneseSearchQueries(target), ['猫']);
+    assert.deepEqual(japaneseSearchQueries(target, true), [target, '猫']);
+    assert.deepEqual(japaneseSearchQueries('  ', true), []);
+    const tried = [];
+    const found = await findJapaneseSearch(target, async (query) => {
+        tried.push(query);
+        return {dictionaryEntries: query === '猫' ? ['cat'] : []};
+    }, () => {}, null, true);
+    assert.deepEqual(tried, [target, '猫']);
+    assert.equal(found.matchedQuery, '猫');
+});
 test('implicit prefix candidates require completed Japanese and at least two code points', () => {
     for (const query of ['たべ', '食べ', 'ガッ', 'カー', 'あー', 'あ・い', 'こー']) { assert.equal(isJapanesePrefixCandidate(query), true, query); }
     for (const query of ['食', 'た', 'ny', 'hello', 'たbe', '猫!', '猫🐈', '猫3', 'ー?', 'ーー', '食べé', 'たべÑ', 'たべＡ']) {
@@ -280,6 +293,7 @@ test('invalidation fences in-flight renders and disposes old entry actions', () 
             return false;
         }},
         _triggerContentClear() {},
+        _setQuery() {},
         _dictionaryEntries: [1],
         _dictionaryEntryNodes: [1],
         _elementOverflowController: {clearElements() {}},

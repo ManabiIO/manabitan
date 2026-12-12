@@ -152,6 +152,7 @@ function createRenderingDisplay() {
         '_hideTagNotification',
         '_hideInflectionNotification',
         '_triggerContentClear',
+        '_setQuery',
         '_setNoContentVisible',
         '_setNoDictionariesVisible',
         '_clearContent',

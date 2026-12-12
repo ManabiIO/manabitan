@@ -221,6 +221,73 @@ test('MDX search keeps both navigation directions across dictionary toggles', as
     await expect(results).toContainText('dog');
 });
 
+test('Search clears old readings on dictionary toggles and while a long draft awaits submit', async ({page, extensionId}) => {
+    const title = 'Search reading';
+    const base = 'chrome-extension://' + extensionId;
+    const zip = new JSZip();
+    zip.file('index.json', JSON.stringify({title, revision: '1', format: 3}));
+    zip.file('term_bank_1.json', JSON.stringify([['猫', 'ねこ', '', '', 0, ['cat'], 1, '']]));
+    await importFiles(page, base, [{
+        name: 'readings.zip', mimeType: 'application/zip', buffer: await zip.generateAsync({type: 'nodebuffer'}),
+    }], title);
+    await page.goto(base + '/search.html?query=猫');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    const parser = page.locator('#query-parser-content');
+    const reading = parser.locator('rt');
+    await expect(reading).toHaveText('ねこ');
+    for (const enabled of [false, true]) {
+        await api(page, 'modifySettings', {
+            targets: [{
+                action: 'set',
+                path: 'dictionaries[0].enabled',
+                value: enabled,
+                scope: 'profile',
+                optionsContext: {depth: 0, url: page.url()},
+            }],
+            source: 'search-reading-test',
+        });
+        await expect(page.locator('#no-dictionaries')).toBeVisible({visible: !enabled});
+        await expect(parser).toHaveAttribute('data-parsed', 'true');
+        await expect(reading).toHaveText(enabled ? ['ねこ'] : []);
+    }
+    const input = page.locator('#search-textbox');
+    await input.fill('犬'.repeat(257));
+    await expect(page.locator('#dictionary-entries')).toBeEmpty();
+    await expect(page.locator('#query-parser-container')).toBeHidden();
+    await expect(parser).toHaveText('');
+    await input.fill('猫');
+    await expect(reading).toHaveText('ねこ');
+    await expect(page.locator('#dictionary-entries')).toContainText('cat');
+});
+
+test('MDX entry links retain significant whitespace through Back and Forward', async ({page, extensionId}) => {
+    const title = 'MDict literal links';
+    const base = 'chrome-extension://' + extensionId;
+    const target = '\u00a0猫\u00a0';
+    const mdx = makeMdictFixture([
+        {key: '犬', value: '<a href="entry://%C2%A0猫%C2%A0">linked cat</a>'},
+        {key: '猫', value: 'plain definition'},
+        {key: target, value: '@@@LINK=別名'},
+        {key: '別名', value: 'linked definition'},
+    ], {title, stripKey: 'No'});
+    await importFiles(page, base, [
+        {name: 'Links.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+    ], title);
+    await page.goto(base + '/search.html?query=犬');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    expect(JSON.stringify(await lookup(page, target))).toContain('linked definition');
+    const entries = page.locator('#dictionary-entries');
+    const link = entries.locator('a.gloss-link').filter({hasText: 'linked cat'});
+    await link.click();
+    await expect(entries).toContainText('linked definition');
+    await expect(entries).not.toContainText('plain definition');
+    await expect(page.locator('#search-textbox')).toHaveValue(target);
+    await page.evaluate(() => history.back());
+    await expect(link).toBeVisible();
+    await page.evaluate(() => history.forward());
+    await expect(entries).toContainText('linked definition');
+});
+
 test('MDX folder drop reserves Settings through the last MDD read and imports the pair once', async ({page, extensionId}) => {
     const title = 'MDict folder reservation';
     const png = makeFixturePng([20, 90, 180, 255]);

@@ -51,6 +51,26 @@ import {OptionToggleHotkeyHandler} from './option-toggle-hotkey-handler.js';
 import {QueryParser} from './query-parser.js';
 
 /**
+ * Inputs to the scanning parser that can change without switching profiles.
+ * Exclude presentation settings and potentially large dictionary stylesheets.
+ * @param {import('settings').ProfileOptions} options
+ * @returns {unknown}
+ */
+function getParsingLookupOptions(options) {
+    const {dictionaries, general, scanning, translation} = options;
+    return {
+        dictionaries: dictionaries.filter(({enabled}) => enabled).map(({name, partsOfSpeechFilter, useDeinflections}) => (
+            {name, partsOfSpeechFilter, useDeinflections}
+        )),
+        sortFrequencyDictionary: general.sortFrequencyDictionary,
+        sortFrequencyDictionaryOrder: general.sortFrequencyDictionaryOrder,
+        alphanumeric: scanning.alphanumeric,
+        searchResolution: translation.searchResolution,
+        textReplacements: translation.textReplacements,
+    };
+}
+
+/**
  * @augments EventDispatcher<import('display').Events>
  */
 export class Display extends EventDispatcher {
@@ -337,6 +357,11 @@ export class Display extends EventDispatcher {
         return this._query;
     }
 
+    /** @type {boolean} */
+    get wildcardsEnabled() {
+        return this._wildcardsEnabled;
+    }
+
     /** @type {string} */
     get fullQuery() {
         return this._fullQuery;
@@ -539,6 +564,12 @@ export class Display extends EventDispatcher {
         const {scanning: scanningOptions, sentenceParsing: sentenceParsingOptions} = options;
         this._optionsProfileId = profileId;
         this._ankiConnectionIdentity = typeof ankiConnectionIdentity === 'string' ? ankiConnectionIdentity : null;
+        if (
+            this._options !== null && options.parsing.enableScanningParser && this._queryParser.text.length > 0 &&
+            !deepEqual(getParsingLookupOptions(this._options), getParsingLookupOptions(options))
+        ) {
+            this._queryParser.invalidateText();
+        }
         this._options = options;
         this._dictionaryCssMediaResolver.prune(options.dictionaries);
 
@@ -648,6 +679,7 @@ export class Display extends EventDispatcher {
         this._elementOverflowController.clearElements();
         this._container.textContent = '';
         this._clearDictionaryCssMedia();
+        this._setQuery('', '', 0);
         this._setNoContentVisible(false);
         this._setNoDictionariesVisible(false);
     }
@@ -1618,6 +1650,8 @@ export class Display extends EventDispatcher {
                 source2,
                 (query) => this._application.api.termsFind(query, findDetails, optionsContext),
                 () => token === this._setContentToken,
+                null,
+                !wildcardsEnabled,
             ) :
             null;
         /** @type {Pick<import('translator').FindTermsResult, 'dictionaryEntries'|'dictionaryAvailability'>} */

@@ -171,6 +171,42 @@ test.for(['猫', '犬'])('history navigation parses %s once under the destinatio
     } finally { close(); }
 });
 
+test('same-profile lookup changes retire in-flight readings while cosmetic changes preserve them', async ({window: _window}) => {
+    const {display, backend, api, parser, close} = await setup();
+    const options = backend._getOptionsFull(false).profiles[0].options;
+    const older = /** @type {PromiseWithResolvers<import('api').ParseTextResultItem[]>} */ (Promise.withResolvers());
+    try {
+        options.general.stickySearchHeader = !options.general.stickySearchHeader;
+        await display.updateOptions();
+        expect(parser._queryParser.dataset.parsed).toBe('true');
+        expect(parser.needsTextUpdate).toBe(false);
+        api.parseText.mockReturnValueOnce(older.promise);
+        const parsing = parser.setText('猫');
+        options.dictionaries.push({
+            name: 'New reading',
+            enabled: true,
+            alias: '',
+            partsOfSpeechFilter: true,
+            useDeinflections: true,
+            allowSecondarySearches: false,
+            definitionsCollapsible: 'expanded',
+        });
+        await display.updateOptions();
+        older.resolve([parseResult('scan', 'obsolete')]);
+        await parsing;
+        expect(parser._queryParser.textContent).toBe('猫');
+        expect(parser._queryParser.dataset.parsed).toBe('false');
+        expect(parser.needsTextUpdate).toBe(true);
+        await parser.setText('猫');
+        options.dictionaries[0].styles = '.entry { color: red; }';
+        await display.updateOptions();
+        expect(parser.needsTextUpdate).toBe(false);
+        options.dictionaries[0].useDeinflections = false;
+        await display.updateOptions();
+        expect(parser.needsTextUpdate).toBe(true);
+    } finally { older.resolve([]); close(); }
+});
+
 test('a superseded preview never starts parsing after its options wait', async ({window: _window}) => {
     const {display, parser, api, close} = await setup();
     const token = /** @type {import('core').TokenObject} */ ({});
