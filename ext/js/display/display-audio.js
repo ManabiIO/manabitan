@@ -28,6 +28,9 @@ import {
 import {getRequiredAudioSourceList} from '../media/audio-downloader.js';
 import {AudioSystem} from '../media/audio-system.js';
 import {toError} from '../core/to-error.js';
+import {deferPromise} from '../core/utilities.js';
+
+const AUDIO_START_TIMEOUT_MS = 15000;
 
 export class DisplayAudio {
     /**
@@ -43,6 +46,8 @@ export class DisplayAudio {
         this._audioPlaying = null;
         /** @type {boolean} */
         this._audioPlayPending = false;
+        /** @type {?(() => void)} */
+        this._cancelAudioStart = null;
         /** @type {?import('core').TokenObject} */
         this._playbackToken = null;
         /** @type {?import('core').TokenString} */
@@ -245,6 +250,9 @@ export class DisplayAudio {
         const progressToken = this._playbackProgressToken;
         const audio = this._audioPlayPending ? this._audioPlaying : null;
         this._audioPlayPending = false;
+        const cancel = this._cancelAudioStart;
+        this._cancelAudioStart = null;
+        cancel?.();
         if (audio !== null) {
             // A pending play/resume promise is not already-started playback.
             this._audioPlaying = null;
@@ -795,14 +803,25 @@ export class DisplayAudio {
 
             this._audioPlaying = audio;
             this._audioPlayPending = true;
+            // Some engines never settle play(), even after pause(). Publish
+            // cancellation before play() can synchronously trigger a new request.
+            const cancelled = /** @type {import('core').DeferredPromiseDetails<boolean>} */ (deferPromise());
+            const cancel = () => cancelled.resolve(false);
+            this._cancelAudioStart = cancel;
+            const timer = setTimeout(cancel, AUDIO_START_TIMEOUT_MS);
             let started = false;
             try {
                 const playPromise = audio.play();
-                if (typeof playPromise !== 'undefined') { await playPromise; }
-                started = true;
+                started = typeof playPromise === 'undefined' || await Promise.race([
+                    playPromise.then(() => true),
+                    cancelled.promise,
+                ]);
             } catch (e) {
                 // A prepared recording is not necessarily playable: native
                 // play() can reject (for example until the next user gesture).
+            } finally {
+                clearTimeout(timer);
+                if (this._cancelAudioStart === cancel) { this._cancelAudioStart = null; }
             }
 
             if (this._playbackToken !== token) {

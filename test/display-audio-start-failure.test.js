@@ -280,3 +280,39 @@ test('failure cleanup cannot overwrite a reentrant winner or its button title', 
     expect(winnerAudio.pauses).toBe(0);
     expect(progress.size).toBe(0);
 });
+
+for (const action of ['timeout', 'stop', 'hide']) {
+    test(`pending playback settles on ${action} even when the browser never acknowledges pause`, async () => {
+        vi.useFakeTimers();
+        try {
+            const {player, sources, info, setCreate, progress, buttons} = setup();
+            /** @type {ReturnType<typeof deferred<void>>} */
+            const pending = deferred();
+            const audio = makeAudio(pending.promise);
+            setCreate(async () => info(audio));
+            const result = player._playAudio(0, 0, sources, null);
+            await flush();
+            expect(audio.plays).toBe(1);
+            expect(progress.size).toBe(1);
+            if (action === 'stop') { player.stopAudio(); }
+            if (action === 'hide') { player._onFrameVisibilityChange({value: false}); }
+            if (action === 'timeout') { await vi.advanceTimersByTimeAsync(15000); }
+            await flush();
+            expect(await Promise.race([result, Promise.resolve(null)])).toMatchObject({valid: false});
+            expect(buttons[0].title.includes('Could not play audio')).toBe(action === 'timeout');
+            expect(audio.pauses).toBe(1);
+            expect(progress.size).toBe(0);
+            expect(vi.getTimerCount()).toBe(0);
+
+            audio.play = async () => {};
+            expect((await player._playAudio(0, 0, sources, null)).valid).toBe(true);
+            pending.reject(new Error('Late playback rejection'));
+            await flush();
+            expect(player._audioPlaying).toBe(audio);
+            expect(audio.pauses).toBe(1);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+}
