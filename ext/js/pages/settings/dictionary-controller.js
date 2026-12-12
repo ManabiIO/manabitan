@@ -21,7 +21,7 @@ import {isDictionaryImportBusyError} from '../../core/dictionary-import-busy-err
 import {reportDiagnostics} from '../../core/diagnostics-reporter.js';
 import {EventListenerCollection} from '../../core/event-listener-collection.js';
 import {ExtensionError} from '../../core/extension-error.js';
-import {parseJson, readResponseJson} from '../../core/json.js';
+import {readResponseJson} from '../../core/json.js';
 import {log} from '../../core/log.js';
 import {toError} from '../../core/to-error.js';
 import {deferPromise} from '../../core/utilities.js';
@@ -36,6 +36,8 @@ const DICTIONARY_UPDATE_CHECK_TIMEOUT_MS = 15_000;
 /** @type {WeakMap<HTMLElement, number>} */
 const dictionaryModalGenerationByNode = new WeakMap();
 let nextDictionaryModalGeneration = 0;
+/** @type {WeakMap<HTMLElement, {dictionaries: import('settings').DictionaryOptions[], indices: number[]}>} */
+const dictionaryMoveSnapshot = new WeakMap();
 const MUTATION_CALLBACK_TIMEOUT_MS = 180_000;
 
 // Only the progress-aware import watchdog can declare a replacement timed out.
@@ -204,8 +206,12 @@ class DictionaryEntry {
         this._eventListeners.addEventListener(this._enabledCheckbox, 'settingChanged', this._onEnabledChanged.bind(this), false);
         this._eventListeners.addEventListener(this._menuButton, 'menuOpen', this._onMenuOpen.bind(this), false);
         this._eventListeners.addEventListener(this._menuButton, 'menuClose', this._onMenuClose.bind(this), false);
-        this._eventListeners.addEventListener(this._upButton, 'click', (() => { void this._move(-1); }).bind(this), false);
-        this._eventListeners.addEventListener(this._downButton, 'click', (() => { void this._move(1); }).bind(this), false);
+        this._eventListeners.addEventListener(this._upButton, 'click', () => {
+            void this._move(-1).catch((error) => { log.error(error); });
+        }, false);
+        this._eventListeners.addEventListener(this._downButton, 'click', () => {
+            void this._move(1).catch((error) => { log.error(error); });
+        }, false);
         this._eventListeners.addEventListener(this._outdatedButton, 'click', this._onOutdatedButtonClick.bind(this), false);
         this._eventListeners.addEventListener(this._integrityButtonCheck, 'click', this._onIntegrityButtonClick.bind(this), false);
         this._eventListeners.addEventListener(this._integrityButtonWarning, 'click', this._onIntegrityButtonClick.bind(this), false);
@@ -283,6 +289,7 @@ class DictionaryEntry {
      */
     setEnabled(value) {
         this._enabledCheckbox.checked = value;
+        this._titleContainer.dataset.enabled = String(value);
     }
 
     /** @param {string | null} url */
@@ -436,7 +443,7 @@ class DictionaryEntry {
                 this._showDetails();
                 break;
             case 'moveTo':
-                void this._showMoveToModal();
+                void this._showMoveToModal().catch((error) => { log.error(error); });
                 break;
             case 'rename':
                 void this._showRenameModal();
@@ -466,7 +473,7 @@ class DictionaryEntry {
     _onEnabledChanged(e) {
         const {detail: {value}} = e;
         this._titleContainer.dataset.enabled = `${value}`;
-        void this._dictionaryController.updateDictionariesEnabled();
+        void this._dictionaryController.updateDictionariesEnabled().catch((error) => { log.error(error); });
     }
 
     /** */
@@ -641,9 +648,15 @@ class DictionaryEntry {
         if (
             settingsController.getOptionsContext().profileId !== optionsContext.profileId ||
             optionsContext.profileId !== this._profileId ||
+            this._nodes.length === 0 ||
             !this.matchesSettingsSnapshot(options.dictionaries[this._index])
         ) { return; }
-        void this._dictionaryController.moveDictionaryOptions(this._index, this._index + offset, this._profileId, options.dictionaries);
+        const indices = this._dictionaryController.getVisibleDictionaryIndices(this._profileId, options.dictionaries);
+        if (indices === null) { return; }
+        const position = indices.indexOf(this._index);
+        const target = indices[position + offset];
+        if (position < 0 || typeof target === 'undefined') { return; }
+        await this._dictionaryController.moveDictionaryOptions(this._index, target, this._profileId, options.dictionaries);
     }
 
     /**
@@ -669,9 +682,11 @@ class DictionaryEntry {
     /** */
     async _showMoveToModal() {
         const {title} = this._dictionaryInfo;
-        const count = this._dictionaryController.dictionaryOptionCount;
         const modal = this._dictionaryController.modalController.getModal('dictionary-move-location');
         if (modal === null) { return; }
+        const generation = ++nextDictionaryModalGeneration;
+        dictionaryModalGenerationByNode.set(modal.node, generation);
+        dictionaryMoveSnapshot.delete(modal.node);
         // eslint-disable-next-line no-underscore-dangle
         const settingsController = this._dictionaryController._settingsController;
         const optionsContext = settingsController.getOptionsContext();
@@ -679,19 +694,24 @@ class DictionaryEntry {
         if (
             settingsController.getOptionsContext().profileId !== optionsContext.profileId ||
             optionsContext.profileId !== this._profileId ||
+            this._nodes.length === 0 ||
             !this.matchesSettingsSnapshot(options.dictionaries[this._index])
         ) { return; }
+        if (dictionaryModalGenerationByNode.get(modal.node) !== generation) { return; }
+        const indices = this._dictionaryController.getVisibleDictionaryIndices(this._profileId, options.dictionaries);
+        if (indices === null) { return; }
+        const position = indices.indexOf(this._index);
+        if (position < 0) { return; }
         /** @type {HTMLInputElement} */
         const input = querySelectorNotNull(modal.node, '#dictionary-move-location');
         /** @type {HTMLElement} */
         const titleNode = querySelectorNotNull(modal.node, '.dictionary-title');
 
         this._setModalDictionaryRow(modal.node);
-        modal.node.dataset.index = `${this._index}`;
-        modal.node.dataset.dictionaryOrderSnapshot = JSON.stringify(options.dictionaries);
+        dictionaryMoveSnapshot.set(modal.node, {dictionaries: options.dictionaries, indices});
         titleNode.textContent = title;
-        input.value = `${this._index + 1}`;
-        input.max = `${count}`;
+        input.value = String(position + 1);
+        input.max = String(indices.length);
 
         modal.setVisible(true);
     }
@@ -873,6 +893,8 @@ export class DictionaryController {
         this._dictionaryEntries = [];
         /** @type {?import('core').TokenObject} */
         this._databaseStateToken = null;
+        /** @type {import('core').TokenObject|null} */
+        this._enabledRefreshToken = null;
         /** @type {?import('core').TokenObject} */
         this._entriesUpdateToken = null;
         /** @type {?import('core').TokenObject} */
@@ -919,6 +941,22 @@ export class DictionaryController {
     /** @type {number} */
     get dictionaryOptionCount() {
         return this._dictionaryEntries.length;
+    }
+
+    /**
+     * Map the displayed order to the original profile positions. Multiple aliases
+     * may refer to one installation, and some saved rows have no installation.
+     * @param {string} profileId
+     * @param {import('settings').DictionaryOptions[]} dictionaries
+     * @returns {number[]|null}
+     */
+    getVisibleDictionaryIndices(profileId, dictionaries) {
+        const indices = [];
+        for (const entry of this._dictionaryEntries) {
+            if (entry.settingsProfileId !== profileId || !entry.matchesSettingsSnapshot(dictionaries[entry.settingsIndex])) { return null; }
+            indices.push(entry.settingsIndex);
+        }
+        return indices;
     }
 
     /** */
@@ -1147,9 +1185,14 @@ export class DictionaryController {
 
     /** */
     async updateDictionariesEnabled() {
+        /** @type {import('core').TokenObject} */
+        const token = {};
+        this._enabledRefreshToken = token;
+        const entries = this._dictionaryEntries;
         const optionsContext = this._settingsController.getOptionsContext();
         const options = await this._settingsController.getOptions();
         if (this._settingsController.getOptionsContext().index !== optionsContext.index || this._settingsController.getOptionsContext().profileId !== optionsContext.profileId) { return; }
+        if (this._enabledRefreshToken !== token || this._dictionaryEntries !== entries) { return; }
         this._updateDictionariesEnabledWarnings(options);
     }
 
@@ -1352,7 +1395,10 @@ export class DictionaryController {
         const allCheckbox = /** @type {HTMLInputElement} */ (this._allCheckbox);
         const value = allCheckbox.checked;
         allCheckbox.checked = !value;
-        void this._setAllDictionariesEnabled(value);
+        void this._setAllDictionariesEnabled(value).catch((error) => {
+            this._showMutationError(toError(error));
+            void this.updateDictionariesEnabled().catch((refreshError) => { log.error(refreshError); });
+        });
     }
 
     /**
@@ -1462,26 +1508,22 @@ export class DictionaryController {
      */
     _updateDictionariesEnabledWarnings(options, notifyPreview = true) {
         const {dictionaries} = options;
-        let enabledDictionaryCountValid = 0;
-        let enabledDictionaryCount = 0;
-        const dictionaryCount = dictionaries.length;
-        if (this._dictionaries !== null) {
-            const enabledDictionaries = new Set();
-            for (const {name, enabled} of dictionaries) {
-                if (enabled) {
-                    ++enabledDictionaryCount;
-                    enabledDictionaries.add(name);
-                }
-            }
-
-            for (const {title} of this._dictionaries) {
-                if (enabledDictionaries.has(title)) {
-                    ++enabledDictionaryCountValid;
-                }
+        this._enabledRefreshToken = null;
+        const installed = new Set(this._dictionaries?.map(({title}) => title));
+        const enabledTitles = new Set();
+        let visibleRows = 0;
+        let enabledRows = 0;
+        for (const {name, enabled} of dictionaries) {
+            if (!installed.has(name)) { continue; }
+            ++visibleRows;
+            if (enabled) {
+                ++enabledRows;
+                enabledTitles.add(name);
             }
         }
 
-        const hasEnabledDictionary = (enabledDictionaryCountValid > 0);
+        // Count installations once, but treat aliases as separate checkboxes.
+        const hasEnabledDictionary = enabledTitles.size > 0;
         if (hasEnabledDictionary && notifyPreview) {
             this._settingsController.trigger('dictionaryEnabled', {});
         }
@@ -1490,14 +1532,16 @@ export class DictionaryController {
         }
 
         if (this._dictionaryEnabledCountNode !== null) {
-            this._dictionaryEnabledCountNode.textContent = `${enabledDictionaryCountValid}`;
+            this._dictionaryEnabledCountNode.textContent = String(enabledTitles.size);
         }
 
-        /** @type {HTMLInputElement} */ (this._allCheckbox).checked = (enabledDictionaryCount >= dictionaryCount);
+        this._allCheckbox.checked = visibleRows > 0 && enabledRows === visibleRows;
+        this._allCheckbox.indeterminate = enabledRows > 0 && enabledRows < visibleRows;
+        this._allCheckbox.disabled = visibleRows === 0;
 
-        const entries = this._dictionaryEntries;
-        for (let i = 0, ii = Math.min(entries.length, dictionaryCount); i < ii; ++i) {
-            entries[i].setEnabled(dictionaries[i].enabled);
+        for (const entry of this._dictionaryEntries) {
+            const row = dictionaries[entry.settingsIndex];
+            if (row?.name === entry.dictionaryTitle) { entry.setEnabled(row.enabled); }
         }
     }
 
@@ -1570,29 +1614,23 @@ export class DictionaryController {
     /** */
     _onDictionaryMoveButtonClick() {
         const modal = /** @type {import('./modal.js').Modal} */ (this._modalController.getModal('dictionary-move-location'));
-        const index = modal.node.dataset.index ?? '';
-        const indexNumber = Number.parseInt(index, 10);
-        if (Number.isNaN(indexNumber)) { return; }
-        const profileId = modal.node.dataset.dictionaryRowProfileId;
         const ownership = getDictionaryRowOwnership(modal.node);
-        const entriesString = modal.node.dataset.dictionaryOrderSnapshot;
-        if (typeof profileId !== 'string' || ownership === void 0 || ownership.profileId !== profileId || typeof entriesString !== 'string' || this._settingsController.getOptionsContext().profileId !== profileId) { return; }
-        let expectedEntries;
-        try {
-            expectedEntries = parseJson(entriesString);
-        } catch {
-            return;
-        }
-        if (!Array.isArray(expectedEntries) || indexNumber < 0 || indexNumber >= expectedEntries.length) { return; }
+        const snapshot = dictionaryMoveSnapshot.get(modal.node);
+        if (!ownership || !snapshot || this._settingsController.getOptionsContext().profileId !== ownership.profileId) { return; }
+        const {dictionaries, indices} = snapshot;
+        const current = this.getVisibleDictionaryIndices(ownership.profileId, dictionaries);
+        if (!current || current.length !== indices.length || current.some((index, i) => index !== indices[i])) { return; }
 
         /** @type {HTMLInputElement} */
-        const targetStringInput = querySelectorNotNull(document, '#dictionary-move-location');
-        const targetString = targetStringInput.value;
-        const target = Number.parseInt(targetString, 10) - 1;
-
-        if (!Number.isFinite(target) || !Number.isFinite(indexNumber) || indexNumber === target) { return; }
-
-        void this.moveDictionaryOptions(indexNumber, target, profileId, expectedEntries);
+        const input = querySelectorNotNull(modal.node, '#dictionary-move-location');
+        const position = input.valueAsNumber - 1;
+        if (!Number.isInteger(position) || position < 0 || position >= indices.length) { return; }
+        const target = indices[position];
+        if (ownership.index === target) { return; }
+        dictionaryMoveSnapshot.delete(modal.node);
+        void this.moveDictionaryOptions(ownership.index, target, ownership.profileId, dictionaries).catch((error) => {
+            this._showMutationError(toError(error));
+        });
     }
 
     /** */
@@ -2358,23 +2396,27 @@ export class DictionaryController {
      * @param {boolean} value
      */
     async _setAllDictionariesEnabled(value) {
+        const entries = this._dictionaryEntries;
         const optionsContext = this._settingsController.getOptionsContext();
         const options = await this._settingsController.getOptions();
-        if (this._settingsController.getOptionsContext().index !== optionsContext.index || this._settingsController.getOptionsContext().profileId !== optionsContext.profileId) { return; }
-        const {dictionaries} = options;
+        if (entries !== this._dictionaryEntries || this._settingsController.getOptionsContext().index !== optionsContext.index || this._settingsController.getOptionsContext().profileId !== optionsContext.profileId) { return; }
 
-        /** @type {import('settings-modifications').Modification[]} */
-        const targets = [];
-        for (let i = 0, ii = dictionaries.length; i < ii; ++i) {
-            targets.push({
-                action: 'setDictionaryField',
-                profileId: optionsContext.profileId ?? '',
-                index: i,
-                expectedEntry: structuredClone(dictionaries[i]),
-                field: 'enabled',
-                value,
-            });
+        const profileId = optionsContext.profileId ?? '';
+        const indices = this.getVisibleDictionaryIndices(profileId, options.dictionaries);
+        if (indices === null) {
+            await this._settingsController.refresh();
+            return;
         }
+        if (indices.length === 0) { return; }
+        /** @type {import('settings-modifications').Modification[]} */
+        const targets = indices.map((index) => ({
+            action: 'setDictionaryField',
+            profileId,
+            index,
+            expectedEntry: structuredClone(options.dictionaries[index]),
+            field: 'enabled',
+            value,
+        }));
         const results = await this._settingsController.modifyProfileSettings(targets);
         if (results.some(({error, result}) => typeof error !== 'undefined' || (result !== null && typeof result === 'object' && /** @type {{stale?: unknown}} */ (result).stale === true))) {
             await this._settingsController.refresh();

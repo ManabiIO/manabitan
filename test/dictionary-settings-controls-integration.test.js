@@ -1,5 +1,6 @@
 /* Integration coverage for the shipped dictionary settings renderers. */
 import {describe, expect, vi} from 'vitest';
+import {deferPromise} from '../ext/js/core/utilities.js';
 import {createDomTest} from './fixtures/dom-test.js';
 import {createDictionarySettingsHarness, dictionaryRow} from './fixtures/dictionary-settings-harness.js';
 
@@ -298,4 +299,120 @@ describe('real dictionary settings controls', () => {
             expect(update.mock.calls.map(([, url]) => url)).toEqual([updateUrl, updateUrl, 'https://example.invalid/kanjidic.zip']);
         } finally { h.cleanup(); }
     });
+});
+
+domTest('All definitions uses only displayed term and kanji rows, preserving hidden preferences', async ({window}) => {
+    vi.stubGlobal('document', window.document);
+    const h = await createDictionarySettingsHarness(window, [
+        dictionaryRow('Frequency', {definitionsCollapsible: 'collapsed'}),
+        dictionaryRow('Terms', {definitionsCollapsible: 'expanded'}),
+        dictionaryRow('Absent'),
+        dictionaryRow('Kanji', {definitionsCollapsible: 'expanded'}),
+    ]);
+    try {
+        const metadata = h.collapsible._dictionaryInfoMap;
+        metadata.delete('Absent');
+        metadata.set('Frequency', /** @type {import('dictionary-importer').Summary} */ (/** @type {unknown} */ ({revision: '1', counts: {termMeta: {total: 1}}})));
+        metadata.set('Kanji', /** @type {import('dictionary-importer').Summary} */ (/** @type {unknown} */ ({revision: '1', counts: {kanji: {total: 1}}})));
+        await h.collapsible._onDictionarySettingsReordered();
+        expect(h.collapsible._selects).toHaveLength(2);
+        expect.soft(h.collapsible._allSelect?.value).toBe('expanded');
+        await h.collapsible._setDefinitionsCollapsibleAll('force-expanded');
+        expect(h.getRows().map((row) => row.definitionsCollapsible)).toEqual(['collapsed', 'force-expanded', 'not-collapsible', 'force-expanded']);
+        metadata.clear();
+        await h.collapsible._onDictionarySettingsReordered();
+        expect(h.collapsible._allSelect?.disabled).toBe(true);
+    } finally { h.cleanup(); }
+});
+
+domTest('All enabled ignores absent settings rows and keeps duplicate aliases at their real indexes', async ({window}) => {
+    vi.stubGlobal('document', window.document);
+    const h = await createDictionarySettingsHarness(window, [
+        dictionaryRow('Missing', {enabled: false}),
+        dictionaryRow('Terms', {alias: 'first'}),
+        dictionaryRow('Terms', {alias: 'second'}),
+    ]);
+    try {
+        const all = /** @type {HTMLInputElement} */ (window.document.querySelector('#all-dictionaries-enabled'));
+        const controller = h.dictionary;
+        Reflect.deleteProperty(controller, '_updateDictionariesEnabledWarnings');
+        Object.assign(controller, {
+            _allCheckbox: all,
+            _dictionaryEnabledCountNode: null,
+            _noDictionariesEnabledWarnings: [],
+            _dictionaries: [{title: 'Terms', revision: '1', version: 3, importSuccess: true}],
+        });
+        controller._updateCurrentEntries(await h.settings.getOptions());
+        await h.generic.refresh();
+        await controller.updateDictionariesEnabled();
+        const checks = [...window.document.querySelectorAll('.dictionary-enabled')].map((input) => /** @type {HTMLInputElement} */ (input));
+        expect.soft(checks.map(({checked}) => checked)).toEqual([true, true]);
+        expect.soft(all.checked).toBe(true);
+        await controller._setAllDictionariesEnabled(false);
+        expect.soft([...window.document.querySelectorAll('.dictionary-item-title-container[data-enabled]')].map((node) => /** @type {HTMLElement} */ (node).dataset.enabled)).toEqual(['false', 'false']);
+        await controller._setAllDictionariesEnabled(true);
+        expect(h.getRows().map(({enabled}) => enabled)).toEqual([false, true, true]);
+    } finally { h.cleanup(); }
+});
+
+domTest('arrows and Move to use visible positions when an unavailable dictionary separates aliases', async ({window}) => {
+    vi.stubGlobal('document', window.document);
+    const h = await createDictionarySettingsHarness(window, [
+        dictionaryRow('Book', {alias: 'Primary'}),
+        dictionaryRow('Missing'),
+        dictionaryRow('Book', {alias: 'Secondary'}),
+    ]);
+    try {
+        const controller = h.dictionary;
+        Reflect.set(controller, '_dictionaries', [{title: 'Book', revision: '1', version: 3, importSuccess: true}]);
+        controller._updateCurrentEntries(await h.settings.getOptions());
+        const aliases = () => h.getRows().filter(({name}) => name === 'Book').map(({alias}) => alias);
+        const input = /** @type {HTMLInputElement} */ (window.document.querySelector('#dictionary-move-location'));
+        await controller._dictionaryEntries[1]._showMoveToModal();
+        expect.soft(input.value).toBe('2');
+        expect(input.max).toBe('2');
+        await controller._dictionaryEntries[0]._move(1);
+        await vi.waitFor(() => expect(aliases()).toEqual(['Secondary', 'Primary']));
+        await controller._dictionaryEntries[1]._showMoveToModal();
+        input.value = '1.5';
+        controller._onDictionaryMoveButtonClick();
+        expect(h.modifySettings).toHaveBeenCalledTimes(1);
+        input.value = '1';
+        controller._onDictionaryMoveButtonClick();
+        await vi.waitFor(() => expect(aliases()).toEqual(['Primary', 'Secondary']));
+        expect(h.getRows().find(({name}) => name === 'Missing')).toEqual(dictionaryRow('Missing'));
+    } finally { h.cleanup(); }
+});
+
+domTest('a delayed Move to dialog cannot replace the most recently opened row', async ({window}) => {
+    vi.stubGlobal('document', window.document);
+    const h = await createDictionarySettingsHarness(window, [dictionaryRow('Older'), dictionaryRow('Newer')]);
+    try {
+        const options = await h.settings.getOptions();
+        const read = /** @type {import('core').DeferredPromiseDetails<import('settings').ProfileOptions>} */ (deferPromise());
+        vi.spyOn(h.settings, 'getOptions').mockReturnValueOnce(read.promise);
+        const older = h.dictionary._dictionaryEntries[0]._showMoveToModal();
+        await h.dictionary._dictionaryEntries[1]._showMoveToModal();
+        read.resolve(options);
+        await older;
+        expect(window.document.querySelector('#dictionary-move-location-modal .dictionary-title')?.textContent).toBe('Newer');
+        expect(/** @type {HTMLInputElement} */ (window.document.querySelector('#dictionary-move-location')).value).toBe('2');
+    } finally { h.cleanup(); }
+});
+
+domTest('a bulk action started on an old render never changes replacement rows', async ({window}) => {
+    vi.stubGlobal('document', window.document);
+    const h = await createDictionarySettingsHarness(window, [dictionaryRow('Book')]);
+    try {
+        const options = await h.settings.getOptions();
+        const read = /** @type {import('core').DeferredPromiseDetails<import('settings').ProfileOptions>} */ (deferPromise());
+        vi.spyOn(h.settings, 'getOptions').mockReturnValueOnce(read.promise).mockReturnValueOnce(read.promise);
+        const toggle = h.dictionary._setAllDictionariesEnabled(false);
+        const collapse = h.collapsible._setDefinitionsCollapsibleAll('expanded');
+        h.dictionary._updateCurrentEntries(options);
+        h.collapsible._onOptionsChanged({options, optionsContext: h.settings.getOptionsContext()});
+        read.resolve(options);
+        await Promise.all([toggle, collapse]);
+        expect(h.modifySettings).not.toHaveBeenCalled();
+    } finally { h.cleanup(); }
 });

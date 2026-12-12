@@ -6,6 +6,7 @@
 import {afterEach, describe, expect, test, vi} from 'vitest';
 import {deferPromise} from '../ext/js/core/utilities.js';
 import {log} from '../ext/js/core/log.js';
+import {createDictionaryRowOwnership} from '../ext/js/pages/settings/dictionary-row-ownership.js';
 import {CollapsibleDictionaryController} from '../ext/js/pages/settings/collapsible-dictionary-controller.js';
 
 /**
@@ -84,6 +85,7 @@ describe('collapsible dictionary asynchronous settings refresh', () => {
         let profileIndex = 0;
         const {controller} = createHarness(async () => options, () => profileIndex);
         const previous = {value: 'collapsed'};
+        createDictionaryRowOwnership(/** @type {HTMLSelectElement} */ (previous), '', 0, options.dictionaries[0]);
         Reflect.set(controller, '_selects', [previous]);
         const mutate = vi.fn(() => deferred.promise);
         Reflect.set(Reflect.get(controller, '_settingsController'), 'modifyProfileSettings', mutate);
@@ -103,6 +105,7 @@ describe('collapsible dictionary asynchronous settings refresh', () => {
         }));
         const {controller} = createHarness(async () => options);
         const select = {value: 'collapsed'};
+        createDictionaryRowOwnership(/** @type {HTMLSelectElement} */ (select), '', 0, options.dictionaries[0]);
         Reflect.set(controller, '_selects', [select]);
         const mutate = vi.fn(async () => []);
         Reflect.set(Reflect.get(controller, '_settingsController'), 'modifyProfileSettings', mutate);

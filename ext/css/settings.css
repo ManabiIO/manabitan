@@ -2495,6 +2495,10 @@ button.hotkey-list-item-enabled-button[data-scope-count='0'] {
     align-items: center;
     border-top: var(--thin-border-size) solid var(--separator-color2);
 }
+#all-dictionaries-enabled:indeterminate+.toggle-body>.toggle-knob {
+    transform: translateX(0.5em);
+    background-color: var(--accent-color);
+}
 .dictionary-item-enabled-toggle-container {
     margin-right: 0.5em;
 }
@@ -2510,7 +2514,7 @@ button.hotkey-list-item-enabled-button[data-scope-count='0'] {
     color: inherit;
     transition: color var(--animation-duration) ease-in-out;
 }
-.dictionary-item[data-enabled=false] .dictionary-title {
+.dictionary-item-title-container[data-enabled=false] .dictionary-title {
     color: var(--text-color-light2);
 }
 .dictionary-outdated-button,

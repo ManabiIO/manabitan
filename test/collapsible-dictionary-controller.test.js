@@ -16,6 +16,7 @@
  */
 
 import {describe, expect, test, vi} from 'vitest';
+import {createDictionaryRowOwnership} from '../ext/js/pages/settings/dictionary-row-ownership.js';
 import {CollapsibleDictionaryController} from '../ext/js/pages/settings/collapsible-dictionary-controller.js';
 
 /**
@@ -92,6 +93,9 @@ describe('CollapsibleDictionaryController database updates', () => {
             modifyProfileSettings,
         });
         Reflect.set(controller, '_allSelect', allSelect);
+        for (const [index, select] of selects.entries()) {
+            createDictionaryRowOwnership(/** @type {HTMLSelectElement} */ (select), '', index, options.dictionaries[index]);
+        }
         Reflect.set(controller, '_selects', selects);
 
         await expect(controller._setDefinitionsCollapsibleAll('collapsed')).rejects.toThrow('save failed');
