@@ -1120,14 +1120,25 @@ function migrateCssSelectorSegment(selector, glossaryRootSelector) {
                     expectTagName = false;
                     continue;
                 }
-                if (SELECTOR_LIST_PSEUDO_CLASSES.has(pseudoName) && selector[pseudo.endIndex] === '(') {
+                const positional = pseudoName === 'nth-child' || pseudoName === 'nth-last-child';
+                if ((positional || SELECTOR_LIST_PSEUDO_CLASSES.has(pseudoName)) && selector[pseudo.endIndex] === '(') {
                     const functionContent = readCssParenthesizedContent(selector, pseudo.endIndex);
                     if (functionContent !== null) {
-                        const migratedContent = splitCssSelectorList(functionContent.content)
+                        // In :nth-child(An+B of S), only S is a selector list.
+                        const {content} = functionContent;
+                        const prefix = positional ? /^[a-z0-9+\-\t\n\f\r ]+?[\t\n\f\r ]of[\t\n\f\r ]+/iu.exec(content)?.[0] : '';
+                        if (typeof prefix === 'undefined') {
+                            parts.push(selector.slice(index, functionContent.endIndex));
+                            index = functionContent.endIndex;
+                            expectTagName = false;
+                            continue;
+                        }
+                        const migratedContent = splitCssSelectorList(content.slice(prefix.length))
                             .map((item) => migrateCssSelector(item, glossaryRootSelector))
                             .join(', ');
                         parts.push(
                             selector.slice(index, pseudo.endIndex + 1),
+                            prefix,
                             migratedContent,
                             ')',
                         );
@@ -1230,7 +1241,21 @@ function migrateCssSelectorSegment(selector, glossaryRootSelector) {
  * @returns {string}
  */
 function migrateCssSelector(selector, glossaryRootSelector) {
-    const migrated = splitSelectorByCombinators(trimCssWhitespace(selector)).map((part) => {
+    const parts = splitSelectorByCombinators(trimCssWhitespace(selector));
+    // HTML fragments have a single glossary root for both html and body.
+    // Join the two predicates on that element, retaining their cascade weight.
+    if (/^(?:html|:root)$/iu.test(parts[0])) {
+        let index = 1;
+        if (isCssWhitespace(parts[index]?.[0])) { ++index; }
+        if (parts[index] === '>') {
+            ++index;
+            if (isCssWhitespace(parts[index]?.[0])) { ++index; }
+        }
+        if (index > 1 && readCssIdentifier(parts[index] ?? '', 0).value?.toLowerCase() === 'body') {
+            parts.splice(1, index - 1);
+        }
+    }
+    const migrated = parts.map((part) => {
         if (trimCssWhitespace(part).length === 0 || ['>', '+', '~'].includes(part)) { return part; }
         return migrateCssSelectorSegment(part, glossaryRootSelector);
     }).join('');
@@ -1437,7 +1462,8 @@ function rewriteCssRuleSelectors(stylesheet, glossaryRootSelector, scopeSelector
                 const prelude = stylesheet.slice(preludeStart, cursor);
                 const blockEnd = findMatchingCssBrace(stylesheet, cursor);
                 let body = stylesheet.slice(cursor + 1, blockEnd);
-                const stripped = trimCssWhitespace(prelude);
+                // Ignore punctuation inside comments before splitting selector lists.
+                const stripped = trimCssWhitespace(stripCssCommentsOutsideStrings(prelude));
                 if (stripped.startsWith('@')) {
                     const atRuleName = stripped.slice(1).split(/[\t\n\f\r (]/u, 1)[0].toLowerCase();
                     if (['media', 'supports', 'layer', 'container', 'document'].includes(atRuleName)) {
@@ -1447,7 +1473,7 @@ function rewriteCssRuleSelectors(stylesheet, glossaryRootSelector, scopeSelector
                 } else {
                     const migratedSelectors = [];
                     const seen = new Set();
-                    for (const part of splitCssSelectorList(prelude)) {
+                    for (const part of splitCssSelectorList(stripped)) {
                         let migrated = migrateCssSelector(part, glossaryRootSelector);
                         if (scopeSelectors && migrated.length > 0) {
                             migrated = scopeCssSelectorSubject(migrated, glossaryRootSelector);
@@ -1621,6 +1647,10 @@ function stripCssCommentsOutsideStrings(value) {
             } else if (character === quote) {
                 quote = '';
             }
+            continue;
+        }
+        if (character === '\\') {
+            ++index;
             continue;
         }
         if (character === '"' || character === "'") {
