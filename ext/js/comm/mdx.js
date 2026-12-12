@@ -324,22 +324,22 @@ export class Mdx {
                             return;
                         }
                         if (message.action === 'progress') {
-                            const {details} = message.params;
+                            const progress = message.params.details;
                             // Upload belongs to this client. The worker counts entries,
                             // then archive bytes, with one fixed total per stage.
                             if (
-                                details.stage === 'upload' ||
+                                progress.stage === 'upload' ||
                                 (lastWorkerProgress !== null && (
-                                    lastWorkerProgress.stage === details.stage ?
-                                        details.total !== lastWorkerProgress.total || details.completed < lastWorkerProgress.completed :
+                                    lastWorkerProgress.stage === progress.stage ?
+                                        progress.total !== lastWorkerProgress.total || progress.completed < lastWorkerProgress.completed :
                                         lastWorkerProgress.stage === 'download'
                                 ))
                             ) {
                                 fail(new Error('MDX conversion worker returned invalid progress'));
                                 return;
                             }
-                            lastWorkerProgress = {...details};
-                            reportProgress(details);
+                            lastWorkerProgress = {...progress};
+                            reportProgress(progress);
                             return;
                         }
                         const {error = '', result} = message.params;
