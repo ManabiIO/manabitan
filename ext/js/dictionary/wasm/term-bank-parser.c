@@ -31,13 +31,13 @@
 #define EXPERIMENT_FAST_GLOSSARY_NORMALIZATION 16u
 #define VALIDATED_GLOSSARY_REUSE_PROBE_BUDGET 4u
 #define VALIDATED_GLOSSARY_REUSE_ADMISSION_MATCHES 4u
-#define VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES 512u
+#define VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES 128u
 #define INTERLEAVED_GLOSSARY_MAX_PREVIOUS_BYTES 4096u
 #define INTERLEAVED_GLOSSARY_MAX_SEPARATOR_BYTES 512u
 /* Key lengths use every uint16 value; the null sentinel applies to IDs only. */
 #define MAX_INTERNED_KEY_BYTES 0xffffu
 #ifndef RECENT_CONTENT_DEDUP_WINDOW
-#define RECENT_CONTENT_DEDUP_WINDOW 4u
+#define RECENT_CONTENT_DEDUP_WINDOW 8u
 #endif
 
 extern unsigned char __heap_base;
@@ -59,14 +59,68 @@ void* memcpy(void* dest, const void* source, unsigned long count) {
 int32_t term_bank_inflate(const uint8_t* input, uint32_t input_length, uint8_t* output, uint32_t output_length);
 static uint32_t crc32_table[16][256];
 static uint32_t crc32_table_initialized = 0u;
-#define CRC32_BRAID_THRESHOLD 262144u
 
-static uint32_t crc32_read_u32_le(const uint8_t* data) {
-    return
-        (uint32_t)data[0] |
-        ((uint32_t)data[1] << 8u) |
-        ((uint32_t)data[2] << 16u) |
-        ((uint32_t)data[3] << 24u);
+static inline uint32_t crc32_read_u32_le(const uint8_t* data) {
+    uint32_t value;
+    __builtin_memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+/* Apply a polynomial operator in the reflected IEEE CRC representation. The
+ * identity is bit 31; one step multiplies by x modulo the CRC polynomial. */
+static uint32_t crc32_multiply_mod(uint32_t a, uint32_t b) {
+    uint32_t result = 0u;
+    for (uint32_t bit = 0x80000000u; bit != 0u; bit >>= 1u) {
+        if ((a & bit) != 0u) { result ^= b; }
+        b = (b >> 1u) ^ ((b & 1u) != 0u ? 0xedb88320u : 0u);
+    }
+    return result;
+}
+
+typedef struct {
+    uint32_t length;
+    uint32_t table[8][16];
+} Crc32Shift;
+
+// These powers depend only on the CRC polynomial, not on imported content.
+// Build them once instead of repeating the same squarings for every length.
+static uint32_t crc32_shift_powers[32];
+static uint32_t crc32_shift_powers_initialized;
+
+static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
+    if (crc32_shift_powers_initialized == 0u) {
+        crc32_shift_powers[0] = 0x00800000u; /* x^8: advance one byte. */
+        for (uint32_t i = 1u; i < 32u; ++i) {
+            crc32_shift_powers[i] = crc32_multiply_mod(crc32_shift_powers[i - 1u], crc32_shift_powers[i - 1u]);
+        }
+        crc32_shift_powers_initialized = 1u;
+    }
+    uint32_t factor = 0x80000000u;
+    for (uint32_t remaining = length, bit = 0u; remaining != 0u; remaining >>= 1u, ++bit) {
+        if ((remaining & 1u) != 0u) { factor = crc32_multiply_mod(factor, crc32_shift_powers[bit]); }
+    }
+    uint32_t basis[32];
+    basis[31] = factor;
+    for (uint32_t i = 31u; i > 0u; --i) {
+        const uint32_t previous = basis[i];
+        basis[i - 1u] = (previous >> 1u) ^ ((previous & 1u) != 0u ? 0xedb88320u : 0u);
+    }
+    for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
+        shift->table[nibble][0] = 0u;
+        for (uint32_t value = 1u; value < 16u; ++value) {
+            const uint32_t bit = (uint32_t)__builtin_ctz(value);
+            shift->table[nibble][value] =
+                shift->table[nibble][value & (value - 1u)] ^ basis[nibble * 4u + bit];
+        }
+    }
+    shift->length = length;
+}
+
+static inline uint32_t crc32_shift(const Crc32Shift* shift, uint32_t crc) {
+    return shift->table[0][crc & 15u] ^ shift->table[1][(crc >> 4u) & 15u] ^
+        shift->table[2][(crc >> 8u) & 15u] ^ shift->table[3][(crc >> 12u) & 15u] ^
+        shift->table[4][(crc >> 16u) & 15u] ^ shift->table[5][(crc >> 20u) & 15u] ^
+        shift->table[6][(crc >> 24u) & 15u] ^ shift->table[7][crc >> 28u];
 }
 
 static __attribute__((always_inline)) inline uint32_t crc32_step16(const uint8_t* data, uint32_t crc) {
@@ -94,6 +148,28 @@ static __attribute__((always_inline)) inline uint32_t crc32_step16(const uint8_t
         crc32_table[0][fourth >> 24u];
 }
 
+static __attribute__((always_inline)) inline uint32_t crc32_tail_bytes(const uint8_t* data, uint32_t length, uint32_t offset, uint32_t crc) {
+    if (length - offset >= 8u) {
+        const uint32_t lo = crc ^ crc32_read_u32_le(data + offset);
+        const uint32_t hi = crc32_read_u32_le(data + offset + 4u);
+        crc = crc32_table[7][lo & 0xffu] ^ crc32_table[6][(lo >> 8u) & 0xffu] ^
+            crc32_table[5][(lo >> 16u) & 0xffu] ^ crc32_table[4][lo >> 24u] ^
+            crc32_table[3][hi & 0xffu] ^ crc32_table[2][(hi >> 8u) & 0xffu] ^
+            crc32_table[1][(hi >> 16u) & 0xffu] ^ crc32_table[0][hi >> 24u];
+        offset += 8u;
+    }
+    if (length - offset >= 4u) {
+        crc ^= crc32_read_u32_le(data + offset);
+        crc = crc32_table[3][crc & 0xffu] ^ crc32_table[2][(crc >> 8u) & 0xffu] ^
+            crc32_table[1][(crc >> 16u) & 0xffu] ^ crc32_table[0][crc >> 24u];
+        offset += 4u;
+    }
+    while (offset < length) {
+        crc = (crc >> 8u) ^ crc32_table[0][(crc ^ data[offset++]) & 0xffu];
+    }
+    return crc;
+}
+
 static __attribute__((always_inline)) inline uint32_t crc32_bytes_serial(const uint8_t* data, uint32_t length) {
     uint32_t crc = 0xffffffffu;
     uint32_t offset = 0u;
@@ -101,92 +177,259 @@ static __attribute__((always_inline)) inline uint32_t crc32_bytes_serial(const u
         crc = crc32_step16(data + offset, crc);
         offset += 16u;
     }
-    while (offset < length) {
-        crc = (crc >> 8u) ^ crc32_table[0][(crc ^ data[offset++]) & 0xffu];
+    return ~crc32_tail_bytes(data, length, offset, crc);
+}
+
+/* Four interleaved eight-byte lanes using scalar uint32 splits cover medium
+ * spans (>= 64 B) cleanly in registers. For larger spans (>= 16 KiB) with
+ * WASM SIMD128, 32 structure-of-arrays lanes advance via nibble swizzles
+ * (0.5 table ops/byte, zero L1D table lookups) over tiled 16x16 transposes. */
+static uint32_t crc32_braid4_table[8][256];
+static uint32_t crc32_braid4_initialized = 0u;
+
+static __attribute__((always_inline)) inline uint32_t crc32_word8_u32(
+    uint32_t lo, uint32_t hi, uint32_t table[8][256]
+) {
+    return table[7][lo & 0xffu] ^
+        table[6][(lo >> 8u) & 0xffu] ^
+        table[5][(lo >> 16u) & 0xffu] ^
+        table[4][lo >> 24u] ^
+        table[3][hi & 0xffu] ^
+        table[2][(hi >> 8u) & 0xffu] ^
+        table[1][(hi >> 16u) & 0xffu] ^
+        table[0][hi >> 24u];
+}
+
+#if defined(__wasm_simd128__)
+static v128_t crc32_simd_lo0, crc32_simd_lo1, crc32_simd_lo2, crc32_simd_lo3;
+static v128_t crc32_simd_hi0, crc32_simd_hi1, crc32_simd_hi2, crc32_simd_hi3;
+static Crc32Shift crc32_shift_512;
+static Crc32Shift crc32_shift_1024;
+static v128_t crc32_simd_tile_a[64];
+static v128_t crc32_simd_tile_b[64];
+static uint32_t crc32_simd_initialized = 0u;
+
+static void crc32_ensure_simd_tables(void) {
+    if (crc32_simd_initialized != 0u) { return; }
+    uint8_t b_lo[4][16];
+    uint8_t b_hi[4][16];
+    for (uint32_t n = 0u; n < 16u; ++n) {
+        const uint32_t vl = crc32_table[0][n];
+        const uint32_t vh = crc32_table[0][n << 4u];
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            b_lo[k][n] = (uint8_t)(vl >> (k * 8u));
+            b_hi[k][n] = (uint8_t)(vh >> (k * 8u));
+        }
     }
-    return ~crc;
+    crc32_simd_lo0 = wasm_v128_load(b_lo[0]);
+    crc32_simd_lo1 = wasm_v128_load(b_lo[1]);
+    crc32_simd_lo2 = wasm_v128_load(b_lo[2]);
+    crc32_simd_lo3 = wasm_v128_load(b_lo[3]);
+    crc32_simd_hi0 = wasm_v128_load(b_hi[0]);
+    crc32_simd_hi1 = wasm_v128_load(b_hi[1]);
+    crc32_simd_hi2 = wasm_v128_load(b_hi[2]);
+    crc32_simd_hi3 = wasm_v128_load(b_hi[3]);
+    crc32_prepare_shift(&crc32_shift_512, 512u);
+    crc32_prepare_shift(&crc32_shift_1024, 1024u);
+    crc32_simd_initialized = 1u;
 }
 
-/* Each lane tracks interleaved eight-byte words. The table advances a
- * lane past the other lanes' words. Merge the final words in source order
- * using the ordinary slicing table to reconstruct the IEEE CRC. */
-#define CRC32_BRAIDS 8u
-static uint32_t crc32_braid_table[8][256];
-static uint32_t crc32_braid_initialized;
+#define CRC32_TRANSPOSE_4X4_8(a, b, c, d) do { \
+    v128_t t0_ = wasm_i8x16_shuffle(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23); \
+    v128_t t1_ = wasm_i8x16_shuffle(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31); \
+    v128_t t2_ = wasm_i8x16_shuffle(c, d, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23); \
+    v128_t t3_ = wasm_i8x16_shuffle(c, d, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31); \
+    a = wasm_i16x8_shuffle(t0_, t2_, 0, 8, 1, 9, 2, 10, 3, 11); \
+    b = wasm_i16x8_shuffle(t0_, t2_, 4, 12, 5, 13, 6, 14, 7, 15); \
+    c = wasm_i16x8_shuffle(t1_, t3_, 0, 8, 1, 9, 2, 10, 3, 11); \
+    d = wasm_i16x8_shuffle(t1_, t3_, 4, 12, 5, 13, 6, 14, 7, 15); \
+} while (0)
 
-static inline uint32_t crc32_word8(uint64_t word, uint32_t table[8][256]) {
-    return table[7][(word >> 0u) & 0xffu] ^
-        table[6][(word >> 8u) & 0xffu] ^
-        table[5][(word >> 16u) & 0xffu] ^
-        table[4][(word >> 24u) & 0xffu] ^
-        table[3][(word >> 32u) & 0xffu] ^
-        table[2][(word >> 40u) & 0xffu] ^
-        table[1][(word >> 48u) & 0xffu] ^
-        table[0][word >> 56u];
+#define CRC32_STORE_QUAD(dst, base, x0, x1, x2, x3) do { \
+    v128_t u0_ = wasm_i32x4_shuffle(x0, x1, 0, 4, 1, 5); \
+    v128_t u1_ = wasm_i32x4_shuffle(x0, x1, 2, 6, 3, 7); \
+    v128_t u2_ = wasm_i32x4_shuffle(x2, x3, 0, 4, 1, 5); \
+    v128_t u3_ = wasm_i32x4_shuffle(x2, x3, 2, 6, 3, 7); \
+    (dst)[(base) + 0u] = wasm_i64x2_shuffle(u0_, u2_, 0, 2); \
+    (dst)[(base) + 1u] = wasm_i64x2_shuffle(u0_, u2_, 1, 3); \
+    (dst)[(base) + 2u] = wasm_i64x2_shuffle(u1_, u3_, 0, 2); \
+    (dst)[(base) + 3u] = wasm_i64x2_shuffle(u1_, u3_, 1, 3); \
+} while (0)
+
+static __attribute__((noinline)) void crc32_simd_transpose16(
+    const uint8_t* d, uint32_t stride, uint32_t count16, v128_t* out
+) {
+    for (uint32_t t = 0u; t < count16; ++t, d += 16u, out += 16u) {
+        v128_t r0 = wasm_v128_load(d + 0u * stride);
+        v128_t r1 = wasm_v128_load(d + 1u * stride);
+        v128_t r2 = wasm_v128_load(d + 2u * stride);
+        v128_t r3 = wasm_v128_load(d + 3u * stride);
+        v128_t r4 = wasm_v128_load(d + 4u * stride);
+        v128_t r5 = wasm_v128_load(d + 5u * stride);
+        v128_t r6 = wasm_v128_load(d + 6u * stride);
+        v128_t r7 = wasm_v128_load(d + 7u * stride);
+        v128_t r8 = wasm_v128_load(d + 8u * stride);
+        v128_t r9 = wasm_v128_load(d + 9u * stride);
+        v128_t r10 = wasm_v128_load(d + 10u * stride);
+        v128_t r11 = wasm_v128_load(d + 11u * stride);
+        v128_t r12 = wasm_v128_load(d + 12u * stride);
+        v128_t r13 = wasm_v128_load(d + 13u * stride);
+        v128_t r14 = wasm_v128_load(d + 14u * stride);
+        v128_t r15 = wasm_v128_load(d + 15u * stride);
+        CRC32_TRANSPOSE_4X4_8(r0, r1, r2, r3);
+        CRC32_TRANSPOSE_4X4_8(r4, r5, r6, r7);
+        CRC32_TRANSPOSE_4X4_8(r8, r9, r10, r11);
+        CRC32_TRANSPOSE_4X4_8(r12, r13, r14, r15);
+        CRC32_STORE_QUAD(out, 0u, r0, r4, r8, r12);
+        CRC32_STORE_QUAD(out, 4u, r1, r5, r9, r13);
+        CRC32_STORE_QUAD(out, 8u, r2, r6, r10, r14);
+        CRC32_STORE_QUAD(out, 12u, r3, r7, r11, r15);
+    }
 }
 
-static uint32_t crc32_bytes_braided(const uint8_t* data, uint32_t length) {
-    const uint32_t step = CRC32_BRAIDS * 8u;
-    if (crc32_braid_initialized == 0u) {
+static __attribute__((noinline)) void crc32_simd_step32(
+    v128_t st[8], const v128_t* a, const v128_t* b, uint32_t count
+) {
+    const v128_t tl0 = crc32_simd_lo0, tl1 = crc32_simd_lo1;
+    const v128_t tl2 = crc32_simd_lo2, tl3 = crc32_simd_lo3;
+    const v128_t th0 = crc32_simd_hi0, th1 = crc32_simd_hi1;
+    const v128_t th2 = crc32_simd_hi2, th3 = crc32_simd_hi3;
+    const v128_t mask0f = wasm_i8x16_splat(0x0f);
+    v128_t a0 = st[0], a1 = st[1], a2 = st[2], a3 = st[3];
+    v128_t b0 = st[4], b1 = st[5], b2 = st[6], b3 = st[7];
+    for (uint32_t i = 0u; i < count; ++i) {
+        const v128_t xa = wasm_v128_xor(a0, a[i]);
+        const v128_t xb = wasm_v128_xor(b0, b[i]);
+        const v128_t xal = wasm_v128_and(xa, mask0f);
+        const v128_t xbl = wasm_v128_and(xb, mask0f);
+        const v128_t xah = wasm_u8x16_shr(xa, 4);
+        const v128_t xbh = wasm_u8x16_shr(xb, 4);
+        a0 = wasm_v128_xor(a1, wasm_v128_xor(wasm_i8x16_swizzle(tl0, xal), wasm_i8x16_swizzle(th0, xah)));
+        b0 = wasm_v128_xor(b1, wasm_v128_xor(wasm_i8x16_swizzle(tl0, xbl), wasm_i8x16_swizzle(th0, xbh)));
+        a1 = wasm_v128_xor(a2, wasm_v128_xor(wasm_i8x16_swizzle(tl1, xal), wasm_i8x16_swizzle(th1, xah)));
+        b1 = wasm_v128_xor(b2, wasm_v128_xor(wasm_i8x16_swizzle(tl1, xbl), wasm_i8x16_swizzle(th1, xbh)));
+        a2 = wasm_v128_xor(a3, wasm_v128_xor(wasm_i8x16_swizzle(tl2, xal), wasm_i8x16_swizzle(th2, xah)));
+        b2 = wasm_v128_xor(b3, wasm_v128_xor(wasm_i8x16_swizzle(tl2, xbl), wasm_i8x16_swizzle(th2, xbh)));
+        a3 = wasm_v128_xor(wasm_i8x16_swizzle(tl3, xal), wasm_i8x16_swizzle(th3, xah));
+        b3 = wasm_v128_xor(wasm_i8x16_swizzle(tl3, xbl), wasm_i8x16_swizzle(th3, xbh));
+    }
+    st[0] = a0; st[1] = a1; st[2] = a2; st[3] = a3;
+    st[4] = b0; st[5] = b1; st[6] = b2; st[7] = b3;
+}
+
+static uint32_t crc32_simd_fold_chunk(
+    uint32_t crc, const uint8_t* chunk, uint32_t lane_len, const Crc32Shift* shift
+) {
+    const v128_t ff = wasm_i8x16_splat((int8_t)0xff);
+    v128_t st[8] = {ff, ff, ff, ff, ff, ff, ff, ff};
+    for (uint32_t off = 0u; off < lane_len; off += 64u) {
+        crc32_simd_transpose16(chunk + off, lane_len, 4u, crc32_simd_tile_a);
+        crc32_simd_transpose16(chunk + 16u * lane_len + off, lane_len, 4u, crc32_simd_tile_b);
+        crc32_simd_step32(st, crc32_simd_tile_a, crc32_simd_tile_b, 64u);
+    }
+    uint8_t out[8][16];
+    for (uint32_t i = 0u; i < 8u; ++i) { wasm_v128_store(out[i], st[i]); }
+    for (uint32_t g = 0u; g < 2u; ++g) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t lane_crc = ~(
+                (uint32_t)out[g * 4u][j] |
+                ((uint32_t)out[g * 4u + 1u][j] << 8u) |
+                ((uint32_t)out[g * 4u + 2u][j] << 16u) |
+                ((uint32_t)out[g * 4u + 3u][j] << 24u)
+            );
+            crc = crc32_shift(shift, crc) ^ lane_crc;
+        }
+    }
+    return crc;
+}
+#endif
+
+static uint32_t crc32_update_braid4_u32(uint32_t init_crc, const uint8_t* data, uint32_t length) {
+    if (crc32_braid4_initialized == 0u) {
         for (uint32_t i = 0u; i < 8u; ++i) {
-            // CRC advancement is linear over XOR. Advance the single-bit
-            // inputs, then combine them to fill the same 256-entry table.
             for (uint32_t bit = 1u; bit < 256u; bit <<= 1u) {
                 uint32_t crc = crc32_table[i][bit];
-                for (uint32_t k = 8u; k < step; ++k) {
+                for (uint32_t k = 8u; k < 32u; ++k) {
                     crc = (crc >> 8u) ^ crc32_table[0][crc & 0xffu];
                 }
                 for (uint32_t low = 0u; low < bit; ++low) {
-                    crc32_braid_table[i][bit + low] = crc ^ crc32_braid_table[i][low];
+                    crc32_braid4_table[i][bit + low] = crc ^ crc32_braid4_table[i][low];
                 }
             }
         }
-        crc32_braid_initialized = 1u;
+        crc32_braid4_initialized = 1u;
     }
-    uint32_t state[CRC32_BRAIDS] = {0xffffffffu};
-    const uint32_t final_group = (length / step - 1u) * step;
-    for (uint32_t offset = 0u; offset < final_group; offset += step) {
-        for (uint32_t i = 0u; i < CRC32_BRAIDS; ++i) {
-            uint64_t word;
-            __builtin_memcpy(&word, data + offset + i * 8u, sizeof(word));
-            state[i] = crc32_word8(word ^ state[i], crc32_braid_table);
+    uint32_t s0 = ~init_crc;
+    uint32_t s1 = 0u;
+    uint32_t s2 = 0u;
+    uint32_t s3 = 0u;
+    const uint32_t final_group = (length / 32u - 1u) * 32u;
+    const uint8_t* p = data;
+    const uint8_t* const end = data + final_group;
+    while (p < end) {
+        s0 = crc32_word8_u32(crc32_read_u32_le(p) ^ s0, crc32_read_u32_le(p + 4u), crc32_braid4_table);
+        s1 = crc32_word8_u32(crc32_read_u32_le(p + 8u) ^ s1, crc32_read_u32_le(p + 12u), crc32_braid4_table);
+        s2 = crc32_word8_u32(crc32_read_u32_le(p + 16u) ^ s2, crc32_read_u32_le(p + 20u), crc32_braid4_table);
+        s3 = crc32_word8_u32(crc32_read_u32_le(p + 24u) ^ s3, crc32_read_u32_le(p + 28u), crc32_braid4_table);
+        p += 32u;
+    }
+    uint32_t crc = crc32_word8_u32(crc32_read_u32_le(p) ^ s0, crc32_read_u32_le(p + 4u), crc32_table);
+    crc = crc32_word8_u32(crc32_read_u32_le(p + 8u) ^ s1 ^ crc, crc32_read_u32_le(p + 12u), crc32_table);
+    crc = crc32_word8_u32(crc32_read_u32_le(p + 16u) ^ s2 ^ crc, crc32_read_u32_le(p + 20u), crc32_table);
+    crc = crc32_word8_u32(crc32_read_u32_le(p + 24u) ^ s3 ^ crc, crc32_read_u32_le(p + 28u), crc32_table);
+    return ~crc32_tail_bytes(data, length, final_group + 32u, crc);
+}
+
+static void crc32_ensure_tables(void) {
+    if (crc32_table_initialized != 0u) { return; }
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t value = i;
+        for (uint32_t bit = 0u; bit < 8u; ++bit) {
+            value = (value >> 1u) ^ ((value & 1u) != 0u ? 0xedb88320u : 0u);
+        }
+        crc32_table[0][i] = value;
+    }
+    for (uint32_t slice = 1u; slice < 16u; ++slice) {
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const uint32_t value = crc32_table[slice - 1u][i];
+            crc32_table[slice][i] = (value >> 8u) ^ crc32_table[0][value & 0xffu];
         }
     }
-    uint32_t crc = 0u;
-    for (uint32_t i = 0u; i < CRC32_BRAIDS; ++i) {
-        uint64_t word;
-        __builtin_memcpy(&word, data + final_group + i * 8u, sizeof(word));
-        crc = crc32_word8(word ^ state[i] ^ crc, crc32_table);
+    crc32_table_initialized = 1u;
+}
+
+static uint32_t crc32_update_bytes(uint32_t crc, const uint8_t* data, uint32_t length) {
+    crc32_ensure_tables();
+    uint32_t pos = 0u;
+#if defined(__wasm_simd128__)
+    if (length >= 16384u) {
+        crc32_ensure_simd_tables();
+        while (length - pos >= 32768u) {
+            crc = crc32_simd_fold_chunk(crc, data + pos, 1024u, &crc32_shift_1024);
+            pos += 32768u;
+        }
+        if (length - pos >= 16384u) {
+            crc = crc32_simd_fold_chunk(crc, data + pos, 512u, &crc32_shift_512);
+            pos += 16384u;
+        }
     }
-    for (uint32_t offset = final_group + step; offset < length; ++offset) {
-        crc = (crc >> 8u) ^ crc32_table[0][(crc ^ data[offset]) & 0xffu];
+#endif
+    const uint32_t remaining = length - pos;
+    if (remaining >= 64u) {
+        return crc32_update_braid4_u32(crc, data + pos, remaining);
     }
-    return ~crc;
+    uint32_t raw = ~crc;
+    uint32_t offset = 0u;
+    const uint8_t* tail = data + pos;
+    while (remaining - offset >= 16u) {
+        raw = crc32_step16(tail + offset, raw);
+        offset += 16u;
+    }
+    return ~crc32_tail_bytes(tail, remaining, offset, raw);
 }
 
 static uint32_t crc32_bytes(const uint8_t* data, uint32_t length) {
-    if (crc32_table_initialized == 0u) {
-        for (uint32_t i = 0u; i < 256u; ++i) {
-            uint32_t value = i;
-            for (uint32_t bit = 0u; bit < 8u; ++bit) {
-                value = (value >> 1u) ^ ((value & 1u) != 0u ? 0xedb88320u : 0u);
-            }
-            crc32_table[0][i] = value;
-        }
-        for (uint32_t slice = 1u; slice < 16u; ++slice) {
-            for (uint32_t i = 0u; i < 256u; ++i) {
-                const uint32_t value = crc32_table[slice - 1u][i];
-                crc32_table[slice][i] = (value >> 8u) ^ crc32_table[0][value & 0xffu];
-            }
-        }
-        crc32_table_initialized = 1u;
-    }
-
-    if (length < CRC32_BRAID_THRESHOLD) {
-        return crc32_bytes_serial(data, length);
-    }
-
-    return crc32_bytes_braided(data, length);
+    return crc32_update_bytes(0u, data, length);
 }
 
 #if defined(TERM_BANK_CRC_TEST)
@@ -424,59 +667,34 @@ typedef struct {
     uint32_t glossary_requires_text_normalization;
 } TermRowMeta;
 
-/* Apply a polynomial operator in the reflected IEEE CRC representation. The
- * identity is bit 31; one step multiplies by x modulo the CRC polynomial. */
-static uint32_t crc32_multiply_mod(uint32_t a, uint32_t b) {
-    uint32_t result = 0u;
-    for (uint32_t bit = 0x80000000u; bit != 0u; bit >>= 1u) {
-        if ((a & bit) != 0u) { result ^= b; }
-        b = (b >> 1u) ^ ((b & 1u) != 0u ? 0xedb88320u : 0u);
-    }
-    return result;
-}
-
-typedef struct {
-    uint32_t length;
-    uint32_t table[8][16];
-} Crc32Shift;
-
-// These powers depend only on the CRC polynomial, not on imported content.
-// Build them once instead of repeating the same squarings for every length.
-static uint32_t crc32_shift_powers[32];
-static uint32_t crc32_shift_powers_initialized;
-
-static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
-    if (crc32_shift_powers_initialized == 0u) {
-        crc32_shift_powers[0] = 0x00800000u; /* x^8: advance one byte. */
-        for (uint32_t i = 1u; i < 32u; ++i) {
-            crc32_shift_powers[i] = crc32_multiply_mod(crc32_shift_powers[i - 1u], crc32_shift_powers[i - 1u]);
-        }
-        crc32_shift_powers_initialized = 1u;
-    }
-    uint32_t factor = 0x80000000u;
-    for (uint32_t remaining = length, bit = 0u; remaining != 0u; remaining >>= 1u, ++bit) {
-        if ((remaining & 1u) != 0u) { factor = crc32_multiply_mod(factor, crc32_shift_powers[bit]); }
-    }
-    uint32_t basis[32];
-    basis[31] = factor;
-    for (uint32_t i = 31u; i > 0u; --i) {
-        const uint32_t previous = basis[i];
-        basis[i - 1u] = (previous >> 1u) ^ ((previous & 1u) != 0u ? 0xedb88320u : 0u);
-    }
-    for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-        shift->table[nibble][0] = 0u;
-        for (uint32_t value = 1u; value < 16u; ++value) {
-            const uint32_t bit = (uint32_t)__builtin_ctz(value);
-            shift->table[nibble][value] =
-                shift->table[nibble][value & (value - 1u)] ^ basis[nibble * 4u + bit];
-        }
-    }
-    shift->length = length;
-}
-
 /* Both source verifiers combine nonempty glossary spans with the same
  * polynomial. Only lengths participate in this instance-local cache. */
 static Crc32Shift source_crc_shifts[64];
+static uint32_t source_crc_hot_length = 0u;
+static uint32_t source_crc_hot_byte_table[4][256];
+
+static void source_crc_promote_hot_shift(const Crc32Shift* shift) {
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        const uint32_t* lo_tbl = shift->table[b * 2u];
+        const uint32_t* hi_tbl = shift->table[b * 2u + 1u];
+        uint32_t* dst = source_crc_hot_byte_table[b];
+        for (uint32_t hi = 0u; hi < 16u; ++hi) {
+            const uint32_t hv = hi_tbl[hi];
+            const uint32_t base = hi << 4u;
+            for (uint32_t lo = 0u; lo < 16u; ++lo) {
+                dst[base | lo] = hv ^ lo_tbl[lo];
+            }
+        }
+    }
+    source_crc_hot_length = shift->length;
+}
+
+static inline uint32_t crc32_shift_hot(uint32_t crc) {
+    return source_crc_hot_byte_table[0][crc & 0xffu] ^
+        source_crc_hot_byte_table[1][(crc >> 8u) & 0xffu] ^
+        source_crc_hot_byte_table[2][(crc >> 16u) & 0xffu] ^
+        source_crc_hot_byte_table[3][crc >> 24u];
+}
 
 static Crc32Shift* source_crc_shift_for_length(Crc32Shift* previous, uint32_t length) {
     if (previous->length == length) { return previous; }
@@ -485,26 +703,19 @@ static Crc32Shift* source_crc_shift_for_length(Crc32Shift* previous, uint32_t le
     return slot;
 }
 
-static uint32_t crc32_shift(const Crc32Shift* shift, uint32_t crc) {
-    return shift->table[0][crc & 15u] ^ shift->table[1][(crc >> 4u) & 15u] ^
-        shift->table[2][(crc >> 8u) & 15u] ^ shift->table[3][(crc >> 12u) & 15u] ^
-        shift->table[4][(crc >> 16u) & 15u] ^ shift->table[5][(crc >> 20u) & 15u] ^
-        shift->table[6][(crc >> 24u) & 15u] ^ shift->table[7][crc >> 28u];
-}
-
 /* These gaps are usually short row fields, separators, or array wrappers.
  * Both the initial and returned state use the ordinary complemented CRC. */
-static uint32_t crc32_update_gap(uint32_t crc, const uint8_t* data, uint32_t length) {
+static inline uint32_t crc32_update_gap(uint32_t crc, const uint8_t* data, uint32_t length) {
+    if (length >= 64u) {
+        return crc32_update_bytes(crc, data, length);
+    }
     crc = ~crc;
     uint32_t offset = 0u;
     while (length - offset >= 16u) {
         crc = crc32_step16(data + offset, crc);
         offset += 16u;
     }
-    while (offset < length) {
-        crc = (crc >> 8u) ^ crc32_table[0][(crc ^ data[offset++]) & 0xffu];
-    }
-    return ~crc;
+    return ~crc32_tail_bytes(data, length, offset, crc);
 }
 
 /* The parser's only raw-equality witnesses are within this existing lookback
@@ -623,8 +834,18 @@ static void source_crc_add_row(
         ++state->reused_glossaries;
     }
     state->crc = crc32_update_gap(state->crc, state->src + state->cursor, start - state->cursor);
-    state->shift = source_crc_shift_for_length(state->shift, length);
-    state->crc = crc32_shift(state->shift, state->crc) ^ glossary_crc;
+    if (source_crc_hot_length == length) {
+        state->crc = crc32_shift_hot(state->crc) ^ glossary_crc;
+    } else {
+        const int repeated = state->shift->length == length;
+        state->shift = source_crc_shift_for_length(state->shift, length);
+        if (repeated && witness != 0xffffffffu) {
+            source_crc_promote_hot_shift(state->shift);
+            state->crc = crc32_shift_hot(state->crc) ^ glossary_crc;
+        } else {
+            state->crc = crc32_shift(state->shift, state->crc) ^ glossary_crc;
+        }
+    }
     state->cursor = start + length;
     /* Read a distance-window witness before replacing the same modulo slot. */
     state->ring[index % SOURCE_CRC_RING_SIZE] = (SourceCrcRingEntry){index, length, glossary_crc};
@@ -768,10 +989,46 @@ static int ensure_memory(uint32_t required_bytes) {
 }
 
 static inline uint32_t read_u32_le(const uint8_t* src) {
-    return ((uint32_t)src[0]) |
-        ((uint32_t)src[1] << 8u) |
-        ((uint32_t)src[2] << 16u) |
-        ((uint32_t)src[3] << 24u);
+    uint32_t value;
+    __builtin_memcpy(&value, src, sizeof(value));
+    return value;
+}
+
+static int content_bytes_equal_between(const uint8_t*, uint32_t, const uint8_t*, uint32_t, uint32_t);
+
+static __attribute__((always_inline)) inline int short_bytes_equal(
+    const uint8_t* first,
+    const uint8_t* second,
+    uint32_t length
+) {
+    if (length == 2u) {
+        uint16_t a, b;
+        __builtin_memcpy(&a, first, sizeof(a));
+        __builtin_memcpy(&b, second, sizeof(b));
+        return a == b;
+    }
+    if (length <= 16u) {
+        if (length >= 8u) {
+            uint64_t a0, b0, a1, b1;
+            __builtin_memcpy(&a0, first, sizeof(a0));
+            __builtin_memcpy(&b0, second, sizeof(b0));
+            __builtin_memcpy(&a1, first + length - 8u, sizeof(a1));
+            __builtin_memcpy(&b1, second + length - 8u, sizeof(b1));
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0u;
+        }
+        if (length >= 4u) {
+            uint32_t a0, b0, a1, b1;
+            __builtin_memcpy(&a0, first, sizeof(a0));
+            __builtin_memcpy(&b0, second, sizeof(b0));
+            __builtin_memcpy(&a1, first + length - 4u, sizeof(a1));
+            __builtin_memcpy(&b1, second + length - 4u, sizeof(b1));
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0u;
+        }
+        if (length == 0u) { return 1; }
+        if (first[0] != second[0]) { return 0; }
+        return length == 1u || (first[1] == second[1] && first[2] == second[2]);
+    }
+    return content_bytes_equal_between(first, 0u, second, 0u, length);
 }
 
 static uint32_t read_content_signature(
@@ -906,8 +1163,38 @@ static __attribute__((always_inline)) inline int parse_string_span_with_escape(
 ) {
     if (start >= len || src[start] != '"') { return 0; }
     uint32_t i = start + 1u;
+    if (i < len && src[i] == '"') {
+        *out_end = i + 1u;
+        if (out_has_escape != 0) { *out_has_escape = 0u; }
+        return 1;
+    }
     uint32_t has_escape = 0u;
+#if defined(__wasm_simd128__)
+    const v128_t v_quote = wasm_i8x16_splat('"');
+    const v128_t v_backslash = wasm_i8x16_splat('\\');
+    const v128_t v_space = wasm_i8x16_splat(0x20);
+#endif
     while (i < len) {
+#if defined(__wasm_simd128__)
+        while (i + 16u <= len) {
+            const v128_t chunk = wasm_v128_load(src + i);
+            const v128_t special = wasm_v128_or(
+                wasm_v128_or(wasm_i8x16_eq(chunk, v_quote), wasm_i8x16_eq(chunk, v_backslash)),
+                wasm_u8x16_lt(chunk, v_space)
+            );
+            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(special);
+            if (mask != 0u) {
+                i += (uint32_t)__builtin_ctz(mask);
+                if (src[i] == '"') {
+                    *out_end = i + 1u;
+                    if (out_has_escape != 0) { *out_has_escape = has_escape; }
+                    return 1;
+                }
+                goto handle_special;
+            }
+            i += 16u;
+        }
+#endif
         while (i + 8u <= len) {
             uint64_t word;
             __builtin_memcpy(&word, src + i, sizeof(word));
@@ -924,7 +1211,15 @@ static __attribute__((always_inline)) inline int parse_string_span_with_escape(
             i += 8u;
         }
         if (i >= len) { break; }
+#if defined(__wasm_simd128__)
+    handle_special:;
+#endif
         uint8_t c = src[i];
+        if (c == '"') {
+            *out_end = i + 1u;
+            if (out_has_escape != 0) { *out_has_escape = has_escape; }
+            return 1;
+        }
         if (c == '\\') {
             has_escape = 1u;
             if (i + 1u >= len) { return 0; }
@@ -946,11 +1241,6 @@ static __attribute__((always_inline)) inline int parse_string_span_with_escape(
             continue;
         }
         if (c < 0x20u) { return 0; }
-        if (c == '"') {
-            *out_end = i + 1u;
-            if (out_has_escape != 0) { *out_has_escape = has_escape; }
-            return 1;
-        }
         ++i;
     }
     return 0;
@@ -1073,7 +1363,7 @@ static __attribute__((always_inline)) inline uint32_t advance_glossary_delimiter
     return next;
 }
 
-/* Short literal tags can consume their colon and following comma together. */
+/* Short literal tags can consume their colon and following comma or closing brace together. */
 static inline uint32_t common_structured_tag_end(const uint8_t* src, uint32_t len, uint32_t start) {
     if (start >= len || src[start] != ':') { return 0u; }
     uint32_t value = start + 1u;
@@ -1083,16 +1373,21 @@ static inline uint32_t common_structured_tag_end(const uint8_t* src, uint32_t le
     __builtin_memcpy(&prefix, src + value, sizeof(prefix));
     switch (prefix) {
         case UINT32_C(0x76696422): /* "div */
-            return len - value >= 6u && src[value + 4u] == '"' && src[value + 5u] == ',' ? value + 6u : 0u;
+            return len - value >= 6u && src[value + 4u] == '"' && (src[value + 5u] == ',' || src[value + 5u] == '}') ? value + 6u : 0u;
         case UINT32_C(0x61707322): /* "spa */
-            return len - value >= 7u && src[value + 4u] == 'n' && src[value + 5u] == '"' && src[value + 6u] == ',' ? value + 7u : 0u;
+            return len - value >= 7u && src[value + 4u] == 'n' && src[value + 5u] == '"' && (src[value + 6u] == ',' || src[value + 6u] == '}') ? value + 7u : 0u;
         case UINT32_C(0x62757222): /* "rub */
-            return len - value >= 7u && src[value + 4u] == 'y' && src[value + 5u] == '"' && src[value + 6u] == ',' ? value + 7u : 0u;
+            return len - value >= 7u && src[value + 4u] == 'y' && src[value + 5u] == '"' && (src[value + 6u] == ',' || src[value + 6u] == '}') ? value + 7u : 0u;
         case UINT32_C(0x22747222): /* "rt" */
         case UINT32_C(0x226c7522): /* "ul" */
         case UINT32_C(0x22696c22): /* "li" */
-            return len - value >= 5u && src[value + 4u] == ',' ? value + 5u : 0u;
+        case UINT32_C(0x22647422): /* "td" */
+        case UINT32_C(0x22687422): /* "th" */
+        case UINT32_C(0x22727422): /* "tr" */
+        case UINT32_C(0x226c6f22): /* "ol" */
+            return len - value >= 5u && (src[value + 4u] == ',' || src[value + 4u] == '}') ? value + 5u : 0u;
         case UINT32_C(0x2c226122): /* "a", */
+        case UINT32_C(0x7d226122): /* "a"} */
             return value + 4u;
         default:
             return 0u;
@@ -1148,23 +1443,60 @@ static inline uint32_t compact_table_cell_fields_end(const uint8_t* src, uint32_
     return pos + 2u;
 }
 
-/* A nested metadata object with one plain content label can be validated
- * without pushing a parent frame. Escape-bearing or non-label values use the
- * normal scanner. Leave possible "img" and "image" markers to that scanner. */
-static inline uint32_t compact_data_content_field_end(const uint8_t* src, uint32_t len, uint32_t start) {
-    static const char prefix[] = "\"data\": {\"content\": \"";
-    uint32_t pos = start;
-    if (!consume_glossary_literal(src, len, &pos, prefix, sizeof(prefix) - 1u) ||
-        pos >= len || src[pos] < 'a' || src[pos] > 'z' || src[pos] == 'i') { return 0u; }
+/* Scan a short, unescaped lowercase ASCII identifier inside a spaced "data"
+ * metadata object. Leave 'i'-prefixed strings ("img"/"image") to the general
+ * scanner so media hints stay identical. */
+static inline uint32_t scan_plain_data_label_string(const uint8_t* src, uint32_t len, uint32_t pos) {
+    if (pos >= len || src[pos] != '"') { return 0u; }
+    ++pos;
+    if (pos >= len || src[pos] == '"') { return 0u; }
+    if (src[pos] == 'i' && len - pos >= 3u && src[pos + 1u] == 'm' && (src[pos + 2u] == 'g' || src[pos + 2u] == 'a')) {
+        return 0u;
+    }
     const uint32_t remaining = len - pos;
-    const uint32_t limit = pos + (remaining < 33u ? remaining : 33u);
+    const uint32_t limit = pos + (remaining < 48u ? remaining : 48u);
     while (pos < limit) {
         const uint8_t c = src[pos];
-        if (c == '"' && len - pos >= 3u && src[pos + 1u] == '}' && src[pos + 2u] == ',') {
-            return pos + 3u;
-        }
-        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-') { return 0u; }
+        if (c == '"') { return pos + 1u; }
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_') { return 0u; }
         ++pos;
+    }
+    return 0u;
+}
+
+/* A nested metadata object with 1-4 plain lowercase label entries can be
+ * validated without pushing a parent frame. Escape-bearing, "type", or
+ * non-label entries use the normal scanner. */
+static inline uint32_t compact_data_content_field_end(const uint8_t* src, uint32_t len, uint32_t start) {
+    static const char content_prefix[] = "\"data\": {\"content\": ";
+    static const char compact_content_prefix[] = "\"data\":{\"content\":";
+    static const char prefix[] = "\"data\": {\"";
+    uint32_t pos = start;
+    if (consume_glossary_literal(src, len, &pos, content_prefix, sizeof(content_prefix) - 1u)) {
+        const uint32_t val_end = scan_plain_data_label_string(src, len, pos);
+        if (val_end != 0u && len - val_end >= 2u && src[val_end] == '}' && src[val_end + 1u] == ',') {
+            return val_end + 2u;
+        }
+        return 0u;
+    }
+    if (consume_glossary_literal(src, len, &pos, compact_content_prefix, sizeof(compact_content_prefix) - 1u)) {
+        const uint32_t val_end = scan_plain_data_label_string(src, len, pos);
+        if (val_end != 0u && len - val_end >= 2u && src[val_end] == '}' && src[val_end + 1u] == ',') {
+            return val_end + 2u;
+        }
+        return 0u;
+    }
+    if (!consume_glossary_literal(src, len, &pos, prefix, sizeof(prefix) - 1u)) { return 0u; }
+    --pos;
+    for (uint32_t field = 0u; field < 4u; ++field) {
+        const uint32_t key_end = scan_plain_data_label_string(src, len, pos);
+        if (key_end == 0u || len - key_end < 3u || src[key_end] != ':' || src[key_end + 1u] != ' ') { return 0u; }
+        if (key_end - pos == 6u && src[pos + 1u] == 't') { return 0u; }
+        const uint32_t val_end = scan_plain_data_label_string(src, len, key_end + 2u);
+        if (val_end == 0u || len - val_end < 2u) { return 0u; }
+        if (src[val_end] == '}' && src[val_end + 1u] == ',') { return val_end + 2u; }
+        if (src[val_end] != ',' || src[val_end + 1u] != ' ') { return 0u; }
+        pos = val_end + 2u;
     }
     return 0u;
 }
@@ -1196,6 +1528,385 @@ static inline uint32_t spaced_ruby_fields_end(
     return reading_end + 2u;
 }
 
+static int try_consume_spaced_ruby(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_end,
+    uint32_t* media_hint
+) {
+    static const char ruby_open[] = "{\"tag\": \"ruby\", \"content\": [";
+    static const char rt_open[] = "{\"tag\": \"rt\", \"content\": ";
+    uint32_t p = start;
+    if (!consume_glossary_literal(src, len, &p, ruby_open, sizeof(ruby_open) - 1u)) { return 0; }
+    uint32_t local_media = 0u;
+    int have_item = 0;
+    for (;;) {
+        if (p >= len) { return 0; }
+        if (src[p] == '"') {
+            uint32_t se;
+            if (!parse_string_span(src, len, p, &se)) { return 0; }
+            const uint8_t f = src[p + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, p)) {
+                local_media = 1u;
+            }
+            p = se;
+            have_item = 1;
+        } else if (consume_glossary_literal(src, len, &p, rt_open, sizeof(rt_open) - 1u)) {
+            if (p >= len || src[p] != '"') { return 0; }
+            uint32_t se;
+            if (!parse_string_span(src, len, p, &se)) { return 0; }
+            if (se >= len || src[se] != '}') { return 0; }
+            const uint8_t f = src[p + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, p)) {
+                local_media = 1u;
+            }
+            p = se + 1u;
+            have_item = 1;
+        } else {
+            return 0;
+        }
+        if (p < len && src[p] == ',') {
+            ++p;
+            if (p < len && src[p] == ' ') { ++p; }
+            continue;
+        }
+        if (have_item && p + 1u < len && src[p] == ']' && src[p + 1u] == '}') {
+            if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+            *out_end = p + 2u;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int try_consume_spaced_leaf_span(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_end,
+    uint32_t* media_hint
+) {
+    static const char span_open[] = "{\"tag\": \"span\", ";
+    static const char lang_en[] = "\"lang\": \"en\", ";
+    static const char lang_ja[] = "\"lang\": \"ja\", ";
+    static const char title_open[] = "\"title\": ";
+    static const char data_content_open[] = "\"data\": {\"content\": ";
+    static const char data_class_open[] = "\"data\": {\"class\": ";
+    static const char code_open[] = "\"code\": ";
+    static const char content_open[] = "\"content\": ";
+    uint32_t p = start;
+    if (!consume_glossary_literal(src, len, &p, span_open, sizeof(span_open) - 1u)) { return 0; }
+    uint32_t local_media = 0u;
+    for (uint32_t fields = 0u; fields < 4u; ++fields) {
+        if (p + 2u >= len || src[p] != '"') { return 0; }
+        const uint8_t k = src[p + 1u];
+        if (k == 'c') {
+            if (!consume_glossary_literal(src, len, &p, content_open, sizeof(content_open) - 1u)) { return 0; }
+            if (p >= len || src[p] != '"') { return 0; }
+            uint32_t se;
+            if (!parse_string_span(src, len, p, &se)) { return 0; }
+            if (se >= len || src[se] != '}') { return 0; }
+            const uint8_t f = src[p + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, p)) {
+                local_media = 1u;
+            }
+            if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+            *out_end = se + 1u;
+            return 1;
+        }
+        if (k == 'l') {
+            if (consume_glossary_literal(src, len, &p, lang_en, sizeof(lang_en) - 1u) ||
+                consume_glossary_literal(src, len, &p, lang_ja, sizeof(lang_ja) - 1u)) {
+                continue;
+            }
+            return 0;
+        }
+        if (k == 't') {
+            if (!consume_glossary_literal(src, len, &p, title_open, sizeof(title_open) - 1u)) { return 0; }
+            if (p >= len || src[p] != '"') { return 0; }
+            uint32_t se;
+            if (!parse_string_span(src, len, p, &se)) { return 0; }
+            if (se + 1u >= len || src[se] != ',' || src[se + 1u] != ' ') { return 0; }
+            const uint8_t f = src[p + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, p)) {
+                local_media = 1u;
+            }
+            p = se + 2u;
+            continue;
+        }
+        if (k == 'd') {
+            uint32_t dp = p;
+            if (consume_glossary_literal(src, len, &dp, data_content_open, sizeof(data_content_open) - 1u)) {
+                if (dp >= len || src[dp] != '"') { return 0; }
+                uint32_t se;
+                if (!parse_string_span(src, len, dp, &se)) { return 0; }
+                if (se + 2u >= len || src[se] != '}' || src[se + 1u] != ',' || src[se + 2u] != ' ') { return 0; }
+                const uint8_t f = src[dp + 1u];
+                if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                    is_media_marker_at(src, se, dp)) {
+                    local_media = 1u;
+                }
+                p = se + 3u;
+                continue;
+            }
+            dp = p;
+            if (consume_glossary_literal(src, len, &dp, data_class_open, sizeof(data_class_open) - 1u)) {
+                if (dp >= len || src[dp] != '"') { return 0; }
+                uint32_t se;
+                if (!parse_string_span(src, len, dp, &se)) { return 0; }
+                if (se + 1u >= len || src[se] != ',' || src[se + 1u] != ' ') { return 0; }
+                const uint8_t f1 = src[dp + 1u];
+                if ((f1 == 'i' || f1 == '\\') && media_hint != 0 && *media_hint == 0u &&
+                    is_media_marker_at(src, se, dp)) {
+                    local_media = 1u;
+                }
+                dp = se + 2u;
+                if (consume_glossary_literal(src, len, &dp, code_open, sizeof(code_open) - 1u)) {
+                    if (dp >= len || src[dp] != '"') { return 0; }
+                    if (!parse_string_span(src, len, dp, &se)) { return 0; }
+                    if (se + 1u >= len || src[se] != ',' || src[se + 1u] != ' ') { return 0; }
+                    const uint8_t f2 = src[dp + 1u];
+                    if ((f2 == 'i' || f2 == '\\') && media_hint != 0 && *media_hint == 0u &&
+                        is_media_marker_at(src, se, dp)) {
+                        local_media = 1u;
+                    }
+                    dp = se + 2u;
+                }
+                if (!consume_glossary_literal(src, len, &dp, content_open, sizeof(content_open) - 1u)) { return 0; }
+                if (dp >= len || src[dp] != '"') { return 0; }
+                if (!parse_string_span(src, len, dp, &se)) { return 0; }
+                if (se + 2u >= len || src[se] != '}' || src[se + 1u] != ',' || src[se + 2u] != ' ') { return 0; }
+                const uint8_t f3 = src[dp + 1u];
+                if ((f3 == 'i' || f3 == '\\') && media_hint != 0 && *media_hint == 0u &&
+                    is_media_marker_at(src, se, dp)) {
+                    local_media = 1u;
+                }
+                p = se + 3u;
+                continue;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+typedef enum {
+    COMPACT_TAG_MISS = 0,
+    COMPACT_TAG_LEAF = 1,
+    COMPACT_TAG_CONTAINER = 2,
+} CompactTagResult;
+
+/* Fast-consume compact structured-content objects of the form:
+ *   {"tag":"<tag>",["data":{"content":"..."},|"href":"...",]"content":<val>
+ * Never matches "img" so media detection stays on the general path. Any other
+ * attribute, whitespace, or unexpected token returns COMPACT_TAG_MISS so the
+ * general JSON parser handles it without losing state. */
+static CompactTagResult try_consume_compact_tag_object(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_pos,
+    uint32_t* media_hint
+) {
+    if (start + 13u >= len) { return COMPACT_TAG_MISS; }
+    uint64_t prefix;
+    __builtin_memcpy(&prefix, src + start, sizeof(prefix));
+    if (prefix != UINT64_C(0x223a22676174227b)) { return COMPACT_TAG_MISS; }
+    uint32_t p = start + 8u;
+    const uint8_t tag0 = src[p];
+    if (tag0 == 'd') {
+        if (consume_glossary_literal(src, len, &p, "div\",", 5u)) {
+        } else if (consume_glossary_literal(src, len, &p, "details\",", 9u)) {
+        } else {
+            return COMPACT_TAG_MISS;
+        }
+    } else if (tag0 == 's') {
+        if (consume_glossary_literal(src, len, &p, "span\",", 6u)) {
+        } else if (consume_glossary_literal(src, len, &p, "summary\",", 9u)) {
+        } else {
+            return COMPACT_TAG_MISS;
+        }
+    } else if (tag0 == 'l') {
+        if (!consume_glossary_literal(src, len, &p, "li\",", 4u)) { return COMPACT_TAG_MISS; }
+    } else if (tag0 == 'o') {
+        if (!consume_glossary_literal(src, len, &p, "ol\",", 4u)) { return COMPACT_TAG_MISS; }
+    } else if (tag0 == 'u') {
+        if (!consume_glossary_literal(src, len, &p, "ul\",", 4u)) { return COMPACT_TAG_MISS; }
+    } else if (tag0 == 'a') {
+        if (!consume_glossary_literal(src, len, &p, "a\",", 3u)) { return COMPACT_TAG_MISS; }
+    } else {
+        return COMPACT_TAG_MISS;
+    }
+    uint32_t local_media = 0u;
+    for (uint32_t attr = 0u; attr < 3u; ++attr) {
+        if (p + 2u >= len || src[p] != '"') { return COMPACT_TAG_MISS; }
+        const uint8_t k = src[p + 1u];
+        if (k == 'c') { break; }
+        if (k == 'd') {
+            static const char compact_data_open[] = "\"data\":{\"content\":";
+            uint32_t dp = p;
+            if (!consume_glossary_literal(src, len, &dp, compact_data_open, sizeof(compact_data_open) - 1u) ||
+                dp >= len || src[dp] != '"') {
+                return COMPACT_TAG_MISS;
+            }
+            uint32_t se;
+            if (!parse_string_span(src, len, dp, &se)) { return COMPACT_TAG_MISS; }
+            const uint8_t f = src[dp + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, dp)) {
+                local_media = 1u;
+            }
+            if (se < len && src[se] == ',') {
+                /* Support common 2-field data objects like {"content":"tag","category":"usage"}. */
+                uint32_t kp = se + 1u;
+                uint32_t ke;
+                if (kp >= len || src[kp] != '"' || !parse_string_span(src, len, kp, &ke)) {
+                    return COMPACT_TAG_MISS;
+                }
+                const uint8_t kf = src[kp + 1u];
+                if (ke - kp == 6u && (kf == 't' || kf == '\\')) {
+                    return COMPACT_TAG_MISS;
+                }
+                if ((kf == 'i' || kf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                    is_media_marker_at(src, ke, kp)) {
+                    local_media = 1u;
+                }
+                if (ke + 1u >= len || src[ke] != ':' || src[ke + 1u] != '"') {
+                    return COMPACT_TAG_MISS;
+                }
+                uint32_t vp = ke + 1u;
+                if (!parse_string_span(src, len, vp, &se)) { return COMPACT_TAG_MISS; }
+                const uint8_t vf = src[vp + 1u];
+                if ((vf == 'i' || vf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                    is_media_marker_at(src, se, vp)) {
+                    local_media = 1u;
+                }
+            }
+            if (se + 1u >= len || src[se] != '}' || src[se + 1u] != ',') { return COMPACT_TAG_MISS; }
+            p = se + 2u;
+            continue;
+        }
+        if (k == 'h') {
+            static const char compact_href_open[] = "\"href\":";
+            uint32_t hp = p;
+            if (!consume_glossary_literal(src, len, &hp, compact_href_open, sizeof(compact_href_open) - 1u) ||
+                hp >= len || src[hp] != '"') {
+                return COMPACT_TAG_MISS;
+            }
+            uint32_t se;
+            if (!parse_string_span(src, len, hp, &se)) { return COMPACT_TAG_MISS; }
+            if (se >= len || src[se] != ',') { return COMPACT_TAG_MISS; }
+            const uint8_t f = src[hp + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, hp)) {
+                local_media = 1u;
+            }
+            p = se + 1u;
+            continue;
+        }
+        if (k == 't') {
+            static const char compact_title_open[] = "\"title\":";
+            uint32_t tp = p;
+            if (!consume_glossary_literal(src, len, &tp, compact_title_open, sizeof(compact_title_open) - 1u) ||
+                tp >= len || src[tp] != '"') {
+                return COMPACT_TAG_MISS;
+            }
+            uint32_t se;
+            if (!parse_string_span(src, len, tp, &se)) { return COMPACT_TAG_MISS; }
+            if (se >= len || src[se] != ',') { return COMPACT_TAG_MISS; }
+            const uint8_t f = src[tp + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, tp)) {
+                local_media = 1u;
+            }
+            p = se + 1u;
+            continue;
+        }
+        if (k == 'l') {
+            static const char compact_lang_open[] = "\"lang\":";
+            uint32_t lp = p;
+            if (!consume_glossary_literal(src, len, &lp, compact_lang_open, sizeof(compact_lang_open) - 1u) ||
+                lp >= len || src[lp] != '"') {
+                return COMPACT_TAG_MISS;
+            }
+            uint32_t se;
+            if (!parse_string_span(src, len, lp, &se)) { return COMPACT_TAG_MISS; }
+            if (se >= len || src[se] != ',') { return COMPACT_TAG_MISS; }
+            const uint8_t f = src[lp + 1u];
+            if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, se, lp)) {
+                local_media = 1u;
+            }
+            p = se + 1u;
+            continue;
+        }
+        return COMPACT_TAG_MISS;
+    }
+    static const char compact_content_open[] = "\"content\":";
+    if (!consume_glossary_literal(src, len, &p, compact_content_open, sizeof(compact_content_open) - 1u) ||
+        p >= len) {
+        return COMPACT_TAG_MISS;
+    }
+    if (src[p] == '"') {
+        uint32_t se;
+        if (!parse_string_span(src, len, p, &se)) { return COMPACT_TAG_MISS; }
+        if (se >= len || src[se] != '}') { return COMPACT_TAG_MISS; }
+        const uint8_t f = src[p + 1u];
+        if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+            is_media_marker_at(src, se, p)) {
+            local_media = 1u;
+        }
+        if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+        *out_pos = se + 1u;
+        return COMPACT_TAG_LEAF;
+    }
+    if (src[p] == '[' || src[p] == '{') {
+        if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+        *out_pos = p;
+        return COMPACT_TAG_CONTAINER;
+    }
+    return COMPACT_TAG_MISS;
+}
+
+static int try_consume_spaced_div_or_ul_prefix(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_value_start,
+    uint32_t* media_hint
+) {
+    static const char div_data[] = "{\"tag\": \"div\", \"data\": {\"content\": ";
+    static const char ul_glossary[] = "{\"tag\": \"ul\", \"data\": {\"content\": \"glossary\"}, \"content\": ";
+    static const char after_data[] = "}, \"content\": ";
+    uint32_t p = start;
+    if (consume_glossary_literal(src, len, &p, ul_glossary, sizeof(ul_glossary) - 1u)) {
+        *out_value_start = p;
+        return 1;
+    }
+    p = start;
+    if (consume_glossary_literal(src, len, &p, div_data, sizeof(div_data) - 1u)) {
+        if (p >= len || src[p] != '"') { return 0; }
+        uint32_t se;
+        if (!parse_string_span(src, len, p, &se)) { return 0; }
+        uint32_t ap = se;
+        if (!consume_glossary_literal(src, len, &ap, after_data, sizeof(after_data) - 1u)) { return 0; }
+        const uint8_t f = src[p + 1u];
+        if ((f == 'i' || f == '\\') && media_hint != 0 && *media_hint == 0u &&
+            is_media_marker_at(src, se, p)) {
+            *media_hint = 1u;
+        }
+        *out_value_start = ap;
+        return 1;
+    }
+    return 0;
+}
+
 static int parse_composite_span_impl(
     const uint8_t* src,
     uint32_t len,
@@ -1211,6 +1922,34 @@ static int parse_composite_span_impl(
         OBJECT_FIRST, OBJECT_COLON, OBJECT_VALUE, OBJECT_AFTER_VALUE, OBJECT_KEY
     };
     if (start >= len || (src[start] != '[' && src[start] != '{')) { return 0; }
+
+    // Fast path for compact top-level plain string arrays (e.g. written-form lists).
+    if (src[start] == '[' && start + 2u < len && src[start + 1u] == '"') {
+        uint32_t p = start + 1u;
+        uint32_t local_media = 0u;
+        for (;;) {
+            uint32_t s_end = 0u;
+            if (!parse_string_span(src, len, p, &s_end)) { break; }
+            const uint8_t first = src[p + 1u];
+            if ((first == 'i' || first == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, s_end, p)) {
+                local_media = 1u;
+            }
+            if (s_end < len && src[s_end] == ',') {
+                if (s_end + 1u < len && src[s_end + 1u] == '"') {
+                    p = s_end + 1u;
+                    continue;
+                }
+                break;
+            }
+            if (s_end < len && src[s_end] == ']') {
+                if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+                *out_end = s_end + 1u;
+                return 1;
+            }
+            break;
+        }
+    }
 
     // The active frame stays in a local. Only suspended parents need stack
     // storage; the state also encodes the matching container type.
@@ -1244,6 +1983,77 @@ static int parse_composite_span_impl(
             const int common_key_kind = object_key ?
                 parse_common_structured_key_span(src, len, i, &s_end) : COMMON_STRUCTURED_KEY_NONE;
             if (common_key_kind == COMMON_STRUCTURED_KEY_NONE) {
+                if (object_key && depth > 2u && depth < MAX_JSON_NESTING && i + 1u < len) {
+                    const uint8_t key_first = src[i + 1u];
+                    if (key_first == 'd') {
+                        const uint32_t data_end = compact_data_content_field_end(src, len, i);
+                        if (data_end != 0u) {
+                            if (normalization_hint != 0 && src[i + 7u] == ' ') { *normalization_hint = 1u; }
+                            state = OBJECT_KEY;
+                            i = advance_glossary_delimiter(src, len, data_end - 1u, normalization_hint);
+                            continue;
+                        }
+                    } else if (key_first == 'l') {
+                        static const char lang_en[] = "\"lang\":\"en\",";
+                        static const char lang_ja[] = "\"lang\":\"ja\",";
+                        static const char spaced_lang_en[] = "\"lang\": \"en\",";
+                        static const char spaced_lang_ja[] = "\"lang\": \"ja\",";
+                        uint32_t lp = i;
+                        if (consume_glossary_literal(src, len, &lp, lang_en, sizeof(lang_en) - 1u) ||
+                            consume_glossary_literal(src, len, &lp, lang_ja, sizeof(lang_ja) - 1u)) {
+                            state = OBJECT_KEY;
+                            i = advance_glossary_delimiter(src, len, lp - 1u, normalization_hint);
+                            continue;
+                        }
+                        if (consume_glossary_literal(src, len, &lp, spaced_lang_en, sizeof(spaced_lang_en) - 1u) ||
+                            consume_glossary_literal(src, len, &lp, spaced_lang_ja, sizeof(spaced_lang_ja) - 1u)) {
+                            if (normalization_hint != 0) { *normalization_hint = 1u; }
+                            state = OBJECT_KEY;
+                            i = advance_glossary_delimiter(src, len, lp - 1u, normalization_hint);
+                            continue;
+                        }
+                    } else if (key_first == 'h') {
+                        static const char spaced_href[] = "\"href\": ";
+                        uint32_t hp = i;
+                        if (consume_glossary_literal(src, len, &hp, spaced_href, sizeof(spaced_href) - 1u) &&
+                            hp < len && src[hp] == '"') {
+                            uint32_t hv_end = 0u;
+                            if (!parse_string_span(src, len, hp, &hv_end)) { return 0; }
+                            const uint8_t hf = src[hp + 1u];
+                            if ((hf == 'i' || hf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                is_media_marker_at(src, hv_end, hp)) {
+                                *media_hint = 1u;
+                            }
+                            if (normalization_hint != 0) { *normalization_hint = 1u; }
+                            if (hv_end < len && src[hv_end] == ',') {
+                                state = OBJECT_KEY;
+                                i = advance_glossary_delimiter(src, len, hv_end, normalization_hint);
+                            } else {
+                                state = OBJECT_AFTER_VALUE;
+                                i = hv_end;
+                            }
+                            continue;
+                        }
+                    } else if (key_first == 's') {
+                        static const char style_lst[] = "\"style\":{\"listStyleType\":";
+                        uint32_t sp = i;
+                        if (consume_glossary_literal(src, len, &sp, style_lst, sizeof(style_lst) - 1u) &&
+                            sp < len && src[sp] == '"') {
+                            uint32_t sv_end = 0u;
+                            if (parse_string_span(src, len, sp, &sv_end) &&
+                                sv_end + 1u < len && src[sv_end] == '}' && src[sv_end + 1u] == ',') {
+                                const uint8_t sf = src[sp + 1u];
+                                if ((sf == 'i' || sf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                    is_media_marker_at(src, sv_end, sp)) {
+                                    *media_hint = 1u;
+                                }
+                                state = OBJECT_KEY;
+                                i = advance_glossary_delimiter(src, len, sv_end + 1u, normalization_hint);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if (!parse_string_span(src, len, i, &s_end)) { return 0; }
                 // A validated token can match these markers only with a literal or escaped i.
                 const uint8_t first = src[i + 1u];
@@ -1252,15 +2062,6 @@ static int parse_composite_span_impl(
                     if (cell_end != 0u) {
                         state = OBJECT_AFTER_VALUE;
                         i = cell_end;
-                        continue;
-                    }
-                }
-                if (first == 'd' && object_key && s_end - i == 6u && depth > 2u && depth < MAX_JSON_NESTING) {
-                    const uint32_t data_end = compact_data_content_field_end(src, len, i);
-                    if (data_end != 0u) {
-                        if (normalization_hint != 0) { *normalization_hint = 1u; }
-                        state = OBJECT_KEY;
-                        i = advance_glossary_delimiter(src, len, data_end - 1u, normalization_hint);
                         continue;
                     }
                 }
@@ -1273,20 +2074,155 @@ static int parse_composite_span_impl(
                 if (common_key_kind == COMMON_STRUCTURED_KEY_TAG) {
                     const uint32_t tag_end = common_structured_tag_end(src, len, s_end);
                     if (tag_end != 0u) {
-                        if (depth > 2u && depth <= MAX_JSON_NESTING - 2u && tag_end >= 7u && src[tag_end - 3u] == 'y') {
-                            const uint32_t end = spaced_ruby_fields_end(src, len, tag_end - 7u, media_hint);
-                            if (end != 0u) {
-                                if (normalization_hint != 0) { *normalization_hint = 1u; }
-                                state = OBJECT_AFTER_VALUE;
-                                i = end;
+                        const uint8_t term_delim = src[tag_end - 1u];
+                        if (term_delim == '}') {
+                            if (depth > 2u) {
+                                if (normalization_hint != 0 && src[s_end + 1u] == ' ') { *normalization_hint = 1u; }
+                                --depth;
+                                state = parents[depth - 1u];
+                                i = tag_end;
+                                while (i < len && depth > 2u) {
+                                    const uint8_t close = src[i];
+                                    if (close == '}' && state == OBJECT_AFTER_VALUE) {
+                                        --depth;
+                                        state = parents[depth - 1u];
+                                        ++i;
+                                    } else if (close == ']' && state == ARRAY_AFTER_VALUE) {
+                                        --depth;
+                                        state = parents[depth - 1u];
+                                        ++i;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if (i < len && src[i] == ',') {
+                                    state = state == OBJECT_AFTER_VALUE ? OBJECT_KEY : ARRAY_VALUE;
+                                    i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                                }
                                 continue;
                             }
+                        } else {
+                            if (depth > 2u && depth <= MAX_JSON_NESTING - 2u && tag_end >= 7u && src[tag_end - 3u] == 'y') {
+                                const uint32_t end = spaced_ruby_fields_end(src, len, tag_end - 7u, media_hint);
+                                if (end != 0u) {
+                                    if (normalization_hint != 0) { *normalization_hint = 1u; }
+                                    state = OBJECT_AFTER_VALUE;
+                                    i = end;
+                                    continue;
+                                }
+                            }
+                            if (normalization_hint != 0 && src[s_end + 1u] == ' ') { *normalization_hint = 1u; }
+                            if (validate_top_level_objects && depth == 2u) { glossary_key = 0u; }
+                            state = OBJECT_KEY;
+                            i = advance_glossary_delimiter(src, len, tag_end - 1u, normalization_hint);
+                            if (depth > 2u && depth < MAX_JSON_NESTING && i + 1u < len && src[i] == '"') {
+                                if (len - i >= 8u && src[i + 1u] == 't') {
+                                    uint64_t kw;
+                                    __builtin_memcpy(&kw, src + i, sizeof(kw));
+                                    if (kw == UINT64_C(0x3a22656c74697422)) {
+                                        const uint32_t av = advance_glossary_delimiter(src, len, i + 7u, normalization_hint);
+                                        if (av < len && src[av] == '"') {
+                                            uint32_t av_end;
+                                            if (!parse_string_span(src, len, av, &av_end)) { return 0; }
+                                            const uint8_t afirst = src[av + 1u];
+                                            if ((afirst == 'i' || afirst == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                                is_media_marker_at(src, av_end, av)) {
+                                                *media_hint = 1u;
+                                            }
+                                            if (av_end < len && src[av_end] == ',') {
+                                                i = advance_glossary_delimiter(src, len, av_end, normalization_hint);
+                                            } else {
+                                                state = OBJECT_AFTER_VALUE;
+                                                i = av_end;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (state == OBJECT_KEY && i + 1u < len && src[i] == '"' && src[i + 1u] == 'l') {
+                                    static const char spaced_lang_en[] = "\"lang\": \"en\",";
+                                    static const char spaced_lang_ja[] = "\"lang\": \"ja\",";
+                                    uint32_t lp = i;
+                                    if (consume_glossary_literal(src, len, &lp, spaced_lang_en, sizeof(spaced_lang_en) - 1u) ||
+                                        consume_glossary_literal(src, len, &lp, spaced_lang_ja, sizeof(spaced_lang_ja) - 1u)) {
+                                        if (normalization_hint != 0) { *normalization_hint = 1u; }
+                                        i = advance_glossary_delimiter(src, len, lp - 1u, normalization_hint);
+                                    }
+                                }
+                                if (state == OBJECT_KEY && i + 1u < len && src[i] == '"' && src[i + 1u] == 'h') {
+                                    static const char spaced_href[] = "\"href\": ";
+                                    uint32_t hp = i;
+                                    if (consume_glossary_literal(src, len, &hp, spaced_href, sizeof(spaced_href) - 1u) &&
+                                        hp < len && src[hp] == '"') {
+                                        uint32_t hv_end = 0u;
+                                        if (!parse_string_span(src, len, hp, &hv_end)) { return 0; }
+                                        const uint8_t hf = src[hp + 1u];
+                                        if ((hf == 'i' || hf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                            is_media_marker_at(src, hv_end, hp)) {
+                                            *media_hint = 1u;
+                                        }
+                                        if (normalization_hint != 0) { *normalization_hint = 1u; }
+                                        if (hv_end < len && src[hv_end] == ',') {
+                                            i = advance_glossary_delimiter(src, len, hv_end, normalization_hint);
+                                        } else {
+                                            state = OBJECT_AFTER_VALUE;
+                                            i = hv_end;
+                                        }
+                                    }
+                                }
+                                if (state == OBJECT_KEY && i + 1u < len && src[i] == '"' && src[i + 1u] == 'd') {
+                                    const uint32_t data_end = compact_data_content_field_end(src, len, i);
+                                    if (data_end != 0u) {
+                                        if (normalization_hint != 0 && src[i + 7u] == ' ') { *normalization_hint = 1u; }
+                                        i = advance_glossary_delimiter(src, len, data_end - 1u, normalization_hint);
+                                    }
+                                }
+                                if (state == OBJECT_KEY && len - i >= 10u && src[i] == '"') {
+                                    uint64_t next_word;
+                                    __builtin_memcpy(&next_word, src + i, sizeof(next_word));
+                                    if (next_word == UINT64_C(0x746e65746e6f6322) && src[i + 8u] == '"' && src[i + 9u] == ':') {
+                                        const uint32_t v = advance_glossary_delimiter(src, len, i + 9u, normalization_hint);
+                                        if (v < len) {
+                                            const uint8_t vc = src[v];
+                                            if (vc == '[' || vc == '{') {
+                                                parents[depth - 1u] = OBJECT_AFTER_VALUE;
+                                                ++depth;
+                                                state = vc == '[' ? ARRAY_FIRST : OBJECT_FIRST;
+                                                i = v + 1u;
+                                            } else if (vc == '"') {
+                                                uint32_t value_end;
+                                                if (!parse_string_span(src, len, v, &value_end)) { return 0; }
+                                                const uint8_t vfirst = src[v + 1u];
+                                                if ((vfirst == 'i' || vfirst == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                                    is_media_marker_at(src, value_end, v)) {
+                                                    *media_hint = 1u;
+                                                }
+                                                state = OBJECT_AFTER_VALUE;
+                                                i = value_end;
+                                                while (i < len && depth > 2u) {
+                                                    const uint8_t close = src[i];
+                                                    if (close == '}' && state == OBJECT_AFTER_VALUE) {
+                                                        --depth;
+                                                        state = parents[depth - 1u];
+                                                        ++i;
+                                                    } else if (close == ']' && state == ARRAY_AFTER_VALUE) {
+                                                        --depth;
+                                                        state = parents[depth - 1u];
+                                                        ++i;
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                                if (i < len && src[i] == ',') {
+                                                    state = state == OBJECT_AFTER_VALUE ? OBJECT_KEY : ARRAY_VALUE;
+                                                    i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
                         }
-                        if (normalization_hint != 0 && src[s_end + 1u] == ' ') { *normalization_hint = 1u; }
-                        if (validate_top_level_objects && depth == 2u) { glossary_key = 0u; }
-                        state = OBJECT_KEY;
-                        i = advance_glossary_delimiter(src, len, tag_end - 1u, normalization_hint);
-                        continue;
                     }
                 }
                 if (validate_top_level_objects && depth == 2u) {
@@ -1314,9 +2250,9 @@ static int parse_composite_span_impl(
                 if (s_end < len && src[s_end] == ':') {
                     state = OBJECT_VALUE;
                     i = advance_glossary_delimiter(src, len, s_end, normalization_hint);
-                    // Spaced structured content often ends a nested object with a string.
-                    // The delimiter helper consumed the space and recorded its normalization hint.
-                    if (i > s_end + 1u && common_key_kind == COMMON_STRUCTURED_KEY_CONTENT &&
+                    // Nested structured content often stores a plain string under "content".
+                    // The delimiter helper already consumed any space and recorded its hint.
+                    if (common_key_kind == COMMON_STRUCTURED_KEY_CONTENT &&
                         depth > 2u && i < len && src[i] == '"') {
                         uint32_t value_end;
                         if (!parse_string_span(src, len, i, &value_end)) { return 0; }
@@ -1327,10 +2263,19 @@ static int parse_composite_span_impl(
                         }
                         state = OBJECT_AFTER_VALUE;
                         i = value_end;
-                        if (i < len && src[i] == '}') {
-                            --depth;
-                            state = parents[depth - 1u];
-                            ++i;
+                        while (i < len && depth > 2u) {
+                            const uint8_t close = src[i];
+                            if (close == '}' && state == OBJECT_AFTER_VALUE) {
+                                --depth;
+                                state = parents[depth - 1u];
+                                ++i;
+                            } else if (close == ']' && state == ARRAY_AFTER_VALUE) {
+                                --depth;
+                                state = parents[depth - 1u];
+                                ++i;
+                            } else {
+                                break;
+                            }
                         }
                         if (i < len && src[i] == ',') {
                             state = state == OBJECT_AFTER_VALUE ? OBJECT_KEY : ARRAY_VALUE;
@@ -1359,14 +2304,15 @@ static int parse_composite_span_impl(
                                 i = compact_next;
                                 // Both complete children return to this content array at the same depth.
                                 state = ARRAY_AFTER_VALUE;
-                                if (i < len && src[i] == ',' && depth + 4u <= MAX_JSON_NESTING) {
+                                while (i < len && src[i] == ',' && depth + 4u <= MAX_JSON_NESTING) {
                                     // The link and gloss objects occupy the same depth and have
                                     // the same parent states. Continue at the last proven field.
                                     const CompactReferenceResult reference = parse_compact_glossary_reference_sibling(
                                         src, len, i, &i, media_hint
                                     );
                                     if (reference == COMPACT_REFERENCE_INVALID) { return 0; }
-                                    if (reference != COMPACT_REFERENCE_MISS && reference != COMPACT_REFERENCE_COMPLETE) {
+                                    if (reference == COMPACT_REFERENCE_COMPLETE) { continue; }
+                                    if (reference != COMPACT_REFERENCE_MISS) {
                                         parents[depth - 1u] = ARRAY_AFTER_VALUE;   // top-level content array
                                         parents[depth] = OBJECT_AFTER_VALUE;       // reference ul
                                         parents[depth + 1u] = OBJECT_AFTER_VALUE;  // list item
@@ -1378,7 +2324,17 @@ static int parse_composite_span_impl(
                                             ++depth;
                                             state = reference == COMPACT_REFERENCE_VALUE ? OBJECT_VALUE : OBJECT_AFTER_VALUE;
                                         }
+                                        break;
                                     }
+                                    uint32_t sib_next = 0u;
+                                    const CompactGlossaryUlResult sib_ul = parse_compact_glossary_ul(
+                                        src, len, i + 1u, &sib_next, media_hint != 0
+                                    );
+                                    if (sib_ul == COMPACT_GLOSSARY_UL_COMPLETE_OBJECT) {
+                                        i = sib_next;
+                                        continue;
+                                    }
+                                    break;
                                 }
                             } else if (compact_result == COMPACT_GLOSSARY_UL_CONTENT_PREFIX) {
                                 /* The leaf list is validated; continue the ordinary object parser at its suffix. */
@@ -1433,6 +2389,24 @@ static int parse_composite_span_impl(
                 return 1;
             }
             state = parents[depth - 1u];
+            while (i < len && depth > 2u) {
+                const uint8_t close = src[i];
+                if (close == '}' && state == OBJECT_AFTER_VALUE) {
+                    --depth;
+                    state = parents[depth - 1u];
+                    ++i;
+                } else if (close == ']' && state == ARRAY_AFTER_VALUE) {
+                    --depth;
+                    state = parents[depth - 1u];
+                    ++i;
+                } else {
+                    break;
+                }
+            }
+            if (i < len && src[i] == ',') {
+                state = state == OBJECT_AFTER_VALUE ? OBJECT_KEY : ARRAY_VALUE;
+                i = advance_glossary_delimiter(src, len, i, normalization_hint);
+            }
             continue;
         }
         if (c == ',') {
@@ -1465,6 +2439,189 @@ static int parse_composite_span_impl(
         }
         if (c == '[' || c == '{') {
             if (depth >= MAX_JSON_NESTING) { return 0; }
+            if (c == '{' && depth > 2u) {
+                if (i + 12u < len && src[i + 1u] == '"' && src[i + 2u] == 't' && src[i + 7u] == ' ') {
+                    const uint8_t tag_ch = src[i + 9u];
+                    if (tag_ch == 'r' && depth + 2u < MAX_JSON_NESTING) {
+                        uint32_t ruby_end = 0u;
+                        if (try_consume_spaced_ruby(src, len, i, &ruby_end, media_hint)) {
+                            if (normalization_hint != 0) { *normalization_hint = 1u; }
+                            i = ruby_end;
+                            state = next_state;
+                            if (state == ARRAY_AFTER_VALUE && i < len && src[i] == ',') {
+                                state = ARRAY_VALUE;
+                                i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                            } else if (state == OBJECT_AFTER_VALUE && i < len && src[i] == ',') {
+                                state = OBJECT_KEY;
+                                i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                            }
+                            continue;
+                        }
+                    } else if (tag_ch == 's' && depth + 1u < MAX_JSON_NESTING) {
+                        uint32_t span_end = 0u;
+                        if (try_consume_spaced_leaf_span(src, len, i, &span_end, media_hint)) {
+                            if (normalization_hint != 0) { *normalization_hint = 1u; }
+                            i = span_end;
+                            state = next_state;
+                            if (state == ARRAY_AFTER_VALUE && i < len && src[i] == ',') {
+                                state = ARRAY_VALUE;
+                                i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                            } else if (state == OBJECT_AFTER_VALUE && i < len && src[i] == ',') {
+                                state = OBJECT_KEY;
+                                i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                            }
+                            continue;
+                        }
+                    } else if ((tag_ch == 'd' || tag_ch == 'u') && depth + 1u < MAX_JSON_NESTING) {
+                        uint32_t value_start = 0u;
+                        if (try_consume_spaced_div_or_ul_prefix(src, len, i, &value_start, media_hint)) {
+                            if (normalization_hint != 0) { *normalization_hint = 1u; }
+                            parents[depth - 1u] = next_state;
+                            ++depth;
+                            state = OBJECT_VALUE;
+                            i = value_start;
+                            continue;
+                        }
+                    }
+                } else if (i + 13u < len && src[i + 1u] == '"' && src[i + 2u] == 't' && src[i + 7u] == '"' &&
+                           depth + 1u < MAX_JSON_NESTING) {
+                    uint32_t tag_pos = 0u;
+                    const CompactTagResult tag_result = try_consume_compact_tag_object(
+                        src, len, i, &tag_pos, media_hint
+                    );
+                    if (tag_result == COMPACT_TAG_LEAF) {
+                        i = tag_pos;
+                        state = next_state;
+                        while (i < len && depth > 2u) {
+                            const uint8_t close = src[i];
+                            if (close == '}' && state == OBJECT_AFTER_VALUE) {
+                                --depth;
+                                state = parents[depth - 1u];
+                                ++i;
+                            } else if (close == ']' && state == ARRAY_AFTER_VALUE) {
+                                --depth;
+                                state = parents[depth - 1u];
+                                ++i;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (i < len && src[i] == ',') {
+                            state = state == OBJECT_AFTER_VALUE ? OBJECT_KEY : ARRAY_VALUE;
+                            i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                        }
+                        continue;
+                    }
+                    if (tag_result == COMPACT_TAG_CONTAINER) {
+                        if (src[tag_pos] == '[') {
+                            parents[depth - 1u] = next_state;
+                            parents[depth] = OBJECT_AFTER_VALUE;
+                            depth += 2u;
+                            state = ARRAY_FIRST;
+                            i = tag_pos + 1u;
+                        } else {
+                            parents[depth - 1u] = next_state;
+                            ++depth;
+                            state = OBJECT_VALUE;
+                            i = tag_pos;
+                        }
+                        continue;
+                    }
+                }
+                // Fast-consume leaf {"tag": "li", "content": "..."} items (and adjacent comma-separated siblings)
+                // without pushing/popping container frames through the general state machine.
+                static const char spaced_li_open[] = "{\"tag\": \"li\", \"content\": ";
+                static const char compact_li_open[] = "{\"content\":";
+                static const char compact_li_close[] = ",\"tag\":\"li\"}";
+                uint32_t p = i;
+                if (consume_glossary_literal(src, len, &p, spaced_li_open, sizeof(spaced_li_open) - 1u) &&
+                    p < len && src[p] == '"') {
+                    uint32_t s_end;
+                    if (!parse_string_span(src, len, p, &s_end)) { return 0; }
+                    if (s_end < len && src[s_end] == '}') {
+                        const uint8_t vfirst = src[p + 1u];
+                        if ((vfirst == 'i' || vfirst == '\\') && media_hint != 0 && *media_hint == 0u &&
+                            is_media_marker_at(src, s_end, p)) {
+                            *media_hint = 1u;
+                        }
+                        if (normalization_hint != 0) { *normalization_hint = 1u; }
+                        i = s_end + 1u;
+                        state = next_state;
+                        if (state == ARRAY_AFTER_VALUE) {
+                            while (i < len && src[i] == ',') {
+                                uint32_t np = advance_glossary_delimiter(src, len, i, normalization_hint);
+                                uint32_t vp = np;
+                                if (!consume_glossary_literal(src, len, &vp, spaced_li_open, sizeof(spaced_li_open) - 1u) ||
+                                    vp >= len || src[vp] != '"') {
+                                    state = ARRAY_VALUE;
+                                    i = np;
+                                    break;
+                                }
+                                uint32_t ve;
+                                if (!parse_string_span(src, len, vp, &ve)) { return 0; }
+                                if (ve >= len || src[ve] != '}') {
+                                    state = ARRAY_VALUE;
+                                    i = np;
+                                    break;
+                                }
+                                const uint8_t nf = src[vp + 1u];
+                                if ((nf == 'i' || nf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                    is_media_marker_at(src, ve, vp)) {
+                                    *media_hint = 1u;
+                                }
+                                i = ve + 1u;
+                            }
+                        } else if (i < len && src[i] == ',') {
+                            state = OBJECT_KEY;
+                            i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                        }
+                        continue;
+                    }
+                } else {
+                    p = i;
+                    if (state != OBJECT_VALUE &&
+                        consume_glossary_literal(src, len, &p, compact_li_open, sizeof(compact_li_open) - 1u) &&
+                        p < len && src[p] == '"') {
+                        uint32_t s_end;
+                        if (!parse_string_span(src, len, p, &s_end)) { return 0; }
+                        uint32_t ce = s_end;
+                        if (consume_glossary_literal(src, len, &ce, compact_li_close, sizeof(compact_li_close) - 1u)) {
+                            const uint8_t vfirst = src[p + 1u];
+                            if ((vfirst == 'i' || vfirst == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                is_media_marker_at(src, s_end, p)) {
+                                *media_hint = 1u;
+                            }
+                            i = ce;
+                            state = ARRAY_AFTER_VALUE;
+                            while (i < len && src[i] == ',') {
+                                uint32_t np = advance_glossary_delimiter(src, len, i, normalization_hint);
+                                uint32_t vp = np;
+                                if (!consume_glossary_literal(src, len, &vp, compact_li_open, sizeof(compact_li_open) - 1u) ||
+                                    vp >= len || src[vp] != '"') {
+                                    state = ARRAY_VALUE;
+                                    i = np;
+                                    break;
+                                }
+                                uint32_t ve;
+                                if (!parse_string_span(src, len, vp, &ve)) { return 0; }
+                                uint32_t nce = ve;
+                                if (!consume_glossary_literal(src, len, &nce, compact_li_close, sizeof(compact_li_close) - 1u)) {
+                                    state = ARRAY_VALUE;
+                                    i = np;
+                                    break;
+                                }
+                                const uint8_t nf = src[vp + 1u];
+                                if ((nf == 'i' || nf == '\\') && media_hint != 0 && *media_hint == 0u &&
+                                    is_media_marker_at(src, ve, vp)) {
+                                    *media_hint = 1u;
+                                }
+                                i = nce;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             if (validate_top_level_objects && depth == 1u && c == '{') {
                 glossary_object_type = 0u;
                 glossary_valid_fields = 0u;
@@ -1558,6 +2715,65 @@ enum { MEDIA_GLOSSARY, MEDIA_GLOSSARY_ITEM, MEDIA_STRUCTURED_CONTENT };
  * retain only their last content/path/type/tag value. A later image selector
  * replaces child paths, while an ordinary structured tag retains its content.
  * Count saturates at two: multiple paths keep the general JavaScript path. */
+static __attribute__((always_inline)) inline uint32_t project_skip_ws(const uint8_t* src, uint32_t len, uint32_t i) {
+    if (i < len) {
+        const uint8_t c = src[i];
+        if (!is_ws(c)) { return i; }
+        if (c == ' ' && (i + 1u >= len || !is_ws(src[i + 1u]))) { return i + 1u; }
+        return skip_ws(src, len, i + 1u);
+    }
+    return i;
+}
+
+static inline int project_skip_value(const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end) {
+    if (start >= len) { return 0; }
+    const uint8_t c = src[start];
+    if (c == '"') { return parse_string_span(src, len, start, out_end); }
+    if (c == '{') {
+        uint32_t i = project_skip_ws(src, len, start + 1u);
+        if (i < len && src[i] == '}') { *out_end = i + 1u; return 1; }
+        while (i < len && src[i] == '"') {
+            uint32_t ke;
+            if (!parse_string_span(src, len, i, &ke)) { return 0; }
+            i = ke < len && src[ke] == ':' ? ke : project_skip_ws(src, len, ke);
+            if (i >= len || src[i] != ':') { return 0; }
+            uint32_t vs = project_skip_ws(src, len, i + 1u);
+            if (vs >= len || src[vs] != '"') {
+                return parse_composite_span(src, len, start, out_end);
+            }
+            uint32_t ve;
+            if (!parse_string_span(src, len, vs, &ve)) { return 0; }
+            i = project_skip_ws(src, len, ve);
+            if (i >= len) { return 0; }
+            if (src[i] == '}') { *out_end = i + 1u; return 1; }
+            if (src[i] != ',') { return 0; }
+            i = project_skip_ws(src, len, i + 1u);
+            if (i >= len || src[i] == '}') { return 0; }
+        }
+        return parse_composite_span(src, len, start, out_end);
+    }
+    if (c == '[') { return parse_composite_span(src, len, start, out_end); }
+    if (c == 'f' && len - start >= 5u && short_bytes_equal(src + start, (const uint8_t*)"false", 5u) &&
+        (start + 5u == len || src[start + 5u] == ',' || src[start + 5u] == '}' || src[start + 5u] == ']' || is_ws(src[start + 5u]))) {
+        *out_end = start + 5u;
+        return 1;
+    }
+    if (c == 't' && len - start >= 4u && short_bytes_equal(src + start, (const uint8_t*)"true", 4u) &&
+        (start + 4u == len || src[start + 4u] == ',' || src[start + 4u] == '}' || src[start + 4u] == ']' || is_ws(src[start + 4u]))) {
+        *out_end = start + 4u;
+        return 1;
+    }
+    if (c >= '1' && c <= '9') {
+        uint32_t i = start + 1u;
+        while (i < len && src[i] >= '0' && src[i] <= '9') { ++i; }
+        if (i == len || src[i] == ',' || src[i] == '}' || src[i] == ']' || is_ws(src[i])) {
+            *out_end = i;
+            return 1;
+        }
+    }
+    return parse_scalar_span(src, len, start, out_end);
+}
+
 static int project_glossary_image_value(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t role,
     uint32_t depth, uint32_t* out_end, GlossaryImagePath* out
@@ -1566,14 +2782,14 @@ static int project_glossary_image_value(
     if (start >= len) { return 0; }
     const uint8_t first = src[start];
     if (first != '[' && first != '{') {
-        return parse_value_span(src, len, start, out_end);
+        return project_skip_value(src, len, start, out_end);
     }
     if (depth >= MAX_JSON_NESTING) { return 0; }
     if (first == '[') {
         if (role == MEDIA_GLOSSARY_ITEM) {
             return parse_composite_span(src, len, start, out_end);
         }
-        uint32_t i = skip_ws(src, len, start + 1u);
+        uint32_t i = project_skip_ws(src, len, start + 1u);
         if (i < len && src[i] == ']') { *out_end = i + 1u; return 1; }
         while (i < len) {
             uint32_t end;
@@ -1585,11 +2801,11 @@ static int project_glossary_image_value(
                 if (out->count == 0u) { *out = item; }
                 else { out->count = 2u; }
             }
-            i = skip_ws(src, len, end);
+            i = project_skip_ws(src, len, end);
             if (i >= len) { return 0; }
             if (src[i] == ']') { *out_end = i + 1u; return 1; }
             if (src[i] != ',') { return 0; }
-            i = skip_ws(src, len, i + 1u);
+            i = project_skip_ws(src, len, i + 1u);
             if (i >= len || src[i] == ']') { return 0; }
         }
         return 0;
@@ -1598,26 +2814,46 @@ static int project_glossary_image_value(
     uint32_t selector = 0u;
     GlossaryImagePath path = {0u, 0u, 0u};
     GlossaryImagePath content = {0u, 0u, 0u};
-    uint32_t i = skip_ws(src, len, start + 1u);
+    uint32_t i = project_skip_ws(src, len, start + 1u);
     if (i < len && src[i] == '}') { *out_end = i + 1u; return 1; }
     while (i < len) {
         const uint32_t key_start = i;
         uint32_t key_end;
-        if (!parse_string_span(src, len, key_start, &key_end)) { return 0; }
-        const int content_key = json_string_matches_ascii(src, key_start, key_end, "content", 7u);
-        const int path_key = json_string_matches_ascii(src, key_start, key_end, "path", 4u);
-        const int selector_key = role == MEDIA_GLOSSARY_ITEM ?
-            json_string_matches_ascii(src, key_start, key_end, "type", 4u) :
-            json_string_matches_ascii(src, key_start, key_end, "tag", 3u);
-        i = skip_ws(src, len, key_end);
+        const int common_key = parse_common_structured_key_span(src, len, key_start, &key_end);
+        int content_key = 0;
+        int path_key = 0;
+        int selector_key = 0;
+        if (common_key == COMMON_STRUCTURED_KEY_CONTENT) {
+            content_key = 1;
+        } else if (common_key == COMMON_STRUCTURED_KEY_TAG) {
+            selector_key = role != MEDIA_GLOSSARY_ITEM;
+        } else {
+            if (!parse_string_span(src, len, key_start, &key_end)) { return 0; }
+            const uint8_t kfirst = src[key_start + 1u];
+            if (kfirst == 'p' || kfirst == '\\') {
+                path_key = json_string_matches_ascii(src, key_start, key_end, "path", 4u);
+            }
+            if (kfirst == 'c' || kfirst == '\\') {
+                content_key = json_string_matches_ascii(src, key_start, key_end, "content", 7u);
+            }
+            if (kfirst == 't' || kfirst == '\\') {
+                selector_key = role == MEDIA_GLOSSARY_ITEM ?
+                    json_string_matches_ascii(src, key_start, key_end, "type", 4u) :
+                    json_string_matches_ascii(src, key_start, key_end, "tag", 3u);
+            }
+        }
+        i = key_end < len && src[key_end] == ':' ? key_end : project_skip_ws(src, len, key_end);
         if (i >= len || src[i] != ':') { return 0; }
-        const uint32_t value_start = skip_ws(src, len, i + 1u);
+        const uint32_t value_start = project_skip_ws(src, len, i + 1u);
         uint32_t value_end;
         if (content_key) {
-            if (!project_glossary_image_value(src, len, value_start, MEDIA_STRUCTURED_CONTENT,
+            if (value_start < len && src[value_start] == '"') {
+                if (!parse_string_span(src, len, value_start, &value_end)) { return 0; }
+                content = (GlossaryImagePath){0u, 0u, 0u};
+            } else if (!project_glossary_image_value(src, len, value_start, MEDIA_STRUCTURED_CONTENT,
                 depth + 1u, &value_end, &content)) { return 0; }
         } else {
-            if (!parse_value_span(src, len, value_start, &value_end)) { return 0; }
+            if (!project_skip_value(src, len, value_start, &value_end)) { return 0; }
         }
         if (path_key) {
             path = src[value_start] == '"' ?
@@ -1632,7 +2868,7 @@ static int project_glossary_image_value(
                 selector = json_string_matches_ascii(src, value_start, value_end, "img", 3u) ? 1u : 0u;
             }
         }
-        i = skip_ws(src, len, value_end);
+        i = project_skip_ws(src, len, value_end);
         if (i >= len) { return 0; }
         if (src[i] == '}') {
             *out = selector == 1u ? path :
@@ -1641,7 +2877,7 @@ static int project_glossary_image_value(
             return 1;
         }
         if (src[i] != ',') { return 0; }
-        i = skip_ws(src, len, i + 1u);
+        i = project_skip_ws(src, len, i + 1u);
         if (i >= len || src[i] == '}') { return 0; }
     }
     return 0;
@@ -1662,6 +2898,93 @@ uint64_t project_single_glossary_image_path(uint32_t source_ptr, uint32_t source
     if (!project_glossary_image_value(src, source_length, start, MEDIA_GLOSSARY, 0u, &end, &path) ||
         skip_ws(src, source_length, end) != source_length || path.count != 1u) { return 0u; }
     return ((uint64_t)path.start << 32u) | path.length;
+}
+
+#define MEDIA_BATCH_MAX_ROWS 4096u
+static uint32_t g_media_batch_rows[MEDIA_BATCH_MAX_ROWS];
+static uint32_t g_media_batch_spans[MEDIA_BATCH_MAX_ROWS * 2u];
+
+__attribute__((visibility("default")))
+uint32_t get_media_batch_rows_ptr(void) {
+    return (uint32_t)(uintptr_t)g_media_batch_rows;
+}
+
+__attribute__((visibility("default")))
+uint32_t get_media_batch_spans_ptr(void) {
+    return (uint32_t)(uintptr_t)g_media_batch_spans;
+}
+
+/* Batch single-image path projection for fused media representative rows.
+ * Writes (abs_token_start, token_len | unescaped_flag) into out_spans[2*i..2*i+1].
+ * Bit 31 of length is set when the quoted JSON string contains no backslashes
+ * (direct UTF-8 inner bytes at start+1..start+len-1). Writes (0, 0) for rows
+ * requiring the JS fallback (multi-image, empty, malformed, or unsupported). */
+__attribute__((visibility("default")))
+uint32_t project_glossary_image_paths_batch(
+    uint32_t json_ptr,
+    uint32_t json_length,
+    uint32_t metas_ptr,
+    uint32_t row_count,
+    uint32_t rows_ptr,
+    uint32_t rows_count,
+    uint32_t out_spans_ptr
+) {
+    const uint64_t memory_bytes = (uint64_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+    if (
+        (uint64_t)json_ptr + json_length > memory_bytes ||
+        (uint64_t)metas_ptr + (uint64_t)row_count * sizeof(TermRowMeta) > memory_bytes ||
+        (uint64_t)rows_ptr + (uint64_t)rows_count * 4u > memory_bytes ||
+        (uint64_t)out_spans_ptr + (uint64_t)rows_count * 8u > memory_bytes
+    ) {
+        return 0u;
+    }
+    const uint8_t* const json = (const uint8_t*)(uintptr_t)json_ptr;
+    const TermRowMeta* const metas = (const TermRowMeta*)(uintptr_t)metas_ptr;
+    const uint32_t* const rows = (const uint32_t*)(uintptr_t)rows_ptr;
+    uint32_t* const out_spans = (uint32_t*)(uintptr_t)out_spans_ptr;
+    for (uint32_t i = 0u; i < rows_count; ++i) {
+        const uint32_t row_idx = rows[i];
+        if (row_idx >= row_count) {
+            out_spans[i * 2u] = 0u;
+            out_spans[i * 2u + 1u] = 0u;
+            continue;
+        }
+        const uint32_t g_start = metas[row_idx].glossary_start;
+        const uint32_t g_len = metas[row_idx].glossary_length;
+        if (g_len == 0u || g_start > json_length || g_len > json_length - g_start) {
+            out_spans[i * 2u] = 0u;
+            out_spans[i * 2u + 1u] = 0u;
+            continue;
+        }
+        const uint8_t* const g = json + g_start;
+        const uint32_t start = skip_ws(g, g_len, 0u);
+        if (start >= g_len || g[start] != '[') {
+            out_spans[i * 2u] = 0u;
+            out_spans[i * 2u + 1u] = 0u;
+            continue;
+        }
+        GlossaryImagePath path;
+        uint32_t end;
+        if (!project_glossary_image_value(g, g_len, start, MEDIA_GLOSSARY, 0u, &end, &path) ||
+            skip_ws(g, g_len, end) != g_len || path.count != 1u || path.length < 2u ||
+            path.length >= 0x80000000u) {
+            out_spans[i * 2u] = 0u;
+            out_spans[i * 2u + 1u] = 0u;
+            continue;
+        }
+        uint32_t unescaped = 0x80000000u;
+        const uint8_t* const p_bytes = g + path.start + 1u;
+        const uint32_t inner_len = path.length - 2u;
+        for (uint32_t j = 0u; j < inner_len; ++j) {
+            if (p_bytes[j] == '\\') {
+                unescaped = 0u;
+                break;
+            }
+        }
+        out_spans[i * 2u] = g_start + path.start;
+        out_spans[i * 2u + 1u] = path.length | unescaped;
+    }
+    return 1u;
 }
 
 static int parse_value_span_with_glossary_hints(
@@ -1797,16 +3120,29 @@ static int next_term_bank(TermBankCursor* cursor) {
     return 0;
 }
 
-static int next_term_row(TermBankCursor* cursor, uint32_t row_end) {
-    uint32_t i = skip_ws(cursor->src, cursor->end, row_end);
-    if (i >= cursor->end) { return -1; }
-    if (cursor->src[i] == ']') {
-        if (skip_ws(cursor->src, cursor->end, i + 1u) != cursor->end) { return -1; }
+static inline int next_term_row(TermBankCursor* cursor, uint32_t row_end) {
+    const uint8_t* const src = cursor->src;
+    const uint32_t end = cursor->end;
+    if (row_end + 1u < end && src[row_end] == ',') {
+        const uint8_t c1 = src[row_end + 1u];
+        if (c1 == '[') {
+            cursor->position = row_end + 1u;
+            return 1;
+        }
+        if (c1 == ' ' && row_end + 2u < end && src[row_end + 2u] == '[') {
+            cursor->position = row_end + 2u;
+            return 1;
+        }
+    }
+    uint32_t i = skip_ws(src, end, row_end);
+    if (i >= end) { return -1; }
+    if (src[i] == ']') {
+        if (skip_ws(src, end, i + 1u) != end) { return -1; }
         return next_term_bank(cursor);
     }
-    if (cursor->src[i] != ',') { return -1; }
-    i = skip_ws(cursor->src, cursor->end, i + 1u);
-    if (i >= cursor->end || cursor->src[i] == ']') { return -1; }
+    if (src[i] != ',') { return -1; }
+    i = skip_ws(src, end, i + 1u);
+    if (i >= end || src[i] == ']') { return -1; }
     cursor->position = i;
     return 1;
 }
@@ -1828,10 +3164,15 @@ static int reuse_validated_glossary(
         const uint32_t n = prior->glossary_length;
         const uint32_t p = prior->glossary_start;
         if (n == 0u || n > end - start || src[start] != src[p]) { continue; }
-        const uint32_t sample = n < 8u ? n : 8u;
-        if (!content_bytes_equal_between(src, start + n - sample, src, p + n - sample, sample) ||
-            !content_bytes_equal_between(src, start + (n - sample) / 2u, src, p + (n - sample) / 2u, sample) ||
-            !content_bytes_equal_between(src, start, src, p, n)) { continue; }
+        if (n >= 8u) {
+            uint64_t tail_a;
+            uint64_t tail_b;
+            __builtin_memcpy(&tail_a, src + start + n - 8u, sizeof(tail_a));
+            __builtin_memcpy(&tail_b, src + p + n - 8u, sizeof(tail_b));
+            if (tail_a != tail_b) { continue; }
+            if (k + 1u < row_count && src[start + (n >> 1u)] != src[p + (n >> 1u)]) { continue; }
+        }
+        if (!content_bytes_equal_between(src, start, src, p, n >= 8u ? n - 8u : n)) { continue; }
         meta->glossary_may_contain_media = prior->glossary_may_contain_media;
         meta->glossary_requires_normalization = prior->glossary_requires_normalization;
         meta->glossary_requires_text_normalization = prior->glossary_requires_text_normalization;
@@ -1842,8 +3183,20 @@ static int reuse_validated_glossary(
     return 0;
 }
 
-static inline int next_format3_field(const uint8_t* src, uint32_t len, uint32_t* position) {
-    uint32_t i = skip_ws(src, len, *position);
+static __attribute__((always_inline)) inline int next_format3_field(const uint8_t* src, uint32_t len, uint32_t* position) {
+    uint32_t i = *position;
+    if (i + 1u < len && src[i] == ',') {
+        const uint8_t c1 = src[i + 1u];
+        if (!is_ws(c1)) {
+            *position = i + 1u;
+            return 1;
+        }
+        if (c1 == ' ' && i + 2u < len && !is_ws(src[i + 2u])) {
+            *position = i + 2u;
+            return 1;
+        }
+    }
+    i = skip_ws(src, len, i);
     if (i >= len || src[i] != ',') { return 0; }
     i = skip_ws(src, len, i + 1u);
     if (i >= len) { return 0; }
@@ -1855,24 +3208,181 @@ static inline int next_format3_field(const uint8_t* src, uint32_t len, uint32_t*
  * structure or styling returns control to the general JSON parser with its
  * cursor and hints intact. Only leaf text varies; it uses the JSON string
  * validator, including for escapes. */
-static inline int consume_glossary_literal(
+static __attribute__((always_inline)) inline int consume_glossary_literal(
     const uint8_t* src, uint32_t len, uint32_t* pos, const char* literal, uint32_t size
 ) {
-    if (size > len - *pos ||
-        !content_bytes_equal_between(src, *pos, (const uint8_t*)literal, 0u, size)) { return 0; }
-    *pos += size;
+    const uint32_t start = *pos;
+    if (size > len - start) { return 0; }
+    if (size <= 16u) {
+        if (!short_bytes_equal(src + start, (const uint8_t*)literal, size)) { return 0; }
+    } else if (size <= 24u) {
+        uint64_t a0, b0, a1, b1, a2, b2;
+        __builtin_memcpy(&a0, src + start, sizeof(a0));
+        __builtin_memcpy(&b0, literal, sizeof(b0));
+        __builtin_memcpy(&a1, src + start + 8u, sizeof(a1));
+        __builtin_memcpy(&b1, literal + 8u, sizeof(b1));
+        __builtin_memcpy(&a2, src + start + size - 8u, sizeof(a2));
+        __builtin_memcpy(&b2, literal + size - 8u, sizeof(b2));
+        if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) != 0u) { return 0; }
+    } else if (size <= 32u) {
+        uint64_t a0, b0, a1, b1, a2, b2, a3, b3;
+        __builtin_memcpy(&a0, src + start, sizeof(a0));
+        __builtin_memcpy(&b0, literal, sizeof(b0));
+        __builtin_memcpy(&a1, src + start + 8u, sizeof(a1));
+        __builtin_memcpy(&b1, literal + 8u, sizeof(b1));
+        __builtin_memcpy(&a2, src + start + 16u, sizeof(a2));
+        __builtin_memcpy(&b2, literal + 16u, sizeof(b2));
+        __builtin_memcpy(&a3, src + start + size - 8u, sizeof(a3));
+        __builtin_memcpy(&b3, literal + size - 8u, sizeof(b3));
+        if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0u) { return 0; }
+    } else if (!content_bytes_equal_between(src, start, (const uint8_t*)literal, 0u, size)) {
+        return 0;
+    }
+    *pos = start + size;
+    return 1;
+}
+
+static int parse_compact_plain_string_array(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    uint32_t* media_hint
+) {
+    uint32_t p = start + 1u;
+    uint32_t local_media = 0u;
+    for (;;) {
+        uint32_t s_end = 0u;
+        if (!parse_string_span(src, len, p, &s_end)) { return 0; }
+        const uint8_t first = src[p + 1u];
+        if ((first == 'i' || first == '\\') && media_hint != 0 && *media_hint == 0u &&
+            is_media_marker_at(src, s_end, p)) {
+            local_media = 1u;
+        }
+        if (s_end < len && src[s_end] == ',') {
+            if (s_end + 1u < len && src[s_end + 1u] == '"') {
+                p = s_end + 1u;
+                continue;
+            }
+            return 0;
+        }
+        if (s_end < len && src[s_end] == ']') {
+            if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+            *out_end = s_end + 1u;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static inline int consume_compact_ul_suffix(
+    const uint8_t* src, uint32_t len, uint32_t* pos_ptr, int media_hints
+) {
+    static const char circle_suffix[] =
+        ",\"data\":{\"content\":\"glossary\"},\"lang\":\"en\",\"style\":{\"listStyleType\":\"circle\"},"
+        "\"tag\":\"ul\"}";
+    static const char data_open[] = ",\"data\":{\"content\":";
+    static const char lang_style_open[] = "},\"lang\":\"en\",\"style\":{\"listStyleType\":";
+    static const char ul_close[] = "},\"tag\":\"ul\"}";
+    uint32_t pos = *pos_ptr;
+    if (consume_glossary_literal(src, len, &pos, circle_suffix, sizeof(circle_suffix) - 1u)) {
+        *pos_ptr = pos;
+        return 1;
+    }
+    if (!consume_glossary_literal(src, len, &pos, data_open, sizeof(data_open) - 1u)) { return 0; }
+    const uint32_t data_str = pos;
+    if (!parse_string_span(src, len, data_str, &pos)) { return 0; }
+    const uint8_t df = src[data_str + 1u];
+    if (media_hints && (df == 'i' || df == '\\') && is_media_marker_at(src, pos, data_str)) { return 0; }
+    if (!consume_glossary_literal(src, len, &pos, lang_style_open, sizeof(lang_style_open) - 1u)) { return 0; }
+    const uint32_t style_str = pos;
+    if (!parse_string_span(src, len, style_str, &pos)) { return 0; }
+    const uint8_t sf = src[style_str + 1u];
+    if (media_hints && (sf == 'i' || sf == '\\') && is_media_marker_at(src, pos, style_str)) { return 0; }
+    if (!consume_glossary_literal(src, len, &pos, ul_close, sizeof(ul_close) - 1u)) { return 0; }
+    *pos_ptr = pos;
+    return 1;
+}
+
+static int parse_compact_forms_table(
+    const uint8_t* src, uint32_t len, uint32_t pos, uint32_t* out_end, int media_hints
+) {
+    static const char row_open[] = "{\"content\":[";
+    static const char cell_open[] = "{\"content\":";
+    static const char row_close[] = "],\"tag\":\"tr\"}";
+    static const char table_close[] =
+        "],\"data\":{\"content\":\"formsTable\"},\"tag\":\"table\"},\"type\":\"structured-content\"}]";
+    for (;;) {
+        if (!consume_glossary_literal(src, len, &pos, row_open, sizeof(row_open) - 1u)) { return 0; }
+        for (;;) {
+            if (!consume_glossary_literal(src, len, &pos, cell_open, sizeof(cell_open) - 1u)) { return 0; }
+            const uint32_t text = pos;
+            if (!parse_string_span(src, len, text, &pos)) { return 0; }
+            const uint8_t tf = src[text + 1u];
+            if (media_hints && (tf == 'i' || tf == '\\') && is_media_marker_at(src, pos, text)) { return 0; }
+            if (pos >= len || src[pos] != ',') { return 0; }
+            ++pos;
+            if (pos < len && src[pos] == '"' && pos + 1u < len && src[pos + 1u] == 's') {
+                const uint32_t cell_end = compact_table_cell_fields_end(src, len, pos);
+                if (cell_end == 0u || cell_end >= len || src[cell_end] != '}') { return 0; }
+                pos = cell_end + 1u;
+            } else {
+                static const char tag_prefix[] = "\"tag\":\"t";
+                if (!consume_glossary_literal(src, len, &pos, tag_prefix, sizeof(tag_prefix) - 1u) ||
+                    len - pos < 3u || (src[pos] != 'h' && src[pos] != 'd') ||
+                    src[pos + 1u] != '"' || src[pos + 2u] != '}') {
+                    return 0;
+                }
+                pos += 3u;
+            }
+            if (pos >= len) { return 0; }
+            if (src[pos] == ',') {
+                ++pos;
+                continue;
+            }
+            break;
+        }
+        if (!consume_glossary_literal(src, len, &pos, row_close, sizeof(row_close) - 1u)) { return 0; }
+        if (pos >= len) { return 0; }
+        if (src[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        break;
+    }
+    if (!consume_glossary_literal(src, len, &pos, table_close, sizeof(table_close) - 1u)) { return 0; }
+    *out_end = pos;
     return 1;
 }
 
 static int parse_compact_glossary_list(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, int media_hints
 ) {
-    static const char opening[] = "[{\"content\":";
-    static const char closing[] = ",\"type\":\"structured-content\"}]";
+    static const char opening[] = "[{\"content\":{\"content\":";
+    static const char leaf_open[] = "{\"content\":";
+    static const char leaf_close[] = ",\"tag\":\"li\"}";
+    static const char outer_close[] = ",\"type\":\"structured-content\"}]";
     uint32_t pos = start;
     if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) { return 0; }
-    if (parse_compact_glossary_ul(src, len, pos, &pos, media_hints) != COMPACT_GLOSSARY_UL_COMPLETE_OBJECT) { return 0; }
-    if (!consume_glossary_literal(src, len, &pos, closing, sizeof(closing) - 1u)) { return 0; }
+    const int multiple = pos < len && src[pos] == '[';
+    if (multiple) {
+        ++pos;
+        if (len - pos >= 12u && src[pos + 11u] == '[') {
+            return parse_compact_forms_table(src, len, pos, out_end, media_hints);
+        }
+    }
+    for (;;) {
+        if (!consume_glossary_literal(src, len, &pos, leaf_open, sizeof(leaf_open) - 1u)) { return 0; }
+        const uint32_t text = pos;
+        if (!parse_string_span(src, len, text, &pos)) { return 0; }
+        const uint8_t leaf_first = src[text + 1u];
+        if (media_hints && (leaf_first == 'i' || leaf_first == '\\') && is_media_marker_at(src, pos, text)) { return 0; }
+        if (!consume_glossary_literal(src, len, &pos, leaf_close, sizeof(leaf_close) - 1u)) { return 0; }
+        if (!multiple) { break; }
+        if (pos >= len) { return 0; }
+        const uint8_t delimiter = src[pos++];
+        if (delimiter == ']') { break; }
+        if (delimiter != ',') { return 0; }
+    }
+    if (!consume_compact_ul_suffix(src, len, &pos, media_hints)) { return 0; }
+    if (!consume_glossary_literal(src, len, &pos, outer_close, sizeof(outer_close) - 1u)) { return 0; }
     *out_end = pos;
     return 1;
 }
@@ -1886,9 +3396,6 @@ static CompactGlossaryUlResult parse_compact_glossary_ul(
     static const char opening[] = "{\"content\":";
     static const char leaf_open[] = "{\"content\":";
     static const char leaf_close[] = ",\"tag\":\"li\"}";
-    static const char closing[] =
-        ",\"data\":{\"content\":\"glossary\"},\"lang\":\"en\",\"style\":{\"listStyleType\":\"circle\"},"
-        "\"tag\":\"ul\"}";
     uint32_t pos = start;
     if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
     const int multiple = pos < len && src[pos] == '[';
@@ -1899,7 +3406,8 @@ static CompactGlossaryUlResult parse_compact_glossary_ul(
         if (!parse_string_span(src, len, text, &pos)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
         // Defer image-marker leaves to the general scanner so it preserves the
         // same media hint used by the existing full-glossary fast path.
-        if (media_hints && is_media_marker_at(src, pos, text)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
+        const uint8_t leaf_first = src[text + 1u];
+        if (media_hints && (leaf_first == 'i' || leaf_first == '\\') && is_media_marker_at(src, pos, text)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
         if (!consume_glossary_literal(src, len, &pos, leaf_close, sizeof(leaf_close) - 1u)) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
         if (!multiple) { break; }
         if (pos >= len) { return COMPACT_GLOSSARY_UL_NO_MATCH; }
@@ -1908,7 +3416,7 @@ static CompactGlossaryUlResult parse_compact_glossary_ul(
         if (delimiter != ',') { return COMPACT_GLOSSARY_UL_NO_MATCH; }
     }
     const uint32_t content_end = pos;
-    if (!consume_glossary_literal(src, len, &pos, closing, sizeof(closing) - 1u)) {
+    if (!consume_compact_ul_suffix(src, len, &pos, media_hints)) {
         *out_next = content_end;
         return COMPACT_GLOSSARY_UL_CONTENT_PREFIX;
     }
@@ -1929,6 +3437,9 @@ static CompactReferenceResult parse_compact_glossary_reference_sibling(
     static const char closing[] =
         ",\"data\":{\"content\":\"refGlosses\"},\"style\":{\"fontSize\":\"65%\",\"verticalAlign\":\"middle\"},"
         "\"tag\":\"span\"}],\"tag\":\"li\"},\"data\":{\"content\":\"references\"},\"lang\":\"en\","
+        "\"style\":{\"listStyleType\":\"'➡️ '\"},\"tag\":\"ul\"}";
+    static const char short_closing[] =
+        ",\"lang\":\"ja\",\"tag\":\"a\"}],\"tag\":\"li\"},\"data\":{\"content\":\"references\"},\"lang\":\"en\","
         "\"style\":{\"listStyleType\":\"'➡️ '\"},\"tag\":\"ul\"}";
     uint32_t pos = start;
     if (!consume_glossary_literal(src, len, &pos, opening, sizeof(opening) - 1u)) {
@@ -1953,6 +3464,10 @@ static CompactReferenceResult parse_compact_glossary_reference_sibling(
             *media_hint = 1u;
         }
         if (!consume_glossary_literal(src, len, &pos, after_string[field].bytes, after_string[field].length)) {
+            if (field == 2u && consume_glossary_literal(src, len, &pos, short_closing, sizeof(short_closing) - 1u)) {
+                *out_end = pos;
+                return COMPACT_REFERENCE_COMPLETE;
+            }
             *out_end = pos;
             return field == 0u ? COMPACT_REFERENCE_AFTER_LABEL : COMPACT_REFERENCE_AFTER_VALUE;
         }
@@ -1965,6 +3480,76 @@ static CompactReferenceResult parse_compact_glossary_reference_sibling(
  * Keep its grammar explicit instead of dispatching each field twice through
  * the permissive row parser and set_field. Every metadata word is assigned
  * before success; failed rows are never published. */
+static inline int scan_fast_int32_token(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_end,
+    int32_t* out_value,
+    int* out_is_int32
+) {
+    if (start >= len) { return 0; }
+    uint32_t i = start;
+    const uint8_t first = src[i];
+    if (first == '0') {
+        const uint32_t next = i + 1u;
+        if (next < len && (src[next] == ',' || src[next] == ']' || src[next] == '}' || is_ws(src[next]))) {
+            *out_end = next;
+            if (out_value != 0) { *out_value = 0; }
+            if (out_is_int32 != 0) { *out_is_int32 = 1; }
+            return 1;
+        }
+    } else if (first >= '1' && first <= '9') {
+        uint32_t value = (uint32_t)(first - '0');
+        ++i;
+        uint32_t digits = 1u;
+        while (i < len) {
+            const uint8_t c = src[i];
+            if (c >= '0' && c <= '9') {
+                if (digits >= 9u) { break; }
+                value = value * 10u + (uint32_t)(c - '0');
+                ++digits;
+                ++i;
+                continue;
+            }
+            if (c == ',' || c == ']' || c == '}' || is_ws(c)) {
+                *out_end = i;
+                if (out_value != 0) { *out_value = (int32_t)value; }
+                if (out_is_int32 != 0) { *out_is_int32 = 1; }
+                return 1;
+            }
+            break;
+        }
+    } else if (first == '-' && i + 1u < len && src[i + 1u] >= '1' && src[i + 1u] <= '9') {
+        ++i;
+        uint32_t value = (uint32_t)(src[i] - '0');
+        ++i;
+        uint32_t digits = 1u;
+        while (i < len) {
+            const uint8_t c = src[i];
+            if (c >= '0' && c <= '9') {
+                if (digits >= 9u) { break; }
+                value = value * 10u + (uint32_t)(c - '0');
+                ++digits;
+                ++i;
+                continue;
+            }
+            if (c == ',' || c == ']' || c == '}' || is_ws(c)) {
+                *out_end = i;
+                if (out_value != 0) { *out_value = -(int32_t)value; }
+                if (out_is_int32 != 0) { *out_is_int32 = 1; }
+                return 1;
+            }
+            break;
+        }
+    }
+    if (!scan_scalar_span(src, len, start, out_end) || !is_valid_json_number(src, start, *out_end)) {
+        return 0;
+    }
+    if (out_is_int32 != 0) { *out_is_int32 = 0; }
+    return 1;
+}
+
 static int parse_format3_row(
     const uint8_t* src,
     uint32_t len,
@@ -1978,7 +3563,11 @@ static int parse_format3_row(
     uint32_t glossary_lookback,
     uint32_t* key_escape_mask,
     uint32_t* score_token_end,
-    uint32_t* sequence_token_end
+    uint32_t* sequence_token_end,
+    int32_t* score_fast_value,
+    int* score_fast_valid,
+    int32_t* sequence_fast_value,
+    int* sequence_fast_valid
 ) {
     if (row_start >= len || src[row_start] != '[') { return 0; }
     uint32_t i = skip_ws(src, len, row_start + 1u);
@@ -1999,7 +3588,19 @@ static int parse_format3_row(
     i = end;
     if (!next_format3_field(src, len, &i)) { return 0; }
 
-    if (src[i] == 'n') {
+    if (prior_count > 0u) {
+        const TermRowMeta* prev = &prior_rows[prior_count - 1u];
+        const uint32_t prev_len = prev->definition_tags_length;
+        if (prev_len <= 16u && prev_len <= len - i &&
+            short_bytes_equal(src + i, src + prev->definition_tags_start, prev_len)) {
+            end = i + prev_len;
+        } else if (src[i] == 'n') {
+            if (len - i < 4u || !is_null_token(src, i, 4u)) { return 0; }
+            end = i + 4u;
+        } else if (!parse_string_span(src, len, i, &end)) {
+            return 0;
+        }
+    } else if (src[i] == 'n') {
         if (len - i < 4u || !is_null_token(src, i, 4u)) { return 0; }
         end = i + 4u;
     } else if (!parse_string_span(src, len, i, &end)) {
@@ -2010,13 +3611,15 @@ static int parse_format3_row(
     i = end;
     if (!next_format3_field(src, len, &i)) { return 0; }
 
-    if (!parse_string_span(src, len, i, &end)) { return 0; }
+    if (src[i] == '"' && i + 1u < len && src[i + 1u] == '"') {
+        end = i + 2u;
+    } else if (!parse_string_span(src, len, i, &end)) { return 0; }
     meta->rules_start = i;
     meta->rules_length = end - i;
     i = end;
     if (!next_format3_field(src, len, &i)) { return 0; }
 
-    if (!scan_scalar_span(src, len, i, &end) || !is_valid_json_number(src, i, end)) { return 0; }
+    if (!scan_fast_int32_token(src, len, i, &end, score_fast_value, score_fast_valid)) { return 0; }
     meta->score_start = i;
     if (score_token_end != 0) { *score_token_end = end; }
     i = end;
@@ -2026,11 +3629,15 @@ static int parse_format3_row(
     meta->glossary_may_contain_media = 0u;
     meta->glossary_requires_normalization = 0u;
     meta->glossary_requires_text_normalization = 0u;
+    const uint8_t glossary_second = i + 1u < len ? src[i + 1u] : 0u;
     if (
         !(glossary_witness != 0 && reuse_validated_glossary(
             src, len, i, prior_rows, prior_count, meta, &end, glossary_witness, glossary_lookback
         )) &&
-        !parse_compact_glossary_list(src, len, i, &end, media_hints) &&
+        !(glossary_second == '{' && parse_compact_glossary_list(src, len, i, &end, media_hints)) &&
+        !(glossary_second == '"' && parse_compact_plain_string_array(
+            src, len, i, &end, media_hints ? &meta->glossary_may_contain_media : 0
+        )) &&
         !parse_value_span_with_glossary_hints(
             src, len, i, &end,
             media_hints ? &meta->glossary_may_contain_media : 0,
@@ -2043,18 +3650,23 @@ static int parse_format3_row(
     i = end;
     if (!next_format3_field(src, len, &i)) { return 0; }
 
-    if (!scan_scalar_span(src, len, i, &end)) { return 0; }
-    if (is_null_token(src, i, end - i)) {
+    if (src[i] == 'n' && len - i >= 4u && is_null_token(src, i, 4u) &&
+        (i + 4u < len && (src[i + 4u] == ',' || src[i + 4u] == ']' || src[i + 4u] == '}' || is_ws(src[i + 4u])))) {
+        end = i + 4u;
         meta->sequence_start = 0xffffffffu;
+        if (sequence_fast_value != 0) { *sequence_fast_value = -1; }
+        if (sequence_fast_valid != 0) { *sequence_fast_valid = 1; }
     } else {
-        if (!is_valid_json_number(src, i, end)) { return 0; }
+        if (!scan_fast_int32_token(src, len, i, &end, sequence_fast_value, sequence_fast_valid)) { return 0; }
         meta->sequence_start = i;
         if (sequence_token_end != 0) { *sequence_token_end = end; }
     }
     i = end;
     if (!next_format3_field(src, len, &i)) { return 0; }
 
-    if (!parse_string_span(src, len, i, &end)) { return 0; }
+    if (src[i] == '"' && i + 1u < len && src[i + 1u] == '"') {
+        end = i + 2u;
+    } else if (!parse_string_span(src, len, i, &end)) { return 0; }
     meta->term_tags_start = i;
     meta->term_tags_length = end - i;
     i = skip_ws(src, len, end);
@@ -2077,13 +3689,20 @@ static int parse_row_single_pass(
     int validate_glossary_types,
     uint32_t* key_escape_mask,
     uint32_t* score_token_end,
-    uint32_t* sequence_token_end
+    uint32_t* sequence_token_end,
+    int32_t* score_fast_value,
+    int* score_fast_valid,
+    int32_t* sequence_fast_value,
+    int* sequence_fast_valid
 ) {
+    if (score_fast_valid != 0) { *score_fast_valid = 0; }
+    if (sequence_fast_valid != 0) { *sequence_fast_valid = 0; }
     if (validate_glossary_types) {
         return parse_format3_row(
             src, len, row_start, out_meta, media_hints, out_next,
             prior_rows, prior_count, glossary_witness, glossary_lookback, key_escape_mask,
-            score_token_end, sequence_token_end
+            score_token_end, sequence_token_end,
+            score_fast_value, score_fast_valid, sequence_fast_value, sequence_fast_valid
         );
     }
     if (row_start >= len || src[row_start] != '[') { return 0; }
@@ -2179,12 +3798,23 @@ static uint32_t hash_content_xxh32(const uint8_t* src, uint32_t length, uint32_t
         uint32_t v2 = seed + 2246822519u;
         uint32_t v3 = seed;
         uint32_t v4 = seed - 2654435761u;
-        do {
+        while ((end - p) >= 32) {
+            v1 = xxh32_round(v1, read_u32_le(p));
+            v2 = xxh32_round(v2, read_u32_le(p + 4u));
+            v3 = xxh32_round(v3, read_u32_le(p + 8u));
+            v4 = xxh32_round(v4, read_u32_le(p + 12u));
+            v1 = xxh32_round(v1, read_u32_le(p + 16u));
+            v2 = xxh32_round(v2, read_u32_le(p + 20u));
+            v3 = xxh32_round(v3, read_u32_le(p + 24u));
+            v4 = xxh32_round(v4, read_u32_le(p + 28u));
+            p += 32u;
+        }
+        while (p <= limit) {
             v1 = xxh32_round(v1, read_u32_le(p)); p += 4u;
             v2 = xxh32_round(v2, read_u32_le(p)); p += 4u;
             v3 = xxh32_round(v3, read_u32_le(p)); p += 4u;
             v4 = xxh32_round(v4, read_u32_le(p)); p += 4u;
-        } while (p <= limit);
+        }
         h32 = rotl32(v1, 1u) + rotl32(v2, 7u) + rotl32(v3, 12u) + rotl32(v4, 18u);
     } else {
         h32 = seed + 374761393u;
@@ -2263,20 +3893,53 @@ static void hash_content_xxh32_pair(const uint8_t* src, uint32_t length, uint32_
         uint32_t b2 = seed2 + 2246822519u;
         uint32_t c2 = seed2;
         uint32_t d2 = seed2 - 2654435761u;
-        do {
-            uint32_t value = read_u32_le(p); p += 4u;
-            a1 = xxh32_round(a1, value);
-            a2 = xxh32_round(a2, value);
-            value = read_u32_le(p); p += 4u;
-            b1 = xxh32_round(b1, value);
-            b2 = xxh32_round(b2, value);
-            value = read_u32_le(p); p += 4u;
-            c1 = xxh32_round(c1, value);
-            c2 = xxh32_round(c2, value);
-            value = read_u32_le(p); p += 4u;
-            d1 = xxh32_round(d1, value);
-            d2 = xxh32_round(d2, value);
-        } while (p <= limit);
+        while ((end - p) >= 32) {
+            uint64_t w0, w1, w2, w3;
+            __builtin_memcpy(&w0, p, sizeof(w0));
+            __builtin_memcpy(&w1, p + 8u, sizeof(w1));
+            __builtin_memcpy(&w2, p + 16u, sizeof(w2));
+            __builtin_memcpy(&w3, p + 24u, sizeof(w3));
+            uint32_t m0 = (uint32_t)w0 * 2246822519u;
+            uint32_t m1 = (uint32_t)(w0 >> 32u) * 2246822519u;
+            uint32_t m2 = (uint32_t)w1 * 2246822519u;
+            uint32_t m3 = (uint32_t)(w1 >> 32u) * 2246822519u;
+            a1 = rotl32(a1 + m0, 13u) * 2654435761u;
+            a2 = rotl32(a2 + m0, 13u) * 2654435761u;
+            b1 = rotl32(b1 + m1, 13u) * 2654435761u;
+            b2 = rotl32(b2 + m1, 13u) * 2654435761u;
+            c1 = rotl32(c1 + m2, 13u) * 2654435761u;
+            c2 = rotl32(c2 + m2, 13u) * 2654435761u;
+            d1 = rotl32(d1 + m3, 13u) * 2654435761u;
+            d2 = rotl32(d2 + m3, 13u) * 2654435761u;
+            m0 = (uint32_t)w2 * 2246822519u;
+            m1 = (uint32_t)(w2 >> 32u) * 2246822519u;
+            m2 = (uint32_t)w3 * 2246822519u;
+            m3 = (uint32_t)(w3 >> 32u) * 2246822519u;
+            a1 = rotl32(a1 + m0, 13u) * 2654435761u;
+            a2 = rotl32(a2 + m0, 13u) * 2654435761u;
+            b1 = rotl32(b1 + m1, 13u) * 2654435761u;
+            b2 = rotl32(b2 + m1, 13u) * 2654435761u;
+            c1 = rotl32(c1 + m2, 13u) * 2654435761u;
+            c2 = rotl32(c2 + m2, 13u) * 2654435761u;
+            d1 = rotl32(d1 + m3, 13u) * 2654435761u;
+            d2 = rotl32(d2 + m3, 13u) * 2654435761u;
+            p += 32u;
+        }
+        while (p <= limit) {
+            const uint32_t m0 = read_u32_le(p) * 2246822519u;
+            const uint32_t m1 = read_u32_le(p + 4u) * 2246822519u;
+            const uint32_t m2 = read_u32_le(p + 8u) * 2246822519u;
+            const uint32_t m3 = read_u32_le(p + 12u) * 2246822519u;
+            a1 = rotl32(a1 + m0, 13u) * 2654435761u;
+            a2 = rotl32(a2 + m0, 13u) * 2654435761u;
+            b1 = rotl32(b1 + m1, 13u) * 2654435761u;
+            b2 = rotl32(b2 + m1, 13u) * 2654435761u;
+            c1 = rotl32(c1 + m2, 13u) * 2654435761u;
+            c2 = rotl32(c2 + m2, 13u) * 2654435761u;
+            d1 = rotl32(d1 + m3, 13u) * 2654435761u;
+            d2 = rotl32(d2 + m3, 13u) * 2654435761u;
+            p += 16u;
+        }
         h1 = rotl32(a1, 1u) + rotl32(b1, 7u) + rotl32(c1, 12u) + rotl32(d1, 18u);
         h2 = rotl32(a2, 1u) + rotl32(b2, 7u) + rotl32(c2, 12u) + rotl32(d2, 18u);
     } else {
@@ -2620,6 +4283,370 @@ static int encode_term_content_row(
     return 1;
 }
 
+static inline __attribute__((always_inline)) uint32_t load_u32_unaligned(const uint8_t* const p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4u);
+    return v;
+}
+
+static inline __attribute__((always_inline)) uint64_t load_u64_unaligned(const uint8_t* const p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, 8u);
+    return v;
+}
+
+static inline __attribute__((always_inline)) int bytes_equal_lit(const uint8_t* const a, const char* const b, const uint32_t len) {
+    uint32_t k = 0u;
+    while (k + 8u <= len) {
+        uint64_t va;
+        uint64_t vb;
+        __builtin_memcpy(&va, a + k, 8u);
+        __builtin_memcpy(&vb, b + k, 8u);
+        if (va != vb) { return 0; }
+        k += 8u;
+    }
+    if (k + 4u <= len) {
+        uint32_t va;
+        uint32_t vb;
+        __builtin_memcpy(&va, a + k, 4u);
+        __builtin_memcpy(&vb, b + k, 4u);
+        if (va != vb) { return 0; }
+        k += 4u;
+    }
+    while (k < len) {
+        if (a[k] != (uint8_t)b[k]) { return 0; }
+        ++k;
+    }
+    return 1;
+}
+
+/* Matches compact tokens starting at p (ch is '{' or '}').
+ * Returns source bytes consumed (0 if no match) and writes code to *out_code. */
+static inline __attribute__((always_inline)) uint32_t match_compact_sc_token(
+    const uint8_t ch,
+    const uint8_t* const p,
+    const uint32_t rem,
+    uint8_t* const out_code
+) {
+    if (ch == '{') {
+        /* "{\"tag\":\"" in little-endian u64 = 0x223a22676174227bULL */
+        if (rem >= 8u && load_u64_unaligned(p) == 0x223a22676174227bULL) {
+            if (rem >= 19u) {
+                const uint8_t t = p[8];
+                if (t == 'd') {
+                    const uint8_t t1 = p[9];
+                    if (t1 == 'i') {
+                        if (rem >= 32u && bytes_equal_lit(p + 8, "div\",\"data\":{\"content\":\"", 24u)) { *out_code = 0x03u; return 32u; }
+                        if (rem >= 24u && bytes_equal_lit(p + 8, "div\",\"content\":", 15u)) {
+                            if (p[23] == '[') { *out_code = 0x07u; return 24u; }
+                            if (p[23] == '"') { *out_code = 0x10u; return 24u; }
+                        }
+                        if (rem >= 22u && bytes_equal_lit(p + 8, "div\",\"style\":{", 14u)) { *out_code = 0x1Eu; return 22u; }
+                    } else if (t1 == 'e') {
+                        if (rem >= 36u && bytes_equal_lit(p + 8, "details\",\"data\":{\"content\":\"", 28u)) { *out_code = 0x04u; return 36u; }
+                    }
+                } else if (t == 's') {
+                    const uint8_t t1 = p[9];
+                    if (t1 == 'p') {
+                        const uint8_t k = p[15];
+                        if (k == 'd' && rem >= 33u && bytes_equal_lit(p + 8, "span\",\"data\":{\"content\":\"", 25u)) { *out_code = 0x06u; return 33u; }
+                        if (k == 'c' && rem >= 24u && bytes_equal_lit(p + 8, "span\",\"content\":", 16u)) { *out_code = 0x0Eu; return 24u; }
+                        if (k == 't' && rem >= 23u && bytes_equal_lit(p + 8, "span\",\"title\":\"", 15u)) { *out_code = 0x13u; return 23u; }
+                        if (k == 's' && rem >= 23u && bytes_equal_lit(p + 8, "span\",\"style\":{", 15u)) { *out_code = 0x14u; return 23u; }
+                        if (k == 'l' && rem >= 22u && bytes_equal_lit(p + 8, "span\",\"lang\":\"", 14u)) { *out_code = 0x15u; return 22u; }
+                    } else if (t1 == 'u') {
+                        if (rem >= 36u && bytes_equal_lit(p + 8, "summary\",\"data\":{\"content\":\"", 28u)) { *out_code = 0x05u; return 36u; }
+                    }
+                } else if (t == 'l') {
+                    if (rem >= 31u && bytes_equal_lit(p + 8, "li\",\"data\":{\"content\":\"", 23u)) { *out_code = 0x1Cu; return 31u; }
+                    if (rem >= 23u && bytes_equal_lit(p + 8, "li\",\"content\":", 14u)) {
+                        if (p[22] == '[') { *out_code = 0x08u; return 23u; }
+                        if (p[22] == '"') { *out_code = 0x0Fu; return 23u; }
+                    }
+                } else if (t == 'a') {
+                    if (bytes_equal_lit(p + 8, "a\",\"href\":\"", 11u)) {
+                        if (rem >= 26u && bytes_equal_lit(p + 19, "?query=", 7u)) { *out_code = 0x11u; return 26u; }
+                        *out_code = 0x12u;
+                        return 19u;
+                    }
+                } else if (t == 'u') {
+                    if (rem >= 31u && bytes_equal_lit(p + 8, "ul\",\"data\":{\"content\":\"", 23u)) { *out_code = 0x1Du; return 31u; }
+                    if (rem >= 23u && bytes_equal_lit(p + 8, "ul\",\"content\":[", 15u)) { *out_code = 0x0Bu; return 23u; }
+                } else if (t == 'o') {
+                    if (rem >= 31u && bytes_equal_lit(p + 8, "ol\",\"data\":{\"content\":\"", 23u)) { *out_code = 0x1Bu; return 31u; }
+                    if (rem >= 23u && bytes_equal_lit(p + 8, "ol\",\"content\":[", 15u)) { *out_code = 0x0Cu; return 23u; }
+                }
+            }
+            *out_code = 0x16u;
+            return 8u;
+        }
+        /* "{\"conten" in little-endian u64 = 0x6e65746e6f63227bULL */
+        if (rem >= 12u && load_u64_unaligned(p) == 0x6e65746e6f63227bULL && load_u32_unaligned(p + 8) == 0x223a2274U) {
+            *out_code = 0x1Au;
+            return 12u;
+        }
+        /* "{\"type\":" in little-endian u64 = 0x3a2265707974227bULL */
+        if (rem >= 9u && load_u64_unaligned(p) == 0x3a2265707974227bULL && p[8] == '"') {
+            *out_code = 0x1Fu;
+            return 9u;
+        }
+        return 0u;
+    }
+    /* ch == '}' : "},\"conte" = 0x65746e6f63222c7dULL, "nt\":" = 0x3a22746eU */
+    if (rem >= 12u && load_u64_unaligned(p) == 0x65746e6f63222c7dULL && load_u32_unaligned(p + 8) == 0x3a22746eU) {
+        if (rem >= 13u && p[12] == '[') { *out_code = 0x17u; return 13u; }
+        if (rem >= 13u && p[12] == '"') { *out_code = 0x18u; return 13u; }
+        *out_code = 0x19u;
+        return 12u;
+    }
+    return 0u;
+}
+
+static inline __attribute__((always_inline)) uint32_t match_spaced_sc_token(
+    const uint8_t ch,
+    const uint8_t* const p,
+    const uint32_t rem,
+    uint8_t* const out_code
+) {
+    if (ch == '{') {
+        /* "{\"tag\": " = 0x203a22676174227bULL, p[8] == '"' */
+        if (rem >= 9u && load_u64_unaligned(p) == 0x203a22676174227bULL && p[8] == '"') {
+            if (rem >= 22u) {
+                const uint8_t t = p[9];
+                if (t == 'd') {
+                    const uint8_t k = p[16];
+                    if (k == 'd') {
+                        if (rem >= 36u && bytes_equal_lit(p + 9, "div\", \"data\": {\"content\": \"", 27u)) { *out_code = 0x03u; return 36u; }
+                        if (rem >= 34u && bytes_equal_lit(p + 9, "div\", \"data\": {\"class\": \"", 25u)) { *out_code = 0x19u; return 34u; }
+                    }
+                    if (k == 'c' && rem >= 27u && bytes_equal_lit(p + 9, "div\", \"content\": [", 18u)) { *out_code = 0x06u; return 27u; }
+                    if (k == 's' && rem >= 25u && bytes_equal_lit(p + 9, "div\", \"style\": {", 16u)) { *out_code = 0x13u; return 25u; }
+                    if (k == 'l' && rem >= 24u && bytes_equal_lit(p + 9, "div\", \"lang\": \"", 15u)) { *out_code = 0x1Eu; return 24u; }
+                } else if (t == 'l') {
+                    if (rem >= 26u && bytes_equal_lit(p + 9, "li\", \"content\": ", 16u)) {
+                        if (p[25] == '"') { *out_code = 0x07u; return 26u; }
+                        if (p[25] == '[') { *out_code = 0x08u; return 26u; }
+                    }
+                } else if (t == 's') {
+                    const uint8_t k = p[17];
+                    if (k == 'd' && rem >= 37u && bytes_equal_lit(p + 9, "span\", \"data\": {\"content\": \"", 28u)) { *out_code = 0x05u; return 37u; }
+                    if (k == 't' && rem >= 26u && bytes_equal_lit(p + 9, "span\", \"title\": \"", 17u)) { *out_code = 0x0Eu; return 26u; }
+                    if (k == 'l' && rem >= 25u && bytes_equal_lit(p + 9, "span\", \"lang\": \"", 16u)) { *out_code = 0x0Fu; return 25u; }
+                    if (k == 'c' && rem >= 27u && bytes_equal_lit(p + 9, "span\", \"content\": ", 18u)) { *out_code = 0x10u; return 27u; }
+                    if (k == 's' && rem >= 26u && bytes_equal_lit(p + 9, "span\", \"style\": {", 17u)) { *out_code = 0x11u; return 26u; }
+                } else if (t == 'r') {
+                    if (rem >= 28u && bytes_equal_lit(p + 9, "ruby\", \"content\": [", 19u)) { *out_code = 0x0Bu; return 28u; }
+                    if (rem >= 26u && bytes_equal_lit(p + 9, "rt\", \"content\": \"", 17u)) { *out_code = 0x0Cu; return 26u; }
+                } else if (t == 'u') {
+                    if (rem >= 35u && bytes_equal_lit(p + 9, "ul\", \"data\": {\"content\": \"", 26u)) { *out_code = 0x04u; return 35u; }
+                    if (rem >= 26u && bytes_equal_lit(p + 9, "ul\", \"content\": [", 17u)) { *out_code = 0x1Cu; return 26u; }
+                } else if (t == 'a') {
+                    if (bytes_equal_lit(p + 9, "a\", \"href\": \"", 13u)) { *out_code = 0x12u; return 22u; }
+                } else if (t == 't') {
+                    const uint8_t t1 = p[10];
+                    if (t1 == 'd' && rem >= 33u && bytes_equal_lit(p + 9, "td\", \"data\": {\"class\": \"", 24u)) { *out_code = 0x1Bu; return 33u; }
+                    if (t1 == 'h' && rem >= 26u && bytes_equal_lit(p + 9, "th\", \"content\": \"", 17u)) { *out_code = 0x1Du; return 26u; }
+                } else if (t == 'i') {
+                    if (rem >= 24u && bytes_equal_lit(p + 9, "img\", \"path\": \"", 15u)) { *out_code = 0x1Fu; return 24u; }
+                }
+            }
+            *out_code = 0x14u;
+            return 9u;
+        }
+        /* "{\"class\"" = 0x227373616c63227bULL */
+        if (rem >= 11u && load_u64_unaligned(p) == 0x227373616c63227bULL && p[8] == ':' && p[9] == ' ' && p[10] == '"') {
+            *out_code = 0x18u;
+            return 11u;
+        }
+        /* "{\"conten" = 0x6e65746e6f63227bULL, "t\": \"" */
+        if (rem >= 13u && load_u64_unaligned(p) == 0x6e65746e6f63227bULL && load_u32_unaligned(p + 8) == 0x203a2274U && p[12] == '"') {
+            *out_code = 0x1Au;
+            return 13u;
+        }
+        return 0u;
+    }
+    /* ch == '}' : "}, \"cont" = 0x746e6f6322202c7dULL, "ent\": " = 0x203a22746e65 */
+    if (rem >= 14u && load_u64_unaligned(p) == 0x746e6f6322202c7dULL &&
+        load_u32_unaligned(p + 8) == 0x22746e65U && p[12] == ':' && p[13] == ' ') {
+        if (rem >= 15u && p[14] == '[') { *out_code = 0x15u; return 15u; }
+        if (rem >= 15u && p[14] == '"') { *out_code = 0x16u; return 15u; }
+        *out_code = 0x17u;
+        return 14u;
+    }
+    return 0u;
+}
+
+/* RFC-8259 1-byte structured-content JSON tokenization inside raw-v6.
+ * Control bytes 0x01..0x08, 0x0B, 0x0C, 0x0E..0x1F can never appear
+ * unescaped in valid RFC-8259 UTF-8 JSON. Marker byte 0x01 selects the
+ * compact table and 0x02 selects the spaced table. Any disallowed raw
+ * control byte in the source aborts tokenization so the caller falls back
+ * to a lossless raw memcpy. */
+static uint32_t encode_structured_content_glossary_tokens(
+    const uint8_t* const g,
+    const uint32_t glossary_len,
+    uint8_t* const out_start
+) {
+    if (glossary_len < 64u || g[0] != '[' || g[1] != '{') {
+        return 0u;
+    }
+    int spaced = 0;
+    uint32_t i = 0u;
+    uint8_t* dst = out_start;
+    if (bytes_equal_lit(g, "[{\"type\":\"structured-content\",\"content\":", 40u)) {
+        *dst++ = 0x01u;
+        if (g[40] == '[') {
+            *dst++ = 0x01u;
+            i = 41u;
+        } else {
+            *dst++ = 0x02u;
+            i = 40u;
+        }
+    } else if (bytes_equal_lit(g, "[{\"type\": \"structured-content\", \"content\": ", 43u)) {
+        spaced = 1;
+        *dst++ = 0x02u;
+        if (g[43] == '[') {
+            *dst++ = 0x01u;
+            i = 44u;
+        } else {
+            *dst++ = 0x02u;
+            i = 43u;
+        }
+    } else {
+        return 0u;
+    }
+
+#if defined(__wasm_simd128__)
+    const v128_t v_0x20 = wasm_i8x16_splat(0x20);
+    const v128_t v_lbrace = wasm_i8x16_splat('{');
+    const v128_t v_rbrace = wasm_i8x16_splat('}');
+
+    if (!spaced) {
+        while (i + 16u <= glossary_len) {
+            /* Consume back-to-back brace tokens (e.g. "},"content":[{"tag":"div"...) without SIMD overhead. */
+            while (i < glossary_len) {
+                const uint8_t c0 = g[i];
+                if (c0 != '{' && c0 != '}') { break; }
+                uint8_t code = 0u;
+                const uint32_t consumed = match_compact_sc_token(c0, g + i, glossary_len - i, &code);
+                if (consumed == 0u) { break; }
+                *dst++ = code;
+                i += consumed;
+            }
+            if (i + 16u > glossary_len) { break; }
+            const v128_t v = wasm_v128_load(g + i);
+            /* Output lags input by >= 38 bytes after prefix, so 16-byte store is always in bounds. */
+            wasm_v128_store(dst, v);
+            const v128_t is_hit = wasm_v128_or(
+                wasm_u8x16_lt(v, v_0x20),
+                wasm_v128_or(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v, v_rbrace))
+            );
+            uint32_t mask = (uint32_t)wasm_i8x16_bitmask(is_hit);
+            if (mask == 0u) {
+                dst += 16u;
+                i += 16u;
+                continue;
+            }
+            int matched = 0;
+            while (mask != 0u) {
+                const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+                mask &= mask - 1u;
+                const uint8_t ch = g[i + bit];
+                if (ch < 0x20u) {
+                    if (ch != 0x09u && ch != 0x0Au && ch != 0x0Du) { return 0u; }
+                    continue;
+                }
+                uint8_t code = 0u;
+                const uint32_t consumed = match_compact_sc_token(ch, g + i + bit, glossary_len - (i + bit), &code);
+                if (consumed != 0u) {
+                    dst[bit] = code;
+                    dst += bit + 1u;
+                    i += bit + consumed;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched) {
+                dst += 16u;
+                i += 16u;
+            }
+        }
+    } else {
+        while (i + 16u <= glossary_len) {
+            while (i < glossary_len) {
+                const uint8_t c0 = g[i];
+                if (c0 != '{' && c0 != '}') { break; }
+                uint8_t code = 0u;
+                const uint32_t consumed = match_spaced_sc_token(c0, g + i, glossary_len - i, &code);
+                if (consumed == 0u) { break; }
+                *dst++ = code;
+                i += consumed;
+            }
+            if (i + 16u > glossary_len) { break; }
+            const v128_t v = wasm_v128_load(g + i);
+            wasm_v128_store(dst, v);
+            const v128_t is_hit = wasm_v128_or(
+                wasm_u8x16_lt(v, v_0x20),
+                wasm_v128_or(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v, v_rbrace))
+            );
+            uint32_t mask = (uint32_t)wasm_i8x16_bitmask(is_hit);
+            if (mask == 0u) {
+                dst += 16u;
+                i += 16u;
+                continue;
+            }
+            int matched = 0;
+            while (mask != 0u) {
+                const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+                mask &= mask - 1u;
+                const uint8_t ch = g[i + bit];
+                if (ch < 0x20u) {
+                    if (ch != 0x09u && ch != 0x0Au && ch != 0x0Du) { return 0u; }
+                    continue;
+                }
+                uint8_t code = 0u;
+                const uint32_t consumed = match_spaced_sc_token(ch, g + i + bit, glossary_len - (i + bit), &code);
+                if (consumed != 0u) {
+                    dst[bit] = code;
+                    dst += bit + 1u;
+                    i += bit + consumed;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched) {
+                dst += 16u;
+                i += 16u;
+            }
+        }
+    }
+#endif
+
+    while (i < glossary_len) {
+        const uint8_t ch = g[i];
+        if (ch < 0x20u) {
+            if (ch != 0x09u && ch != 0x0Au && ch != 0x0Du) { return 0u; }
+            *dst++ = ch;
+            ++i;
+            continue;
+        }
+        if (ch == '{' || ch == '}') {
+            uint8_t code = 0u;
+            const uint32_t consumed = spaced ?
+                match_spaced_sc_token(ch, g + i, glossary_len - i, &code) :
+                match_compact_sc_token(ch, g + i, glossary_len - i, &code);
+            if (consumed != 0u) {
+                *dst++ = code;
+                i += consumed;
+                continue;
+            }
+        }
+        *dst++ = ch;
+        ++i;
+    }
+    return (uint32_t)(dst - out_start);
+}
+
 static int encode_term_content_token_binary_row(
     const uint8_t* src,
     const TermRowMeta* row,
@@ -2635,38 +4662,53 @@ static int encode_term_content_token_binary_row(
     static const uint8_t EMPTY_QUOTED[] = "\"\"";
     const uint32_t row_start = *cursor;
     int wrote_fixed_fields = 0;
-    /* The ordinary row already owns exact token spans. Reserve the entire row
-     * before writing its fixed outer fields and the two unchanged source spans. */
-    if (
-        row->rules_length == 2u && row->term_tags_length == 2u &&
-        row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u &&
-        row->definition_tags_length > 0u &&
-        !is_null_token(src, row->definition_tags_start, row->definition_tags_length)
-    ) {
-        uint16_t rules_token;
-        uint16_t term_tags_token;
-        __builtin_memcpy(&rules_token, src + row->rules_start, sizeof(rules_token));
-        __builtin_memcpy(&term_tags_token, src + row->term_tags_start, sizeof(term_tags_token));
-        if (rules_token == 0x2222u && term_tags_token == 0x2222u) {
-            static const uint8_t PREFIX[] = "MBR6\"\"\0";
-            static const uint8_t SUFFIX[] = "\0\"\"\0";
-            const uint32_t fixed_length = sizeof(PREFIX) + sizeof(SUFFIX) - 2u;
-            const uint32_t definition_length = row->definition_tags_length;
-            const uint32_t glossary_length = row->glossary_length;
-            if (row_start > out_capacity) { return 0; }
-            const uint32_t available = out_capacity - row_start;
-            if (
-                available < fixed_length || definition_length > available - fixed_length ||
-                glossary_length > available - fixed_length - definition_length
-            ) { return 0; }
-            uint8_t* const dst = out + row_start;
-            __builtin_memcpy(dst, PREFIX, sizeof(PREFIX) - 1u);
-            __builtin_memcpy(dst + sizeof(PREFIX) - 1u, src + row->definition_tags_start, definition_length);
-            __builtin_memcpy(dst + sizeof(PREFIX) - 1u + definition_length, SUFFIX, sizeof(SUFFIX) - 1u);
-            __builtin_memcpy(dst + fixed_length + definition_length, src + row->glossary_start, glossary_length);
-            *cursor = row_start + fixed_length + definition_length + glossary_length;
-            wrote_fixed_fields = 1;
+    /* Fast path for any row whose glossary needs no text-object normalization:
+     * reserve the full output span once and copy fields directly without
+     * per-field helper calls or repeated bounds checks. */
+    if (row->glossary_length > 0u && row->glossary_requires_text_normalization == 0u) {
+        const int has_rules = row->rules_length > 0u && !is_null_token(src, row->rules_start, row->rules_length);
+        const int has_def = row->definition_tags_length > 0u && !is_null_token(src, row->definition_tags_start, row->definition_tags_length);
+        const int has_term = row->term_tags_length > 0u && !is_null_token(src, row->term_tags_start, row->term_tags_length);
+        const uint8_t* const rules_src = has_rules ? (src + row->rules_start) : EMPTY_QUOTED;
+        const uint32_t rules_len = has_rules ? row->rules_length : 2u;
+        const uint8_t* const def_src = has_def ? (src + row->definition_tags_start) : EMPTY_QUOTED;
+        const uint32_t def_len = has_def ? row->definition_tags_length : 2u;
+        const uint8_t* const term_src = has_term ? (src + row->term_tags_start) : EMPTY_QUOTED;
+        const uint32_t term_len = has_term ? row->term_tags_length : 2u;
+        const uint32_t glossary_len = row->glossary_length;
+        const uint32_t header_len = 4u + 3u; /* "MBR6" + three NUL terminators */
+        if (row_start > out_capacity) { return 0; }
+        const uint32_t available = out_capacity - row_start;
+        if (
+            available < header_len ||
+            rules_len > available - header_len ||
+            def_len > available - header_len - rules_len ||
+            term_len > available - header_len - rules_len - def_len ||
+            glossary_len > available - header_len - rules_len - def_len - term_len
+        ) { return 0; }
+        uint8_t* dst = out + row_start;
+        __builtin_memcpy(dst, MAGIC, 4u);
+        dst += 4u;
+        __builtin_memcpy(dst, rules_src, rules_len);
+        dst += rules_len;
+        *dst++ = 0u;
+        __builtin_memcpy(dst, def_src, def_len);
+        dst += def_len;
+        *dst++ = 0u;
+        __builtin_memcpy(dst, term_src, term_len);
+        dst += term_len;
+        *dst++ = 0u;
+        const uint8_t* const glossary_src = src + row->glossary_start;
+        const uint32_t tokenized_len = (glossary_len >= 64u && glossary_src[0] == '[' && glossary_src[1] == '{') ?
+            encode_structured_content_glossary_tokens(glossary_src, glossary_len, dst) :
+            0u;
+        if (tokenized_len > 0u) {
+            *cursor = row_start + header_len + rules_len + def_len + term_len + tokenized_len;
+        } else {
+            __builtin_memcpy(dst, glossary_src, glossary_len);
+            *cursor = row_start + header_len + rules_len + def_len + term_len + glossary_len;
         }
+        wrote_fixed_fields = 1;
     }
 
     if (!wrote_fixed_fields) {
@@ -2770,7 +4812,7 @@ static int32_t parse_contiguous_term_bank(uint32_t json_ptr, uint32_t json_len, 
             }
         }
         uint32_t row_end = 0u;
-        if (!parse_row_single_pass(src, json_len, i, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0)) {
+        if (!parse_row_single_pass(src, json_len, i, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0)) {
             return -1;
         }
         ++row_count;
@@ -2808,7 +4850,7 @@ static int32_t parse_term_bank_impl(
     while (status > 0) {
         if (row_count >= out_capacity && !grow_term_row_buffer(out_ptr, out_capacity, &out_capacity)) { return -2; }
         uint32_t row_end = 0u;
-        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0)) {
+        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0)) {
             return -1;
         }
         ++row_count;
@@ -2956,6 +4998,16 @@ static int content_bytes_equal_between(
     // Validated glossary witnesses repeatedly compare long equal ranges.
     // Read complete blocks only and retain the scalar path for short keys
     // and the final partial block.
+    while (length - i >= 64u) {
+        const uint8_t* first = first_bytes + first_offset + i;
+        const uint8_t* second = second_bytes + second_offset + i;
+        const v128_t d0 = wasm_v128_xor(wasm_v128_load(first), wasm_v128_load(second));
+        const v128_t d1 = wasm_v128_xor(wasm_v128_load(first + 16u), wasm_v128_load(second + 16u));
+        const v128_t d2 = wasm_v128_xor(wasm_v128_load(first + 32u), wasm_v128_load(second + 32u));
+        const v128_t d3 = wasm_v128_xor(wasm_v128_load(first + 48u), wasm_v128_load(second + 48u));
+        if (wasm_v128_any_true(wasm_v128_or(wasm_v128_or(d0, d1), wasm_v128_or(d2, d3)))) { return 0; }
+        i += 64u;
+    }
     while (length - i >= 32u) {
         const uint8_t* first = first_bytes + first_offset + i;
         const uint8_t* second = second_bytes + second_offset + i;
@@ -2982,7 +5034,7 @@ static int content_bytes_equal_between(
     return 1;
 }
 
-static int raw_term_content_tokens_equal(
+static __attribute__((always_inline)) inline int raw_term_content_tokens_equal(
     const uint8_t* src,
     const TermRowMeta* first,
     const TermRowMeta* second,
@@ -2990,37 +5042,19 @@ static int raw_term_content_tokens_equal(
 ) {
     return (
         first->glossary_length == second->glossary_length &&
+        first->rules_length == second->rules_length &&
+        first->definition_tags_length == second->definition_tags_length &&
+        first->term_tags_length == second->term_tags_length &&
+        short_bytes_equal(src + first->rules_start, src + second->rules_start, first->rules_length) &&
+        short_bytes_equal(src + first->definition_tags_start, src + second->definition_tags_start, first->definition_tags_length) &&
+        short_bytes_equal(src + first->term_tags_start, src + second->term_tags_start, first->term_tags_length) &&
         (glossary_equal || content_bytes_equal_between(
             src,
             first->glossary_start,
             src,
             second->glossary_start,
             first->glossary_length
-        )) &&
-        first->rules_length == second->rules_length &&
-        content_bytes_equal_between(
-            src,
-            first->rules_start,
-            src,
-            second->rules_start,
-            first->rules_length
-        ) &&
-        first->definition_tags_length == second->definition_tags_length &&
-        content_bytes_equal_between(
-            src,
-            first->definition_tags_start,
-            src,
-            second->definition_tags_start,
-            first->definition_tags_length
-        ) &&
-        first->term_tags_length == second->term_tags_length &&
-        content_bytes_equal_between(
-            src,
-            first->term_tags_start,
-            src,
-            second->term_tags_start,
-            first->term_tags_length
-        )
+        ))
     );
 }
 
@@ -3074,10 +5108,66 @@ static int json_string_token_has_escape(
 
 static int copy_valid_utf8(uint8_t* output, const uint8_t* bytes, uint32_t length) {
     for (uint32_t i = 0u; i < length;) {
+#if defined(__wasm_simd128__)
+        while (length - i >= 16u) {
+            const v128_t chunk = wasm_v128_load(bytes + i);
+            if (wasm_i8x16_bitmask(chunk) != 0) { break; }
+            wasm_v128_store(output + i, chunk);
+            i += 16u;
+        }
+#endif
+        while (length - i >= 8u) {
+            uint64_t word;
+            __builtin_memcpy(&word, bytes + i, sizeof(word));
+            if ((word & UINT64_C(0x8080808080808080)) != 0u) { break; }
+            __builtin_memcpy(output + i, &word, sizeof(word));
+            i += 8u;
+        }
+        if (i >= length) { break; }
         const uint8_t first = bytes[i++];
         output[i - 1u] = first;
         if (first < 0x80u) { continue; }
-        if (first >= 0xe0u && first <= 0xefu) {
+        if (first >= 0xe1u && first <= 0xefu && first != 0xedu) {
+            if (length - i < 2u) { return 0; }
+            const uint8_t second = bytes[i];
+            const uint8_t third = bytes[i + 1u];
+            if ((((second & 0xc0u) ^ 0x80u) | ((third & 0xc0u) ^ 0x80u)) != 0u) { return 0; }
+            output[i] = second;
+            output[i + 1u] = third;
+            i += 2u;
+            while (length - i >= 6u) {
+                const uint8_t b0 = bytes[i];
+                const uint8_t b3 = bytes[i + 3u];
+                if (b0 < 0xe1u || b0 > 0xefu || b0 == 0xedu ||
+                    b3 < 0xe1u || b3 > 0xefu || b3 == 0xedu) { break; }
+                const uint8_t b1 = bytes[i + 1u];
+                const uint8_t b2 = bytes[i + 2u];
+                const uint8_t b4 = bytes[i + 4u];
+                const uint8_t b5 = bytes[i + 5u];
+                if ((((b1 & 0xc0u) ^ 0x80u) | ((b2 & 0xc0u) ^ 0x80u) |
+                     ((b4 & 0xc0u) ^ 0x80u) | ((b5 & 0xc0u) ^ 0x80u)) != 0u) { return 0; }
+                output[i] = b0;
+                output[i + 1u] = b1;
+                output[i + 2u] = b2;
+                output[i + 3u] = b3;
+                output[i + 4u] = b4;
+                output[i + 5u] = b5;
+                i += 6u;
+            }
+            while (length - i >= 3u) {
+                const uint8_t b0 = bytes[i];
+                if (b0 < 0xe1u || b0 > 0xefu || b0 == 0xedu) { break; }
+                const uint8_t b1 = bytes[i + 1u];
+                const uint8_t b2 = bytes[i + 2u];
+                if ((((b1 & 0xc0u) ^ 0x80u) | ((b2 & 0xc0u) ^ 0x80u)) != 0u) { return 0; }
+                output[i] = b0;
+                output[i + 1u] = b1;
+                output[i + 2u] = b2;
+                i += 3u;
+            }
+            continue;
+        }
+        if (first == 0xe0u || first == 0xedu) {
             if (length - i < 2u) { return 0; }
             const uint8_t second = bytes[i];
             const uint8_t third = bytes[i + 1u];
@@ -3358,8 +5448,178 @@ int32_t build_term_string_plan(
 #define TERM_LOOKUP_DERIVED_HEADER_BYTES 32u
 #define TERM_LOOKUP_CONTAINER_MAGIC 0x37494c4du
 #define TERM_LOOKUP_FORMAT_VERSION 7u
+#define TERM_LOOKUP_V9_FORMAT_VERSION 9u
+#define TERM_LOOKUP_V9_FLAG_UNIFORM_SEQUENCE 2u
+#define TERM_LOOKUP_V9_FLAG_NO_READINGS 4u
+#define TERM_LOOKUP_V9_FLAG_U8_KEY_LENGTHS 8u
+#define TERM_LOOKUP_V9_FLAG_LZ4_KEYS 16u
+#define TERM_LOOKUP_V9_FLAG_OMIT_DERIVED 32u
+#define TERM_LOOKUP_V9_FLAG_LZ4_BASE_COLUMNS 64u
+#define TERM_LOOKUP_MIN_V9_ROWS 64u
+#define TERM_LOOKUP_MIN_V9_OMIT_DERIVED_ROWS 512u
+#define TERM_LOOKUP_MIN_V9_LZ4_KEY_BYTES 16384u
+#define TERM_LOOKUP_MIN_V9_LZ4_COLUMNS_BYTES 4096u
 #define TERM_LOOKUP_U16_NULL 0xffffu
 #define TERM_LOOKUP_HASH_SLOT_TARGET_LOAD 4u
+#define TERM_LOOKUP_LZ4_HASH_LOG 12u
+#define TERM_LOOKUP_LZ4_HASH_SIZE (1u << TERM_LOOKUP_LZ4_HASH_LOG)
+
+static uint32_t g_lookup_lz4_htable[TERM_LOOKUP_LZ4_HASH_SIZE];
+
+static inline uint32_t term_lookup_lz4_load32(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t term_lookup_lz4_load64(const uint8_t* p) {
+    uint64_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t term_lookup_lz4_hash4(uint32_t v) {
+    return (v * 2654435761u) >> (32u - TERM_LOOKUP_LZ4_HASH_LOG);
+}
+
+static uint32_t term_lookup_lz4_compress(const uint8_t* src, uint32_t src_len, uint8_t* dst, uint32_t dst_cap) {
+    if (src_len < 13u || dst_cap < 16u) { return 0u; }
+    memset(g_lookup_lz4_htable, 0, sizeof(g_lookup_lz4_htable));
+    const uint8_t* ip = src;
+    const uint8_t* anchor = src;
+    const uint8_t* const iend = src + src_len;
+    const uint8_t* const mflimit = iend - 12u;
+    const uint8_t* const matchlimit = iend - 5u;
+    uint8_t* op = dst;
+    uint8_t* const olimit = dst + dst_cap;
+
+    g_lookup_lz4_htable[term_lookup_lz4_hash4(term_lookup_lz4_load32(ip))] = 0u;
+    ip++;
+    uint32_t forward_h = term_lookup_lz4_hash4(term_lookup_lz4_load32(ip));
+    for (;;) {
+        const uint8_t* match;
+        uint8_t* token;
+        {
+            const uint8_t* forward_ip = ip;
+            uint32_t step = 1u;
+            uint32_t search_match_nb = 64u;
+            for (;;) {
+                const uint32_t h = forward_h;
+                ip = forward_ip;
+                forward_ip += step;
+                step = search_match_nb >> 6u;
+                search_match_nb++;
+                if (forward_ip > mflimit) { goto _lz4_last_literals; }
+                const uint32_t ref_off = g_lookup_lz4_htable[h];
+                match = src + ref_off;
+                g_lookup_lz4_htable[h] = (uint32_t)(ip - src);
+                forward_h = term_lookup_lz4_hash4(term_lookup_lz4_load32(forward_ip));
+                if ((uint32_t)(ip - match) <= 65535u && ip > match &&
+                    term_lookup_lz4_load32(match) == term_lookup_lz4_load32(ip)) {
+                    break;
+                }
+            }
+        }
+        while (ip > anchor && match > src && ip[-1] == match[-1]) {
+            ip--;
+            match--;
+        }
+        {
+            const uint32_t lit_len = (uint32_t)(ip - anchor);
+            const uint32_t lit_ext = lit_len >= 15u ? ((lit_len - 15u) / 255u + 1u) : 0u;
+            if ((uint32_t)(olimit - op) < 1u + lit_ext + lit_len + 2u) { return 0u; }
+            token = op++;
+            if (lit_len >= 15u) {
+                *token = 0xf0u;
+                uint32_t len = lit_len - 15u;
+                while (len >= 255u) { *op++ = 255u; len -= 255u; }
+                *op++ = (uint8_t)len;
+            } else {
+                *token = (uint8_t)(lit_len << 4u);
+            }
+            if (lit_len > 0u) {
+                __builtin_memcpy(op, anchor, lit_len);
+                op += lit_len;
+            }
+        }
+    _lz4_next_match:
+        {
+            const uint32_t offset = (uint32_t)(ip - match);
+            *op++ = (uint8_t)(offset & 0xffu);
+            *op++ = (uint8_t)(offset >> 8u);
+        }
+        ip += 4u;
+        match += 4u;
+        {
+            const uint8_t* const match_start = ip;
+            while (ip + 8u <= matchlimit) {
+                const uint64_t diff = term_lookup_lz4_load64(ip) ^ term_lookup_lz4_load64(match);
+                if (diff != 0u) {
+                    ip += (uint32_t)(__builtin_ctzll(diff) >> 3u);
+                    goto _lz4_match_done;
+                }
+                ip += 8u;
+                match += 8u;
+            }
+            while (ip < matchlimit && *ip == *match) {
+                ip++;
+                match++;
+            }
+        _lz4_match_done:
+            {
+                const uint32_t match_len = (uint32_t)(ip - match_start);
+                const uint32_t match_ext = match_len >= 15u ? ((match_len - 15u) / 255u + 1u) : 0u;
+                if ((uint32_t)(olimit - op) < match_ext) { return 0u; }
+                if (match_len >= 15u) {
+                    *token |= 0x0fu;
+                    uint32_t len = match_len - 15u;
+                    while (len >= 255u) { *op++ = 255u; len -= 255u; }
+                    *op++ = (uint8_t)len;
+                } else {
+                    *token |= (uint8_t)match_len;
+                }
+            }
+        }
+        anchor = ip;
+        if (ip >= mflimit) { break; }
+        g_lookup_lz4_htable[term_lookup_lz4_hash4(term_lookup_lz4_load32(ip - 2))] = (uint32_t)(ip - 2 - src);
+        {
+            const uint32_t h = term_lookup_lz4_hash4(term_lookup_lz4_load32(ip));
+            const uint32_t ref_off = g_lookup_lz4_htable[h];
+            match = src + ref_off;
+            g_lookup_lz4_htable[h] = (uint32_t)(ip - src);
+            if ((uint32_t)(ip - match) <= 65535u && ip > match &&
+                term_lookup_lz4_load32(match) == term_lookup_lz4_load32(ip)) {
+                if ((uint32_t)(olimit - op) < 3u) { return 0u; }
+                token = op++;
+                *token = 0u;
+                goto _lz4_next_match;
+            }
+        }
+        ip++;
+        forward_h = term_lookup_lz4_hash4(term_lookup_lz4_load32(ip));
+    }
+
+_lz4_last_literals:
+    {
+        const uint32_t last_run = (uint32_t)(iend - anchor);
+        const uint32_t last_ext = last_run >= 15u ? ((last_run - 15u) / 255u + 1u) : 0u;
+        if ((uint32_t)(olimit - op) < 1u + last_ext + last_run) { return 0u; }
+        if (last_run >= 15u) {
+            *op++ = 0xf0u;
+            uint32_t len = last_run - 15u;
+            while (len >= 255u) { *op++ = 255u; len -= 255u; }
+            *op++ = (uint8_t)len;
+        } else {
+            *op++ = (uint8_t)(last_run << 4u);
+        }
+        if (last_run > 0u) {
+            __builtin_memcpy(op, anchor, last_run);
+            op += last_run;
+        }
+    }
+    return (uint32_t)(op - dst);
+}
 
 static uint32_t align4(uint32_t value) {
     return (value + 3u) & ~3u;
@@ -3418,6 +5678,9 @@ int32_t encode_term_lookup_index(
     uint32_t sequence_slots_scratch_ptr,
     uint32_t sequence_slots_count
 ) {
+    const int skip_lz4_keys = (row_count & 0x80000000u) != 0u;
+    const int skip_lz4_base_columns = (row_count & 0x40000000u) != 0u;
+    row_count &= 0x3fffffffu;
     if (
         strings_ptr == 0u || string_lengths_ptr == 0u || string_offsets_ptr == 0u ||
         string_hashes_ptr == 0u || expression_indexes_ptr == 0u ||
@@ -3510,23 +5773,90 @@ int32_t encode_term_lookup_index(
         ++sequence_posting_count;
     }
 
+    uint32_t expected_start = 0u;
+    uint32_t max_key_length = 0u;
+    for (uint32_t key = 0u; key < key_count; ++key) {
+        const uint32_t start = string_offsets[key];
+        const uint32_t length = string_lengths[key];
+        if (start != expected_start || length == 0u || length >= TERM_LOOKUP_U16_NULL) {
+            return -5;
+        }
+        if (start > strings_length || length > strings_length - start) { return -5; }
+        if (length > max_key_length) { max_key_length = length; }
+        expected_start = start + length;
+    }
+    if (expected_start != strings_length) { return -5; }
+
+    uint32_t v9_flags = 0u;
+    if (row_count >= TERM_LOOKUP_MIN_V9_ROWS) {
+        if (sequence_key_count == 0u || (sequence_key_count == 1u && sequence_posting_count == row_count)) {
+            v9_flags |= TERM_LOOKUP_V9_FLAG_UNIFORM_SEQUENCE;
+        }
+        if (reading_posting_count == 0u) {
+            v9_flags |= TERM_LOOKUP_V9_FLAG_NO_READINGS;
+        }
+        if (max_key_length <= 255u) {
+            v9_flags |= TERM_LOOKUP_V9_FLAG_U8_KEY_LENGTHS;
+        }
+        if (row_count >= TERM_LOOKUP_MIN_V9_OMIT_DERIVED_ROWS) {
+            v9_flags |= TERM_LOOKUP_V9_FLAG_OMIT_DERIVED;
+        }
+    }
+    uint8_t* output = (uint8_t*)(uintptr_t)output_ptr;
+    uint32_t stored_strings_length = strings_length;
+    uint32_t lz4_compressed_length = 0u;
+    if (
+        !skip_lz4_keys &&
+        row_count >= TERM_LOOKUP_MIN_V9_ROWS &&
+        strings_length >= TERM_LOOKUP_MIN_V9_LZ4_KEY_BYTES &&
+        output_capacity >= TERM_LOOKUP_CONTAINER_HEADER_BYTES + TERM_LOOKUP_BASE_HEADER_BYTES + strings_length
+    ) {
+        const uint32_t compressed = term_lookup_lz4_compress(
+            strings,
+            strings_length,
+            output + TERM_LOOKUP_CONTAINER_HEADER_BYTES + TERM_LOOKUP_BASE_HEADER_BYTES,
+            strings_length - 1u
+        );
+        if (
+            compressed > 0u &&
+            compressed + 64u < strings_length &&
+            (uint64_t)compressed * 10u <= (uint64_t)strings_length * 9u
+        ) {
+            v9_flags |= TERM_LOOKUP_V9_FLAG_LZ4_KEYS;
+            stored_strings_length = compressed;
+            lz4_compressed_length = compressed;
+        }
+    }
+    const uint32_t format_version = v9_flags != 0u ? TERM_LOOKUP_V9_FORMAT_VERSION : TERM_LOOKUP_FORMAT_VERSION;
+    const int use_uniform_sequence = (v9_flags & TERM_LOOKUP_V9_FLAG_UNIFORM_SEQUENCE) != 0u;
+    const int no_readings = (v9_flags & TERM_LOOKUP_V9_FLAG_NO_READINGS) != 0u;
+    const int use_u8_key_lengths = (v9_flags & TERM_LOOKUP_V9_FLAG_U8_KEY_LENGTHS) != 0u;
+    const int omit_derived = (v9_flags & TERM_LOOKUP_V9_FLAG_OMIT_DERIVED) != 0u;
+
     const uint32_t key_slot_count = term_lookup_hash_slot_count(key_count);
-    const uint32_t sequence_hash_slot_count = term_lookup_hash_slot_count(sequence_key_count);
-    const uint64_t aligned_string_length_64 = ((uint64_t)strings_length + 3u) & ~UINT64_C(3);
-    const uint32_t base_u16_bytes = align4(
-        (key_count + (row_count * 3u)) * (uint32_t)sizeof(uint16_t)
+    const uint32_t sequence_hash_slot_count = use_uniform_sequence ? 1u : term_lookup_hash_slot_count(sequence_key_count);
+    const uint64_t aligned_string_length_64 = ((uint64_t)stored_strings_length + 3u) & ~UINT64_C(3);
+    const uint32_t base_row_columns = 1u + (no_readings ? 0u : 1u) + (use_uniform_sequence ? 0u : 1u);
+    const uint32_t key_lengths_bytes = use_u8_key_lengths ?
+        align4(key_count) :
+        (key_count * (uint32_t)sizeof(uint16_t));
+    const uint32_t base_columns_bytes = align4(
+        key_lengths_bytes + (row_count * base_row_columns * (uint32_t)sizeof(uint16_t))
     );
-    const uint32_t derived_u16_count =
+    const uint32_t derived_u16_count = omit_derived ? 0u : (
         key_slot_count + key_count +
         (key_count + 1u) + row_count +
-        (key_count + 1u) + reading_posting_count +
-        sequence_hash_slot_count + sequence_key_count +
-        (sequence_key_count + 1u) + sequence_posting_count;
-    const uint32_t derived_u16_bytes = align4(derived_u16_count * (uint32_t)sizeof(uint16_t));
+        (no_readings ? 0u : ((key_count + 1u) + reading_posting_count)) +
+        (use_uniform_sequence ?
+            0u :
+            (sequence_hash_slot_count + sequence_key_count +
+                (sequence_key_count + 1u) + sequence_posting_count))
+    );
+    const uint32_t derived_u16_bytes = omit_derived ? 0u : align4(derived_u16_count * (uint32_t)sizeof(uint16_t));
     const uint64_t base_length_64 =
-        TERM_LOOKUP_BASE_HEADER_BYTES + aligned_string_length_64 + base_u16_bytes +
+        TERM_LOOKUP_BASE_HEADER_BYTES + aligned_string_length_64 + base_columns_bytes +
         sequence_key_count * (uint32_t)sizeof(int32_t);
-    const uint64_t derived_length_64 = TERM_LOOKUP_DERIVED_HEADER_BYTES + derived_u16_bytes;
+    const uint64_t derived_length_64 = omit_derived ? 0u : (TERM_LOOKUP_DERIVED_HEADER_BYTES + derived_u16_bytes);
     const uint64_t output_length_64 =
         TERM_LOOKUP_CONTAINER_HEADER_BYTES + base_length_64 + derived_length_64;
     if (output_length_64 > output_capacity || output_length_64 > 0x7fffffffu) { return -4; }
@@ -3535,13 +5865,12 @@ int32_t encode_term_lookup_index(
     const uint32_t derived_length = (uint32_t)derived_length_64;
     const uint32_t output_length = (uint32_t)output_length_64;
 
-    uint8_t* output = (uint8_t*)(uintptr_t)output_ptr;
     // Every live output column below is overwritten or initialized for its
     // accumulator role. Clear only padding/reserved bytes; zeroing the full
     // container would write keys, postings and hash chains twice.
     uint32_t* container_header = (uint32_t*)output;
     container_header[0] = TERM_LOOKUP_CONTAINER_MAGIC;
-    container_header[1] = TERM_LOOKUP_FORMAT_VERSION;
+    container_header[1] = format_version;
     container_header[2] = base_length;
     container_header[3] = derived_length;
     uint8_t* base = output + TERM_LOOKUP_CONTAINER_HEADER_BYTES;
@@ -3549,23 +5878,44 @@ int32_t encode_term_lookup_index(
     base_header[0] = row_count;
     base_header[1] = key_count;
     base_header[2] = strings_length;
-    base_header[3] = TERM_LOOKUP_FORMAT_VERSION;
+    base_header[3] = format_version;
     base_header[4] = sequence_key_count;
     base_header[5] = reading_posting_count;
-    base_header[6] = 0u;
-    base_header[7] = 0u;
-    __builtin_memcpy(base + TERM_LOOKUP_BASE_HEADER_BYTES, strings, strings_length);
-    memset(base + TERM_LOOKUP_BASE_HEADER_BYTES + strings_length, 0, aligned_string_length - strings_length);
+    base_header[6] = v9_flags;
+    base_header[7] = lz4_compressed_length;
+    if (lz4_compressed_length == 0u) {
+        __builtin_memcpy(base + TERM_LOOKUP_BASE_HEADER_BYTES, strings, strings_length);
+    }
+    memset(base + TERM_LOOKUP_BASE_HEADER_BYTES + stored_strings_length, 0, aligned_string_length - stored_strings_length);
 
     uint32_t cursor = TERM_LOOKUP_BASE_HEADER_BYTES + aligned_string_length;
-    uint16_t* persisted_key_lengths = (uint16_t*)(base + cursor);
-    cursor += key_count * (uint32_t)sizeof(uint16_t);
+    if (use_u8_key_lengths) {
+        uint8_t* persisted_key_lengths_u8 = base + cursor;
+        for (uint32_t key = 0u; key < key_count; ++key) {
+            persisted_key_lengths_u8[key] = (uint8_t)string_lengths[key];
+        }
+        const uint32_t padded_key_lengths = align4(key_count);
+        memset(persisted_key_lengths_u8 + key_count, 0, padded_key_lengths - key_count);
+        cursor += padded_key_lengths;
+    } else {
+        uint16_t* persisted_key_lengths = (uint16_t*)(base + cursor);
+        for (uint32_t key = 0u; key < key_count; ++key) {
+            persisted_key_lengths[key] = string_lengths[key];
+        }
+        cursor += key_count * (uint32_t)sizeof(uint16_t);
+    }
     uint16_t* persisted_expression_keys = (uint16_t*)(base + cursor);
     cursor += row_count * (uint32_t)sizeof(uint16_t);
-    uint16_t* persisted_reading_keys = (uint16_t*)(base + cursor);
-    cursor += row_count * (uint32_t)sizeof(uint16_t);
-    uint16_t* persisted_sequence_row_keys = (uint16_t*)(base + cursor);
-    cursor += row_count * (uint32_t)sizeof(uint16_t);
+    uint16_t* persisted_reading_keys = (uint16_t*)0;
+    if (!no_readings) {
+        persisted_reading_keys = (uint16_t*)(base + cursor);
+        cursor += row_count * (uint32_t)sizeof(uint16_t);
+    }
+    uint16_t* persisted_sequence_row_keys = (uint16_t*)0;
+    if (!use_uniform_sequence) {
+        persisted_sequence_row_keys = (uint16_t*)(base + cursor);
+        cursor += row_count * (uint32_t)sizeof(uint16_t);
+    }
     memset(base + cursor, 0, align4(cursor) - cursor);
     cursor = align4(cursor);
     int32_t* persisted_sequence_keys = (int32_t*)(base + cursor);
@@ -3574,18 +5924,99 @@ int32_t encode_term_lookup_index(
         sequence_keys,
         sequence_key_count * sizeof(int32_t)
     );
-    uint32_t expected_start = 0u;
-    for (uint32_t key = 0u; key < key_count; ++key) {
-        const uint32_t start = string_offsets[key];
-        const uint32_t length = string_lengths[key];
-        if (start != expected_start || length == 0u || length >= TERM_LOOKUP_U16_NULL) {
-            return -5;
+
+    if (omit_derived) {
+        const uint32_t cols_start_in_base = TERM_LOOKUP_BASE_HEADER_BYTES + aligned_string_length;
+        const uint32_t raw_cols_len = base_length - cols_start_in_base;
+        uint8_t* const cols_dst = base + cols_start_in_base;
+        if (
+            raw_cols_len >= TERM_LOOKUP_MIN_V9_LZ4_COLUMNS_BYTES &&
+            output_capacity - output_length >= raw_cols_len
+        ) {
+            uint8_t* const delta_buf = output + output_length;
+            // Copy keyLengths + sequenceKeys + padding already laid out in cols_dst,
+            // and populate delta-encoded expression/reading/sequence row arrays directly.
+            const uint32_t kl_bytes = use_u8_key_lengths ? align4(key_count) : (key_count * (uint32_t)sizeof(uint16_t));
+            __builtin_memcpy(delta_buf, cols_dst, kl_bytes);
+            uint32_t dc = kl_bytes;
+            uint16_t* const d_expr = (uint16_t*)(delta_buf + dc);
+            dc += row_count * (uint32_t)sizeof(uint16_t);
+            uint16_t prev_expr = 0u;
+            for (uint32_t row = 0u; row < row_count; ++row) {
+                const uint16_t cur = (uint16_t)expression_indexes[row];
+                d_expr[row] = row == 0u ? cur : (uint16_t)(cur - prev_expr);
+                prev_expr = cur;
+            }
+            if (!no_readings) {
+                uint16_t* const d_read = (uint16_t*)(delta_buf + dc);
+                dc += row_count * (uint32_t)sizeof(uint16_t);
+                uint16_t prev_read = 0u;
+                for (uint32_t row = 0u; row < row_count; ++row) {
+                    if (reading_equals[row] == 0u) {
+                        const uint32_t cur = (uint32_t)(uint16_t)reading_indexes[row];
+                        const uint32_t d = cur >= prev_read ? (cur - prev_read) : (65535u + cur - prev_read);
+                        d_read[row] = (uint16_t)d;
+                        prev_read = (uint16_t)cur;
+                    } else {
+                        d_read[row] = TERM_LOOKUP_U16_NULL;
+                    }
+                }
+            }
+            if (!use_uniform_sequence) {
+                uint16_t* const d_seq = (uint16_t*)(delta_buf + dc);
+                dc += row_count * (uint32_t)sizeof(uint16_t);
+                uint16_t prev_seq = 0u;
+                for (uint32_t row = 0u; row < row_count; ++row) {
+                    const uint16_t cur = sequence_key_by_row[row];
+                    d_seq[row] = row == 0u ? cur : (uint16_t)(cur - prev_seq);
+                    prev_seq = cur;
+                }
+            }
+            const uint32_t aligned_dc = align4(dc);
+            memset(delta_buf + dc, 0, aligned_dc - dc);
+            __builtin_memcpy(delta_buf + aligned_dc, sequence_keys, sequence_key_count * sizeof(int32_t));
+            if (!skip_lz4_base_columns) {
+                const uint32_t compressed_cols = term_lookup_lz4_compress(
+                    delta_buf,
+                    raw_cols_len,
+                    cols_dst + 4u,
+                    raw_cols_len - 5u
+                );
+                if (
+                    compressed_cols > 0u &&
+                    compressed_cols + 68u < raw_cols_len &&
+                    (uint64_t)(compressed_cols + 4u) * 10u <= (uint64_t)raw_cols_len * 9u
+                ) {
+                    *(uint32_t*)cols_dst = compressed_cols;
+                    const uint32_t aligned_comp_cols = align4(compressed_cols);
+                    memset(cols_dst + 4u + compressed_cols, 0, aligned_comp_cols - compressed_cols);
+                    v9_flags |= TERM_LOOKUP_V9_FLAG_LZ4_BASE_COLUMNS;
+                    const uint32_t new_base_length = cols_start_in_base + 4u + aligned_comp_cols;
+                    container_header[2] = new_base_length;
+                    base_header[6] = v9_flags;
+                    return (int32_t)(TERM_LOOKUP_CONTAINER_HEADER_BYTES + new_base_length);
+                }
+                // Compression did not save enough: restore keyLengths and sequenceKeys
+                // that LZ4 may have overwritten in cols_dst.
+                __builtin_memcpy(cols_dst, delta_buf, kl_bytes);
+                memset(cols_dst + dc, 0, aligned_dc - dc);
+                __builtin_memcpy(cols_dst + aligned_dc, sequence_keys, sequence_key_count * sizeof(int32_t));
+            }
         }
-        if (start > strings_length || length > strings_length - start) { return -5; }
-        persisted_key_lengths[key] = (uint16_t)length;
-        expected_start = start + length;
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            persisted_expression_keys[row] = (uint16_t)expression_indexes[row];
+        }
+        if (!no_readings) {
+            for (uint32_t row = 0u; row < row_count; ++row) {
+                persisted_reading_keys[row] = reading_equals[row] == 0u ?
+                    (uint16_t)reading_indexes[row] : TERM_LOOKUP_U16_NULL;
+            }
+        }
+        if (!use_uniform_sequence) {
+            __builtin_memcpy(persisted_sequence_row_keys, sequence_key_by_row, row_count * sizeof(uint16_t));
+        }
+        return (int32_t)output_length;
     }
-    if (expected_start != strings_length) { return -5; }
 
     uint8_t* derived = base + base_length;
     uint32_t* derived_header = (uint32_t*)derived;
@@ -3596,7 +6027,7 @@ int32_t encode_term_lookup_index(
     derived_header[4] = reading_posting_count;
     derived_header[5] = sequence_key_count;
     derived_header[6] = sequence_posting_count;
-    derived_header[7] = TERM_LOOKUP_FORMAT_VERSION;
+    derived_header[7] = format_version;
     cursor = TERM_LOOKUP_DERIVED_HEADER_BYTES;
     uint16_t* key_heads = (uint16_t*)(derived + cursor);
     cursor += key_slot_count * (uint32_t)sizeof(uint16_t);
@@ -3606,48 +6037,82 @@ int32_t encode_term_lookup_index(
     cursor += (key_count + 1u) * (uint32_t)sizeof(uint16_t);
     uint16_t* expression_rows = (uint16_t*)(derived + cursor);
     cursor += row_count * (uint32_t)sizeof(uint16_t);
-    uint16_t* reading_offsets = (uint16_t*)(derived + cursor);
-    cursor += (key_count + 1u) * (uint32_t)sizeof(uint16_t);
-    uint16_t* reading_rows = (uint16_t*)(derived + cursor);
-    cursor += reading_posting_count * (uint32_t)sizeof(uint16_t);
-    uint16_t* sequence_heads = (uint16_t*)(derived + cursor);
-    cursor += sequence_hash_slot_count * (uint32_t)sizeof(uint16_t);
-    uint16_t* sequence_next = (uint16_t*)(derived + cursor);
-    cursor += sequence_key_count * (uint32_t)sizeof(uint16_t);
-    uint16_t* sequence_offsets = (uint16_t*)(derived + cursor);
-    cursor += (sequence_key_count + 1u) * (uint32_t)sizeof(uint16_t);
-    uint16_t* sequence_rows = (uint16_t*)(derived + cursor);
-    cursor += sequence_posting_count * (uint32_t)sizeof(uint16_t);
+    uint16_t* reading_offsets = (uint16_t*)0;
+    uint16_t* reading_rows = (uint16_t*)0;
+    if (!no_readings) {
+        reading_offsets = (uint16_t*)(derived + cursor);
+        cursor += (key_count + 1u) * (uint32_t)sizeof(uint16_t);
+        reading_rows = (uint16_t*)(derived + cursor);
+        cursor += reading_posting_count * (uint32_t)sizeof(uint16_t);
+    }
+    uint16_t* sequence_heads = (uint16_t*)0;
+    uint16_t* sequence_next = (uint16_t*)0;
+    uint16_t* sequence_offsets = (uint16_t*)0;
+    uint16_t* sequence_rows = (uint16_t*)0;
+    if (!use_uniform_sequence) {
+        sequence_heads = (uint16_t*)(derived + cursor);
+        cursor += sequence_hash_slot_count * (uint32_t)sizeof(uint16_t);
+        sequence_next = (uint16_t*)(derived + cursor);
+        cursor += sequence_key_count * (uint32_t)sizeof(uint16_t);
+        sequence_offsets = (uint16_t*)(derived + cursor);
+        cursor += (sequence_key_count + 1u) * (uint32_t)sizeof(uint16_t);
+        sequence_rows = (uint16_t*)(derived + cursor);
+        cursor += sequence_posting_count * (uint32_t)sizeof(uint16_t);
+    }
     memset(derived + cursor, 0, derived_length - cursor);
     memset(key_heads, 0xff, key_slot_count * sizeof(uint16_t));
-    memset(sequence_heads, 0xff, sequence_hash_slot_count * sizeof(uint16_t));
     memset(expression_offsets, 0, (key_count + 1u) * sizeof(uint16_t));
-    memset(reading_offsets, 0, (key_count + 1u) * sizeof(uint16_t));
-    memset(sequence_offsets, 0, (sequence_key_count + 1u) * sizeof(uint16_t));
+    if (!no_readings) {
+        memset(reading_offsets, 0, (key_count + 1u) * sizeof(uint16_t));
+    }
     for (uint32_t key = 0u; key < key_count; ++key) {
         term_lookup_insert_hash(key_heads, key_next, key, string_hashes[key], key_slot_count);
     }
-    for (uint32_t key = 0u; key < sequence_key_count; ++key) {
-        term_lookup_insert_hash(
-            sequence_heads,
-            sequence_next,
-            key,
-            term_lookup_sequence_hash((uint32_t)sequence_keys[key]),
-            sequence_hash_slot_count
-        );
-    }
-
-    for (uint32_t row = 0u; row < row_count; ++row) {
-        persisted_expression_keys[row] = (uint16_t)expression_indexes[row];
-        persisted_reading_keys[row] = reading_equals[row] == 0u ?
-            (uint16_t)reading_indexes[row] : TERM_LOOKUP_U16_NULL;
-        const uint16_t sequence_key = sequence_key_by_row[row];
-        persisted_sequence_row_keys[row] = sequence_key;
-        ++expression_offsets[(uint32_t)persisted_expression_keys[row] + 1u];
-        if (persisted_reading_keys[row] != TERM_LOOKUP_U16_NULL) {
-            ++reading_offsets[(uint32_t)persisted_reading_keys[row] + 1u];
+    if (!use_uniform_sequence) {
+        memset(sequence_heads, 0xff, sequence_hash_slot_count * sizeof(uint16_t));
+        memset(sequence_offsets, 0, (sequence_key_count + 1u) * sizeof(uint16_t));
+        for (uint32_t key = 0u; key < sequence_key_count; ++key) {
+            term_lookup_insert_hash(
+                sequence_heads,
+                sequence_next,
+                key,
+                term_lookup_sequence_hash((uint32_t)sequence_keys[key]),
+                sequence_hash_slot_count
+            );
         }
-        if (sequence_key != TERM_LOOKUP_U16_NULL) { ++sequence_offsets[(uint32_t)sequence_key + 1u]; }
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            persisted_expression_keys[row] = (uint16_t)expression_indexes[row];
+            const uint16_t sequence_key = sequence_key_by_row[row];
+            persisted_sequence_row_keys[row] = sequence_key;
+            ++expression_offsets[(uint32_t)persisted_expression_keys[row] + 1u];
+            if (!no_readings) {
+                const uint16_t read_key = reading_equals[row] == 0u ?
+                    (uint16_t)reading_indexes[row] : TERM_LOOKUP_U16_NULL;
+                persisted_reading_keys[row] = read_key;
+                if (read_key != TERM_LOOKUP_U16_NULL) {
+                    ++reading_offsets[(uint32_t)read_key + 1u];
+                }
+            }
+            if (sequence_key != TERM_LOOKUP_U16_NULL) { ++sequence_offsets[(uint32_t)sequence_key + 1u]; }
+        }
+    } else if (no_readings) {
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint16_t expr_key = (uint16_t)expression_indexes[row];
+            persisted_expression_keys[row] = expr_key;
+            ++expression_offsets[(uint32_t)expr_key + 1u];
+        }
+    } else {
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint16_t expr_key = (uint16_t)expression_indexes[row];
+            const uint16_t read_key = reading_equals[row] == 0u ?
+                (uint16_t)reading_indexes[row] : TERM_LOOKUP_U16_NULL;
+            persisted_expression_keys[row] = expr_key;
+            persisted_reading_keys[row] = read_key;
+            ++expression_offsets[(uint32_t)expr_key + 1u];
+            if (read_key != TERM_LOOKUP_U16_NULL) {
+                ++reading_offsets[(uint32_t)read_key + 1u];
+            }
+        }
     }
     // The validated row pass counted every independent reading. With none,
     // the offset table remains in its initialized, on-disk all-zero form.
@@ -3661,20 +6126,38 @@ int32_t encode_term_lookup_index(
             reading_offsets[key] = (uint16_t)(reading_offsets[key] + reading_offsets[key - 1u]);
         }
     }
-    for (uint32_t key = 1u; key <= sequence_key_count; ++key) {
-        sequence_offsets[key] = (uint16_t)(sequence_offsets[key] + sequence_offsets[key - 1u]);
-    }
-    for (uint32_t row = row_count; row > 0u;) {
-        --row;
-        const uint32_t expression_key = persisted_expression_keys[row];
-        expression_rows[--expression_offsets[expression_key + 1u]] = (uint16_t)row;
-        if (persisted_reading_keys[row] != TERM_LOOKUP_U16_NULL) {
-            const uint32_t reading_key = persisted_reading_keys[row];
-            reading_rows[--reading_offsets[reading_key + 1u]] = (uint16_t)row;
+    if (!use_uniform_sequence) {
+        for (uint32_t key = 1u; key <= sequence_key_count; ++key) {
+            sequence_offsets[key] = (uint16_t)(sequence_offsets[key] + sequence_offsets[key - 1u]);
         }
-        const uint16_t sequence_key = sequence_key_by_row[row];
-        if (sequence_key != TERM_LOOKUP_U16_NULL) {
-            sequence_rows[sequence_offsets[sequence_key]++] = (uint16_t)row;
+        for (uint32_t row = row_count; row > 0u;) {
+            --row;
+            const uint32_t expression_key = persisted_expression_keys[row];
+            expression_rows[--expression_offsets[expression_key + 1u]] = (uint16_t)row;
+            if (!no_readings && persisted_reading_keys[row] != TERM_LOOKUP_U16_NULL) {
+                const uint32_t reading_key = persisted_reading_keys[row];
+                reading_rows[--reading_offsets[reading_key + 1u]] = (uint16_t)row;
+            }
+            const uint16_t sequence_key = sequence_key_by_row[row];
+            if (sequence_key != TERM_LOOKUP_U16_NULL) {
+                sequence_rows[sequence_offsets[sequence_key]++] = (uint16_t)row;
+            }
+        }
+    } else if (no_readings) {
+        for (uint32_t row = row_count; row > 0u;) {
+            --row;
+            const uint32_t expression_key = persisted_expression_keys[row];
+            expression_rows[--expression_offsets[expression_key + 1u]] = (uint16_t)row;
+        }
+    } else {
+        for (uint32_t row = row_count; row > 0u;) {
+            --row;
+            const uint32_t expression_key = persisted_expression_keys[row];
+            expression_rows[--expression_offsets[expression_key + 1u]] = (uint16_t)row;
+            const uint32_t reading_key = persisted_reading_keys[row];
+            if (reading_key != TERM_LOOKUP_U16_NULL) {
+                reading_rows[--reading_offsets[reading_key + 1u]] = (uint16_t)row;
+            }
         }
     }
     if (reading_posting_count == 0u) {
@@ -3688,11 +6171,15 @@ int32_t encode_term_lookup_index(
         }
     }
     expression_offsets[key_count] = (uint16_t)row_count;
-    reading_offsets[key_count] = (uint16_t)reading_posting_count;
-    for (uint32_t key = sequence_key_count; key > 0u; --key) {
-        sequence_offsets[key] = sequence_offsets[key - 1u];
+    if (!no_readings) {
+        reading_offsets[key_count] = (uint16_t)reading_posting_count;
     }
-    sequence_offsets[0] = 0u;
+    if (!use_uniform_sequence) {
+        for (uint32_t key = sequence_key_count; key > 0u; --key) {
+            sequence_offsets[key] = sequence_offsets[key - 1u];
+        }
+        sequence_offsets[0] = 0u;
+    }
     return (int32_t)output_length;
 }
 
@@ -3954,9 +6441,14 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         uint32_t key_escape_mask;
         uint32_t score_token_end = 0u;
         uint32_t sequence_token_end = 0u;
+        int32_t score_fast_value = 0;
+        int score_fast_valid = 0;
+        int32_t sequence_fast_value = -1;
+        int sequence_fast_valid = 0;
         if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints != 0u, &row_end,
                 rows, row_count, glossary_lookback > 0u ? &glossary_witness : 0, glossary_lookback,
-                validate_glossary_types != 0u, &key_escape_mask, &score_token_end, &sequence_token_end)) {
+                validate_glossary_types != 0u, &key_escape_mask, &score_token_end, &sequence_token_end,
+                &score_fast_value, &score_fast_valid, &sequence_fast_value, &sequence_fast_valid)) {
             return -1;
         }
         if (glossary_witnesses != 0) { glossary_witnesses[row_count] = glossary_witness; }
@@ -3989,16 +6481,11 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         if (
             !reading_equals_expression &&
             token_lengths[0] == token_lengths[1] &&
-            content_bytes_equal_between(
-                src,
-                token_starts[0],
-                src,
-                token_starts[1],
-                token_lengths[0]
-            )
+            short_bytes_equal(src + token_starts[0], src + token_starts[1], token_lengths[0])
         ) {
             reading_equals_expression = 1;
         }
+        const int use_tagged_string_table = metas_capacity <= 0x7ffffu;
         for (uint32_t field = 0u; field < 2u; ++field) {
             if (field == 1u && reading_equals_expression) {
                 string_indexes[1] = string_indexes[0];
@@ -4014,8 +6501,8 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 const uint32_t previous_length = field == 0u ?
                     previous_row->expression_length : previous_row->reading_length;
                 // Reuse only a validated adjacent raw key, keeping reading equality independent.
-                if (token_length == previous_length && content_bytes_equal_between(
-                        src, token_start + 1u, src, previous_start + 1u, token_length - 2u)) {
+                if (token_length == previous_length && short_bytes_equal(
+                        src + token_start + 1u, src + previous_start + 1u, token_length - 2u)) {
                     string_indexes[field] = field == 0u ?
                         expression_indexes[row_count - 1u] : reading_indexes[row_count - 1u];
                     continue;
@@ -4040,19 +6527,22 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             const uint32_t string_hash = hash_content_xxh32(value_source + value_start, value_length, FNV1A_OFFSET);
             uint32_t string_slot = mix_string_hash(string_hash, value_length) & string_table_mask;
             uint32_t matched_index = 0xffffffffu;
+            const uint32_t slot_tag = use_tagged_string_table ? (string_hash & 0xfff00000u) : 0u;
             for (uint32_t probes = 0u; probes < string_hash_table_size; ++probes) {
                 const uint32_t stored = string_hash_table[string_slot];
                 if (stored == 0u) { break; }
-                const uint32_t candidate = stored - 1u;
+                if (use_tagged_string_table && (stored & 0xfff00000u) != slot_tag) {
+                    string_slot = (string_slot + 1u) & string_table_mask;
+                    continue;
+                }
+                const uint32_t candidate = (use_tagged_string_table ? (stored & 0x000fffffu) : stored) - 1u;
                 if (candidate >= string_unique_count) { return -3; }
                 if (
                     string_hashes[candidate] == string_hash &&
                     string_lengths[candidate] == value_length &&
-                    content_bytes_equal_between(
-                        strings,
-                        string_offsets[candidate],
-                        value_source,
-                        value_start,
+                    short_bytes_equal(
+                        strings + string_offsets[candidate],
+                        value_source + value_start,
                         value_length
                     )
                 ) {
@@ -4082,7 +6572,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             string_lengths[string_unique_count] = (uint16_t)value_length;
             string_offsets[string_unique_count] = strings_cursor;
             string_hashes[string_unique_count] = string_hash;
-            string_hash_table[string_slot] = string_unique_count + 1u;
+            string_hash_table[string_slot] = slot_tag | (string_unique_count + 1u);
             string_indexes[field] = string_unique_count;
             strings_cursor += value_length;
             ++string_unique_count;
@@ -4091,22 +6581,27 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         reading_indexes[row_count] = string_indexes[1];
         reading_equals[row_count] = reading_equals_expression ? 1u : 0u;
         // The row parser already validated the JSON grammar of both numbers.
-        int32_t score = 0;
-        if (
-            !parse_int32_token(src, parsed_row->score_start, score_token_end, 0, &score) ||
-            // Integer storage cannot preserve a negative zero score. Use the
-            // ordinary number-preserving path, even in otherwise integer banks.
-            (score == 0 && src[parsed_row->score_start] == '-')
-        ) {
-            *(uint32_t*)(uintptr_t)row_count_ptr = row_count;
-            return -5;
-        }
-        scores[row_count] = score;
-        int32_t sequence = -1;
-        if (parsed_row->sequence_start != 0xffffffffu) {
-            if (!parse_int32_token(src, parsed_row->sequence_start, sequence_token_end, -1, &sequence)) {
+        int32_t score = score_fast_value;
+        if (!score_fast_valid) {
+            if (
+                !parse_int32_token(src, parsed_row->score_start, score_token_end, 0, &score) ||
+                // Integer storage cannot preserve a negative zero score. Use the
+                // ordinary number-preserving path, even in otherwise integer banks.
+                (score == 0 && src[parsed_row->score_start] == '-')
+            ) {
                 *(uint32_t*)(uintptr_t)row_count_ptr = row_count;
                 return -5;
+            }
+        }
+        scores[row_count] = score;
+        int32_t sequence = sequence_fast_value;
+        if (!sequence_fast_valid) {
+            sequence = -1;
+            if (parsed_row->sequence_start != 0xffffffffu) {
+                if (!parse_int32_token(src, parsed_row->sequence_start, sequence_token_end, -1, &sequence)) {
+                    *(uint32_t*)(uintptr_t)row_count_ptr = row_count;
+                    return -5;
+                }
             }
         }
         sequences[row_count] = sequence;
@@ -4205,10 +6700,15 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             mixed ^= mixed >> 16u;
             uint32_t slot = mixed & table_mask;
             uint32_t matched_row = 0xffffffffu;
+            const uint32_t content_tag = use_tagged_string_table ? (hash1 & 0xfff00000u) : 0u;
             for (uint32_t probes = 0u; probes < hash_table_size; ++probes) {
                 const uint32_t stored = hash_table[slot];
                 if (stored == 0u) { break; }
-                const uint32_t candidate_row = stored - 1u;
+                if (use_tagged_string_table && (stored & 0xfff00000u) != content_tag) {
+                    slot = (slot + 1u) & table_mask;
+                    continue;
+                }
+                const uint32_t candidate_row = (use_tagged_string_table ? (stored & 0x000fffffu) : stored) - 1u;
                 if (candidate_row >= row_count) { return -3; }
                 const uint32_t candidate_offset = candidate_row * 4u;
                 if (
@@ -4242,7 +6742,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 unique_signatures[signature_offset] = read_content_signature(out + start, length, 0u);
                 unique_signatures[signature_offset + 1u] = read_content_signature(out + start, length, last_offset / 2u);
                 unique_signatures[signature_offset + 2u] = read_content_signature(out + start, length, last_offset);
-                hash_table[slot] = row_count + 1u;
+                hash_table[slot] = content_tag | (row_count + 1u);
                 ++unique_count;
             }
         }

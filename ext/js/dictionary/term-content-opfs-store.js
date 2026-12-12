@@ -2397,6 +2397,52 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Synchronously reads a slice from an already-open scoped direct read handle.
+     * Returns `null` when no active direct handle covers the requested span so
+     * callers fall back cleanly to the async read path.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Uint8Array|null}
+     */
+    tryReadSliceSync(offset, length) {
+        if (
+            this._directReadSessionCount <= 0 ||
+            !this._loadedForRead ||
+            this._importSessionActive ||
+            this._committedRoot !== null ||
+            this._importReadOverlayChunks.length > 0 ||
+            !Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(length) || length <= 0
+        ) {
+            return null;
+        }
+        const state = this._findSegmentStateForOffset(offset);
+        if (state === null) { return null; }
+        const localOffset = offset - state.startOffset;
+        if (localOffset < 0 || localOffset + length > state.fileLength) {
+            return null;
+        }
+        const entry = this._directReadHandles.get(state.index);
+        if (typeof entry === 'undefined' || entry.state !== state) {
+            return null;
+        }
+        const output = new Uint8Array(length);
+        try {
+            const bytesRead = entry.access.read(output, {at: localOffset});
+            if (bytesRead === length) {
+                return output;
+            }
+        } catch (_) {
+            // Drop broken handle and let the async reader recover.
+        }
+        if (this._directReadHandles.get(state.index) === entry) {
+            this._directReadHandles.delete(state.index);
+            try { entry.access.close(); } catch (_) { /* Ignore close errors. */ }
+        }
+        return null;
+    }
+
+    /**
      * @param {number} offset
      * @param {number} length
      * @param {number} generation
@@ -3211,9 +3257,12 @@ export class TermContentOpfsStore {
             if (this._writable === null) {
                 return;
             }
-            const chunk = data instanceof Blob ?
-                data.slice(blobOffset, blobOffset + chunkSize) :
-                data.subarray(blobOffset, blobOffset + chunkSize);
+            let chunk = data;
+            if (chunkSize !== size) {
+                chunk = data instanceof Blob ?
+                    data.slice(blobOffset, blobOffset + chunkSize) :
+                    data.subarray(blobOffset, blobOffset + chunkSize);
+            }
             if (recordMetrics) {
                 ++this._writeDrainMetrics.writeCallCount;
                 ++this._writeDrainMetrics.singleChunkWriteCount;

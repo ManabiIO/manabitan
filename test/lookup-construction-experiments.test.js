@@ -25,7 +25,23 @@ import {
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
 import {prepareTermLookupIndexesFromPreinternedPlan, hasCompletePreparedTermLookupIndexes} from '../ext/js/dictionary/term-lookup-index-preparation.js'
 import {compactTermRecordPreinternedPlan, compactTermRecordPreinternedPlanRuns} from '../ext/js/dictionary/term-record-preinterned-plan.js'
-import {encodePersistedTermLookupIndexFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index.js'
+import {
+    encodePersistedTermLookupIndexFromPreinternedPlan,
+    findExactRows,
+    findSequenceRows,
+    getNativeTermLookupEncoding,
+    hashTermLookupKeyBytes,
+    parseChecksummedPersistedTermLookupIndex,
+    persistedTermLookupBaseUsesZstdKeys,
+    queryDecodedExactLookupIndex,
+    rebuildPersistedTermLookupIndexFromBase,
+    recompressTermLookupIndexKeysWithZstd,
+    splitPersistedTermLookupIndex,
+    V9_FLAG_ZSTD_BASE_COLUMNS,
+    V9_FLAG_ZSTD_KEYS,
+} from '../ext/js/dictionary/term-lookup-index.js'
+import {buildTermLookupFilterFromBase, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js'
+import {compressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js'
 import {createRetiredLookupScratchAllocator} from '../ext/js/dictionary/term-lookup-scratch.js'
 import {hashTermKeyBytes} from '../ext/js/dictionary/term-key-hash.js'
 import {snapshotTermBankExperiments} from '../ext/js/dictionary/term-bank-experiments.js'
@@ -223,13 +239,25 @@ describe('lookup construction experiments', () => {
         expect(candidate.profile?.nativeSegmentedLookupSegments).toBe(Math.ceil(count / 30000))
         for (const {bytes, preinternedPlan} of candidate.indexes.values()) {
             expect(bytes).toBeInstanceOf(Uint8Array)
+            const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + 16, 8)
+            const v9Flags = baseHeader[3] === 9 ? baseHeader[6] : 0
+            const useU8KeyLengths = (v9Flags & 8) !== 0
+            const useLz4Keys = (v9Flags & 16) !== 0
+            const useLz4BaseColumns = (v9Flags & 64) !== 0
+            const storedStringsBytes = useLz4Keys ? baseHeader[7] : preinternedPlan.stringsBuffer.byteLength
+            const expectedLengthsOffset = bytes.byteOffset + 48 + Math.ceil(storedStringsBytes / 4) * 4
+            const expectedLengthsBytes = useU8KeyLengths ? Math.ceil(preinternedPlan.stringLengths.length / 4) * 4 : preinternedPlan.stringLengths.byteLength
             expect(preinternedPlan.stringLengths).toBeInstanceOf(Uint16Array)
-            expect(preinternedPlan.stringLengths.buffer).toBe(bytes.buffer)
-            expect(preinternedPlan.stringLengths.byteOffset).toBe(bytes.byteOffset + 48 + Math.ceil(preinternedPlan.stringsBuffer.byteLength / 4) * 4)
+            if (!useU8KeyLengths && !useLz4BaseColumns) {
+                expect(preinternedPlan.stringLengths.buffer).toBe(bytes.buffer)
+                expect(preinternedPlan.stringLengths.byteOffset).toBe(expectedLengthsOffset)
+            }
             expect(preinternedPlan.stringOffsets).toBeUndefined()
             expect(preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
-            expect(preinternedPlan.expressionIndexes.buffer).toBe(bytes.buffer)
-            expect(preinternedPlan.expressionIndexes.byteOffset).toBe(preinternedPlan.stringLengths.byteOffset + preinternedPlan.stringLengths.byteLength)
+            if (!useLz4BaseColumns) {
+                expect(preinternedPlan.expressionIndexes.buffer).toBe(bytes.buffer)
+                expect(preinternedPlan.expressionIndexes.byteOffset).toBe(expectedLengthsOffset + expectedLengthsBytes)
+            }
             expect(preinternedPlan.stringHashes).toBeInstanceOf(Uint32Array)
             expect(preinternedPlan.readingIndexes).toBeInstanceOf(Uint16Array)
             expect(preinternedPlan.readingIndexes.byteLength).toBe(preinternedPlan.expressionIndexes.length * 2)
@@ -426,9 +454,11 @@ describe('lookup construction experiments', () => {
             const start = Number(key.split(':')[0])
             const count = Number(key.split(':')[1])
             expect(value.preinternedPlan.expressionIndexes.length).toBe(count)
-            expect(value.preinternedPlan.stringsBuffer.buffer).toBe(value.bytes.buffer)
-            expect(value.preinternedPlan.stringLengths.buffer).toBe(value.bytes.buffer)
-            expect(value.preinternedPlan.expressionIndexes.buffer).toBe(value.bytes.buffer)
+            const segHeader = new Uint32Array(value.bytes.buffer, value.bytes.byteOffset + 16, 8)
+            const segV9Flags = segHeader[3] === 9 ? segHeader[6] : 0
+            if ((segV9Flags & 16) === 0) { expect(value.preinternedPlan.stringsBuffer.buffer).toBe(value.bytes.buffer) }
+            if ((segV9Flags & 8) === 0 && (segV9Flags & 64) === 0) { expect(value.preinternedPlan.stringLengths.buffer).toBe(value.bytes.buffer) }
+            if ((segV9Flags & 64) === 0) { expect(value.preinternedPlan.expressionIndexes.buffer).toBe(value.bytes.buffer) }
             expect(value.preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
             expect(value.preinternedPlan.stringOffsets).toBeUndefined()
             expect(value.bytes.buffer).toBeInstanceOf(ArrayBuffer)
@@ -464,8 +494,10 @@ describe('lookup construction experiments', () => {
         expect(digestIndexes(transferred)).toBe(expected)
         const late = transferred.get('60000:30000')
         if (!late) { throw new Error('Missing late segment') }
-        expect(late.preinternedPlan.stringLengths.buffer).toBe(late.bytes.buffer)
-        expect(late.preinternedPlan.expressionIndexes.buffer).toBe(late.bytes.buffer)
+        const lateHeader = new Uint32Array(late.bytes.buffer, late.bytes.byteOffset + 16, 8)
+        const lateV9Flags = lateHeader[3] === 9 ? lateHeader[6] : 0
+        if ((lateV9Flags & 8) === 0 && (lateV9Flags & 64) === 0) { expect(late.preinternedPlan.stringLengths.buffer).toBe(late.bytes.buffer) }
+        if ((lateV9Flags & 64) === 0) { expect(late.preinternedPlan.expressionIndexes.buffer).toBe(late.bytes.buffer) }
         const lengths = late.preinternedPlan.stringLengths
         const lastLength = lengths[lengths.length - 1]
         lengths[lengths.length - 1] = lastLength + 1
@@ -572,10 +604,12 @@ describe('lookup construction experiments', () => {
                 if (enabled !== false) {
                     expect(reply.lookupTransferCounts).toEqual([1, 1, 1])
                     for (const {bytes, preinternedPlan} of reply.chunk.preparedLookupIndexes?.values() ?? []) {
-                        expect(preinternedPlan.stringLengths.buffer).toBe(bytes.buffer)
-                        expect(preinternedPlan.stringsBuffer.buffer).toBe(bytes.buffer)
+                        const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + 16, 8)
+                        const v9Flags = baseHeader[3] === 9 ? baseHeader[6] : 0
+                        if ((v9Flags & 8) === 0 && (v9Flags & 64) === 0) { expect(preinternedPlan.stringLengths.buffer).toBe(bytes.buffer) }
+                        if ((v9Flags & 16) === 0 && (v9Flags & 128) === 0) { expect(preinternedPlan.stringsBuffer.buffer).toBe(bytes.buffer) }
                         expect(preinternedPlan.expressionIndexes).toBeInstanceOf(Uint16Array)
-                        expect(preinternedPlan.expressionIndexes.buffer).toBe(bytes.buffer)
+                        if ((v9Flags & 64) === 0) { expect(preinternedPlan.expressionIndexes.buffer).toBe(bytes.buffer) }
                         expect(preinternedPlan.stringOffsets).toBeUndefined()
                     }
                 }
@@ -584,5 +618,159 @@ describe('lookup construction experiments', () => {
                 prior = current
             }
         } finally { await worker.terminate() }
+    })
+
+    test('recompressTermLookupIndexKeysWithZstd shrinks v9 keyBytes and round-trips through exact, full, route, and rebuild paths', async () => {
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        const rowCount = 1024
+        const rows = []
+        for (let i = 0; i < rowCount; ++i) {
+            rows.push([`キャラ名${String(i).padStart(4, '0')}さん`, `きゃらめい${String(i).padStart(4, '0')}さん`, 'n', '', 0, ['def'], i + 1, ''])
+        }
+        const source = encoder.encode(JSON.stringify(rows))
+        /** @type {Chunk[]} */
+        const chunks = []
+        await parseTermBankWithWasmColumnChunks(source, 3, (chunk) => { chunks.push(chunk) }, rowCount, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+        })
+        const [chunk] = chunks
+        const prepared = chunk.preparedLookupIndexes?.values().next().value
+        if (!prepared) { throw new Error('Expected prepared v9 lookup index') }
+        const rawKeyBytes = chunk.termRecordPreinternedPlan.stringsBuffer
+        const recompressed = recompressTermLookupIndexKeysWithZstd(prepared.bytes, rawKeyBytes, compressTermContentZstd)
+        if (recompressed === null) { throw new Error('Expected Zstd recompression to shrink keyBytes') }
+        expect(recompressed.byteLength).toBeLessThan(prepared.bytes.byteLength)
+        const {base} = splitPersistedTermLookupIndex(recompressed)
+        expect(persistedTermLookupBaseUsesZstdKeys(base)).toBe(true)
+        const proof = getNativeTermLookupEncoding(recompressed)
+        expect(proof?.baseLength).toBe(base.byteLength)
+        expect(proof?.baseHash).toBe(hashTermLookupKeyBytes(base))
+
+        const targetBytes = encoder.encode('キャラ名0512さん')
+        const queryKeys = [{bytes: targetBytes, hash: hashTermLookupKeyBytes(targetBytes)}]
+        const exactParsed = parseChecksummedPersistedTermLookupIndex(recompressed, null, null, queryKeys)
+        expect(findExactRows(exactParsed, targetBytes, 'expression')).toEqual([512])
+
+        const fullParsed = parseChecksummedPersistedTermLookupIndex(recompressed)
+        expect(findExactRows(fullParsed, targetBytes, 'expression')).toEqual([512])
+        expect(buildTermLookupFilterFromBase(base)).not.toBeNull()
+
+        const rebuilt = rebuildPersistedTermLookupIndexFromBase(base)
+        expect(findExactRows(parseChecksummedPersistedTermLookupIndex(rebuilt), targetBytes, 'expression')).toEqual([512])
+
+        // Dual LZ4+Zstd key flags must be rejected.
+        const dualFlags = Uint8Array.from(recompressed)
+        const dualView = new DataView(dualFlags.buffer, dualFlags.byteOffset, dualFlags.byteLength)
+        dualView.setUint32(16 + 24, dualView.getUint32(16 + 24, true) | 16 | V9_FLAG_ZSTD_KEYS, true)
+        expect(() => parseChecksummedPersistedTermLookupIndex(dualFlags)).toThrow()
+    })
+
+    test('V9_FLAG_ZSTD_BASE_COLUMNS shrinks v9 base columns and round-trips through exact, decoded-cache, full, route, and rebuild paths', async () => {
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        const rowCount = 2048
+        const rows = []
+        for (let i = 0; i < rowCount; ++i) {
+            rows.push([`単語${String(i).padStart(4, '0')}形`, `たんご${String(i).padStart(4, '0')}けい`, 'n', '', 0, ['def'], i + 1, ''])
+        }
+        const source = encoder.encode(JSON.stringify(rows))
+        /** @type {Chunk[]} */
+        const chunksLz4 = []
+        await parseTermBankWithWasmColumnChunks(source, 3, (chunk) => { chunksLz4.push(chunk) }, rowCount, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+        })
+        /** @type {Chunk[]} */
+        const chunksZstd = []
+        await parseTermBankWithWasmColumnChunks(source, 3, (chunk) => { chunksZstd.push(chunk) }, rowCount, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+            compressLookupKeys: compressTermContentZstd,
+        })
+        const preparedLz4 = chunksLz4[0].preparedLookupIndexes?.values().next().value
+        const preparedZstd = chunksZstd[0].preparedLookupIndexes?.values().next().value
+        if (!preparedLz4 || !preparedZstd) { throw new Error('Expected prepared v9 lookup indexes') }
+        expect(preparedZstd.bytes.byteLength).toBeLessThan(preparedLz4.bytes.byteLength)
+        const {base} = splitPersistedTermLookupIndex(preparedZstd.bytes)
+        const baseFlags = new DataView(base.buffer, base.byteOffset, 32).getUint32(24, true)
+        expect((baseFlags & V9_FLAG_ZSTD_KEYS) !== 0).toBe(true)
+        expect((baseFlags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0).toBe(true)
+        expect(persistedTermLookupBaseUsesZstdKeys(base)).toBe(true)
+
+        const targetBytes = encoder.encode('単語1024形')
+        const otherBytes = encoder.encode('単語0007形')
+        const missBytes = encoder.encode('存在しない語')
+        const targetHash = hashTermLookupKeyBytes(targetBytes)
+        const otherHash = hashTermLookupKeyBytes(otherBytes)
+        const missHash = hashTermLookupKeyBytes(missBytes)
+
+        const exactParsed = parseChecksummedPersistedTermLookupIndex(preparedZstd.bytes, null, null, [{bytes: targetBytes, hash: targetHash}])
+        expect(findExactRows(exactParsed, targetBytes, 'expression')).toEqual([1024])
+        const exactMiss = parseChecksummedPersistedTermLookupIndex(preparedZstd.bytes, null, null, [{bytes: missBytes, hash: missHash}])
+        expect(findExactRows(exactMiss, missBytes, 'expression')).toEqual([])
+        expect(exactMiss.exactOnlyMatches).toEqual([])
+
+        // Re-querying the already-decoded exact chunk finds other keys and misses accurately,
+        // including when exactQueryKeys contains duplicate entries.
+        const requeryHit = queryDecodedExactLookupIndex(exactParsed, [{bytes: otherBytes, hash: otherHash}])
+        expect(findExactRows(requeryHit, otherBytes, 'expression')).toEqual([7])
+        const requeryDup = queryDecodedExactLookupIndex(exactParsed, [
+            {bytes: otherBytes, hash: otherHash},
+            {bytes: otherBytes, hash: otherHash},
+        ])
+        expect(findExactRows(requeryDup, otherBytes, 'expression')).toEqual([7])
+        const requeryMiss = queryDecodedExactLookupIndex(exactParsed, [{bytes: missBytes, hash: missHash}])
+        expect(findExactRows(requeryMiss, missBytes, 'expression')).toEqual([])
+
+        // Sequence postings on V9 omit-derived chunks must be in newest-first (descending row) order.
+        const seqRowCount = 520
+        /** @type {string[]} */
+        const seqRows = []
+        for (let i = 0; i < seqRowCount; ++i) {
+            const seq = (i === 0 || i === 10 || i === 20) ? 7 : 8
+            seqRows.push(`["seq${i}","","","",0,["g"],${seq},""]`)
+        }
+        /** @type {Chunk[]} */
+        const seqChunks = []
+        await parseTermBankWithWasmColumnChunks(encoder.encode(`[${seqRows.join(',')}]`), 3, (chunk) => { seqChunks.push(chunk) }, seqRowCount, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+        })
+        const seqPrepared = seqChunks[0].preparedLookupIndexes?.values().next().value
+        if (!seqPrepared) { throw new Error('Expected prepared v9 sequence index') }
+        const seqParsed = parseChecksummedPersistedTermLookupIndex(seqPrepared.bytes)
+        expect(findSequenceRows(seqParsed, 7)).toEqual([20, 10, 0])
+
+        const fullParsed = parseChecksummedPersistedTermLookupIndex(preparedZstd.bytes)
+        expect(findExactRows(fullParsed, targetBytes, 'expression')).toEqual([1024])
+        expect(findExactRows(fullParsed, otherBytes, 'expression')).toEqual([7])
+
+        const routeFilter = buildTermLookupFilterFromBase(base)
+        expect(routeFilter).not.toBeNull()
+        if (routeFilter !== null) {
+            expect(termLookupFilterMayContain(routeFilter, targetHash)).toBe(true)
+            expect(termLookupFilterMayContain(routeFilter, otherHash)).toBe(true)
+        }
+
+        const rebuilt = rebuildPersistedTermLookupIndexFromBase(base)
+        expect(findExactRows(parseChecksummedPersistedTermLookupIndex(rebuilt), targetBytes, 'expression')).toEqual([1024])
+
+        // Dual LZ4+Zstd baseColumns flags must be rejected.
+        const dualCols = Uint8Array.from(preparedZstd.bytes)
+        const dualColsView = new DataView(dualCols.buffer, dualCols.byteOffset, dualCols.byteLength)
+        dualColsView.setUint32(16 + 24, dualColsView.getUint32(16 + 24, true) | 64 | V9_FLAG_ZSTD_BASE_COLUMNS, true)
+        expect(() => parseChecksummedPersistedTermLookupIndex(dualCols)).toThrow()
     })
 })

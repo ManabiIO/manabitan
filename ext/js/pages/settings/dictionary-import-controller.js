@@ -2341,15 +2341,15 @@ export class DictionaryImportController {
             this._setModifying(true);
             this._hideErrors();
             importModeEnabled = true;
-            await this._settingsController.application.api.setDictionaryImportMode(true, importOwnerId);
+            const [, [wildcardSetting]] = await Promise.all([
+                this._settingsController.application.api.setDictionaryImportMode(true, importOwnerId),
+                this._settingsController.getGlobalSettings([
+                    {path: 'global.database.prefixWildcardsSupported'},
+                ]),
+            ]);
             assertCurrentRun();
 
             for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = false; }
-
-            const [wildcardSetting] = await this._settingsController.getGlobalSettings([
-                {path: 'global.database.prefixWildcardsSupported'},
-            ]);
-            assertCurrentRun();
             if (typeof wildcardSetting?.error !== 'undefined') {
                 throw ExtensionError.deserialize(wildcardSetting.error);
             }
@@ -3306,24 +3306,30 @@ export class DictionaryImportController {
 
         const shouldNotifyDatabaseUpdated = notifyDatabaseUpdated ?? !(useImportSession && !finalizeImportSession);
         if (shouldNotifyDatabaseUpdated) {
+            const visibleTitle = result.title || sourceDictionaryTitle || dictionaryTitle;
+            const requireEnabledForActiveProfile = shouldAddDictionarySettings && profilesDictionarySettings === null;
             const triggerDatabaseUpdatedStartTime = safePerformance.now();
-            await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import');
-            const triggerDatabaseUpdatedEndTime = safePerformance.now();
+            const verifyImportedDictionaryVisibleStartTime = triggerDatabaseUpdatedStartTime;
+            let triggerDatabaseUpdatedEndTime = triggerDatabaseUpdatedStartTime;
+            let verifyImportedDictionaryVisibleEndTime = verifyImportedDictionaryVisibleStartTime;
+            // Database cache refresh and active-profile options verification are
+            // independent after settings persistence completes; overlap their IPCs.
+            const triggerPromise = Promise.resolve()
+                .then(() => this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import'))
+                .then(() => { triggerDatabaseUpdatedEndTime = safePerformance.now(); });
+            const verifyPromise = Promise.resolve()
+                .then(() => this._verifyImportedDictionaryVisible(visibleTitle, requireEnabledForActiveProfile))
+                .then(() => { verifyImportedDictionaryVisibleEndTime = safePerformance.now(); });
+            await Promise.all([triggerPromise, verifyPromise]);
             log.log(`[ImportTiming] [${dictionaryTitle}] triggerDatabaseUpdated ${formatDurationMs(triggerDatabaseUpdatedEndTime - triggerDatabaseUpdatedStartTime)}`);
             recordLocalPhase('trigger-database-updated', triggerDatabaseUpdatedStartTime, triggerDatabaseUpdatedEndTime);
-            const verifyImportedDictionaryVisibleStartTime = safePerformance.now();
-            await this._verifyImportedDictionaryVisible(
-                result.title || sourceDictionaryTitle || dictionaryTitle,
-                shouldAddDictionarySettings && profilesDictionarySettings === null,
-            );
-            const verifyImportedDictionaryVisibleEndTime = safePerformance.now();
             recordLocalPhase(
                 'verify-imported-dictionary-visible',
                 verifyImportedDictionaryVisibleStartTime,
                 verifyImportedDictionaryVisibleEndTime,
                 {
-                    dictionaryTitle: result.title || sourceDictionaryTitle || dictionaryTitle,
-                    requireEnabledForActiveProfile: shouldAddDictionarySettings && profilesDictionarySettings === null,
+                    dictionaryTitle: visibleTitle,
+                    requireEnabledForActiveProfile,
                 },
             );
         } else {
@@ -3413,45 +3419,57 @@ export class DictionaryImportController {
                 });
             }
         }
-        if (pending.length > 0 && this._isImportRunCurrent(importRunGeneration)) {
-            const triggerStartTime = safePerformance.now();
-            try {
-                await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import');
-                const triggerEndTime = safePerformance.now();
-                reportDiagnostics('dictionary-import-batch-database-updated', {
-                    dictionaryCount: pending.length,
-                    importedTitleCount: importedTitles.length,
-                    elapsedMs: Math.max(0, triggerEndTime - triggerStartTime),
-                    importRunGeneration,
-                });
-            } catch (error) {
-                const triggerError = toError(error);
-                errors.push(triggerError);
-                reportDiagnostics('dictionary-import-batch-database-update-failed', {
-                    dictionaryCount: pending.length,
-                    message: triggerError.message,
-                    importRunGeneration,
-                });
-            }
-        }
         let verificationOptionsFull = null;
         let verificationActiveProfileId = null;
         let verificationOptionsReadStartTime = null;
         let verificationOptionsReadEndTime = null;
-        if (successfulFinalizations.length > 0) {
-            const activeProfileContext = this._settingsController.getOptionsContext?.();
-            verificationActiveProfileId = typeof activeProfileContext?.profileId === 'string' ? activeProfileContext.profileId : '';
-            verificationOptionsReadStartTime = safePerformance.now();
-            try {
-                verificationOptionsFull = await this._settingsController.getOptionsFull();
-            } catch (error) {
-                reportDiagnostics('dictionary-import-batch-visibility-options-fetch-failed', {
-                    message: toError(error).message,
-                    importRunGeneration,
-                });
-            } finally {
-                verificationOptionsReadEndTime = safePerformance.now();
-            }
+        const shouldTriggerDatabaseUpdated = pending.length > 0 && this._isImportRunCurrent(importRunGeneration);
+        const triggerPromise = shouldTriggerDatabaseUpdated ?
+            (async () => {
+                const triggerStartTime = safePerformance.now();
+                try {
+                    await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import');
+                    const triggerEndTime = safePerformance.now();
+                    reportDiagnostics('dictionary-import-batch-database-updated', {
+                        dictionaryCount: pending.length,
+                        importedTitleCount: importedTitles.length,
+                        elapsedMs: Math.max(0, triggerEndTime - triggerStartTime),
+                        importRunGeneration,
+                    });
+                } catch (error) {
+                    const triggerError = toError(error);
+                    errors.push(triggerError);
+                    reportDiagnostics('dictionary-import-batch-database-update-failed', {
+                        dictionaryCount: pending.length,
+                        message: triggerError.message,
+                        importRunGeneration,
+                    });
+                }
+            })() :
+            null;
+        const optionsReadPromise = successfulFinalizations.length > 0 ?
+            (async () => {
+                const activeProfileContext = this._settingsController.getOptionsContext?.();
+                verificationActiveProfileId = typeof activeProfileContext?.profileId === 'string' ? activeProfileContext.profileId : '';
+                verificationOptionsReadStartTime = safePerformance.now();
+                try {
+                    verificationOptionsFull = await this._settingsController.getOptionsFull();
+                } catch (error) {
+                    reportDiagnostics('dictionary-import-batch-visibility-options-fetch-failed', {
+                        message: toError(error).message,
+                        importRunGeneration,
+                    });
+                } finally {
+                    verificationOptionsReadEndTime = safePerformance.now();
+                }
+            })() :
+            null;
+        if (triggerPromise !== null && optionsReadPromise !== null) {
+            await Promise.all([triggerPromise, optionsReadPromise]);
+        } else if (triggerPromise !== null) {
+            await triggerPromise;
+        } else if (optionsReadPromise !== null) {
+            await optionsReadPromise;
         }
         for (const {context, importedTitle} of successfulFinalizations) {
             const verifyStartTime = safePerformance.now();

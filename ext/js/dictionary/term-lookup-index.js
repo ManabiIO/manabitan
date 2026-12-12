@@ -17,6 +17,7 @@
 
 import {hashTermKeyByteRange, hashTermKeyBytes} from './term-key-hash.js';
 import {getValidatedStringOffsets} from './term-record-preinterned-plan.js';
+import {decompressTermContentZstd} from './zstd-term-content.js';
 
 const CONTAINER_HEADER_U32_COUNT = 4;
 const CONTAINER_HEADER_BYTES = CONTAINER_HEADER_U32_COUNT * 4;
@@ -30,7 +31,112 @@ const U16_NULL = 0xffff;
 const READING_EQUALS_EXPRESSION_U32 = 0xffffffff;
 const COMPACT_INDEX_FORMAT_VERSION = 7;
 const WIDE_SEQUENCE_INDEX_FORMAT_VERSION = 8;
+const COMPACT_V9_INDEX_FORMAT_VERSION = 9;
+const V9_FLAG_UNIFORM_SEQUENCE = 2;
+const V9_FLAG_NO_READINGS = 4;
+const V9_FLAG_U8_KEY_LENGTHS = 8;
+const V9_FLAG_LZ4_KEYS = 16;
+const V9_FLAG_OMIT_DERIVED = 32;
+const V9_FLAG_LZ4_BASE_COLUMNS = 64;
+
+export const V9_FLAG_ZSTD_KEYS = 128;
+
+export const V9_FLAG_ZSTD_BASE_COLUMNS = 256;
+
+const V9_VALID_FLAGS_MASK = V9_FLAG_UNIFORM_SEQUENCE | V9_FLAG_NO_READINGS | V9_FLAG_U8_KEY_LENGTHS | V9_FLAG_LZ4_KEYS | V9_FLAG_OMIT_DERIVED | V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS;
+const MIN_V9_COMPACT_ROWS = 64;
+const MIN_V9_OMIT_DERIVED_ROWS = 512;
+const MIN_V9_LZ4_KEY_BYTES = 16384;
+const MIN_V9_LZ4_COLUMNS_BYTES = 4096;
+const EMPTY_U16 = new Uint16Array(0);
+const EMPTY_U32 = new Uint32Array(0);
+const EMPTY_U8 = new Uint8Array(0);
 const HASH_SLOT_TARGET_LOAD = 4;
+
+/**
+ * @typedef {{
+ *   decompressLz4?: (src: Uint8Array, uncompressedLength: number) => Uint8Array|null,
+ *   decodeBaseColumns?: (
+ *     src: Uint8Array,
+ *     uncompressedLength: number,
+ *     keyLengthsBytes: number,
+ *     rowCount: number,
+ *     noReadings: boolean,
+ *     useUniformSequence: boolean,
+ *     rawDelta?: boolean,
+ *   ) => Uint8Array|null,
+ *   buildDerived?: (params: {
+ *     keyBytes: Uint8Array,
+ *     keyLengths: Uint8Array|Uint16Array,
+ *     useU8KeyLengths: boolean,
+ *     keyCount: number,
+ *     expressionKeys: Uint16Array,
+ *     rowCount: number,
+ *     readingKeys: Uint16Array,
+ *     readingPostingCount: number,
+ *     noReadings: boolean,
+ *     sequenceKeys: Int32Array,
+ *     sequenceKeyCount: number,
+ *     sequenceRowKeys: Uint16Array,
+ *     useUniformSequence: boolean,
+ *     keySlotCount: number,
+ *     sequenceSlotCount: number,
+ *   }) => {
+ *     keyOffsets: Uint32Array,
+ *     keyHeads: Uint16Array,
+ *     keyNext: Uint16Array,
+ *     expressionPostingOffsets: Uint16Array,
+ *     expressionPostingRows: Uint16Array,
+ *     readingPostingOffsets: Uint16Array,
+ *     readingPostingRows: Uint16Array,
+ *     sequenceHeads: Uint16Array,
+ *     sequenceNext: Uint16Array,
+ *     sequencePostingOffsets: Uint16Array,
+ *     sequencePostingRows: Uint16Array,
+ *   }|null,
+ *   queryBaseExact?: (params: {
+ *     storedKeyBytes: Uint8Array,
+ *     keyBytesLength: number,
+ *     useLz4Keys: boolean,
+ *     compressedBaseColumns?: Uint8Array|null,
+ *     rawDeltaBaseColumns?: boolean,
+ *     rawBaseColumnsLength?: number,
+ *     keyLengthsBytes?: number,
+ *     keyLengths: Uint8Array|Uint16Array,
+ *     useU8KeyLengths: boolean,
+ *     keyCount: number,
+ *     expressionKeys: Uint16Array,
+ *     rowCount: number,
+ *     readingKeys: Uint16Array,
+ *     readingPostingCount: number,
+ *     noReadings: boolean,
+ *     sequenceKeys: Int32Array,
+ *     sequenceKeyCount: number,
+ *     sequenceRowKeys: Uint16Array,
+ *     useUniformSequence: boolean,
+ *     exactQueryKeys: Array<{bytes: Uint8Array, hash: number}>,
+ *     skipRowValidation: boolean,
+ *   }) => {
+ *     hasMatch: boolean,
+ *     keyBytes: Uint8Array,
+ *     keyOffsets: Uint32Array,
+ *     decodedBaseColumns?: Uint8Array|null,
+ *     exactOnlyMatches: Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>,
+ *   }|null
+ * }} NativeLookupIndexAccelerators
+ */
+/** @type {NativeLookupIndexAccelerators|null} */
+let nativeLookupAccelerators = null;
+
+/**
+ * Registers optional native WASM LZ4 and derived-table accelerators once
+ * `term-lookup-compact-validator.wasm` is loaded. Pure-JS fallbacks remain
+ * active whenever native accelerators are absent.
+ * @param {NativeLookupIndexAccelerators|null} accelerators
+ */
+export function registerNativeLookupIndexAccelerators(accelerators) {
+    nativeLookupAccelerators = accelerators;
+}
 
 /** @typedef {Readonly<{baseLength: number, derivedLength: number, baseHash: number, derivedHash: number}>} NativeTermLookupEncodingProof */
 /** @type {WeakMap<Uint8Array, NativeTermLookupEncodingProof>} */
@@ -51,10 +157,11 @@ export function rememberNativeTermLookupEncoding(bytes, proof) {
         bytes instanceof Uint8Array && bytes.buffer instanceof ArrayBuffer &&
         bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength &&
         Number.isSafeInteger(proof?.baseLength) && proof.baseLength >= BASE_HEADER_BYTES &&
-        Number.isSafeInteger(proof.derivedLength) && proof.derivedLength >= DERIVED_HEADER_BYTES &&
+        Number.isSafeInteger(proof.derivedLength) && (proof.derivedLength === 0 || proof.derivedLength >= DERIVED_HEADER_BYTES) &&
         CONTAINER_HEADER_BYTES + proof.baseLength + proof.derivedLength === bytes.byteLength &&
         Number.isInteger(proof.baseHash) && (proof.baseHash >>> 0) === proof.baseHash &&
-        Number.isInteger(proof.derivedHash) && (proof.derivedHash >>> 0) === proof.derivedHash
+        Number.isInteger(proof.derivedHash) && (proof.derivedHash >>> 0) === proof.derivedHash &&
+        (proof.derivedLength !== 0 || proof.derivedHash === 0)
     ) {
         nativeTermLookupEncodings.set(bytes, Object.freeze({...proof}));
     }
@@ -104,12 +211,15 @@ export function copyTermLookupWriterPayload(chunk, offset, bytes, nativeProof) {
  * @property {Uint16Array} sequencePostingOffsets
  * @property {Uint16Array} sequencePostingRows
  * @property {Uint16Array} sequenceRowKeys
+ * @property {number|null} uniformSequence
+ * @property {boolean} noReadings
  * @property {Uint16Array|null} keyOrder
  * @property {Uint16Array|null} keyReverseOrder
  * @property {Uint32Array|null} keyRadix
  * @property {Uint32Array|null} keyReverseRadix
  * @property {boolean} forwardReady
  * @property {boolean} reverseReady
+ * @property {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>|null} [exactOnlyMatches]
  */
 
 /**
@@ -347,10 +457,7 @@ function encodeIndexPlan(plan, directArena = false) {
     const keyCount = typeof plan.keyCount === 'number' ? plan.keyCount : keyOffsets.length - 1;
     const sequencePlan = createSequencePlan(sequenceValues);
     const sequenceKeyCount = sequencePlan.keys.length;
-    const formatVersion = sequencePlan.keys instanceof Float64Array ?
-        WIDE_SEQUENCE_INDEX_FORMAT_VERSION :
-        COMPACT_INDEX_FORMAT_VERSION;
-    const sequenceKeyBytes = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? 8 : 4;
+    const isWideSequence = sequencePlan.keys instanceof Float64Array;
     const sequencePostingCount = sequencePlan.postingCount;
     if (
         !Number.isSafeInteger(keyCount) ||
@@ -377,27 +484,82 @@ function encodeIndexPlan(plan, directArena = false) {
     if (keyCount >= U16_NULL) {
         throw new RangeError('Term lookup index has too many keys for one chunk');
     }
+    let expectedKeyStart = 0;
+    let maxKeyLength = 0;
+    for (let key = 0; key < keyCount; ++key) {
+        const start = keyOffsets[key];
+        const end = key === keyCount - 1 ? keyBytes.byteLength : keyOffsets[key + 1];
+        if (start !== expectedKeyStart || start >= end || end > keyBytes.byteLength) {
+            throw new Error('Invalid term lookup index key boundary');
+        }
+        const length = end - start;
+        if (length > 0xffff) {
+            throw new RangeError('Term lookup index key is too long');
+        }
+        if (length > maxKeyLength) { maxKeyLength = length; }
+        expectedKeyStart = end;
+    }
+    let v9Flags = 0;
+    /** @type {Uint8Array} */
+    let storedKeyBytes = keyBytes;
+    let lz4CompressedLength = 0;
+    if (!isWideSequence && rowCount >= MIN_V9_COMPACT_ROWS) {
+        if (sequenceKeyCount === 0 || (sequenceKeyCount === 1 && sequencePostingCount === rowCount)) {
+            v9Flags |= V9_FLAG_UNIFORM_SEQUENCE;
+        }
+        if (readingPostingCount === 0) {
+            v9Flags |= V9_FLAG_NO_READINGS;
+        }
+        if (maxKeyLength <= 255) {
+            v9Flags |= V9_FLAG_U8_KEY_LENGTHS;
+        }
+        if (rowCount >= MIN_V9_OMIT_DERIVED_ROWS) {
+            v9Flags |= V9_FLAG_OMIT_DERIVED;
+        }
+        if (keyBytes.byteLength >= MIN_V9_LZ4_KEY_BYTES) {
+            const compressed = lz4CompressLookupKeys(keyBytes);
+            if (
+                compressed !== null &&
+                compressed.byteLength + 64 < keyBytes.byteLength &&
+                compressed.byteLength * 10 <= keyBytes.byteLength * 9
+            ) {
+                v9Flags |= V9_FLAG_LZ4_KEYS;
+                storedKeyBytes = compressed;
+                lz4CompressedLength = compressed.byteLength;
+            }
+        }
+    }
+    const formatVersion = isWideSequence ?
+        WIDE_SEQUENCE_INDEX_FORMAT_VERSION :
+        (v9Flags !== 0 ? COMPACT_V9_INDEX_FORMAT_VERSION : COMPACT_INDEX_FORMAT_VERSION);
+    const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
+    const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const omitDerived = (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0;
+    const sequenceKeyBytes = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? 8 : 4;
     const keySlotCount = getHashSlotCount(keyCount);
-    const sequenceSlotCount = getHashSlotCount(sequenceKeyCount);
-    const alignedKeyBytesLength = align4(keyBytes.byteLength);
-    const baseU16Count = keyCount + (rowCount * 3);
-    const baseU16BytesLength = align4(baseU16Count * 2);
+    const sequenceSlotCount = useUniformSequence ? 1 : getHashSlotCount(sequenceKeyCount);
+    const alignedKeyBytesLength = align4(storedKeyBytes.byteLength);
+    const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+    const keyLengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
+    const baseU16BytesLength = align4(keyLengthsBytes + (rowCount * baseRowColumns * 2));
     const sequenceKeysOffset = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
         align8(BASE_HEADER_BYTES + alignedKeyBytesLength + baseU16BytesLength) :
         BASE_HEADER_BYTES + alignedKeyBytesLength + baseU16BytesLength;
     const baseByteLength = sequenceKeysOffset + (sequenceKeyCount * sequenceKeyBytes);
-    const derivedU16Count =
-        keySlotCount +
-        keyCount +
-        (keyCount + 1) +
-        rowCount +
-        (keyCount + 1) +
-        readingPostingCount +
-        sequenceSlotCount +
-        sequenceKeyCount +
-        (sequenceKeyCount + 1) +
-        sequencePostingCount;
-    const derivedByteLength = DERIVED_HEADER_BYTES + align4(derivedU16Count * 2);
+    const derivedU16Count = omitDerived ?
+        0 :
+        (
+            keySlotCount +
+            keyCount +
+            (keyCount + 1) +
+            rowCount +
+            (noReadings ? 0 : ((keyCount + 1) + readingPostingCount)) +
+            (useUniformSequence ?
+                0 :
+                (sequenceSlotCount + sequenceKeyCount + (sequenceKeyCount + 1) + sequencePostingCount))
+        );
+    const derivedByteLength = omitDerived ? 0 : (DERIVED_HEADER_BYTES + align4(derivedU16Count * 2));
     // Build both persisted sections in their final owning container. Neither
     // section escapes before validation finishes; the wire format is unchanged.
     const directOutput = directArena ? new Uint8Array(CONTAINER_HEADER_BYTES + baseByteLength + derivedByteLength) : null;
@@ -409,7 +571,9 @@ function encodeIndexPlan(plan, directArena = false) {
     baseHeader[3] = formatVersion;
     baseHeader[4] = sequenceKeyCount;
     baseHeader[5] = readingPostingCount;
-    base.set(keyBytes, BASE_HEADER_BYTES);
+    baseHeader[6] = v9Flags;
+    baseHeader[7] = lz4CompressedLength;
+    base.set(storedKeyBytes, BASE_HEADER_BYTES);
     let baseCursor = BASE_HEADER_BYTES + alignedKeyBytesLength;
     /**
      * @param {number} length
@@ -420,28 +584,25 @@ function encodeIndexPlan(plan, directArena = false) {
         baseCursor += length * 2;
         return value;
     };
-    const persistedKeyLengths = takeBaseU16(keyCount);
+    let persistedKeyLengths;
+    if (useU8KeyLengths) {
+        persistedKeyLengths = new Uint8Array(base.buffer, base.byteOffset + baseCursor, keyCount);
+        baseCursor += align4(keyCount);
+    } else {
+        persistedKeyLengths = takeBaseU16(keyCount);
+    }
     const persistedExpressionKeys = takeBaseU16(rowCount);
-    const persistedReadingKeys = takeBaseU16(rowCount);
-    const persistedSequenceRowKeys = takeBaseU16(rowCount);
+    const persistedReadingKeys = noReadings ? null : takeBaseU16(rowCount);
+    const persistedSequenceRowKeys = useUniformSequence ? null : takeBaseU16(rowCount);
     baseCursor = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? align8(baseCursor) : align4(baseCursor);
     const persistedSequenceKeys = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
         new Float64Array(base.buffer, base.byteOffset + baseCursor, sequenceKeyCount) :
         new Int32Array(base.buffer, base.byteOffset + baseCursor, sequenceKeyCount);
     persistedSequenceKeys.set(sequencePlan.keys);
-    let expectedKeyStart = 0;
     for (let key = 0; key < keyCount; ++key) {
         const start = keyOffsets[key];
         const end = key === keyCount - 1 ? keyBytes.byteLength : keyOffsets[key + 1];
-        if (start !== expectedKeyStart || start >= end || end > keyBytes.byteLength) {
-            throw new Error('Invalid term lookup index key boundary');
-        }
-        const length = end - start;
-        if (length > 0xffff) {
-            throw new RangeError('Term lookup index key is too long');
-        }
-        persistedKeyLengths[key] = length;
-        expectedKeyStart = end;
+        persistedKeyLengths[key] = end - start;
     }
     for (let row = 0; row < rowCount; ++row) {
         const expressionKey = expressionKeys[row];
@@ -452,13 +613,96 @@ function encodeIndexPlan(plan, directArena = false) {
                 readingKeys[row];
         if (
             expressionKey >= keyCount ||
-            (readingKey !== U16_NULL && readingKey >= keyCount)
+            (readingKey !== U16_NULL && (noReadings || readingKey >= keyCount))
         ) {
             throw new Error('Invalid term lookup index row key');
         }
         persistedExpressionKeys[row] = expressionKey;
-        persistedReadingKeys[row] = readingKey;
-        persistedSequenceRowKeys[row] = sequencePlan.keyByRow[row];
+        if (persistedReadingKeys !== null) {
+            persistedReadingKeys[row] = readingKey;
+        }
+        if (persistedSequenceRowKeys !== null) {
+            persistedSequenceRowKeys[row] = sequencePlan.keyByRow[row];
+        }
+    }
+
+    if (omitDerived) {
+        const colsStartInBase = BASE_HEADER_BYTES + alignedKeyBytesLength;
+        const rawColsLen = base.byteLength - colsStartInBase;
+        if (rawColsLen >= MIN_V9_LZ4_COLUMNS_BYTES) {
+            const deltaCols = new Uint8Array(rawColsLen);
+            const klBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
+            deltaCols.set(base.subarray(colsStartInBase, colsStartInBase + klBytes), 0);
+            let dc = klBytes;
+            const dExpr = new Uint16Array(deltaCols.buffer, dc, rowCount);
+            dc += rowCount * 2;
+            let prevExpr = 0;
+            for (let row = 0; row < rowCount; ++row) {
+                const cur = persistedExpressionKeys[row];
+                dExpr[row] = row === 0 ? cur : ((cur - prevExpr) & 0xffff);
+                prevExpr = cur;
+            }
+            if (persistedReadingKeys !== null) {
+                const dRead = new Uint16Array(deltaCols.buffer, dc, rowCount);
+                dc += rowCount * 2;
+                let prevRead = 0;
+                for (let row = 0; row < rowCount; ++row) {
+                    const cur = persistedReadingKeys[row];
+                    if (cur !== U16_NULL) {
+                        dRead[row] = cur >= prevRead ? (cur - prevRead) : (65535 + cur - prevRead);
+                        prevRead = cur;
+                    } else {
+                        dRead[row] = U16_NULL;
+                    }
+                }
+            }
+            if (persistedSequenceRowKeys !== null) {
+                const dSeq = new Uint16Array(deltaCols.buffer, dc, rowCount);
+                dc += rowCount * 2;
+                let prevSeq = 0;
+                for (let row = 0; row < rowCount; ++row) {
+                    const cur = persistedSequenceRowKeys[row];
+                    dSeq[row] = row === 0 ? cur : ((cur - prevSeq) & 0xffff);
+                    prevSeq = cur;
+                }
+            }
+            dc = align4(dc);
+            if (sequenceKeyCount > 0) {
+                new Int32Array(deltaCols.buffer, dc, sequenceKeyCount).set(/** @type {Int32Array} */ (persistedSequenceKeys));
+            }
+            const compressedCols = lz4CompressLookupKeys(deltaCols);
+            if (
+                compressedCols !== null &&
+                compressedCols.byteLength + 68 < rawColsLen &&
+                (compressedCols.byteLength + 4) * 10 <= rawColsLen * 9
+            ) {
+                const alignedCompCols = align4(compressedCols.byteLength);
+                const newBaseLength = colsStartInBase + 4 + alignedCompCols;
+                const output = new Uint8Array(CONTAINER_HEADER_BYTES + newBaseLength);
+                const containerHeader = new Uint32Array(output.buffer, 0, CONTAINER_HEADER_U32_COUNT);
+                containerHeader[0] = CONTAINER_MAGIC;
+                containerHeader[1] = formatVersion;
+                containerHeader[2] = newBaseLength;
+                containerHeader[3] = 0;
+                output.set(base.subarray(0, colsStartInBase), CONTAINER_HEADER_BYTES);
+                const outBaseHeader = new Uint32Array(output.buffer, CONTAINER_HEADER_BYTES, BASE_HEADER_U32_COUNT);
+                outBaseHeader[6] = v9Flags | V9_FLAG_LZ4_BASE_COLUMNS;
+                const colsOutOff = CONTAINER_HEADER_BYTES + colsStartInBase;
+                new DataView(output.buffer, colsOutOff, 4).setUint32(0, compressedCols.byteLength, true);
+                output.set(compressedCols, colsOutOff + 4);
+                return output;
+            }
+        }
+        const output = directOutput ?? new Uint8Array(CONTAINER_HEADER_BYTES + base.byteLength);
+        const containerHeader = new Uint32Array(output.buffer, output.byteOffset, CONTAINER_HEADER_U32_COUNT);
+        containerHeader[0] = CONTAINER_MAGIC;
+        containerHeader[1] = formatVersion;
+        containerHeader[2] = base.byteLength;
+        containerHeader[3] = 0;
+        if (directOutput === null) {
+            output.set(base, CONTAINER_HEADER_BYTES);
+        }
+        return output;
     }
 
     const derived = directOutput === null ? new Uint8Array(derivedByteLength) : directOutput.subarray(CONTAINER_HEADER_BYTES + baseByteLength);
@@ -487,12 +731,18 @@ function encodeIndexPlan(plan, directArena = false) {
     keyNext.fill(U16_NULL);
     const expressionPostingOffsets = takeCompact(keyCount + 1);
     const expressionPostingRows = takeCompact(rowCount);
-    const readingPostingOffsets = takeCompact(keyCount + 1);
-    const readingPostingRows = takeCompact(readingPostingCount);
-    const sequenceHeads = takeCompact(sequenceSlotCount); sequenceHeads.fill(U16_NULL);
-    const sequenceNext = takeCompact(sequenceKeyCount); sequenceNext.fill(U16_NULL);
-    const sequencePostingOffsets = takeCompact(sequenceKeyCount + 1);
-    const sequencePostingRows = takeCompact(sequencePostingCount);
+    const readingPostingOffsets = noReadings ? EMPTY_U16 : takeCompact(keyCount + 1);
+    const readingPostingRows = noReadings ? EMPTY_U16 : takeCompact(readingPostingCount);
+    let sequenceHeads = EMPTY_U16;
+    let sequenceNext = EMPTY_U16;
+    let sequencePostingOffsets = EMPTY_U16;
+    let sequencePostingRows = EMPTY_U16;
+    if (!useUniformSequence) {
+        sequenceHeads = takeCompact(sequenceSlotCount); sequenceHeads.fill(U16_NULL);
+        sequenceNext = takeCompact(sequenceKeyCount); sequenceNext.fill(U16_NULL);
+        sequencePostingOffsets = takeCompact(sequenceKeyCount + 1);
+        sequencePostingRows = takeCompact(sequencePostingCount);
+    }
 
     for (let key = 0; key < keyCount; ++key) {
         insertHash(
@@ -586,15 +836,26 @@ export function splitPersistedTermLookupIndex(bytes) {
         throw new Error('Invalid persisted term lookup index container');
     }
     const header = new Uint32Array(bytes.buffer, bytes.byteOffset, CONTAINER_HEADER_U32_COUNT);
+    const formatVersion = header[1];
     const baseLength = header[2];
     const derivedLength = header[3];
     if (
         header[0] !== CONTAINER_MAGIC ||
-        !isSupportedIndexFormat(header[1]) ||
+        !isSupportedIndexFormat(formatVersion) ||
         baseLength < BASE_HEADER_BYTES ||
-        derivedLength < DERIVED_HEADER_BYTES ||
         CONTAINER_HEADER_BYTES + baseLength + derivedLength !== bytes.byteLength
     ) {
+        throw new Error('Invalid persisted term lookup index container');
+    }
+    if (derivedLength === 0) {
+        if (formatVersion !== COMPACT_V9_INDEX_FORMAT_VERSION) {
+            throw new Error('Invalid persisted term lookup index container');
+        }
+        const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + CONTAINER_HEADER_BYTES, BASE_HEADER_U32_COUNT);
+        if ((baseHeader[6] & V9_FLAG_OMIT_DERIVED) === 0) {
+            throw new Error('Invalid persisted term lookup index container');
+        }
+    } else if (derivedLength < DERIVED_HEADER_BYTES) {
         throw new Error('Invalid persisted term lookup index container');
     }
     return {
@@ -630,17 +891,23 @@ export function getPersistedTermLookupBaseBytes(bytes, baseLength) {
  * @returns {Uint8Array}
  */
 export function rebuildPersistedTermLookupIndexFromBase(base) {
-    const {keyBytes, keyOffsets, expressionKeys, readingKeys, sequenceKeys, sequenceRowKeys} = parsePersistedTermLookupBase(base);
+    const {keyBytes, keyOffsets, expressionKeys, readingKeys, sequenceKeys, sequenceRowKeys, uniformSequence, noReadings} = parsePersistedTermLookupBase(base);
     /** @type {Array<{expressionBytes: Uint8Array, readingBytes: Uint8Array|null, sequence: number|null}>} */
     const rows = new Array(expressionKeys.length);
     for (let row = 0; row < rows.length; ++row) {
         const expressionKey = expressionKeys[row];
-        const readingKey = readingKeys[row];
-        const sequenceKey = sequenceRowKeys[row];
+        const readingKey = noReadings ? U16_NULL : readingKeys[row];
+        let sequence;
+        if (uniformSequence !== null) {
+            sequence = uniformSequence < 0 ? null : uniformSequence;
+        } else {
+            const sequenceKey = sequenceRowKeys[row];
+            sequence = sequenceKey === U16_NULL ? null : sequenceKeys[sequenceKey];
+        }
         rows[row] = {
             expressionBytes: getKeyBytes(keyBytes, keyOffsets, expressionKey),
             readingBytes: readingKey === U16_NULL ? null : getKeyBytes(keyBytes, keyOffsets, readingKey),
-            sequence: sequenceKey === U16_NULL ? null : sequenceKeys[sequenceKey],
+            sequence,
         };
     }
     return encodePersistedTermLookupIndex(rows);
@@ -648,7 +915,7 @@ export function rebuildPersistedTermLookupIndexFromBase(base) {
 
 /**
  * @param {Uint8Array} base
- * @returns {{keyBytes: Uint8Array, keyOffsets: Uint32Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, sequenceRowKeys: Uint16Array}}
+ * @returns {{keyBytes: Uint8Array, keyOffsets: Uint32Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, sequenceRowKeys: Uint16Array, uniformSequence: number|null, noReadings: boolean}}
  * @throws {Error} If the authoritative base is malformed.
  */
 function parsePersistedTermLookupBase(base) {
@@ -662,12 +929,38 @@ function parsePersistedTermLookupBase(base) {
     const formatVersion = header[3];
     const sequenceKeyCount = header[4];
     const readingPostingCount = header[5];
-    const alignedKeyBytesLength = align4(keyBytesLength);
-    const baseU16BytesLength = align4((keyCount + (rowCount * 3)) * 2);
+    const v9Flags = formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION ? header[6] : 0;
+    const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
+    const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
+    const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompressedKeys = useLz4Keys || useZstdKeys;
+    const omitDerived = (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0;
+    const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
+    const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
+    const useCompressedBaseColumns = useLz4BaseColumns || useZstdBaseColumns;
+    const storedKeyBytesLength = useCompressedKeys ? header[7] : keyBytesLength;
+    const alignedKeyBytesLength = align4(storedKeyBytesLength);
+    const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+    const keyLengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
+    const baseU16BytesLength = align4(keyLengthsBytes + (rowCount * baseRowColumns * 2));
+    const colsStartInBase = BASE_HEADER_BYTES + alignedKeyBytesLength;
     const sequenceKeysOffset = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
-        align8(BASE_HEADER_BYTES + alignedKeyBytesLength + baseU16BytesLength) :
-        BASE_HEADER_BYTES + alignedKeyBytesLength + baseU16BytesLength;
+        align8(colsStartInBase + baseU16BytesLength) :
+        colsStartInBase + baseU16BytesLength;
     const sequenceKeyBytes = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? 8 : 4;
+    const rawColsByteLength = (sequenceKeysOffset - colsStartInBase) + (sequenceKeyCount * sequenceKeyBytes);
+    let compressedColsLength = 0;
+    if (useCompressedBaseColumns) {
+        if (!omitDerived || colsStartInBase + 4 > base.byteLength) {
+            throw new Error('Invalid persisted term lookup base dimensions');
+        }
+        compressedColsLength = new DataView(base.buffer, base.byteOffset + colsStartInBase, 4).getUint32(0, true);
+    }
+    const expectedBaseLength = useCompressedBaseColumns ?
+        colsStartInBase + 4 + align4(compressedColsLength) :
+        sequenceKeysOffset + (sequenceKeyCount * sequenceKeyBytes);
     if (
         rowCount === 0 ||
         rowCount >= U16_NULL ||
@@ -676,42 +969,67 @@ function parsePersistedTermLookupBase(base) {
         sequenceKeyCount >= U16_NULL ||
         readingPostingCount > rowCount ||
         !isSupportedIndexFormat(formatVersion) ||
-        base.byteLength !== sequenceKeysOffset + (sequenceKeyCount * sequenceKeyBytes)
+        (formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION && (v9Flags === 0 || (v9Flags & ~V9_VALID_FLAGS_MASK) !== 0)) ||
+        (useUniformSequence && sequenceKeyCount > 1) ||
+        (noReadings && readingPostingCount !== 0) ||
+        (useLz4Keys && useZstdKeys) ||
+        (useLz4BaseColumns && useZstdBaseColumns) ||
+        (useCompressedKeys && (storedKeyBytesLength === 0 || storedKeyBytesLength >= keyBytesLength)) ||
+        (!useCompressedKeys && formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION && header[7] !== 0) ||
+        (useCompressedBaseColumns && (compressedColsLength === 0 || compressedColsLength >= rawColsByteLength)) ||
+        base.byteLength !== expectedBaseLength
     ) {
         throw new Error('Invalid persisted term lookup base dimensions');
     }
-    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + keyBytesLength);
-    let cursor = BASE_HEADER_BYTES + alignedKeyBytesLength;
+    const storedKeyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedKeyBytesLength);
+    const keyBytes = useCompressedKeys ? decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, useZstdKeys) : storedKeyBytes;
+    const colsSource = useCompressedBaseColumns ?
+        decodeV9BaseColumns(
+            base.subarray(colsStartInBase + 4, colsStartInBase + 4 + compressedColsLength),
+            rawColsByteLength,
+            keyLengthsBytes,
+            rowCount,
+            noReadings,
+            useUniformSequence,
+            useZstdBaseColumns,
+        ) :
+        base.subarray(colsStartInBase, base.byteLength);
+    let cursor = 0;
     /**
      * @param {number} length
      * @returns {Uint16Array}
      */
     const takeU16 = (length) => {
-        const value = new Uint16Array(base.buffer, base.byteOffset + cursor, length);
+        const value = new Uint16Array(colsSource.buffer, colsSource.byteOffset + cursor, length);
         cursor += length * 2;
         return value;
     };
-    const keyLengths = takeU16(keyCount);
+    const keyLengths = useU8KeyLengths ?
+        new Uint8Array(colsSource.buffer, colsSource.byteOffset + cursor, keyCount) :
+        takeU16(keyCount);
+    if (useU8KeyLengths) { cursor += align4(keyCount); }
     const expressionKeys = takeU16(rowCount);
-    const readingKeys = takeU16(rowCount);
-    const sequenceRowKeys = takeU16(rowCount);
-    cursor = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? align8(cursor) : align4(cursor);
+    const readingKeys = noReadings ? EMPTY_U16 : takeU16(rowCount);
+    const sequenceRowKeys = useUniformSequence ? EMPTY_U16 : takeU16(rowCount);
+    cursor = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
+        (sequenceKeysOffset - colsStartInBase) :
+        align4(cursor);
     const sequenceKeys = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
-        readFloat64Values(base.buffer, base.byteOffset + cursor, sequenceKeyCount) :
-        new Int32Array(base.buffer, base.byteOffset + cursor, sequenceKeyCount);
+        readFloat64Values(colsSource.buffer, colsSource.byteOffset + cursor, sequenceKeyCount) :
+        new Int32Array(colsSource.buffer, colsSource.byteOffset + cursor, sequenceKeyCount);
     const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength);
     let actualReadingPostingCount = 0;
-    const usedSequenceKeys = new Uint8Array(sequenceKeyCount);
+    const usedSequenceKeys = useUniformSequence ? null : new Uint8Array(sequenceKeyCount);
     for (let row = 0; row < rowCount; ++row) {
         if (
             expressionKeys[row] >= keyCount ||
-            (readingKeys[row] !== U16_NULL && readingKeys[row] >= keyCount) ||
-            (sequenceRowKeys[row] !== U16_NULL && sequenceRowKeys[row] >= sequenceKeyCount)
+            (!noReadings && readingKeys[row] !== U16_NULL && readingKeys[row] >= keyCount) ||
+            (!useUniformSequence && sequenceRowKeys[row] !== U16_NULL && sequenceRowKeys[row] >= sequenceKeyCount)
         ) {
             throw new Error('Invalid persisted term lookup base row reference');
         }
-        if (readingKeys[row] !== U16_NULL) { ++actualReadingPostingCount; }
-        if (sequenceRowKeys[row] !== U16_NULL) { usedSequenceKeys[sequenceRowKeys[row]] = 1; }
+        if (!noReadings && readingKeys[row] !== U16_NULL) { ++actualReadingPostingCount; }
+        if (usedSequenceKeys !== null && sequenceRowKeys[row] !== U16_NULL) { usedSequenceKeys[sequenceRowKeys[row]] = 1; }
     }
     if (actualReadingPostingCount !== readingPostingCount) {
         throw new Error('Invalid persisted term lookup base reading count');
@@ -719,12 +1037,13 @@ function parsePersistedTermLookupBase(base) {
     const seenSequences = new Set();
     for (let key = 0; key < sequenceKeyCount; ++key) {
         const value = sequenceKeys[key];
-        if (!Number.isSafeInteger(value) || value < 0 || usedSequenceKeys[key] === 0 || seenSequences.has(value)) {
+        if (!Number.isSafeInteger(value) || value < 0 || (usedSequenceKeys !== null && usedSequenceKeys[key] === 0) || seenSequences.has(value)) {
             throw new Error('Invalid persisted term lookup base sequence key');
         }
         seenSequences.add(value);
     }
-    return {keyBytes, keyOffsets, expressionKeys, readingKeys, sequenceKeys, sequenceRowKeys};
+    const uniformSequence = useUniformSequence ? (sequenceKeyCount === 0 ? -1 : sequenceKeys[0]) : null;
+    return {keyBytes, keyOffsets, expressionKeys, readingKeys, sequenceKeys, sequenceRowKeys, uniformSequence, noReadings};
 }
 
 /**
@@ -743,10 +1062,11 @@ export function parsePersistedTermLookupIndex(bytes) {
  * @param {Uint8Array} bytes
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
+ * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null] Optional exact query set for single-use exact lookup views.
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
-export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null, writerEvidence = null) {
+export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null, writerEvidence = null, exactQueryKeys = null) {
     const writerRange = writerEvidence === null ? void 0 : nativeTermLookupWriterPayloads.get(writerEvidence.chunk);
     const hasNativeWriterProof = (
         typeof writerRange !== 'undefined' && writerEvidence !== null &&
@@ -756,29 +1076,31 @@ export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact 
         writerEvidence.baseHash === writerRange.proof.baseHash &&
         writerEvidence.derivedHash === writerRange.proof.derivedHash
     );
-    return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact, hasNativeWriterProof);
+    return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact, hasNativeWriterProof, exactQueryKeys);
 }
 
 /**
  * @param {Uint8Array} bytes
  * @param {boolean} validateKeyHashBuckets
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
- * @returns {PersistedTermLookupIndex}
  * @param {boolean} [hasNativeWriterProof=false]
+ * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null]
+ * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
-function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, validateCompact = null, hasNativeWriterProof = false) {
-    if (bytes.byteLength < (CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES + DERIVED_HEADER_BYTES) || (bytes.byteOffset & 3) !== 0) {
+function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, validateCompact = null, hasNativeWriterProof = false, exactQueryKeys = null) {
+    if (bytes.byteLength < (CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES) || (bytes.byteOffset & 3) !== 0) {
         throw new Error('Invalid persisted term lookup index header');
     }
     const containerHeader = new Uint32Array(bytes.buffer, bytes.byteOffset, CONTAINER_HEADER_U32_COUNT);
+    const formatVersion = containerHeader[1];
     const baseLength = containerHeader[2];
     const derivedLength = containerHeader[3];
     if (
         containerHeader[0] !== CONTAINER_MAGIC ||
-        !isSupportedIndexFormat(containerHeader[1]) ||
+        !isSupportedIndexFormat(formatVersion) ||
         baseLength < BASE_HEADER_BYTES ||
-        derivedLength < DERIVED_HEADER_BYTES ||
+        (derivedLength !== 0 && derivedLength < DERIVED_HEADER_BYTES) ||
         CONTAINER_HEADER_BYTES + baseLength + derivedLength !== bytes.byteLength
     ) {
         throw new Error('Invalid persisted term lookup index container');
@@ -786,78 +1108,385 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     const baseOffset = CONTAINER_HEADER_BYTES;
     const derivedOffset = baseOffset + baseLength;
     const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + baseOffset, BASE_HEADER_U32_COUNT);
-    const derivedHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + derivedOffset, DERIVED_HEADER_U32_COUNT);
-    const formatVersion = containerHeader[1];
     const rowCount = baseHeader[0];
     const keyCount = baseHeader[1];
     const keyBytesLength = baseHeader[2];
     const sequenceKeyCount = baseHeader[4];
     const readingPostingCount = baseHeader[5];
-    const keySlotCount = derivedHeader[2];
-    const sequenceSlotCount = derivedHeader[3];
-    const sequencePostingCount = derivedHeader[6];
+    const v9Flags = formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION ? baseHeader[6] : 0;
+    const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
+    const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
+    const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompressedKeys = useLz4Keys || useZstdKeys;
+    const omitDerived = (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0;
+    const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
+    const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
+    const useCompressedBaseColumns = useLz4BaseColumns || useZstdBaseColumns;
+    const storedKeyBytesLength = useCompressedKeys ? baseHeader[7] : keyBytesLength;
+    const derivedHeader = omitDerived ? null : new Uint32Array(bytes.buffer, bytes.byteOffset + derivedOffset, DERIVED_HEADER_U32_COUNT);
+    const derivedKeySlotCount = derivedHeader === null ? 0 : derivedHeader[2];
+    const derivedSequenceSlotCount = derivedHeader === null ? 0 : derivedHeader[3];
+    const derivedSequencePostingCount = derivedHeader === null ? 0 : derivedHeader[6];
     if (
         rowCount === 0 ||
         rowCount >= U16_NULL ||
         keyCount === 0 ||
+        keyCount >= U16_NULL ||
         readingPostingCount > rowCount ||
         sequenceKeyCount >= U16_NULL ||
-        sequencePostingCount > rowCount ||
-        sequenceKeyCount > sequencePostingCount ||
         baseHeader[3] !== formatVersion ||
-        derivedHeader[0] !== rowCount ||
-        derivedHeader[1] !== keyCount ||
-        derivedHeader[4] !== readingPostingCount ||
-        derivedHeader[5] !== sequenceKeyCount ||
-        derivedHeader[7] !== formatVersion ||
-        keyCount >= U16_NULL ||
-        !isPowerOfTwo(keySlotCount) ||
-        !isPowerOfTwo(sequenceSlotCount)
+        (formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION && (v9Flags === 0 || (v9Flags & ~V9_VALID_FLAGS_MASK) !== 0)) ||
+        (useUniformSequence && sequenceKeyCount > 1) ||
+        (noReadings && readingPostingCount !== 0) ||
+        (useLz4Keys && useZstdKeys) ||
+        (useLz4BaseColumns && useZstdBaseColumns) ||
+        (useCompressedKeys && (storedKeyBytesLength === 0 || storedKeyBytesLength >= keyBytesLength)) ||
+        (!useCompressedKeys && formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION && baseHeader[7] !== 0) ||
+        (useCompressedBaseColumns && !omitDerived) ||
+        (omitDerived !== (derivedLength === 0)) ||
+        (derivedHeader !== null && (
+            derivedSequencePostingCount > rowCount ||
+            sequenceKeyCount > derivedSequencePostingCount ||
+            derivedHeader[0] !== rowCount ||
+            derivedHeader[1] !== keyCount ||
+            derivedHeader[4] !== readingPostingCount ||
+            derivedHeader[5] !== sequenceKeyCount ||
+            derivedHeader[7] !== formatVersion ||
+            !isPowerOfTwo(derivedKeySlotCount) ||
+            !isPowerOfTwo(derivedSequenceSlotCount) ||
+            (useUniformSequence && (derivedSequenceSlotCount !== 1 || derivedSequencePostingCount !== (sequenceKeyCount === 0 ? 0 : rowCount)))
+        ))
     ) {
         throw new Error('Invalid persisted term lookup index dimensions');
     }
-    const alignedKeyBytesLength = align4(keyBytesLength);
-    const baseU16BytesLength = align4((keyCount + (rowCount * 3)) * 2);
+    const alignedKeyBytesLength = align4(storedKeyBytesLength);
+    const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+    const keyLengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
+    const baseU16BytesLength = align4(keyLengthsBytes + (rowCount * baseRowColumns * 2));
+    const colsStartRelative = BASE_HEADER_BYTES + alignedKeyBytesLength;
     const sequenceKeysRelativeOffset = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
-        align8(BASE_HEADER_BYTES + alignedKeyBytesLength + baseU16BytesLength) :
-        BASE_HEADER_BYTES + alignedKeyBytesLength + baseU16BytesLength;
+        align8(colsStartRelative + baseU16BytesLength) :
+        colsStartRelative + baseU16BytesLength;
     const sequenceKeyBytes = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? 8 : 4;
-    if (baseLength !== sequenceKeysRelativeOffset + (sequenceKeyCount * sequenceKeyBytes)) {
+    const rawColsByteLength = (sequenceKeysRelativeOffset - colsStartRelative) + (sequenceKeyCount * sequenceKeyBytes);
+    /** @type {Uint8Array|null} */
+    let compressedBaseColumns = null;
+    if (useCompressedBaseColumns) {
+        if (colsStartRelative + 4 > baseLength) {
+            throw new Error('Invalid persisted term lookup base length');
+        }
+        const compressedColsLength = new DataView(bytes.buffer, bytes.byteOffset + baseOffset + colsStartRelative, 4).getUint32(0, true);
+        if (
+            compressedColsLength === 0 ||
+            compressedColsLength >= rawColsByteLength ||
+            baseLength !== colsStartRelative + 4 + align4(compressedColsLength)
+        ) {
+            throw new Error('Invalid persisted term lookup base length');
+        }
+        compressedBaseColumns = bytes.subarray(
+            baseOffset + colsStartRelative + 4,
+            baseOffset + colsStartRelative + 4 + compressedColsLength,
+        );
+    } else if (baseLength !== sequenceKeysRelativeOffset + (sequenceKeyCount * sequenceKeyBytes)) {
         throw new Error('Invalid persisted term lookup base length');
     }
+    const storedKeyBytes = bytes.subarray(baseOffset + BASE_HEADER_BYTES, baseOffset + BASE_HEADER_BYTES + storedKeyBytesLength);
+    /**
+     * @param {Uint8Array} colsBuf
+     * @returns {{keyLengths: Uint8Array|Uint16Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceRowKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, uniformSequence: number|null}}
+     */
+    const sliceBaseColumns = (colsBuf) => {
+        let c = 0;
+        /**
+         * @param {number} len
+         * @returns {Uint16Array}
+         */
+        const takeU16 = (len) => {
+            const v = new Uint16Array(colsBuf.buffer, colsBuf.byteOffset + c, len);
+            c += len * 2;
+            return v;
+        };
+        const kl = useU8KeyLengths ?
+            new Uint8Array(colsBuf.buffer, colsBuf.byteOffset + c, keyCount) :
+            takeU16(keyCount);
+        if (useU8KeyLengths) { c += align4(keyCount); }
+        const ek = takeU16(rowCount);
+        const rk = noReadings ? EMPTY_U16 : takeU16(rowCount);
+        const srk = useUniformSequence ? EMPTY_U16 : takeU16(rowCount);
+        c = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
+            (sequenceKeysRelativeOffset - colsStartRelative) :
+            align4(c);
+        const sk = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
+            readFloat64Values(colsBuf.buffer, colsBuf.byteOffset + c, sequenceKeyCount) :
+            new Int32Array(colsBuf.buffer, colsBuf.byteOffset + c, sequenceKeyCount);
+        const us = useUniformSequence ? (sequenceKeyCount === 0 ? -1 : sk[0]) : null;
+        return {keyLengths: kl, expressionKeys: ek, readingKeys: rk, sequenceRowKeys: srk, sequenceKeys: sk, uniformSequence: us};
+    };
+    /** @type {Uint8Array|null} */
+    let decodedZstdKeyBytes = null;
+    const getNativeKeyBytes = () => {
+        if (!useZstdKeys) { return storedKeyBytes; }
+        decodedZstdKeyBytes ??= decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true);
+        return decodedZstdKeyBytes;
+    };
+    if (omitDerived && exactQueryKeys !== null && useCompressedBaseColumns && compressedBaseColumns !== null && typeof nativeLookupAccelerators?.queryBaseExact === 'function') {
+        const nativeBaseColumns = useZstdBaseColumns ?
+            decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true) :
+            compressedBaseColumns;
+        const nativeExact = nativeLookupAccelerators.queryBaseExact({
+            storedKeyBytes: getNativeKeyBytes(),
+            keyBytesLength,
+            useLz4Keys,
+            compressedBaseColumns: nativeBaseColumns,
+            rawDeltaBaseColumns: useZstdBaseColumns,
+            rawBaseColumnsLength: rawColsByteLength,
+            keyLengthsBytes,
+            keyLengths: EMPTY_U8,
+            useU8KeyLengths,
+            keyCount,
+            expressionKeys: EMPTY_U16,
+            rowCount,
+            readingKeys: EMPTY_U16,
+            readingPostingCount,
+            noReadings,
+            sequenceKeys: new Int32Array(0),
+            sequenceKeyCount,
+            sequenceRowKeys: EMPTY_U16,
+            useUniformSequence,
+            exactQueryKeys,
+            skipRowValidation: hasNativeWriterProof,
+        });
+        if (nativeExact !== null && (!nativeExact.hasMatch || nativeExact.decodedBaseColumns instanceof Uint8Array)) {
+            const cols = nativeExact.decodedBaseColumns instanceof Uint8Array ?
+                sliceBaseColumns(nativeExact.decodedBaseColumns) :
+                null;
+            return {
+                keyBytes: nativeExact.hasMatch ? nativeExact.keyBytes : EMPTY_U8,
+                keyOffsets: nativeExact.keyOffsets,
+                keyHeads: EMPTY_U16,
+                keyNext: EMPTY_U16,
+                expressionKeys: cols === null ? EMPTY_U16 : cols.expressionKeys,
+                readingKeys: cols === null ? EMPTY_U16 : cols.readingKeys,
+                sequenceKeys: cols === null ? new Int32Array(0) : cols.sequenceKeys,
+                expressionPostingOffsets: EMPTY_U16,
+                expressionPostingRows: EMPTY_U16,
+                readingPostingOffsets: EMPTY_U16,
+                readingPostingRows: EMPTY_U16,
+                sequenceHeads: EMPTY_U16,
+                sequenceNext: EMPTY_U16,
+                sequencePostingOffsets: EMPTY_U16,
+                sequencePostingRows: EMPTY_U16,
+                sequenceRowKeys: cols === null ? EMPTY_U16 : cols.sequenceRowKeys,
+                uniformSequence: cols === null ? null : cols.uniformSequence,
+                noReadings,
+                keyOrder: null,
+                keyReverseOrder: null,
+                keyRadix: null,
+                keyReverseRadix: null,
+                forwardReady: false,
+                reverseReady: false,
+                exactOnlyMatches: nativeExact.exactOnlyMatches,
+            };
+        }
+    }
+    const colsBuf = compressedBaseColumns !== null ?
+        decodeV9BaseColumns(
+            compressedBaseColumns,
+            rawColsByteLength,
+            keyLengthsBytes,
+            rowCount,
+            noReadings,
+            useUniformSequence,
+            useZstdBaseColumns,
+        ) :
+        bytes.subarray(baseOffset + colsStartRelative, baseOffset + baseLength);
+    const {keyLengths, expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = sliceBaseColumns(colsBuf);
+    if (omitDerived) {
+        if (exactQueryKeys !== null) {
+            const nativeExact = (
+                sequenceKeys instanceof Int32Array &&
+                typeof nativeLookupAccelerators?.queryBaseExact === 'function'
+            ) ?
+                nativeLookupAccelerators.queryBaseExact({
+                    storedKeyBytes: getNativeKeyBytes(),
+                    keyBytesLength,
+                    useLz4Keys,
+                    keyLengths,
+                    useU8KeyLengths,
+                    keyCount,
+                    expressionKeys,
+                    rowCount,
+                    readingKeys,
+                    readingPostingCount,
+                    noReadings,
+                    sequenceKeys,
+                    sequenceKeyCount,
+                    sequenceRowKeys,
+                    useUniformSequence,
+                    exactQueryKeys,
+                    skipRowValidation: hasNativeWriterProof,
+                }) :
+                null;
+            if (nativeExact !== null) {
+                return {
+                    keyBytes: nativeExact.hasMatch ? nativeExact.keyBytes : EMPTY_U8,
+                    keyOffsets: nativeExact.keyOffsets,
+                    keyHeads: EMPTY_U16,
+                    keyNext: EMPTY_U16,
+                    expressionKeys,
+                    readingKeys,
+                    sequenceKeys,
+                    expressionPostingOffsets: EMPTY_U16,
+                    expressionPostingRows: EMPTY_U16,
+                    readingPostingOffsets: EMPTY_U16,
+                    readingPostingRows: EMPTY_U16,
+                    sequenceHeads: EMPTY_U16,
+                    sequenceNext: EMPTY_U16,
+                    sequencePostingOffsets: EMPTY_U16,
+                    sequencePostingRows: EMPTY_U16,
+                    sequenceRowKeys,
+                    uniformSequence,
+                    noReadings,
+                    keyOrder: null,
+                    keyReverseOrder: null,
+                    keyRadix: null,
+                    keyReverseRadix: null,
+                    forwardReady: false,
+                    reverseReady: false,
+                    exactOnlyMatches: nativeExact.exactOnlyMatches,
+                };
+            }
+            const keyBytes = useZstdKeys ? getNativeKeyBytes() : (useLz4Keys ? decodeLz4LookupKeys(storedKeyBytes, keyBytesLength) : storedKeyBytes);
+            const exact = queryBaseExactJs(
+                keyBytes,
+                keyLengths,
+                keyCount,
+                expressionKeys,
+                rowCount,
+                readingKeys,
+                readingPostingCount,
+                noReadings,
+                sequenceKeys,
+                sequenceKeyCount,
+                sequenceRowKeys,
+                useUniformSequence,
+                exactQueryKeys,
+                hasNativeWriterProof,
+            );
+            return {
+                keyBytes: exact.hasMatch ? keyBytes : EMPTY_U8,
+                keyOffsets: exact.keyOffsets,
+                keyHeads: EMPTY_U16,
+                keyNext: EMPTY_U16,
+                expressionKeys,
+                readingKeys,
+                sequenceKeys,
+                expressionPostingOffsets: EMPTY_U16,
+                expressionPostingRows: EMPTY_U16,
+                readingPostingOffsets: EMPTY_U16,
+                readingPostingRows: EMPTY_U16,
+                sequenceHeads: EMPTY_U16,
+                sequenceNext: EMPTY_U16,
+                sequencePostingOffsets: EMPTY_U16,
+                sequencePostingRows: EMPTY_U16,
+                sequenceRowKeys,
+                uniformSequence,
+                noReadings,
+                keyOrder: null,
+                keyReverseOrder: null,
+                keyRadix: null,
+                keyReverseRadix: null,
+                forwardReady: false,
+                reverseReady: false,
+                exactOnlyMatches: exact.exactOnlyMatches,
+            };
+        }
+        const keyBytes = useZstdKeys ? getNativeKeyBytes() : (useLz4Keys ? decodeLz4LookupKeys(storedKeyBytes, keyBytesLength) : storedKeyBytes);
+        const keySlotCount = getHashSlotCount(keyCount);
+        const sequenceSlotCount = useUniformSequence ? 1 : getHashSlotCount(sequenceKeyCount);
+        const nativeDerived = (
+            sequenceKeys instanceof Int32Array &&
+            typeof nativeLookupAccelerators?.buildDerived === 'function'
+        ) ?
+            nativeLookupAccelerators.buildDerived({
+                keyBytes,
+                keyLengths,
+                useU8KeyLengths,
+                keyCount,
+                expressionKeys,
+                rowCount,
+                readingKeys,
+                readingPostingCount,
+                noReadings,
+                sequenceKeys,
+                sequenceKeyCount,
+                sequenceRowKeys,
+                useUniformSequence,
+                keySlotCount,
+                sequenceSlotCount,
+            }) :
+            null;
+        const built = nativeDerived ?? buildDerivedFromBaseJs(
+            keyBytes,
+            keyLengths,
+            keyCount,
+            expressionKeys,
+            rowCount,
+            readingKeys,
+            readingPostingCount,
+            noReadings,
+            sequenceKeys,
+            sequenceKeyCount,
+            sequenceRowKeys,
+            useUniformSequence,
+            keySlotCount,
+            sequenceSlotCount,
+        );
+        return {
+            keyBytes,
+            keyOffsets: built.keyOffsets,
+            keyHeads: built.keyHeads,
+            keyNext: built.keyNext,
+            expressionKeys,
+            readingKeys,
+            sequenceKeys,
+            expressionPostingOffsets: built.expressionPostingOffsets,
+            expressionPostingRows: built.expressionPostingRows,
+            readingPostingOffsets: built.readingPostingOffsets,
+            readingPostingRows: built.readingPostingRows,
+            sequenceHeads: built.sequenceHeads,
+            sequenceNext: built.sequenceNext,
+            sequencePostingOffsets: built.sequencePostingOffsets,
+            sequencePostingRows: built.sequencePostingRows,
+            sequenceRowKeys,
+            uniformSequence,
+            noReadings,
+            keyOrder: null,
+            keyReverseOrder: null,
+            keyRadix: null,
+            keyReverseRadix: null,
+            forwardReady: false,
+            reverseReady: false,
+        };
+    }
+    const keySlotCount = derivedKeySlotCount;
+    const sequenceSlotCount = derivedSequenceSlotCount;
+    const sequencePostingCount = derivedSequencePostingCount;
     const derivedU16Count =
         keySlotCount +
         keyCount +
         (keyCount + 1) +
         rowCount +
-        (keyCount + 1) +
-        readingPostingCount +
-        sequenceSlotCount +
-        sequenceKeyCount +
-        (sequenceKeyCount + 1) +
-        sequencePostingCount;
+        (noReadings ? 0 : ((keyCount + 1) + readingPostingCount)) +
+        (useUniformSequence ?
+            0 :
+            (sequenceSlotCount + sequenceKeyCount + (sequenceKeyCount + 1) + sequencePostingCount));
     if (derivedLength !== DERIVED_HEADER_BYTES + align4(derivedU16Count * 2)) {
         throw new Error('Invalid persisted term lookup derived length');
     }
-    const keyBytes = bytes.subarray(baseOffset + BASE_HEADER_BYTES, baseOffset + BASE_HEADER_BYTES + keyBytesLength);
-    let baseCursor = baseOffset + BASE_HEADER_BYTES + alignedKeyBytesLength;
-    /**
-     * @param {number} length
-     * @returns {Uint16Array}
-     */
-    const takeBaseU16 = (length) => {
-        const value = new Uint16Array(bytes.buffer, bytes.byteOffset + baseCursor, length);
-        baseCursor += length * 2;
-        return value;
-    };
-    const keyLengths = takeBaseU16(keyCount);
-    const expressionKeys = takeBaseU16(rowCount);
-    const readingKeys = takeBaseU16(rowCount);
-    const sequenceRowKeys = takeBaseU16(rowCount);
-    baseCursor = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ? align8(baseCursor) : align4(baseCursor);
-    const sequenceKeys = formatVersion === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ?
-        readFloat64Values(bytes.buffer, bytes.byteOffset + baseCursor, sequenceKeyCount) :
-        new Int32Array(bytes.buffer, bytes.byteOffset + baseCursor, sequenceKeyCount);
+    const keyBytes = useZstdKeys ? getNativeKeyBytes() : (useLz4Keys ? decodeLz4LookupKeys(storedKeyBytes, keyBytesLength) : storedKeyBytes);
     const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength);
     let cursor = derivedOffset + DERIVED_HEADER_BYTES;
     /**
@@ -873,12 +1502,12 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     const keyNext = takeCompact(keyCount);
     const expressionPostingOffsets = takeCompact(keyCount + 1);
     const expressionPostingRows = takeCompact(rowCount);
-    const readingPostingOffsets = takeCompact(keyCount + 1);
-    const readingPostingRows = takeCompact(readingPostingCount);
-    const sequenceHeads = takeCompact(sequenceSlotCount);
-    const sequenceNext = takeCompact(sequenceKeyCount);
-    const sequencePostingOffsets = takeCompact(sequenceKeyCount + 1);
-    const sequencePostingRows = takeCompact(sequencePostingCount);
+    const readingPostingOffsets = noReadings ? EMPTY_U16 : takeCompact(keyCount + 1);
+    const readingPostingRows = noReadings ? EMPTY_U16 : takeCompact(readingPostingCount);
+    const sequenceHeads = useUniformSequence ? EMPTY_U16 : takeCompact(sequenceSlotCount);
+    const sequenceNext = useUniformSequence ? EMPTY_U16 : takeCompact(sequenceKeyCount);
+    const sequencePostingOffsets = useUniformSequence ? EMPTY_U16 : takeCompact(sequenceKeyCount + 1);
+    const sequencePostingRows = useUniformSequence ? EMPTY_U16 : takeCompact(sequencePostingCount);
     const index = {
         keyBytes,
         keyOffsets,
@@ -896,6 +1525,8 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         sequencePostingOffsets,
         sequencePostingRows,
         sequenceRowKeys,
+        uniformSequence,
+        noReadings,
         keyOrder: null,
         keyReverseOrder: null,
         keyRadix: null,
@@ -904,7 +1535,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         reverseReady: false,
     };
     if (
-        (!hasNativeWriterProof || formatVersion !== COMPACT_INDEX_FORMAT_VERSION) &&
+        (!hasNativeWriterProof || (formatVersion !== COMPACT_INDEX_FORMAT_VERSION && formatVersion !== COMPACT_V9_INDEX_FORMAT_VERSION)) &&
         (validateCompact === null || !validateCompact(bytes, index))
     ) {
         validateIndex(index, validateKeyHashBuckets);
@@ -920,6 +1551,24 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
  * @returns {number[]}
  */
 export function findExactRows(index, query, field, queryHash = hashBytes(query)) {
+    if (index.exactOnlyMatches !== null && typeof index.exactOnlyMatches !== 'undefined') {
+        for (let i = 0; i < index.exactOnlyMatches.length; ++i) {
+            const entry = index.exactOnlyMatches[i];
+            if (entry.hash === queryHash && entry.bytes.byteLength === query.byteLength) {
+                let eq = true;
+                for (let b = 0; b < query.byteLength; ++b) {
+                    if (entry.bytes[b] !== query[b]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    return field === 'reading' ? [...entry.readingRows] : [...entry.expressionRows];
+                }
+            }
+        }
+        return [];
+    }
     const key = findKey(index, query, queryHash);
     if (key < 0) { return []; }
     return getPostingRows(index, key, field);
@@ -948,27 +1597,89 @@ export function findExactKey(index, query, queryHash = hashBytes(query)) {
  */
 export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) {
     const {base, derived} = splitPersistedTermLookupIndex(bytes);
+    if (derived.byteLength < DERIVED_HEADER_BYTES) {
+        throw new Error('Invalid owned term lookup key table');
+    }
     const baseHeader = new Uint32Array(base.buffer, base.byteOffset, BASE_HEADER_U32_COUNT);
     const derivedHeader = new Uint32Array(derived.buffer, derived.byteOffset, DERIVED_HEADER_U32_COUNT);
     const keyCount = baseHeader[1];
     const keyBytesLength = baseHeader[2];
+    const formatVersion = baseHeader[3];
+    const v9Flags = formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION ? baseHeader[6] : 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
+    const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompressedKeys = useLz4Keys || useZstdKeys;
+    const storedKeyBytesLength = useCompressedKeys ? baseHeader[7] : keyBytesLength;
     const keySlotCount = derivedHeader[2];
-    const lengthsStart = BASE_HEADER_BYTES + align4(keyBytesLength);
+    const lengthsStart = BASE_HEADER_BYTES + align4(storedKeyBytesLength);
+    const lengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
     if (
         keyCount === 0 || keyCount >= U16_NULL || derivedHeader[1] !== keyCount ||
-        !isPowerOfTwo(keySlotCount) || lengthsStart + keyCount * 2 > base.byteLength ||
+        !isPowerOfTwo(keySlotCount) || lengthsStart + lengthsBytes > base.byteLength ||
+        (useLz4Keys && useZstdKeys) ||
+        (useCompressedKeys && (storedKeyBytesLength === 0 || storedKeyBytesLength >= keyBytesLength)) ||
         DERIVED_HEADER_BYTES + (keySlotCount + keyCount) * 2 > derived.byteLength
     ) {
         throw new Error('Invalid owned term lookup key table');
     }
     const keyHeads = new Uint16Array(derived.buffer, derived.byteOffset + DERIVED_HEADER_BYTES, keySlotCount);
-    if (!queries.some(({bytes: query, hash}) => query.length > 0 && keyHeads[hash & (keySlotCount - 1)] !== U16_NULL)) { return false; }
+    const slotMask = keySlotCount - 1;
     const keyNext = new Uint16Array(derived.buffer, keyHeads.byteOffset + keyHeads.byteLength, keyCount);
-    const keyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + keyBytesLength);
-    const keyLengths = new Uint16Array(base.buffer, base.byteOffset + lengthsStart, keyCount);
-    const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength, keyOffsetScratch);
-    const keyTable = {keyBytes, keyOffsets, keyHeads, keyNext};
-    return queries.some(({bytes: query, hash}) => findKey(keyTable, query, hash) >= 0);
+    const keyLengths = useU8KeyLengths ?
+        new Uint8Array(base.buffer, base.byteOffset + lengthsStart, keyCount) :
+        new Uint16Array(base.buffer, base.byteOffset + lengthsStart, keyCount);
+    // Filter each short hash bucket (~4 keys) by length before summing keyLengths,
+    // avoiding a full keyCount offset scan on chunks with no same-length candidate.
+    /** @type {number[]} */
+    const candidateKeys = [];
+    /** @type {Uint8Array[]} */
+    const candidateQueries = [];
+    let maxCandidateKey = -1;
+    for (let q = 0; q < queries.length; ++q) {
+        const {bytes: query, hash} = queries[q];
+        const queryLength = query.length;
+        if (queryLength === 0) { continue; }
+        let key = keyHeads[hash & slotMask];
+        let steps = 0;
+        while (key !== U16_NULL) {
+            if (key >= keyCount || ++steps > keyCount) {
+                throw new Error('Invalid owned term lookup key chain');
+            }
+            if (keyLengths[key] === queryLength) {
+                candidateKeys.push(key);
+                candidateQueries.push(query);
+                if (key > maxCandidateKey) { maxCandidateKey = key; }
+            }
+            key = keyNext[key];
+        }
+    }
+    if (maxCandidateKey < 0) { return false; }
+    const storedKeyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedKeyBytesLength);
+    const keyBytes = useCompressedKeys ? decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, useZstdKeys) : storedKeyBytes;
+    let offset = 0;
+    for (let k = 0; k <= maxCandidateKey; ++k) {
+        keyOffsetScratch[k] = offset;
+        const length = keyLengths[k];
+        if (length === 0 || offset + length > keyBytesLength) {
+            throw new Error('Invalid owned term lookup key length');
+        }
+        offset += length;
+    }
+    for (let c = 0; c < candidateKeys.length; ++c) {
+        const start = keyOffsetScratch[candidateKeys[c]];
+        const query = candidateQueries[c];
+        const length = query.length;
+        let equal = true;
+        for (let i = 0; i < length; ++i) {
+            if (keyBytes[start + i] !== query[i]) {
+                equal = false;
+                break;
+            }
+        }
+        if (equal) { return true; }
+    }
+    return false;
 }
 
 /**
@@ -988,10 +1699,99 @@ export function appendExactRowMatches(
     rowOffset = 0,
     queryHash = hashBytes(query),
 ) {
+    if (index.exactOnlyMatches !== null && typeof index.exactOnlyMatches !== 'undefined') {
+        for (let i = 0; i < index.exactOnlyMatches.length; ++i) {
+            const entry = index.exactOnlyMatches[i];
+            if (entry.hash === queryHash && entry.bytes.byteLength === query.byteLength) {
+                let eq = true;
+                for (let b = 0; b < query.byteLength; ++b) {
+                    if (entry.bytes[b] !== query[b]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    for (let r = 0; r < entry.expressionRows.length; ++r) {
+                        expressionRows.push(rowOffset + entry.expressionRows[r]);
+                    }
+                    for (let r = 0; r < entry.readingRows.length; ++r) {
+                        readingRows.push(rowOffset + entry.readingRows[r]);
+                    }
+                    return;
+                }
+            }
+        }
+        return;
+    }
     const key = findKey(index, query, queryHash);
     if (key < 0) { return; }
     appendPostingRows(index, key, 'expression', expressionRows, rowOffset);
     appendPostingRows(index, key, 'reading', readingRows, rowOffset);
+}
+
+/**
+ * Re-queries an already-decoded exact-lookup chunk without re-reading OPFS,
+ * re-checksumming, or re-decompressing its keyBytes/baseColumns.
+ * @param {PersistedTermLookupIndex} decoded
+ * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
+ * @returns {PersistedTermLookupIndex}
+ */
+export function queryDecodedExactLookupIndex(decoded, exactQueryKeys) {
+    const {keyBytes, keyOffsets, expressionKeys, readingKeys, noReadings} = decoded;
+    const keyCount = keyOffsets.length > 0 ? keyOffsets.length - 1 : 0;
+    const rowCount = expressionKeys.length;
+    /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
+    const exactOnlyMatches = [];
+    if (keyCount === 0 || rowCount === 0 || exactQueryKeys.length === 0) {
+        return {...decoded, exactOnlyMatches};
+    }
+    /** @type {Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
+    const matchedByKeyId = new Map();
+    for (let q = 0; q < exactQueryKeys.length; ++q) {
+        const query = exactQueryKeys[q];
+        const qBytes = query.bytes;
+        const qLen = qBytes.byteLength;
+        if (qLen === 0) { continue; }
+        const firstByte = qBytes[0];
+        for (let k = 0; k < keyCount; ++k) {
+            const start = keyOffsets[k];
+            const end = keyOffsets[k + 1];
+            if (end - start !== qLen || keyBytes[start] !== firstByte) { continue; }
+            let eq = true;
+            for (let b = 1; b < qLen; ++b) {
+                if (keyBytes[start + b] !== qBytes[b]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                if (!matchedByKeyId.has(k)) {
+                    const entry = {bytes: qBytes, hash: query.hash, expressionRows: [], readingRows: []};
+                    matchedByKeyId.set(k, entry);
+                    exactOnlyMatches.push(entry);
+                }
+                break;
+            }
+        }
+    }
+    if (matchedByKeyId.size > 0) {
+        for (let row = 0; row < rowCount; ++row) {
+            const eMatch = matchedByKeyId.get(expressionKeys[row]);
+            if (typeof eMatch !== 'undefined') {
+                eMatch.expressionRows.push(row);
+            }
+            if (!noReadings) {
+                const rKey = readingKeys[row];
+                if (rKey !== U16_NULL) {
+                    const rMatch = matchedByKeyId.get(rKey);
+                    if (typeof rMatch !== 'undefined') {
+                        rMatch.readingRows.push(row);
+                    }
+                }
+            }
+        }
+    }
+    return {...decoded, exactOnlyMatches};
 }
 
 /**
@@ -1010,6 +1810,13 @@ export function hashTermLookupKeyBytes(query) {
  */
 export function findSequenceRows(index, sequence) {
     if (!Number.isInteger(sequence) || sequence < 0) { return []; }
+    if (index.uniformSequence !== null) {
+        if (index.uniformSequence < 0 || sequence !== index.uniformSequence) { return []; }
+        const rowCount = index.expressionKeys.length;
+        const result = new Array(rowCount);
+        for (let i = 0; i < rowCount; ++i) { result[i] = rowCount - 1 - i; }
+        return result;
+    }
     let visited = 0;
     for (let key = index.sequenceHeads[hashSequence(sequence) & (index.sequenceHeads.length - 1)]; key !== U16_NULL; key = index.sequenceNext[key]) {
         if (++visited > index.sequenceNext.length) { throw new Error('Cyclic persisted sequence lookup hash chain'); }
@@ -1032,7 +1839,7 @@ export function findSequenceRows(index, sequence) {
  * @returns {Array<{row: number, exact: boolean}>}
  */
 export function findPrefixRows(index, query, field, reverse = false) {
-    if (query.byteLength === 0) { return []; }
+    if (query.byteLength === 0 || (field === 'reading' && index.noReadings)) { return []; }
     if (reverse) {
         ensureReverseIndex(index);
     } else {
@@ -1119,8 +1926,10 @@ export function appendPrefixIdMatches(index, query, expression, reading, rowOffs
         for (let posting = index.expressionPostingOffsets[key]; posting < index.expressionPostingOffsets[key + 1]; ++posting) {
             expression.push({id: rowOffset + index.expressionPostingRows[posting], exact});
         }
-        for (let posting = index.readingPostingOffsets[key]; posting < index.readingPostingOffsets[key + 1]; ++posting) {
-            reading.push({id: rowOffset + index.readingPostingRows[posting], exact});
+        if (!index.noReadings) {
+            for (let posting = index.readingPostingOffsets[key]; posting < index.readingPostingOffsets[key + 1]; ++posting) {
+                reading.push({id: rowOffset + index.readingPostingRows[posting], exact});
+            }
         }
     }
 }
@@ -1141,6 +1950,7 @@ export function warmPersistedTermPrefixIndex(index) {
  */
 export function getPersistedTermKeyBytes(index, row, field) {
     if (!Number.isInteger(row) || row < 0 || row >= index.expressionKeys.length) { return null; }
+    if (field === 'reading' && index.noReadings) { return null; }
     const key = field === 'reading' ? index.readingKeys[row] : index.expressionKeys[row];
     if (key === U16_NULL) { return null; }
     return getKeyBytes(index.keyBytes, index.keyOffsets, key);
@@ -1156,6 +1966,9 @@ export function getPersistedTermKeyBytes(index, row, field) {
  */
 export function getPersistedTermSequence(index, row) {
     if (!Number.isInteger(row) || row < 0 || row >= index.expressionKeys.length) { return null; }
+    if (index.uniformSequence !== null) {
+        return index.uniformSequence < 0 ? null : index.uniformSequence;
+    }
     const key = index.sequenceRowKeys[row];
     return key === U16_NULL ? null : index.sequenceKeys[key];
 }
@@ -1189,6 +2002,7 @@ function findKey(index, query, queryHash = hashBytes(query)) {
  * @returns {number[]}
  */
 function getPostingRows(index, key, field) {
+    if (field === 'reading' && index.noReadings) { return []; }
     const offsets = field === 'reading' ? index.readingPostingOffsets : index.expressionPostingOffsets;
     const rows = field === 'reading' ? index.readingPostingRows : index.expressionPostingRows;
     return [...rows.subarray(offsets[key], offsets[key + 1])];
@@ -1202,6 +2016,7 @@ function getPostingRows(index, key, field) {
  * @param {number} rowOffset
  */
 function appendPostingRows(index, key, field, output, rowOffset) {
+    if (field === 'reading' && index.noReadings) { return; }
     const offsets = field === 'reading' ? index.readingPostingOffsets : index.expressionPostingOffsets;
     const rows = field === 'reading' ? index.readingPostingRows : index.expressionPostingRows;
     for (let i = offsets[key]; i < offsets[key + 1]; ++i) {
@@ -1233,43 +2048,58 @@ function validateIndex(index, validateKeyHashBuckets) {
         rowSeen,
         1,
     );
-    validatePostingRows(
-        index.readingPostingOffsets,
-        index.readingPostingRows,
-        index.readingKeys,
-        rowSeen,
-        2,
-    );
-    validateSequenceIndex(
-        index.sequenceHeads,
-        index.sequenceNext,
-        index.sequenceKeys,
-        index.sequencePostingOffsets,
-        index.sequencePostingRows,
-        index.sequenceRowKeys,
-        rowSeen,
-        3,
-    );
+    if (!index.noReadings) {
+        validatePostingRows(
+            index.readingPostingOffsets,
+            index.readingPostingRows,
+            index.readingKeys,
+            rowSeen,
+            2,
+        );
+    }
+    if (index.uniformSequence === null) {
+        validateSequenceIndex(
+            index.sequenceHeads,
+            index.sequenceNext,
+            index.sequenceKeys,
+            index.sequencePostingOffsets,
+            index.sequencePostingRows,
+            index.sequenceRowKeys,
+            rowSeen,
+            3,
+        );
+    } else if (
+        (index.uniformSequence < 0 && index.sequenceKeys.length > 0) ||
+        (index.uniformSequence >= 0 && (
+            index.sequenceKeys.length !== 1 ||
+            !Number.isSafeInteger(index.sequenceKeys[0]) ||
+            index.sequenceKeys[0] !== index.uniformSequence
+        ))
+    ) {
+        throw new Error('Invalid persisted uniform sequence lookup key');
+    }
     // Every posting has a distinct row with the corresponding key. Expression
     // postings already number exactly one per row. For optional columns, check
     // that the posting counts cover every row where the key is present.
     let readingKeyCount = 0;
     let sequenceKeyCount = 0;
-    for (let row = 0; row < rowCount; ++row) {
-        if (index.readingKeys[row] !== U16_NULL) { ++readingKeyCount; }
-        if (index.sequenceRowKeys[row] !== U16_NULL) { ++sequenceKeyCount; }
+    if (!index.noReadings || index.uniformSequence === null) {
+        for (let row = 0; row < rowCount; ++row) {
+            if (!index.noReadings && index.readingKeys[row] !== U16_NULL) { ++readingKeyCount; }
+            if (index.uniformSequence === null && index.sequenceRowKeys[row] !== U16_NULL) { ++sequenceKeyCount; }
+        }
     }
-    if (readingKeyCount !== index.readingPostingRows.length) {
+    if (!index.noReadings && readingKeyCount !== index.readingPostingRows.length) {
         throw new Error('Incomplete persisted term lookup posting rows');
     }
-    if (sequenceKeyCount !== index.sequencePostingRows.length) {
+    if (index.uniformSequence === null && sequenceKeyCount !== index.sequencePostingRows.length) {
         throw new Error('Incomplete persisted sequence lookup postings');
     }
 }
 
 /**
  * Reconstructs cumulative key offsets from compact persisted UTF-8 lengths.
- * @param {Uint16Array} lengths
+ * @param {Uint8Array|Uint16Array} lengths
  * @param {number} keyBytesLength
  * @param {Uint32Array} [scratch]
  * @returns {Uint32Array}
@@ -1463,14 +2293,14 @@ function ensureReverseIndex(index) {
  * @param {Uint16Array|Uint32Array} expressionKeys
  * @param {Uint16Array} readingOffsets
  * @param {Uint16Array} readingRows
- * @param {Uint16Array|Uint32Array} readingKeys
+ * @param {Uint16Array|Uint32Array|null} readingKeys
  * @param {boolean[]|Uint8Array|undefined} readingEqualsExpressionList
  * @param {Uint16Array} heads
  * @param {Uint16Array} next
  * @param {Int32Array|Float64Array} keys
  * @param {Uint16Array} postingOffsets
  * @param {Uint16Array} postingRows
- * @param {Uint16Array} keyByRow
+ * @param {Uint16Array|null} keyByRow
  */
 function fillPostingAndSequenceTables(
     expressionOffsets,
@@ -1487,49 +2317,64 @@ function fillPostingAndSequenceTables(
     postingRows,
     keyByRow,
 ) {
-    for (let key = 0; key < keys.length; ++key) {
-        insertHash(heads, next, key, hashSequence(keys[key]));
+    if (keyByRow !== null) {
+        for (let key = 0; key < keys.length; ++key) {
+            insertHash(heads, next, key, hashSequence(keys[key]));
+        }
     }
     const rowCount = expressionKeys.length;
+    const hasReadings = readingKeys !== null;
     for (let row = 0; row < rowCount; ++row) {
         ++expressionOffsets[expressionKeys[row] + 1];
-        const readingKey = isReadingEqualToExpression(readingEqualsExpressionList, row) ? U16_NULL : readingKeys[row];
-        if (readingKey !== U16_NULL) { ++readingOffsets[readingKey + 1]; }
-        const sequenceKey = keyByRow[row];
-        if (sequenceKey !== U16_NULL) { ++postingOffsets[sequenceKey + 1]; }
+        if (hasReadings) {
+            const readingKey = isReadingEqualToExpression(readingEqualsExpressionList, row) ? U16_NULL : readingKeys[row];
+            if (readingKey !== U16_NULL) { ++readingOffsets[readingKey + 1]; }
+        }
+        if (keyByRow !== null) {
+            const sequenceKey = keyByRow[row];
+            if (sequenceKey !== U16_NULL) { ++postingOffsets[sequenceKey + 1]; }
+        }
     }
     for (let key = 1; key < expressionOffsets.length; ++key) {
         expressionOffsets[key] += expressionOffsets[key - 1];
-        readingOffsets[key] += readingOffsets[key - 1];
+        if (hasReadings) { readingOffsets[key] += readingOffsets[key - 1]; }
     }
-    for (let key = 1; key < postingOffsets.length; ++key) {
-        postingOffsets[key] += postingOffsets[key - 1];
+    if (keyByRow !== null) {
+        for (let key = 1; key < postingOffsets.length; ++key) {
+            postingOffsets[key] += postingOffsets[key - 1];
+        }
     }
     for (let row = rowCount - 1; row >= 0; --row) {
         const expressionKey = expressionKeys[row];
         expressionRows[--expressionOffsets[expressionKey + 1]] = row;
-        const readingKey = isReadingEqualToExpression(readingEqualsExpressionList, row) ? U16_NULL : readingKeys[row];
-        if (readingKey !== U16_NULL) {
-            readingRows[--readingOffsets[readingKey + 1]] = row;
+        if (hasReadings) {
+            const readingKey = isReadingEqualToExpression(readingEqualsExpressionList, row) ? U16_NULL : readingKeys[row];
+            if (readingKey !== U16_NULL) {
+                readingRows[--readingOffsets[readingKey + 1]] = row;
+            }
         }
-        const sequenceKey = keyByRow[row];
-        if (sequenceKey !== U16_NULL) {
-            // Forward filling while rows descend preserves the previous
-            // row-chained index's newest-first sequence result order.
-            postingRows[postingOffsets[sequenceKey]++] = row;
+        if (keyByRow !== null) {
+            const sequenceKey = keyByRow[row];
+            if (sequenceKey !== U16_NULL) {
+                // Forward filling while rows descend preserves the previous
+                // row-chained index's newest-first sequence result order.
+                postingRows[postingOffsets[sequenceKey]++] = row;
+            }
         }
     }
     const keyCount = expressionOffsets.length - 1;
     for (let key = 1; key < keyCount; ++key) {
         expressionOffsets[key] = expressionOffsets[key + 1];
-        readingOffsets[key] = readingOffsets[key + 1];
+        if (hasReadings) { readingOffsets[key] = readingOffsets[key + 1]; }
     }
     expressionOffsets[keyCount] = expressionRows.length;
-    readingOffsets[keyCount] = readingRows.length;
-    for (let key = keys.length; key > 0; --key) {
-        postingOffsets[key] = postingOffsets[key - 1];
+    if (hasReadings) { readingOffsets[keyCount] = readingRows.length; }
+    if (keyByRow !== null) {
+        for (let key = keys.length; key > 0; --key) {
+            postingOffsets[key] = postingOffsets[key - 1];
+        }
+        postingOffsets[0] = 0;
     }
-    postingOffsets[0] = 0;
 }
 
 /**
@@ -1587,7 +2432,11 @@ function normalizeSequenceValues(values, rowCount) {
  * @returns {boolean}
  */
 function isSupportedIndexFormat(value) {
-    return value === COMPACT_INDEX_FORMAT_VERSION || value === WIDE_SEQUENCE_INDEX_FORMAT_VERSION;
+    return (
+        value === COMPACT_INDEX_FORMAT_VERSION ||
+        value === WIDE_SEQUENCE_INDEX_FORMAT_VERSION ||
+        value === COMPACT_V9_INDEX_FORMAT_VERSION
+    );
 }
 
 /**
@@ -1595,7 +2444,7 @@ function isSupportedIndexFormat(value) {
  * @returns {number}
  */
 function align8(value) {
-    return (value + 7) & ~7;
+    return Math.ceil(value / 8) * 8;
 }
 
 /**
@@ -1603,7 +2452,7 @@ function align8(value) {
  * @returns {number}
  */
 function align4(value) {
-    return (value + 3) & ~3;
+    return Math.ceil(value / 4) * 4;
 }
 
 /**
@@ -1897,4 +2746,960 @@ function radixSortKeysInto(sorted, scratch, bytes, offsets, reverse) {
             position = next;
         }
     }
+}
+
+const LZ4_HASH_LOG = 12;
+const LZ4_HASH_SIZE = 1 << LZ4_HASH_LOG;
+
+/**
+ * @param {Uint8Array} src
+ * @param {number} i
+ * @returns {number}
+ */
+function lz4Load32(src, i) {
+    return (src[i] | (src[i + 1] << 8) | (src[i + 2] << 16) | (src[i + 3] << 24)) >>> 0;
+}
+
+/**
+ * @param {number} v
+ * @returns {number}
+ */
+function lz4Hash4(v) {
+    return (Math.imul(v, 2654435761) >>> (32 - LZ4_HASH_LOG));
+}
+
+/**
+ * Byte-identical JS mirror of `term_lookup_lz4_compress` in `term-bank-parser.c`.
+ * Returns null if the input does not compress strictly smaller than `src.byteLength`.
+ * @param {Uint8Array} src
+ * @returns {Uint8Array|null}
+ */
+function lz4CompressLookupKeys(src) {
+    const srcLen = src.byteLength;
+    const dstCap = srcLen - 1;
+    if (srcLen < 13 || dstCap < 16) { return null; }
+    const htable = new Uint32Array(LZ4_HASH_SIZE);
+    const dst = new Uint8Array(dstCap);
+    const mflimit = srcLen - 12;
+    const matchlimit = srcLen - 5;
+    let ip = 0;
+    let anchor = 0;
+    let op = 0;
+
+    htable[lz4Hash4(lz4Load32(src, 0))] = 0;
+    ip = 1;
+    let forwardH = lz4Hash4(lz4Load32(src, 1));
+    let done = false;
+    while (!done) {
+        let match = 0;
+        let forwardIp = ip;
+        let step = 1;
+        let searchMatchNb = 64;
+        for (;;) {
+            const h = forwardH;
+            ip = forwardIp;
+            forwardIp += step;
+            step = searchMatchNb >>> 6;
+            searchMatchNb++;
+            if (forwardIp > mflimit) {
+                done = true;
+                break;
+            }
+            match = htable[h];
+            htable[h] = ip;
+            forwardH = lz4Hash4(lz4Load32(src, forwardIp));
+            if ((ip - match) <= 65535 && ip > match && lz4Load32(src, match) === lz4Load32(src, ip)) {
+                break;
+            }
+        }
+        if (done) { break; }
+        while (ip > anchor && match > 0 && src[ip - 1] === src[match - 1]) {
+            ip--;
+            match--;
+        }
+        const litLen = ip - anchor;
+        if (op + 1 + litLen + (litLen >>> 8) + 8 > dstCap) { return null; }
+        let tokenPos = op++;
+        if (litLen >= 15) {
+            dst[tokenPos] = 0xf0;
+            let len = litLen - 15;
+            while (len >= 255) {
+                dst[op++] = 255;
+                len -= 255;
+            }
+            dst[op++] = len;
+        } else {
+            dst[tokenPos] = litLen << 4;
+        }
+        if (litLen > 0) {
+            dst.set(src.subarray(anchor, anchor + litLen), op);
+            op += litLen;
+        }
+        for (;;) {
+            const offset = ip - match;
+            dst[op++] = offset & 0xff;
+            dst[op++] = (offset >>> 8) & 0xff;
+            ip += 4;
+            match += 4;
+            const matchStart = ip;
+            while (ip < matchlimit && src[ip] === src[match]) {
+                ip++;
+                match++;
+            }
+            const matchLen = ip - matchStart;
+            if (op + 6 + (matchLen >>> 8) > dstCap) { return null; }
+            if (matchLen >= 15) {
+                dst[tokenPos] |= 0x0f;
+                let len = matchLen - 15;
+                while (len >= 255) {
+                    dst[op++] = 255;
+                    len -= 255;
+                }
+                dst[op++] = len;
+            } else {
+                dst[tokenPos] |= matchLen;
+            }
+            anchor = ip;
+            if (ip >= mflimit) {
+                done = true;
+                break;
+            }
+            htable[lz4Hash4(lz4Load32(src, ip - 2))] = ip - 2;
+            const h = lz4Hash4(lz4Load32(src, ip));
+            match = htable[h];
+            htable[h] = ip;
+            if ((ip - match) <= 65535 && ip > match && lz4Load32(src, match) === lz4Load32(src, ip)) {
+                tokenPos = op++;
+                dst[tokenPos] = 0;
+                continue;
+            }
+            ip++;
+            forwardH = lz4Hash4(lz4Load32(src, ip));
+            break;
+        }
+    }
+    const lastRun = srcLen - anchor;
+    if (op + 1 + lastRun + (lastRun >>> 8) + 1 > dstCap) { return null; }
+    if (lastRun >= 15) {
+        dst[op++] = 0xf0;
+        let len = lastRun - 15;
+        while (len >= 255) {
+            dst[op++] = 255;
+            len -= 255;
+        }
+        dst[op++] = len;
+    } else {
+        dst[op++] = lastRun << 4;
+    }
+    if (lastRun > 0) {
+        dst.set(src.subarray(anchor, srcLen), op);
+        op += lastRun;
+    }
+    return dst.subarray(0, op);
+}
+
+/**
+ * Pure-JS fallback for LZ4 block decompression.
+ * @param {Uint8Array} src
+ * @param {number} uncompressedLength
+ * @returns {Uint8Array|null}
+ */
+function lz4DecompressLookupKeysJs(src, uncompressedLength) {
+    const srcLen = src.byteLength;
+    const dst = new Uint8Array(uncompressedLength);
+    let ip = 0;
+    let op = 0;
+    while (ip < srcLen) {
+        const token = src[ip++];
+        let litLen = token >>> 4;
+        if (litLen === 15) {
+            let s = 255;
+            while (s === 255) {
+                if (ip >= srcLen) { return null; }
+                s = src[ip++];
+                litLen += s;
+                if (litLen > uncompressedLength - op) { return null; }
+            }
+        }
+        if (litLen > srcLen - ip || litLen > uncompressedLength - op) { return null; }
+        if (litLen > 0) {
+            dst.set(src.subarray(ip, ip + litLen), op);
+            ip += litLen;
+            op += litLen;
+        }
+        if (ip >= srcLen) { break; }
+        if (srcLen - ip < 2) { return null; }
+        const offset = src[ip] | (src[ip + 1] << 8);
+        ip += 2;
+        if (offset === 0 || offset > op) { return null; }
+        let matchLen = (token & 0x0f) + 4;
+        if ((token & 0x0f) === 15) {
+            let s = 255;
+            while (s === 255) {
+                if (ip >= srcLen) { return null; }
+                s = src[ip++];
+                matchLen += s;
+                if (matchLen > uncompressedLength - op) { return null; }
+            }
+        }
+        if (matchLen > uncompressedLength - op) { return null; }
+        let match = op - offset;
+        if (offset >= matchLen) {
+            dst.set(dst.subarray(match, match + matchLen), op);
+            op += matchLen;
+        } else {
+            for (let i = 0; i < matchLen; ++i) {
+                dst[op++] = dst[match++];
+            }
+        }
+    }
+    return op === uncompressedLength ? dst : null;
+}
+
+/**
+ * Checks whether a persisted v9 lookup index base section uses Zstd-compressed key bytes.
+ * @param {Uint8Array} base
+ * @returns {boolean}
+ */
+export function persistedTermLookupBaseUsesZstdKeys(base) {
+    if (base.byteLength < BASE_HEADER_BYTES) { return false; }
+    const view = new DataView(base.buffer, base.byteOffset, BASE_HEADER_BYTES);
+    return (
+        view.getUint32(12, true) === COMPACT_V9_INDEX_FORMAT_VERSION &&
+        (view.getUint32(24, true) & (V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS)) !== 0
+    );
+}
+
+/**
+ * Decodes LZ4- or Zstd-compressed key bytes stored in a v9 lookup index.
+ * @param {Uint8Array} src
+ * @param {number} uncompressedLength
+ * @param {boolean} useZstd
+ * @returns {Uint8Array}
+ * @throws {Error}
+ */
+export function decodeCompressedLookupKeys(src, uncompressedLength, useZstd) {
+    if (!useZstd) {
+        return decodeLz4LookupKeys(src, uncompressedLength);
+    }
+    const decoded = decompressTermContentZstd(src, null, {maxOutputSize: uncompressedLength});
+    if (decoded.byteLength !== uncompressedLength) {
+        throw new Error('Invalid Zstd lookup key block');
+    }
+    return decoded;
+}
+
+/**
+ * Recompresses the keyBytes and/or delta-encoded baseColumns sections of a v9
+ * persisted lookup index using Zstd1 when they shrink relative to the current
+ * stored sections, updating the header and preserving any attached native proof.
+ * @param {Uint8Array} bytes
+ * @param {Uint8Array} rawKeyBytes
+ * @param {(content: Uint8Array, dictName: string|null) => Uint8Array} compressFn
+ * @param {boolean} [attachProof=false]
+ * @param {Uint8Array|null} [rawDeltaBaseColumns=null]
+ * @returns {Uint8Array|null}
+ */
+export function recompressTermLookupIndexKeysWithZstd(bytes, rawKeyBytes, compressFn, attachProof = false, rawDeltaBaseColumns = null) {
+    if (bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES) { return null; }
+    const headerView = new DataView(bytes.buffer, bytes.byteOffset, CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES);
+    if (
+        headerView.getUint32(0, true) !== CONTAINER_MAGIC ||
+        headerView.getUint32(4, true) !== COMPACT_V9_INDEX_FORMAT_VERSION
+    ) { return null; }
+    const oldBaseLength = headerView.getUint32(8, true);
+    const derivedLength = headerView.getUint32(12, true);
+    if (
+        CONTAINER_HEADER_BYTES + oldBaseLength + derivedLength !== bytes.byteLength ||
+        headerView.getUint32(CONTAINER_HEADER_BYTES + 12, true) !== COMPACT_V9_INDEX_FORMAT_VERSION
+    ) { return null; }
+    const keyBytesLength = headerView.getUint32(CONTAINER_HEADER_BYTES + 8, true);
+    if (keyBytesLength !== rawKeyBytes.byteLength) { return null; }
+    const oldV9Flags = headerView.getUint32(CONTAINER_HEADER_BYTES + 24, true);
+    const oldUseLz4Keys = (oldV9Flags & V9_FLAG_LZ4_KEYS) !== 0;
+    const oldUseZstdKeys = (oldV9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const oldStoredKeyBytesLength = (oldUseLz4Keys || oldUseZstdKeys) ? headerView.getUint32(CONTAINER_HEADER_BYTES + 28, true) : keyBytesLength;
+    const oldAlignedKeyBytesLength = align4(oldStoredKeyBytesLength);
+    const tailOffset = CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES + oldAlignedKeyBytesLength;
+    if (tailOffset > CONTAINER_HEADER_BYTES + oldBaseLength) { return null; }
+
+    /** @type {Uint8Array|null} */
+    let zstdKeyBytes = null;
+    if (!oldUseZstdKeys && rawKeyBytes.byteLength >= 4096) {
+        try {
+            const compressed = compressFn(rawKeyBytes, null);
+            if (
+                compressed.byteLength > 0 &&
+                compressed.byteLength < keyBytesLength &&
+                align4(compressed.byteLength) < oldAlignedKeyBytesLength
+            ) {
+                zstdKeyBytes = compressed;
+            }
+        } catch (_) {
+            zstdKeyBytes = null;
+        }
+    }
+
+    const oldColsLength = (CONTAINER_HEADER_BYTES + oldBaseLength) - tailOffset;
+    const omitDerived = (oldV9Flags & V9_FLAG_OMIT_DERIVED) !== 0 && derivedLength === 0;
+    const canCompressBaseColumns = (
+        omitDerived &&
+        (oldV9Flags & (V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_BASE_COLUMNS)) === 0 &&
+        rawDeltaBaseColumns instanceof Uint8Array &&
+        rawDeltaBaseColumns.byteLength === oldColsLength &&
+        oldColsLength >= MIN_V9_LZ4_COLUMNS_BYTES
+    );
+    /** @type {Uint8Array|null} */
+    let zstdColsBytes = null;
+    if (canCompressBaseColumns) {
+        try {
+            const compressed = compressFn(rawDeltaBaseColumns, null);
+            if (
+                compressed.byteLength > 0 &&
+                compressed.byteLength + 68 < oldColsLength &&
+                (compressed.byteLength + 4) * 10 <= oldColsLength * 9
+            ) {
+                zstdColsBytes = compressed;
+            }
+        } catch (_) {
+            zstdColsBytes = null;
+        }
+    }
+
+    if (zstdKeyBytes === null && zstdColsBytes === null) { return null; }
+
+    const newStoredKeyBytesLength = zstdKeyBytes !== null ? zstdKeyBytes.byteLength : oldStoredKeyBytesLength;
+    const newAlignedKeyBytesLength = zstdKeyBytes !== null ? align4(newStoredKeyBytesLength) : oldAlignedKeyBytesLength;
+    const newColsSectionLength = zstdColsBytes !== null ? (4 + align4(zstdColsBytes.byteLength)) : oldColsLength;
+    const newBaseLength = BASE_HEADER_BYTES + newAlignedKeyBytesLength + newColsSectionLength;
+    const out = new Uint8Array(CONTAINER_HEADER_BYTES + newBaseLength + derivedLength);
+    out.set(bytes.subarray(0, CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES), 0);
+    const outView = new DataView(out.buffer, out.byteOffset, CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES);
+    let newV9Flags = oldV9Flags;
+    if (zstdKeyBytes !== null) {
+        newV9Flags = (newV9Flags & ~V9_FLAG_LZ4_KEYS) | V9_FLAG_ZSTD_KEYS;
+        outView.setUint32(CONTAINER_HEADER_BYTES + 28, newStoredKeyBytesLength, true);
+        out.set(zstdKeyBytes, CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES);
+    } else {
+        out.set(
+            bytes.subarray(CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES, tailOffset),
+            CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES,
+        );
+    }
+    const newColsOffset = CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES + newAlignedKeyBytesLength;
+    if (zstdColsBytes !== null) {
+        newV9Flags |= V9_FLAG_ZSTD_BASE_COLUMNS;
+        new DataView(out.buffer, out.byteOffset + newColsOffset, 4).setUint32(0, zstdColsBytes.byteLength, true);
+        out.set(zstdColsBytes, newColsOffset + 4);
+    } else {
+        out.set(bytes.subarray(tailOffset, tailOffset + oldColsLength), newColsOffset);
+    }
+    if (derivedLength > 0) {
+        out.set(
+            bytes.subarray(CONTAINER_HEADER_BYTES + oldBaseLength, CONTAINER_HEADER_BYTES + oldBaseLength + derivedLength),
+            CONTAINER_HEADER_BYTES + newBaseLength,
+        );
+    }
+    outView.setUint32(8, newBaseLength, true);
+    outView.setUint32(CONTAINER_HEADER_BYTES + 24, newV9Flags, true);
+
+    const oldProof = getNativeTermLookupEncoding(bytes);
+    if (oldProof !== null || attachProof) {
+        const derivedHash = oldProof !== null ?
+            oldProof.derivedHash :
+            (derivedLength === 0 ? 0 : hashTermLookupKeyBytes(out.subarray(CONTAINER_HEADER_BYTES + newBaseLength)));
+        rememberNativeTermLookupEncoding(out, {
+            baseLength: newBaseLength,
+            derivedLength,
+            baseHash: hashTermLookupKeyBytes(out.subarray(CONTAINER_HEADER_BYTES, CONTAINER_HEADER_BYTES + newBaseLength)),
+            derivedHash,
+        });
+    }
+    return out;
+}
+
+/**
+ * Decodes LZ4-compressed lookup key bytes using the native WASM accelerator
+ * when loaded, falling back to pure JavaScript.
+ * @param {Uint8Array} src
+ * @param {number} uncompressedLength
+ * @returns {Uint8Array}
+ * @throws {Error} If the compressed key block is invalid or truncated.
+ */
+export function decodeLz4LookupKeys(src, uncompressedLength) {
+    if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
+        throw new Error('Invalid persisted term lookup LZ4 key length');
+    }
+    const nativeResult = typeof nativeLookupAccelerators?.decompressLz4 === 'function' ?
+        nativeLookupAccelerators.decompressLz4(src, uncompressedLength) :
+        null;
+    if (nativeResult !== null) { return nativeResult; }
+    const jsResult = lz4DecompressLookupKeysJs(src, uncompressedLength);
+    if (jsResult === null) {
+        throw new Error('Invalid persisted term lookup LZ4 key block');
+    }
+    return jsResult;
+}
+
+/**
+ * Decodes LZ4- or Zstd-delta compressed v9 base columns using native WASM
+ * when loaded (for LZ4), falling back to pure JavaScript delta reconstruction.
+ * @param {Uint8Array} src
+ * @param {number} uncompressedLength
+ * @param {number} keyLengthsBytes
+ * @param {number} rowCount
+ * @param {boolean} noReadings
+ * @param {boolean} useUniformSequence
+ * @param {boolean} [useZstd=false]
+ * @returns {Uint8Array}
+ * @throws {Error} If the compressed columns block is invalid or truncated.
+ */
+export function decodeV9BaseColumns(
+    src,
+    uncompressedLength,
+    keyLengthsBytes,
+    rowCount,
+    noReadings,
+    useUniformSequence,
+    useZstd = false,
+) {
+    if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
+        throw new Error('Invalid persisted term lookup compressed base columns length');
+    }
+    if (typeof nativeLookupAccelerators?.decodeBaseColumns === 'function') {
+        const nativeSrc = useZstd ? decodeCompressedLookupKeys(src, uncompressedLength, true) : src;
+        const nativeResult = nativeLookupAccelerators.decodeBaseColumns(
+            nativeSrc,
+            uncompressedLength,
+            keyLengthsBytes,
+            rowCount,
+            noReadings,
+            useUniformSequence,
+            useZstd,
+        );
+        if (nativeResult !== null) { return nativeResult; }
+    }
+    const decoded = useZstd ?
+        decodeCompressedLookupKeys(src, uncompressedLength, true) :
+        lz4DecompressLookupKeysJs(src, uncompressedLength);
+    if (decoded === null) {
+        throw new Error('Invalid persisted term lookup compressed base columns block');
+    }
+    let cur = keyLengthsBytes;
+    const expr = new Uint16Array(decoded.buffer, decoded.byteOffset + cur, rowCount);
+    for (let i = 1; i < rowCount; ++i) {
+        expr[i] = (expr[i] + expr[i - 1]) & 0xffff;
+    }
+    cur += rowCount * 2;
+    if (!noReadings) {
+        const read = new Uint16Array(decoded.buffer, decoded.byteOffset + cur, rowCount);
+        let prev = 0;
+        for (let i = 0; i < rowCount; ++i) {
+            const v = read[i];
+            if (v !== U16_NULL) {
+                let next = prev + v;
+                if (next >= 65535) { next -= 65535; }
+                prev = next;
+                read[i] = prev;
+            }
+        }
+        cur += rowCount * 2;
+    }
+    if (!useUniformSequence) {
+        const seq = new Uint16Array(decoded.buffer, decoded.byteOffset + cur, rowCount);
+        for (let i = 1; i < rowCount; ++i) {
+            seq[i] = (seq[i] + seq[i - 1]) & 0xffff;
+        }
+    }
+    return decoded;
+}
+
+/**
+ * Reconstructs and validates derived hash/posting tables from an authoritative
+ * base section when V9_FLAG_OMIT_DERIVED is set. Pure-JS fallback for when the
+ * native WASM builder is unavailable.
+ * @param {Uint8Array} keyBytes
+ * @param {Uint8Array|Uint16Array} keyLengths
+ * @param {number} keyCount
+ * @param {Uint16Array} expressionKeys
+ * @param {number} rowCount
+ * @param {Uint16Array} readingKeys
+ * @param {number} readingPostingCount
+ * @param {boolean} noReadings
+ * @param {Int32Array|Float64Array} sequenceKeys
+ * @param {number} sequenceKeyCount
+ * @param {Uint16Array} sequenceRowKeys
+ * @param {boolean} useUniformSequence
+ * @param {number} keySlotCount
+ * @param {number} sequenceSlotCount
+ * @returns {{keyOffsets: Uint32Array, keyHeads: Uint16Array, keyNext: Uint16Array, expressionPostingOffsets: Uint16Array, expressionPostingRows: Uint16Array, readingPostingOffsets: Uint16Array, readingPostingRows: Uint16Array, sequenceHeads: Uint16Array, sequenceNext: Uint16Array, sequencePostingOffsets: Uint16Array, sequencePostingRows: Uint16Array}}
+ * @throws {Error} If any base column invariant is violated.
+ */
+function buildDerivedFromBaseJs(
+    keyBytes,
+    keyLengths,
+    keyCount,
+    expressionKeys,
+    rowCount,
+    readingKeys,
+    readingPostingCount,
+    noReadings,
+    sequenceKeys,
+    sequenceKeyCount,
+    sequenceRowKeys,
+    useUniformSequence,
+    keySlotCount,
+    sequenceSlotCount,
+) {
+    const keyBytesLength = keyBytes.byteLength;
+    const keyOffsets = new Uint32Array(keyCount + 1);
+    const keyHeads = new Uint16Array(keySlotCount);
+    keyHeads.fill(U16_NULL);
+    const keyNext = new Uint16Array(keyCount);
+    const keySlotMask = keySlotCount - 1;
+    let byteOff = 0;
+    for (let k = 0; k < keyCount; ++k) {
+        const len = keyLengths[k];
+        if (len === 0 || byteOff + len > keyBytesLength) {
+            throw new Error('Invalid persisted term lookup key boundary');
+        }
+        keyOffsets[k] = byteOff;
+        const slot = hashByteRange(keyBytes, byteOff, byteOff + len) & keySlotMask;
+        keyNext[k] = keyHeads[slot];
+        keyHeads[slot] = k;
+        byteOff += len;
+    }
+    if (byteOff !== keyBytesLength) {
+        throw new Error('Invalid persisted term lookup key arena');
+    }
+    keyOffsets[keyCount] = byteOff;
+
+    const expressionPostingOffsets = new Uint16Array(keyCount + 1);
+    const expressionPostingRows = new Uint16Array(rowCount);
+    const readingPostingOffsets = noReadings ? EMPTY_U16 : new Uint16Array(keyCount + 1);
+    const readingPostingRows = noReadings ? EMPTY_U16 : new Uint16Array(readingPostingCount);
+    const sequenceHeads = useUniformSequence ? EMPTY_U16 : new Uint16Array(sequenceSlotCount);
+    const sequenceNext = useUniformSequence ? EMPTY_U16 : new Uint16Array(sequenceKeyCount);
+    const sequencePostingOffsets = useUniformSequence ? EMPTY_U16 : new Uint16Array(sequenceKeyCount + 1);
+
+    if (useUniformSequence) {
+        if (sequenceKeyCount > 1 || (sequenceKeyCount === 1 && (!Number.isSafeInteger(sequenceKeys[0]) || sequenceKeys[0] < 0))) {
+            throw new Error('Invalid persisted uniform sequence lookup key');
+        }
+    } else {
+        sequenceHeads.fill(U16_NULL);
+        const seqSlotMask = sequenceSlotCount - 1;
+        for (let k = 0; k < sequenceKeyCount; ++k) {
+            const value = sequenceKeys[k];
+            if (!Number.isSafeInteger(value) || value < 0) {
+                throw new Error('Invalid persisted term lookup sequence key');
+            }
+            const slot = hashSequence(value) & seqSlotMask;
+            for (let prev = sequenceHeads[slot]; prev !== U16_NULL; prev = sequenceNext[prev]) {
+                if (sequenceKeys[prev] === value) {
+                    throw new Error('Duplicate persisted term lookup sequence key');
+                }
+            }
+            sequenceNext[k] = sequenceHeads[slot];
+            sequenceHeads[slot] = k;
+        }
+    }
+
+    let actualReadingCount = 0;
+    let actualSeqCount = 0;
+    for (let row = 0; row < rowCount; ++row) {
+        const ek = expressionKeys[row];
+        if (ek >= keyCount) {
+            throw new Error('Invalid persisted term lookup expression key');
+        }
+        ++expressionPostingOffsets[ek + 1];
+        if (!noReadings) {
+            const rk = readingKeys[row];
+            if (rk !== U16_NULL) {
+                if (rk >= keyCount) {
+                    throw new Error('Invalid persisted term lookup reading key');
+                }
+                ++readingPostingOffsets[rk + 1];
+                ++actualReadingCount;
+            }
+        }
+        if (!useUniformSequence) {
+            const sk = sequenceRowKeys[row];
+            if (sk !== U16_NULL) {
+                if (sk >= sequenceKeyCount) {
+                    throw new Error('Invalid persisted term lookup sequence row key');
+                }
+                ++sequencePostingOffsets[sk + 1];
+                ++actualSeqCount;
+            }
+        }
+    }
+    if (actualReadingCount !== readingPostingCount) {
+        throw new Error('Incomplete persisted term lookup posting rows');
+    }
+    for (let k = 1; k <= keyCount; ++k) {
+        expressionPostingOffsets[k] += expressionPostingOffsets[k - 1];
+    }
+    if (!noReadings && actualReadingCount > 0) {
+        for (let k = 1; k <= keyCount; ++k) {
+            readingPostingOffsets[k] += readingPostingOffsets[k - 1];
+        }
+    }
+    const sequencePostingRows = useUniformSequence ? EMPTY_U16 : new Uint16Array(actualSeqCount);
+    if (!useUniformSequence) {
+        for (let k = 0; k < sequenceKeyCount; ++k) {
+            if (sequencePostingOffsets[k + 1] === 0) {
+                throw new Error('Unused persisted term lookup sequence key');
+            }
+        }
+        for (let k = 1; k <= sequenceKeyCount; ++k) {
+            sequencePostingOffsets[k] += sequencePostingOffsets[k - 1];
+        }
+    }
+    for (let row = rowCount - 1; row >= 0; --row) {
+        const ek = expressionKeys[row];
+        expressionPostingRows[--expressionPostingOffsets[ek + 1]] = row;
+        if (!noReadings) {
+            const rk = readingKeys[row];
+            if (rk !== U16_NULL) {
+                readingPostingRows[--readingPostingOffsets[rk + 1]] = row;
+            }
+        }
+        if (!useUniformSequence) {
+            const sk = sequenceRowKeys[row];
+            if (sk !== U16_NULL) {
+                sequencePostingRows[sequencePostingOffsets[sk]++] = row;
+            }
+        }
+    }
+    for (let k = 0; k < keyCount; ++k) { expressionPostingOffsets[k] = expressionPostingOffsets[k + 1]; }
+    expressionPostingOffsets[keyCount] = rowCount;
+    if (!noReadings && actualReadingCount > 0) {
+        for (let k = 0; k < keyCount; ++k) { readingPostingOffsets[k] = readingPostingOffsets[k + 1]; }
+        readingPostingOffsets[keyCount] = actualReadingCount;
+    }
+    if (!useUniformSequence && actualSeqCount > 0) {
+        for (let k = sequenceKeyCount; k > 0; --k) { sequencePostingOffsets[k] = sequencePostingOffsets[k - 1]; }
+        sequencePostingOffsets[0] = 0;
+    }
+    return {
+        keyOffsets,
+        keyHeads,
+        keyNext,
+        expressionPostingOffsets,
+        expressionPostingRows,
+        readingPostingOffsets,
+        readingPostingRows,
+        sequenceHeads,
+        sequenceNext,
+        sequencePostingOffsets,
+        sequencePostingRows,
+    };
+}
+
+/**
+ * Resolves a bounded batch of exact queries directly against an omit-derived
+ * v9 base section without hashing every key or building full posting tables.
+ * @param {Uint8Array} keyBytes
+ * @param {Uint8Array|Uint16Array} keyLengths
+ * @param {number} keyCount
+ * @param {Uint16Array} expressionKeys
+ * @param {number} rowCount
+ * @param {Uint16Array} readingKeys
+ * @param {number} readingPostingCount
+ * @param {boolean} noReadings
+ * @param {Int32Array|Float64Array} sequenceKeys
+ * @param {number} sequenceKeyCount
+ * @param {Uint16Array} sequenceRowKeys
+ * @param {boolean} useUniformSequence
+ * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
+ * @param {boolean} hasNativeWriterProof
+ * @returns {{hasMatch: boolean, keyOffsets: Uint32Array, exactOnlyMatches: Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>}}
+ * @throws {Error} If any base column invariant is violated.
+ */
+function queryBaseExactJs(
+    keyBytes,
+    keyLengths,
+    keyCount,
+    expressionKeys,
+    rowCount,
+    readingKeys,
+    readingPostingCount,
+    noReadings,
+    sequenceKeys,
+    sequenceKeyCount,
+    sequenceRowKeys,
+    useUniformSequence,
+    exactQueryKeys,
+    hasNativeWriterProof,
+) {
+    const keyBytesLength = keyBytes.byteLength;
+    let lenMaskLo = 0;
+    let lenMaskHi = 0;
+    let hasLongQuery = false;
+    /** @type {Array<{bytes: Uint8Array, hash: number}>} */
+    const activeQueries = [];
+    for (let i = 0; i < exactQueryKeys.length; ++i) {
+        const q = exactQueryKeys[i];
+        const qLen = q.bytes.byteLength;
+        if (qLen === 0) { continue; }
+        activeQueries.push(q);
+        if (qLen < 32) {
+            lenMaskLo |= (1 << qLen);
+        } else if (qLen < 64) {
+            lenMaskHi |= (1 << (qLen - 32));
+        } else {
+            hasLongQuery = true;
+        }
+    }
+
+    /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
+    const exactOnlyMatches = [];
+    /** @type {Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>|null} */
+    let matchedKeyMap = null;
+    let singleMatchedKey = -1;
+    /** @type {{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}|null} */
+    let singleMatchedEntry = null;
+    let minMatchedKey = 0xffff;
+    let maxMatchedKey = -1;
+
+    let byteOff = 0;
+    const activeCount = activeQueries.length;
+    if (activeCount === 1) {
+        const q0 = activeQueries[0];
+        const q0Bytes = q0.bytes;
+        const q0Len = q0Bytes.byteLength;
+        const q0First = q0Bytes[0];
+        for (let k = 0; k < keyCount; ++k) {
+            const len = keyLengths[k];
+            if (len === 0 || byteOff + len > keyBytesLength) {
+                throw new Error('Invalid persisted term lookup key boundary');
+            }
+            if (len === q0Len && keyBytes[byteOff] === q0First) {
+                let eq = true;
+                for (let b = 1; b < q0Len; ++b) {
+                    if (keyBytes[byteOff + b] !== q0Bytes[b]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    if (singleMatchedEntry === null) {
+                        const created = {bytes: q0Bytes, hash: q0.hash, expressionRows: [], readingRows: []};
+                        exactOnlyMatches.push(created);
+                        singleMatchedKey = k;
+                        singleMatchedEntry = created;
+                        minMatchedKey = k;
+                        maxMatchedKey = k;
+                    } else {
+                        if (matchedKeyMap === null) {
+                            matchedKeyMap = new Map([[singleMatchedKey, singleMatchedEntry]]);
+                            singleMatchedKey = -1;
+                        }
+                        matchedKeyMap.set(k, singleMatchedEntry);
+                        if (k < minMatchedKey) { minMatchedKey = k; }
+                        if (k > maxMatchedKey) { maxMatchedKey = k; }
+                    }
+                }
+            }
+            byteOff += len;
+        }
+    } else if (activeCount > 1) {
+        /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}|null>} */
+        const entryByQuery = new Array(activeCount).fill(null);
+        for (let k = 0; k < keyCount; ++k) {
+            const len = keyLengths[k];
+            if (len === 0 || byteOff + len > keyBytesLength) {
+                throw new Error('Invalid persisted term lookup key boundary');
+            }
+            const candidate = len < 32 ?
+                ((lenMaskLo & (1 << len)) !== 0) :
+                (len < 64 ? ((lenMaskHi & (1 << (len - 32))) !== 0) : hasLongQuery);
+            if (candidate) {
+                const firstByte = keyBytes[byteOff];
+                for (let qi = 0; qi < activeCount; ++qi) {
+                    const q = activeQueries[qi];
+                    const qBytes = q.bytes;
+                    if (qBytes.byteLength !== len || qBytes[0] !== firstByte) { continue; }
+                    let eq = true;
+                    for (let b = 1; b < len; ++b) {
+                        if (keyBytes[byteOff + b] !== qBytes[b]) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq) {
+                        let entry = entryByQuery[qi];
+                        if (entry === null) {
+                            entry = {bytes: qBytes, hash: q.hash, expressionRows: [], readingRows: []};
+                            entryByQuery[qi] = entry;
+                            exactOnlyMatches.push(entry);
+                        }
+                        if (matchedKeyMap === null && singleMatchedEntry === null) {
+                            singleMatchedKey = k;
+                            singleMatchedEntry = entry;
+                            minMatchedKey = k;
+                            maxMatchedKey = k;
+                        } else {
+                            if (matchedKeyMap === null && singleMatchedEntry !== null) {
+                                matchedKeyMap = new Map([[singleMatchedKey, singleMatchedEntry]]);
+                                singleMatchedKey = -1;
+                            }
+                            matchedKeyMap?.set(k, entry);
+                            if (k < minMatchedKey) { minMatchedKey = k; }
+                            if (k > maxMatchedKey) { maxMatchedKey = k; }
+                        }
+                        break;
+                    }
+                }
+            }
+            byteOff += len;
+        }
+    } else {
+        for (let k = 0; k < keyCount; ++k) {
+            const len = keyLengths[k];
+            if (len === 0 || byteOff + len > keyBytesLength) {
+                throw new Error('Invalid persisted term lookup key boundary');
+            }
+            byteOff += len;
+        }
+    }
+    if (byteOff !== keyBytesLength) {
+        throw new Error('Invalid persisted term lookup key arena');
+    }
+
+    const hasMatch = exactOnlyMatches.length > 0;
+    if (!hasNativeWriterProof) {
+        if (useUniformSequence) {
+            if (sequenceKeyCount > 1 || (sequenceKeyCount === 1 && (!Number.isSafeInteger(sequenceKeys[0]) || sequenceKeys[0] < 0))) {
+                throw new Error('Invalid persisted uniform sequence lookup key');
+            }
+        } else {
+            const seenSeq = new Set();
+            for (let k = 0; k < sequenceKeyCount; ++k) {
+                const value = sequenceKeys[k];
+                if (!Number.isSafeInteger(value) || value < 0 || seenSeq.has(value)) {
+                    throw new Error('Invalid persisted term lookup sequence key');
+                }
+                seenSeq.add(value);
+            }
+        }
+    }
+
+    if (!hasMatch) {
+        if (!hasNativeWriterProof) {
+            let actualReadingCount = 0;
+            const usedSeq = useUniformSequence ? null : new Uint8Array(sequenceKeyCount);
+            for (let row = 0; row < rowCount; ++row) {
+                if (expressionKeys[row] >= keyCount) {
+                    throw new Error('Invalid persisted term lookup expression key');
+                }
+                if (!noReadings) {
+                    const rk = readingKeys[row];
+                    if (rk !== U16_NULL) {
+                        if (rk >= keyCount) { throw new Error('Invalid persisted term lookup reading key'); }
+                        ++actualReadingCount;
+                    }
+                }
+                if (usedSeq !== null) {
+                    const sk = sequenceRowKeys[row];
+                    if (sk !== U16_NULL) {
+                        if (sk >= sequenceKeyCount) { throw new Error('Invalid persisted term lookup sequence row key'); }
+                        usedSeq[sk] = 1;
+                    }
+                }
+            }
+            if (!noReadings && actualReadingCount !== readingPostingCount) {
+                throw new Error('Incomplete persisted term lookup posting rows');
+            }
+            if (usedSeq !== null) {
+                for (let k = 0; k < sequenceKeyCount; ++k) {
+                    if (usedSeq[k] === 0) { throw new Error('Unused persisted term lookup sequence key'); }
+                }
+            }
+        }
+        return {hasMatch: false, keyOffsets: EMPTY_U32, exactOnlyMatches};
+    }
+
+    let actualReadingCount = 0;
+    const usedSeq = (!useUniformSequence && !hasNativeWriterProof) ? new Uint8Array(sequenceKeyCount) : null;
+    if (matchedKeyMap === null && singleMatchedEntry !== null) {
+        const targetKey = singleMatchedKey;
+        const exprOut = singleMatchedEntry.expressionRows;
+        const readOut = singleMatchedEntry.readingRows;
+        if (hasNativeWriterProof) {
+            for (let row = 0; row < rowCount; ++row) {
+                if (expressionKeys[row] === targetKey) { exprOut.push(row); }
+            }
+            if (!noReadings) {
+                for (let row = 0; row < rowCount; ++row) {
+                    if (readingKeys[row] === targetKey) { readOut.push(row); }
+                }
+            }
+        } else {
+            for (let row = 0; row < rowCount; ++row) {
+                const ek = expressionKeys[row];
+                if (ek >= keyCount) { throw new Error('Invalid persisted term lookup expression key'); }
+                if (ek === targetKey) { exprOut.push(row); }
+                if (!noReadings) {
+                    const rk = readingKeys[row];
+                    if (rk !== U16_NULL) {
+                        if (rk >= keyCount) { throw new Error('Invalid persisted term lookup reading key'); }
+                        ++actualReadingCount;
+                        if (rk === targetKey) { readOut.push(row); }
+                    }
+                }
+                if (usedSeq !== null) {
+                    const sk = sequenceRowKeys[row];
+                    if (sk !== U16_NULL) {
+                        if (sk >= sequenceKeyCount) { throw new Error('Invalid persisted term lookup sequence row key'); }
+                        usedSeq[sk] = 1;
+                    }
+                }
+            }
+        }
+    } else if (matchedKeyMap !== null) {
+        for (let row = 0; row < rowCount; ++row) {
+            const ek = expressionKeys[row];
+            if (!hasNativeWriterProof && ek >= keyCount) {
+                throw new Error('Invalid persisted term lookup expression key');
+            }
+            if (ek >= minMatchedKey && ek <= maxMatchedKey) {
+                const entry = matchedKeyMap.get(ek);
+                if (typeof entry !== 'undefined') { entry.expressionRows.push(row); }
+            }
+            if (!noReadings) {
+                const rk = readingKeys[row];
+                if (rk !== U16_NULL) {
+                    if (!hasNativeWriterProof) {
+                        if (rk >= keyCount) { throw new Error('Invalid persisted term lookup reading key'); }
+                        ++actualReadingCount;
+                    }
+                    if (rk >= minMatchedKey && rk <= maxMatchedKey) {
+                        const entry = matchedKeyMap.get(rk);
+                        if (typeof entry !== 'undefined') { entry.readingRows.push(row); }
+                    }
+                }
+            }
+            if (usedSeq !== null) {
+                const sk = sequenceRowKeys[row];
+                if (sk !== U16_NULL) {
+                    if (sk >= sequenceKeyCount) { throw new Error('Invalid persisted term lookup sequence row key'); }
+                    usedSeq[sk] = 1;
+                }
+            }
+        }
+    }
+    if (!hasNativeWriterProof) {
+        if (!noReadings && actualReadingCount !== readingPostingCount) {
+            throw new Error('Incomplete persisted term lookup posting rows');
+        }
+        if (usedSeq !== null) {
+            for (let k = 0; k < sequenceKeyCount; ++k) {
+                if (usedSeq[k] === 0) { throw new Error('Unused persisted term lookup sequence key'); }
+            }
+        }
+    }
+    const keyOffsets = reconstructKeyOffsets(keyLengths, keyBytesLength);
+    return {hasMatch: true, keyOffsets, exactOnlyMatches};
 }

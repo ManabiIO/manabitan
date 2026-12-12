@@ -26,9 +26,22 @@ let initialization = null;
 /** @type {WebAssembly.Module|null} */
 // eslint-disable-next-line @stylistic/semi
 let compiledModule = null
-/** @type {Map<number, {source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, prepared: object|null}>} */
+/** @type {Map<number, {source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, envelopeHashes: number, prepared: object|null, configuredFastLevel: number}>} */
 const contextBuffers = new Map();
+/** @type {Array<{dictionary: Uint8Array, byteLength: number, level: number, pointer: number}>} */
+const cdictCache = [];
+/** @type {Array<{dictionary: Uint8Array, byteLength: number, pointer: number}>} */
+const ddictCache = [];
+const MAX_CACHED_DICTS = 8;
+const MIN_CACHED_DICT_BYTES = 1024;
+const MAX_RETAINED_DECODE_BUFFER_BYTES = 4 * 1024 * 1024;
 const TERM_CONTENT_BLOCK_ENVELOPE_BYTES = 12;
+const ZSTD_RESET_SESSION_AND_PARAMETERS = 3;
+const ZSTD_C_COMPRESSION_LEVEL = 100;
+const ZSTD_C_HASH_LOG = 102;
+const ZSTD_C_MIN_MATCH = 105;
+const FAST_BLOCK_HASH_LOG = 14;
+const FAST_BLOCK_MIN_MATCH = 7;
 
 /* eslint-disable @stylistic/semi */
 /**
@@ -118,18 +131,139 @@ function checkResult(code) {
 }
 
 /**
+ * @param {import('./zstd-simd-module.js').ZstdModule} module
+ * @param {Uint8Array} dictionary
+ * @param {number} level
+ * @returns {number}
+ */
+function getOrCreateCDict(module, dictionary, level) {
+    if (
+        typeof module._ZSTD_createCDict !== 'function' ||
+        typeof module._ZSTD_compress_usingCDict !== 'function' ||
+        dictionary.byteLength < MIN_CACHED_DICT_BYTES
+    ) {
+        return 0;
+    }
+    for (let i = 0; i < cdictCache.length; ++i) {
+        const entry = cdictCache[i];
+        if (entry.dictionary === dictionary && entry.byteLength === dictionary.byteLength && entry.level === level) {
+            if (i > 0) {
+                cdictCache.splice(i, 1);
+                cdictCache.unshift(entry);
+            }
+            return entry.pointer;
+        }
+    }
+    const dictPointer = module._malloc(dictionary.byteLength);
+    if (dictPointer === 0) { return 0; }
+    let pointer = 0;
+    try {
+        module.HEAPU8.set(dictionary, dictPointer);
+        pointer = module._ZSTD_createCDict(dictPointer, dictionary.byteLength, level);
+    } finally {
+        module._free(dictPointer);
+    }
+    if (pointer === 0) { return 0; }
+    cdictCache.unshift({dictionary, byteLength: dictionary.byteLength, level, pointer});
+    while (cdictCache.length > MAX_CACHED_DICTS) {
+        const evicted = cdictCache.pop();
+        if (typeof evicted !== 'undefined' && typeof module._ZSTD_freeCDict === 'function') {
+            module._ZSTD_freeCDict(evicted.pointer);
+        }
+    }
+    return pointer;
+}
+
+/**
+ * @param {import('./zstd-simd-module.js').ZstdModule} module
+ * @param {Uint8Array|null} dictionary
+ * @returns {number}
+ */
+function getOrCreateDDict(module, dictionary) {
+    if (
+        dictionary === null ||
+        typeof module._ZSTD_createDDict !== 'function' ||
+        typeof module._ZSTD_decompress_usingDDict !== 'function' ||
+        dictionary.byteLength < MIN_CACHED_DICT_BYTES
+    ) {
+        return 0;
+    }
+    for (let i = 0; i < ddictCache.length; ++i) {
+        const entry = ddictCache[i];
+        if (entry.dictionary === dictionary && entry.byteLength === dictionary.byteLength) {
+            if (i > 0) {
+                ddictCache.splice(i, 1);
+                ddictCache.unshift(entry);
+            }
+            return entry.pointer;
+        }
+    }
+    const dictPointer = module._malloc(dictionary.byteLength);
+    if (dictPointer === 0) { return 0; }
+    let pointer = 0;
+    try {
+        module.HEAPU8.set(dictionary, dictPointer);
+        pointer = module._ZSTD_createDDict(dictPointer, dictionary.byteLength);
+    } finally {
+        module._free(dictPointer);
+    }
+    if (pointer === 0) { return 0; }
+    ddictCache.unshift({dictionary, byteLength: dictionary.byteLength, pointer});
+    while (ddictCache.length > MAX_CACHED_DICTS) {
+        const evicted = ddictCache.pop();
+        if (typeof evicted !== 'undefined' && typeof module._ZSTD_freeDDict === 'function') {
+            module._ZSTD_freeDDict(evicted.pointer);
+        }
+    }
+    return pointer;
+}
+
+/**
+ * @param {import('./zstd-simd-module.js').ZstdModule} module
+ * @param {number} context
+ * @param {{configuredFastLevel: number}} buffers
+ * @param {number} level
+ * @returns {boolean}
+ */
+function configureFastDictlessContext(module, context, buffers, level) {
+    if (
+        level > -4 ||
+        typeof module._ZSTD_CCtx_reset !== 'function' ||
+        typeof module._ZSTD_CCtx_setParameter !== 'function' ||
+        typeof module._ZSTD_compress2 !== 'function'
+    ) {
+        buffers.configuredFastLevel = 0;
+        return false;
+    }
+    if (buffers.configuredFastLevel === level) {
+        return true;
+    }
+    if (
+        module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) !== 0 ||
+        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) !== 0 ||
+        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, FAST_BLOCK_HASH_LOG)) !== 0 ||
+        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) !== 0
+    ) {
+        buffers.configuredFastLevel = 0;
+        return false;
+    }
+    buffers.configuredFastLevel = level;
+    return true;
+}
+
+/**
  * @param {number} context
  * @param {number} sourceSize
  * @param {number} destinationSize
  * @param {number} dictionarySize
- * @returns {{source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, prepared: object|null}}
+ * @returns {{source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, envelopeHashes: number, prepared: object|null, configuredFastLevel: number}}
  * @throws {Error} If a required buffer cannot be allocated.
  */
 function ensureContextBuffers(context, sourceSize, destinationSize, dictionarySize) {
     const module = getModule();
     let buffers = contextBuffers.get(context);
     if (typeof buffers === 'undefined') {
-        buffers = {source: 0, sourceCapacity: 0, destination: 0, destinationCapacity: 0, dictionary: 0, dictionaryCapacity: 0, prepared: null};
+        buffers = {source: 0, sourceCapacity: 0, destination: 0, destinationCapacity: 0, dictionary: 0, dictionaryCapacity: 0, envelopeHashes: 0, prepared: null, configuredFastLevel: 0};
         contextBuffers.set(context, buffers);
     }
     // Invalidate the previous operation before any copy, free or allocation.
@@ -171,6 +305,7 @@ function releaseContextBuffers(context) {
     if (buffers.source !== 0) { module._free(buffers.source); }
     if (buffers.destination !== 0) { module._free(buffers.destination); }
     if (buffers.dictionary !== 0) { module._free(buffers.dictionary); }
+    if (buffers.envelopeHashes !== 0) { module._free(buffers.envelopeHashes); }
     contextBuffers.delete(context);
 }
 
@@ -262,22 +397,58 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
     if (!Number.isSafeInteger(destinationSize)) {
         throw new RangeError('Zstd output buffer size exceeds the safe integer range');
     }
-    const buffers = ensureContextBuffers(context, content.byteLength, destinationSize, dictionary.byteLength);
+    const cdict = getOrCreateCDict(module, dictionary, level);
+    const useCompressCCtx = cdict === 0 && dictionary.byteLength === 0 && typeof module._ZSTD_compressCCtx === 'function';
+    const rawDictionaryBytes = cdict !== 0 || useCompressCCtx ? 0 : dictionary.byteLength;
+    const buffers = ensureContextBuffers(context, content.byteLength, destinationSize, rawDictionaryBytes);
     module.HEAPU8.set(content, buffers.source);
-    module.HEAPU8.set(dictionary, buffers.dictionary);
-    if (prefixBytes > 0) {
+    if (rawDictionaryBytes > 0) {
+        module.HEAPU8.set(dictionary, buffers.dictionary);
+    }
+    if (prefixBytes > 0 && !writeBlockEnvelope) {
         module.HEAPU8.fill(0, buffers.destination, buffers.destination + prefixBytes);
     }
-    const size = module._ZSTD_compress_usingDict(
-        context,
-        buffers.destination + prefixBytes,
-        buffers.destinationCapacity - prefixBytes,
-        buffers.source,
-        content.byteLength,
-        buffers.dictionary,
-        dictionary.byteLength,
-        level,
-    );
+    const useFastCompress2 = useCompressCCtx && configureFastDictlessContext(module, context, buffers, level);
+    if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
+    let size;
+    if (cdict !== 0) {
+        size = /** @type {NonNullable<typeof module._ZSTD_compress_usingCDict>} */ (module._ZSTD_compress_usingCDict)(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            buffers.source,
+            content.byteLength,
+            cdict,
+        );
+    } else if (useFastCompress2) {
+        size = /** @type {NonNullable<typeof module._ZSTD_compress2>} */ (module._ZSTD_compress2)(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            buffers.source,
+            content.byteLength,
+        );
+    } else if (useCompressCCtx) {
+        size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            buffers.source,
+            content.byteLength,
+            level,
+        );
+    } else {
+        size = module._ZSTD_compress_usingDict(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            buffers.source,
+            content.byteLength,
+            buffers.dictionary,
+            dictionary.byteLength,
+            level,
+        );
+    }
     checkResult(size);
     if (writeBlockEnvelope && module._manabitan_write_block_envelope(buffers.destination, prefixBytes + size) !== 1) {
         throw new Error('Failed to write Zstd block integrity envelope');
@@ -328,6 +499,60 @@ export function compressSpansUsingDictWithPrefix(
 }
 
 /**
+ * @param {Uint8Array} heap
+ * @param {number} sourcePointer
+ * @param {Uint8Array} source
+ * @param {Uint32Array} sourceOffsets
+ * @param {Uint32Array} sourceLengths
+ * @param {number} contentBytes
+ * @param {boolean} useAlignedSharedCopy
+ * @throws {RangeError} If any source span is out of bounds or does not sum to contentBytes.
+ */
+function gatherSpansIntoHeap(heap, sourcePointer, source, sourceOffsets, sourceLengths, contentBytes, useAlignedSharedCopy) {
+    let outputOffset = 0;
+    for (let i = 0; i < sourceOffsets.length;) {
+        const runOffset = sourceOffsets[i];
+        let runLength = 0;
+        let runSpanCount = 0;
+        let runEnd = runOffset;
+        do {
+            const sourceOffset = sourceOffsets[i];
+            const sourceLength = sourceLengths[i];
+            if (sourceOffset > source.byteLength || sourceLength > source.byteLength - sourceOffset) {
+                throw new RangeError(`Zstd source span ${i} is out of bounds`);
+            }
+            if (sourceLength > contentBytes - outputOffset - runLength) {
+                throw new RangeError(`Zstd source span ${i} exceeds the gathered content size`);
+            }
+            if (runSpanCount > 0 && sourceOffset !== runEnd) {
+                break;
+            }
+            runLength += sourceLength;
+            runEnd = sourceOffset + sourceLength;
+            ++runSpanCount;
+            ++i;
+        } while (i < sourceOffsets.length);
+        const destinationOffset = sourcePointer + outputOffset;
+        const prefix = useAlignedSharedCopy && runLength >= 1024 ?
+            (heap.byteOffset + destinationOffset - source.byteOffset - runOffset) & 7 :
+            0;
+        if (prefix === 0) {
+            heap.set(source.subarray(runOffset, runOffset + runLength), destinationOffset);
+        } else {
+            // Keep the immutable source in bounds, align the shared bulk copy,
+            // then shift only private bytes. No padding or extra buffer is needed.
+            heap.set(source.subarray(runOffset + prefix, runOffset + runLength), destinationOffset);
+            heap.copyWithin(destinationOffset + prefix, destinationOffset, destinationOffset + runLength - prefix);
+            heap.set(source.subarray(runOffset, runOffset + prefix), destinationOffset);
+        }
+        outputOffset += runLength;
+    }
+    if (outputOffset !== contentBytes) {
+        throw new RangeError(`Zstd gathered ${outputOffset} bytes; expected ${contentBytes}`);
+    }
+}
+
+/**
  * Gathers source spans into retained WASM memory without starting compression.
  * Once this returns, callers may safely release or reuse the source bytes.
  * @param {number} context
@@ -339,7 +564,7 @@ export function compressSpansUsingDictWithPrefix(
  * @param {number} prefixBytes
  * @param {number} [level=3]
  * @param {boolean} [writeBlockEnvelope=false]
- * @returns {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, contentBytes: number, dictionaryBytes: number, prefixBytes: number, level: number, writeBlockEnvelope: boolean}}
+ * @returns {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, contentBytes: number, dictionary: Uint8Array, useCompressCCtx: boolean, prefixBytes: number, level: number, writeBlockEnvelope: boolean}}
  * @throws {Error} If a span is invalid or allocation fails.
  */
 export function prepareSpanCompression(
@@ -382,86 +607,251 @@ export function prepareSpanCompression(
     if (sourceSize > 0xffffffff) {
         throw new RangeError('Zstd source allocation exceeds the WASM address range');
     }
-    const buffers = ensureContextBuffers(context, sourceSize, destinationSize, dictionary.byteLength);
+    const useCompressCCtx = dictionary.byteLength === 0 && typeof module._ZSTD_compressCCtx === 'function';
+    const buffers = ensureContextBuffers(context, sourceSize, destinationSize, 0);
     const heap = module.HEAPU8;
     // Align the first contiguous run by choosing an address within the retained
     // allocation. Later runs may require a different alignment.
     const sourcePointer = buffers.source + (
         useAlignedSharedCopy ? (source.byteOffset + sourceOffsets[0] - heap.byteOffset - buffers.source) & 7 : 0
     );
-    let outputOffset = 0;
-    for (let i = 0; i < sourceOffsets.length;) {
-        const runOffset = sourceOffsets[i];
-        let runLength = 0;
-        let runSpanCount = 0;
-        let runEnd = runOffset;
-        do {
-            const sourceOffset = sourceOffsets[i];
-            const sourceLength = sourceLengths[i];
-            if (sourceOffset > source.byteLength || sourceLength > source.byteLength - sourceOffset) {
-                throw new RangeError(`Zstd source span ${i} is out of bounds`);
-            }
-            if (sourceLength > contentBytes - outputOffset - runLength) {
-                throw new RangeError(`Zstd source span ${i} exceeds the gathered content size`);
-            }
-            if (runSpanCount > 0 && sourceOffset !== runEnd) {
-                break;
-            }
-            runLength += sourceLength;
-            runEnd = sourceOffset + sourceLength;
-            ++runSpanCount;
-            ++i;
-        } while (i < sourceOffsets.length);
-        const destinationOffset = sourcePointer + outputOffset;
-        const prefix = useAlignedSharedCopy && runLength >= 1024 ?
-            (heap.byteOffset + destinationOffset - source.byteOffset - runOffset) & 7 :
-            0;
-        if (prefix === 0) {
-            heap.set(source.subarray(runOffset, runOffset + runLength), destinationOffset);
-        } else {
-            // Keep the immutable source in bounds, align the shared bulk copy,
-            // then shift only private bytes. No padding or extra buffer is needed.
-            heap.set(source.subarray(runOffset + prefix, runOffset + runLength), destinationOffset);
-            heap.copyWithin(destinationOffset + prefix, destinationOffset, destinationOffset + runLength - prefix);
-            heap.set(source.subarray(runOffset, runOffset + prefix), destinationOffset);
-        }
-        outputOffset += runLength;
-    }
-    if (outputOffset !== contentBytes) {
-        throw new RangeError(`Zstd gathered ${outputOffset} bytes; expected ${contentBytes}`);
-    }
-    module.HEAPU8.set(dictionary, buffers.dictionary);
-    if (prefixBytes > 0) {
+    gatherSpansIntoHeap(heap, sourcePointer, source, sourceOffsets, sourceLengths, contentBytes, useAlignedSharedCopy);
+    if (prefixBytes > 0 && !writeBlockEnvelope) {
         module.HEAPU8.fill(0, buffers.destination, buffers.destination + prefixBytes);
     }
-    const prepared = {context, buffers, sourcePointer, contentBytes, dictionaryBytes: dictionary.byteLength, prefixBytes, level, writeBlockEnvelope};
+    const prepared = {context, buffers, sourcePointer, contentBytes, dictionary, useCompressCCtx, prefixBytes, level, writeBlockEnvelope};
     buffers.prepared = prepared;
     return prepared;
 }
 
 /**
- * @param {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, contentBytes: number, dictionaryBytes: number, prefixBytes: number, level: number, writeBlockEnvelope: boolean}} prepared
+ * Gathers multiple contiguous blocks of spans into retained WASM memory in one pass.
+ * Once this returns, callers may safely release or reuse the source bytes.
+ * @param {number} context
+ * @param {Uint8Array} source
+ * @param {Uint32Array} sourceOffsets
+ * @param {Uint32Array} sourceLengths
+ * @param {Uint32Array} blockLengths
+ * @param {Uint8Array} dictionary
+ * @param {number} prefixBytes
+ * @param {number} [level=3]
+ * @param {boolean} [writeBlockEnvelope=false]
+ * @returns {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, blockLengths: Uint32Array, dictionary: Uint8Array, useCompressCCtx: boolean, prefixBytes: number, level: number, writeBlockEnvelope: boolean}}
+ * @throws {Error} If a span or block length is invalid or allocation fails.
+ */
+export function prepareBatchSpanCompression(
+    context,
+    source,
+    sourceOffsets,
+    sourceLengths,
+    blockLengths,
+    dictionary,
+    prefixBytes,
+    level = 3,
+    writeBlockEnvelope = false,
+) {
+    if (sourceOffsets.length !== sourceLengths.length) {
+        throw new RangeError('Zstd source span offsets and lengths must have equal sizes');
+    }
+    if (blockLengths.length === 0) {
+        throw new RangeError('Zstd batch compression requires at least one block');
+    }
+    if (!Number.isSafeInteger(prefixBytes) || prefixBytes < 0) {
+        throw new RangeError('Zstd output prefix must be a non-negative safe integer');
+    }
+    if (writeBlockEnvelope && prefixBytes !== TERM_CONTENT_BLOCK_ENVELOPE_BYTES) {
+        throw new RangeError('Zstd block integrity envelope requires a 12-byte prefix');
+    }
+    const module = getModule();
+    let totalContentBytes = 0;
+    let totalDestinationSize = 0;
+    const copiedBlockLengths = Uint32Array.from(blockLengths);
+    for (let i = 0; i < copiedBlockLengths.length; ++i) {
+        const blockLength = copiedBlockLengths[i];
+        totalContentBytes += blockLength;
+        const blockBound = module._ZSTD_compressBound(blockLength);
+        totalDestinationSize += blockBound + prefixBytes;
+        if (!Number.isSafeInteger(totalContentBytes) || !Number.isSafeInteger(totalDestinationSize)) {
+            throw new RangeError('Zstd batch buffer size exceeds the safe integer range');
+        }
+    }
+    const useAlignedSharedCopy = (
+        totalContentBytes >= 1024 &&
+        sourceOffsets.length > 0 &&
+        typeof SharedArrayBuffer !== 'undefined' &&
+        source.buffer instanceof SharedArrayBuffer &&
+        !(module.HEAPU8.buffer instanceof SharedArrayBuffer)
+    );
+    const sourceSize = totalContentBytes + (useAlignedSharedCopy ? 7 : 0);
+    if (sourceSize > 0xffffffff || totalDestinationSize > 0xffffffff) {
+        throw new RangeError('Zstd batch allocation exceeds the WASM address range');
+    }
+    const useCompressCCtx = dictionary.byteLength === 0 && typeof module._ZSTD_compressCCtx === 'function';
+    const buffers = ensureContextBuffers(context, sourceSize, totalDestinationSize, 0);
+    const heap = module.HEAPU8;
+    const sourcePointer = buffers.source + (
+        useAlignedSharedCopy ? (source.byteOffset + sourceOffsets[0] - heap.byteOffset - buffers.source) & 7 : 0
+    );
+    gatherSpansIntoHeap(heap, sourcePointer, source, sourceOffsets, sourceLengths, totalContentBytes, useAlignedSharedCopy);
+    const prepared = {
+        context,
+        buffers,
+        sourcePointer,
+        blockLengths: copiedBlockLengths,
+        dictionary,
+        useCompressCCtx,
+        prefixBytes,
+        level,
+        writeBlockEnvelope,
+    };
+    buffers.prepared = prepared;
+    return prepared;
+}
+
+/**
+ * @param {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, blockLengths: Uint32Array, dictionary: Uint8Array, useCompressCCtx: boolean, prefixBytes: number, level: number, writeBlockEnvelope: boolean}} prepared
+ * @returns {{bytes: Uint8Array<ArrayBuffer>, blockCompressedLengths: Uint32Array<ArrayBuffer>}}
+ * @throws {Error} If the prepared buffers are stale or compression fails.
+ */
+export function finishPreparedBatchSpanCompression(prepared) {
+    const {context, buffers, sourcePointer, blockLengths, dictionary, useCompressCCtx, prefixBytes, level, writeBlockEnvelope} = prepared;
+    const module = getModule();
+    if (contextBuffers.get(context) !== buffers || buffers.prepared !== prepared) {
+        throw new Error('Prepared Zstd batch span buffers are no longer active');
+    }
+    buffers.prepared = null;
+    const dictionaryBytes = dictionary.byteLength;
+    const cdict = dictionaryBytes > 0 ? getOrCreateCDict(module, dictionary, level) : 0;
+    if (cdict === 0 && dictionaryBytes > 0) {
+        ensureContextBuffers(context, 0, 0, dictionaryBytes);
+        module.HEAPU8.set(dictionary, buffers.dictionary);
+    }
+    const blockCompressedLengths = new Uint32Array(blockLengths.length);
+    const destinationEnd = buffers.destination + buffers.destinationCapacity;
+    let sourceCursor = sourcePointer;
+    let destinationCursor = buffers.destination;
+    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level);
+    if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
+    for (let i = 0; i < blockLengths.length; ++i) {
+        const blockLength = blockLengths[i];
+        const remainingCapacity = destinationEnd - destinationCursor - prefixBytes;
+        if (prefixBytes > 0 && !writeBlockEnvelope) {
+            module.HEAPU8.fill(0, destinationCursor, destinationCursor + prefixBytes);
+        }
+        let size;
+        if (cdict !== 0) {
+            size = /** @type {NonNullable<typeof module._ZSTD_compress_usingCDict>} */ (module._ZSTD_compress_usingCDict)(
+                context,
+                destinationCursor + prefixBytes,
+                remainingCapacity,
+                sourceCursor,
+                blockLength,
+                cdict,
+            );
+        } else if (useFastCompress2) {
+            size = /** @type {NonNullable<typeof module._ZSTD_compress2>} */ (module._ZSTD_compress2)(
+                context,
+                destinationCursor + prefixBytes,
+                remainingCapacity,
+                sourceCursor,
+                blockLength,
+            );
+        } else if (useCompressCCtx) {
+            size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
+                context,
+                destinationCursor + prefixBytes,
+                remainingCapacity,
+                sourceCursor,
+                blockLength,
+                level,
+            );
+        } else {
+            size = module._ZSTD_compress_usingDict(
+                context,
+                destinationCursor + prefixBytes,
+                remainingCapacity,
+                sourceCursor,
+                blockLength,
+                buffers.dictionary,
+                dictionaryBytes,
+                level,
+            );
+        }
+        checkResult(size);
+        const totalBlockBytes = prefixBytes + size;
+        if (writeBlockEnvelope && module._manabitan_write_block_envelope(destinationCursor, totalBlockBytes) !== 1) {
+            throw new Error('Failed to write Zstd block integrity envelope');
+        }
+        blockCompressedLengths[i] = totalBlockBytes;
+        sourceCursor += blockLength;
+        destinationCursor += totalBlockBytes;
+    }
+    return {
+        bytes: module.HEAPU8.slice(buffers.destination, destinationCursor),
+        blockCompressedLengths,
+    };
+}
+
+/**
+ * @param {{context: number, buffers: ReturnType<typeof ensureContextBuffers>, sourcePointer: number, contentBytes: number, dictionary: Uint8Array, useCompressCCtx: boolean, prefixBytes: number, level: number, writeBlockEnvelope: boolean}} prepared
  * @returns {Uint8Array}
  * @throws {Error} If the prepared buffers are stale or compression fails.
  */
 export function finishPreparedSpanCompression(prepared) {
-    const {context, buffers, sourcePointer, contentBytes, dictionaryBytes, prefixBytes, level, writeBlockEnvelope} = prepared;
+    const {context, buffers, sourcePointer, contentBytes, dictionary, useCompressCCtx, prefixBytes, level, writeBlockEnvelope} = prepared;
     const module = getModule();
     if (contextBuffers.get(context) !== buffers || buffers.prepared !== prepared) {
         throw new Error('Prepared Zstd span buffers are no longer active');
     }
     // A failed compression or envelope write must not leave a reusable handle.
     buffers.prepared = null;
-    const size = module._ZSTD_compress_usingDict(
-        context,
-        buffers.destination + prefixBytes,
-        buffers.destinationCapacity - prefixBytes,
-        sourcePointer,
-        contentBytes,
-        buffers.dictionary,
-        dictionaryBytes,
-        level,
-    );
+    const dictionaryBytes = dictionary.byteLength;
+    const cdict = dictionaryBytes > 0 ? getOrCreateCDict(module, dictionary, level) : 0;
+    if (cdict === 0 && dictionaryBytes > 0) {
+        ensureContextBuffers(context, 0, 0, dictionaryBytes);
+        module.HEAPU8.set(dictionary, buffers.dictionary);
+    }
+    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level);
+    if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
+    let size;
+    if (cdict !== 0) {
+        size = /** @type {NonNullable<typeof module._ZSTD_compress_usingCDict>} */ (module._ZSTD_compress_usingCDict)(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            sourcePointer,
+            contentBytes,
+            cdict,
+        );
+    } else if (useFastCompress2) {
+        size = /** @type {NonNullable<typeof module._ZSTD_compress2>} */ (module._ZSTD_compress2)(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            sourcePointer,
+            contentBytes,
+        );
+    } else if (useCompressCCtx && level <= -4) {
+        size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            sourcePointer,
+            contentBytes,
+            level,
+        );
+    } else {
+        size = module._ZSTD_compress_usingDict(
+            context,
+            buffers.destination + prefixBytes,
+            buffers.destinationCapacity - prefixBytes,
+            sourcePointer,
+            contentBytes,
+            buffers.dictionary,
+            dictionaryBytes,
+            level,
+        );
+    }
     checkResult(size);
     if (writeBlockEnvelope && module._manabitan_write_block_envelope(buffers.destination, prefixBytes + size) !== 1) {
         throw new Error('Failed to write Zstd block integrity envelope');
@@ -484,6 +874,7 @@ export function decompress(content, options = {}) {
         null,
         options.defaultHeapSize ?? 1024 * 1024,
         options.maxOutputSize ?? null,
+        false,
     );
 }
 
@@ -491,7 +882,7 @@ export function decompress(content, options = {}) {
  * @param {number} context
  * @param {Uint8Array} content
  * @param {Uint8Array|null} dictionary A null dictionary reuses the context for ordinary frames.
- * @param {{defaultHeapSize?: number, maxOutputSize?: number}} [options]
+ * @param {{defaultHeapSize?: number, maxOutputSize?: number, verifyEnvelope?: boolean}} [options]
  * @returns {Uint8Array}
  */
 export function decompressUsingDict(context, content, dictionary, options = {}) {
@@ -501,6 +892,7 @@ export function decompressUsingDict(context, content, dictionary, options = {}) 
         dictionary,
         options.defaultHeapSize ?? 1024 * 1024,
         options.maxOutputSize ?? null,
+        options.verifyEnvelope === true,
     );
 }
 
@@ -510,16 +902,75 @@ export function decompressUsingDict(context, content, dictionary, options = {}) 
  * @param {Uint8Array|null} dictionary
  * @param {number} defaultHeapSize
  * @param {number|null} maxOutputSize
+ * @param {boolean} verifyEnvelope
  * @returns {Uint8Array}
  * @throws {Error} If the frame is invalid or allocation or decompression fails.
  */
-function decompressUsingContext(context, content, dictionary, defaultHeapSize, maxOutputSize) {
+function decompressUsingContext(context, content, dictionary, defaultHeapSize, maxOutputSize, verifyEnvelope) {
     const module = getModule();
-    const source = module._malloc(content.byteLength);
-    if (source === 0) { throw new Error('Failed to allocate Zstd input buffer'); }
+    if (verifyEnvelope && typeof module._manabitan_verify_block_envelope !== 'function') {
+        throw new Error('Native Zstd block envelope verification is unavailable');
+    }
+    const useRetainedBuffers = (
+        verifyEnvelope &&
+        context !== 0 &&
+        typeof module._ZSTD_decompress_usingDDict === 'function' &&
+        content.byteLength <= MAX_RETAINED_DECODE_BUFFER_BYTES
+    );
+    let source = 0;
+    let ownsSource = false;
+    let buffers = null;
+    if (useRetainedBuffers) {
+        buffers = ensureContextBuffers(context, content.byteLength, 0, 0);
+        source = buffers.source;
+    } else {
+        source = module._malloc(content.byteLength);
+        if (source === 0) { throw new Error('Failed to allocate Zstd input buffer'); }
+        ownsSource = true;
+    }
     try {
         module.HEAPU8.set(content, source);
-        const frameSizeValue = module._ZSTD_getFrameContentSize(source, content.byteLength);
+        let frameSource = source;
+        let frameLength = content.byteLength;
+        if (verifyEnvelope) {
+            let hashesPointer = 0;
+            let ownsHashes = false;
+            if (buffers !== null) {
+                if (buffers.envelopeHashes === 0) {
+                    buffers.envelopeHashes = module._malloc(16);
+                }
+                hashesPointer = buffers.envelopeHashes;
+            } else {
+                hashesPointer = module._malloc(16);
+                ownsHashes = hashesPointer !== 0;
+            }
+            try {
+                const status = /** @type {NonNullable<typeof module._manabitan_verify_block_envelope>} */ (
+                    module._manabitan_verify_block_envelope
+                )(source, content.byteLength, hashesPointer);
+                if (status !== 1) {
+                    const error = new Error(
+                        status === 0 ?
+                            'Term content block checksum does not match its stored payload' :
+                            'Term content block checksum envelope is invalid',
+                    );
+                    Reflect.set(error, 'envelopeError', status === 0 ? 'checksum-mismatch' : 'invalid');
+                    if (status === 0 && hashesPointer !== 0) {
+                        const view = new DataView(module.HEAPU8.buffer, module.HEAPU8.byteOffset + hashesPointer, 16);
+                        Reflect.set(error, 'expectedHash1', view.getUint32(0, true));
+                        Reflect.set(error, 'expectedHash2', view.getUint32(4, true));
+                        Reflect.set(error, 'actualHash1', view.getUint32(8, true));
+                        Reflect.set(error, 'actualHash2', view.getUint32(12, true));
+                    }
+                    throw error;
+                }
+            } finally {
+                if (ownsHashes) { module._free(hashesPointer); }
+            }
+            frameSource = source + TERM_CONTENT_BLOCK_ENVELOPE_BYTES;
+            frameLength = content.byteLength - TERM_CONTENT_BLOCK_ENVELOPE_BYTES;
+        }
+        const frameSizeValue = module._ZSTD_getFrameContentSize(frameSource, frameLength);
         const frameSize = typeof frameSizeValue === 'bigint' ? Number(frameSizeValue) : frameSizeValue;
         const outputSize = frameSize < 0 ? defaultHeapSize : frameSize;
         if (!Number.isSafeInteger(outputSize) || outputSize <= 0) {
@@ -539,33 +990,58 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
                 `Zstd frame output size ${outputSize} exceeds configured output limit ${maxOutputSize}`,
             );
         }
-        const destination = module._malloc(outputSize);
-        if (destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
+        let destination = 0;
+        let ownsDestination = false;
+        if (buffers !== null && outputSize <= MAX_RETAINED_DECODE_BUFFER_BYTES) {
+            if (buffers.destinationCapacity < outputSize) {
+                if (buffers.destination !== 0) { module._free(buffers.destination); }
+                buffers.destination = 0;
+                buffers.destinationCapacity = 0;
+                buffers.destination = module._malloc(outputSize);
+                if (buffers.destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
+                buffers.destinationCapacity = outputSize;
+            }
+            destination = buffers.destination;
+        } else {
+            destination = module._malloc(outputSize);
+            if (destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
+            ownsDestination = true;
+        }
         let dictionaryPointer = 0;
         try {
-            dictionaryPointer = dictionary === null ? 0 : module._malloc(dictionary.byteLength);
-            if (dictionary !== null && dictionaryPointer === 0) {
-                throw new Error('Failed to allocate Zstd dictionary buffer');
-            }
-            if (dictionary !== null) { module.HEAPU8.set(dictionary, dictionaryPointer); }
-            const size = dictionary === null && context === 0 ?
-                module._ZSTD_decompress(destination, outputSize, source, content.byteLength) :
-                module._ZSTD_decompress_usingDict(
+            const ddict = verifyEnvelope && context !== 0 ? getOrCreateDDict(module, dictionary) : 0;
+            let size;
+            if (ddict !== 0) {
+                size = /** @type {NonNullable<typeof module._ZSTD_decompress_usingDDict>} */ (
+                    module._ZSTD_decompress_usingDDict
+                )(context, destination, outputSize, frameSource, frameLength, ddict);
+            } else if (verifyEnvelope && dictionary === null && context !== 0 && typeof module._ZSTD_decompressDCtx === 'function') {
+                size = module._ZSTD_decompressDCtx(context, destination, outputSize, frameSource, frameLength);
+            } else if (dictionary === null && context === 0) {
+                size = module._ZSTD_decompress(destination, outputSize, frameSource, frameLength);
+            } else {
+                dictionaryPointer = dictionary === null ? 0 : module._malloc(dictionary.byteLength);
+                if (dictionary !== null && dictionaryPointer === 0) {
+                    throw new Error('Failed to allocate Zstd dictionary buffer');
+                }
+                if (dictionary !== null) { module.HEAPU8.set(dictionary, dictionaryPointer); }
+                size = module._ZSTD_decompress_usingDict(
                     context,
                     destination,
                     outputSize,
-                    source,
-                    content.byteLength,
+                    frameSource,
+                    frameLength,
                     dictionaryPointer,
                     dictionary === null ? 0 : dictionary.byteLength,
                 );
+            }
             checkResult(size);
             return module.HEAPU8.slice(destination, destination + size);
         } finally {
             if (dictionaryPointer !== 0) { module._free(dictionaryPointer); }
-            module._free(destination);
+            if (ownsDestination) { module._free(destination); }
         }
     } finally {
-        module._free(source);
+        if (ownsSource) { module._free(source); }
     }
 }

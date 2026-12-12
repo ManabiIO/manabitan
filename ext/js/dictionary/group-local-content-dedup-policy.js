@@ -15,12 +15,14 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {acquireNativeBloomAccelerator} from './term-lookup-native-validation.js';
+
 export const GROUP_LOCAL_CONTENT_DEDUP_LIMITS = Object.freeze({
-    bloomBits: 1 << 24,
+    bloomBits: 1 << 25,
     duplicateMaxBytes: 2 * 1024 * 1024,
     duplicateRatioDenominator: 50,
-    journalMaxEntries: 524288,
-    journalMaxBytes: 10 * 1024 * 1024,
+    journalMaxEntries: 2 * 1024 * 1024,
+    journalMaxBytes: 44 * 1024 * 1024,
     journalMaxGroups: 512,
 });
 
@@ -71,6 +73,10 @@ export class GroupLocalContentDedupPolicy {
         }
         /** @type {Uint32Array|null} */
         this._words = null;
+        /** @type {import('./term-lookup-native-validation.js').NativeBloomAccelerator|null} */
+        this._bloomAccelerator = null;
+        /** @type {boolean} */
+        this._bloomActive = false;
         /** @type {JournalGroup[]} */
         this._groups = [];
         /** @type {number} */
@@ -125,19 +131,119 @@ export class GroupLocalContentDedupPolicy {
         }
         const hash1s = new Uint32Array(count);
         const hash2s = new Uint32Array(count);
-        const ownedLengths = new Uint32Array(lengths);
+        const ownedLengths = new Uint32Array(count);
+        const words = this._words;
+        const bloomAccelerator = this._bloomAccelerator;
+        const wordCount = this._limits.bloomBits >>> 5;
+        const metadataLength = metadata.length;
+        if (compactMetadata && count * 4 > metadataLength) {
+            throw new RangeError('Group-local canonical metadata is incomplete');
+        }
         let rawBytes = 0;
         let possibleDuplicateBytes = 0;
-        for (let index = 0; index < count; ++index) {
-            const meta = (compactMetadata ? index : canonicalRows[index]) * 4;
-            if (meta + 3 >= metadata.length) { throw new RangeError('Group-local canonical metadata is incomplete'); }
-            const hash1 = metadata[meta + 2];
-            const hash2 = metadata[meta + 3];
-            const length = ownedLengths[index];
-            hash1s[index] = hash1;
-            hash2s[index] = hash2;
-            rawBytes += length;
-            if (this._mightContain(hash1, hash2, length)) { possibleDuplicateBytes += length; }
+        if (!this._bloomActive) {
+            if (compactMetadata) {
+                for (let index = 0, meta = 0; index < count; ++index, meta += 4) {
+                    const length = lengths[index];
+                    hash1s[index] = metadata[meta + 2];
+                    hash2s[index] = metadata[meta + 3];
+                    ownedLengths[index] = length;
+                    rawBytes += length;
+                }
+            } else {
+                for (let index = 0; index < count; ++index) {
+                    const meta = canonicalRows[index] * 4;
+                    if (meta + 3 >= metadataLength) { throw new RangeError('Group-local canonical metadata is incomplete'); }
+                    const length = lengths[index];
+                    hash1s[index] = metadata[meta + 2];
+                    hash2s[index] = metadata[meta + 3];
+                    ownedLengths[index] = length;
+                    rawBytes += length;
+                }
+            }
+        } else if (bloomAccelerator !== null) {
+            if (compactMetadata) {
+                for (let index = 0, meta = 0; index < count; ++index, meta += 4) {
+                    hash1s[index] = metadata[meta + 2];
+                    hash2s[index] = metadata[meta + 3];
+                    ownedLengths[index] = lengths[index];
+                }
+            } else {
+                for (let index = 0; index < count; ++index) {
+                    const meta = canonicalRows[index] * 4;
+                    if (meta + 3 >= metadataLength) { throw new RangeError('Group-local canonical metadata is incomplete'); }
+                    hash1s[index] = metadata[meta + 2];
+                    hash2s[index] = metadata[meta + 3];
+                    ownedLengths[index] = lengths[index];
+                }
+            }
+            ({rawBytes, possibleDuplicateBytes} = bloomAccelerator.probe(hash1s, hash2s, ownedLengths));
+        } else if (words !== null && wordCount >= 2) {
+            // 64-bit single-cache-line blocked Bloom filter (k=4) keeps probe
+            // memory accesses inside one adjacent pair of 32-bit words.
+            const pairMask = (wordCount - 1) & ~1;
+            if (compactMetadata) {
+                for (let index = 0, meta = 0; index < count; ++index, meta += 4) {
+                    const hash1 = metadata[meta + 2];
+                    const hash2 = metadata[meta + 3];
+                    const length = lengths[index];
+                    hash1s[index] = hash1;
+                    hash2s[index] = hash2;
+                    ownedLengths[index] = length;
+                    rawBytes += length;
+                    const first = hash1 ^ Math.imul(length, 0x9e3779b1);
+                    const second = hash2 ^ Math.imul(length, 0x85ebca6b);
+                    const wordIndex = (first >>> 5) & pairMask;
+                    const mask0 = (1 << (first & 31)) | (1 << (second & 31));
+                    if ((words[wordIndex] & mask0) === mask0) {
+                        const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                        if ((words[wordIndex + 1] & mask1) === mask1) {
+                            possibleDuplicateBytes += length;
+                        }
+                    }
+                }
+            } else {
+                for (let index = 0; index < count; ++index) {
+                    const meta = canonicalRows[index] * 4;
+                    if (meta + 3 >= metadataLength) { throw new RangeError('Group-local canonical metadata is incomplete'); }
+                    const hash1 = metadata[meta + 2];
+                    const hash2 = metadata[meta + 3];
+                    const length = lengths[index];
+                    hash1s[index] = hash1;
+                    hash2s[index] = hash2;
+                    ownedLengths[index] = length;
+                    rawBytes += length;
+                    const first = hash1 ^ Math.imul(length, 0x9e3779b1);
+                    const second = hash2 ^ Math.imul(length, 0x85ebca6b);
+                    const wordIndex = (first >>> 5) & pairMask;
+                    const mask0 = (1 << (first & 31)) | (1 << (second & 31));
+                    if ((words[wordIndex] & mask0) === mask0) {
+                        const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                        if ((words[wordIndex + 1] & mask1) === mask1) {
+                            possibleDuplicateBytes += length;
+                        }
+                    }
+                }
+            }
+        } else if (words !== null) {
+            const word = words[0];
+            for (let index = 0; index < count; ++index) {
+                const meta = (compactMetadata ? index : canonicalRows[index]) * 4;
+                if (meta + 3 >= metadataLength) { throw new RangeError('Group-local canonical metadata is incomplete'); }
+                const hash1 = metadata[meta + 2];
+                const hash2 = metadata[meta + 3];
+                const length = lengths[index];
+                hash1s[index] = hash1;
+                hash2s[index] = hash2;
+                ownedLengths[index] = length;
+                rawBytes += length;
+                const first = hash1 ^ Math.imul(length, 0x9e3779b1);
+                const step = (hash2 ^ Math.imul(length, 0x85ebca6b)) | 1;
+                const mask = (1 << (first & 31)) | (1 << ((first + step) & 31)) | (1 << ((first + (step << 1)) & 31));
+                if ((word & mask) === mask) {
+                    possibleDuplicateBytes += length;
+                }
+            }
         }
         const nextRawBytes = this._rawBytes + rawBytes;
         const nextPossibleBytes = this._possibleDuplicateBytes + possibleDuplicateBytes;
@@ -153,6 +259,88 @@ export class GroupLocalContentDedupPolicy {
         }
         const token = Object.freeze({});
         preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths: ownedLengths, rawBytes, possibleDuplicateBytes});
+        return token;
+    }
+
+    /**
+     * Admits privately owned worker-packed unique hash and length columns
+     * without scatter-reading row metadata or reallocating the columns.
+     * Callers must transfer ownership of these typed arrays and never mutate them.
+     * @param {Uint32Array} hash1s
+     * @param {Uint32Array} hash2s
+     * @param {Uint32Array} lengths
+     * @returns {object|null}
+     * @throws {RangeError} If columns or accumulated byte counts are invalid.
+     */
+    preparePrepacked(hash1s, hash2s, lengths) {
+        this._lastRejection = null;
+        if (this._global || this._discarded) {
+            this._lastRejection = 'global';
+            return null;
+        }
+        const count = lengths.length;
+        if (
+            count <= 0 || hash1s.length !== count || hash2s.length !== count ||
+            this._entries + count > this._limits.journalMaxEntries ||
+            this._journalBytes + count * 28 > this._limits.journalMaxBytes ||
+            this._groups.length >= this._limits.journalMaxGroups
+        ) {
+            this._lastRejection = 'journal-limit';
+            return null;
+        }
+        let rawBytes = 0;
+        let possibleDuplicateBytes = 0;
+        const wordCount = this._limits.bloomBits >>> 5;
+        if (!this._bloomActive) {
+            for (let index = 0; index < count; ++index) {
+                rawBytes += lengths[index];
+            }
+        } else if (this._bloomAccelerator !== null) {
+            ({rawBytes, possibleDuplicateBytes} = this._bloomAccelerator.probe(hash1s, hash2s, lengths));
+        } else if (this._words !== null && wordCount >= 2) {
+            const words = this._words;
+            const pairMask = (wordCount - 1) & ~1;
+            for (let index = 0; index < count; ++index) {
+                const length = lengths[index];
+                rawBytes += length;
+                const first = hash1s[index] ^ Math.imul(length, 0x9e3779b1);
+                const second = hash2s[index] ^ Math.imul(length, 0x85ebca6b);
+                const wordIndex = (first >>> 5) & pairMask;
+                const mask0 = (1 << (first & 31)) | (1 << (second & 31));
+                if ((words[wordIndex] & mask0) === mask0) {
+                    const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                    if ((words[wordIndex + 1] & mask1) === mask1) {
+                        possibleDuplicateBytes += length;
+                    }
+                }
+            }
+        } else if (this._words !== null) {
+            const word = this._words[0];
+            for (let index = 0; index < count; ++index) {
+                const length = lengths[index];
+                rawBytes += length;
+                const first = hash1s[index] ^ Math.imul(length, 0x9e3779b1);
+                const step = (hash2s[index] ^ Math.imul(length, 0x85ebca6b)) | 1;
+                const mask = (1 << (first & 31)) | (1 << ((first + step) & 31)) | (1 << ((first + (step << 1)) & 31));
+                if ((word & mask) === mask) {
+                    possibleDuplicateBytes += length;
+                }
+            }
+        }
+        const nextRawBytes = this._rawBytes + rawBytes;
+        const nextPossibleBytes = this._possibleDuplicateBytes + possibleDuplicateBytes;
+        if (!Number.isSafeInteger(nextRawBytes) || !Number.isSafeInteger(nextPossibleBytes)) {
+            throw new RangeError('Group-local raw-byte total is too large');
+        }
+        if (
+            nextPossibleBytes > this._limits.duplicateMaxBytes ||
+            nextPossibleBytes > Math.floor(nextRawBytes / (this._limits.duplicateRatioDenominator + 1))
+        ) {
+            this._lastRejection = 'duplicate-limit';
+            return null;
+        }
+        const token = Object.freeze({});
+        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths, rawBytes, possibleDuplicateBytes});
         return token;
     }
 
@@ -175,34 +363,108 @@ export class GroupLocalContentDedupPolicy {
     commit(token, offsets, lengths, dictNames) {
         const prepared = this._getPrepared(token);
         const count = prepared.lengths.length;
-        if (offsets.length !== count || lengths.length !== count || (Array.isArray(dictNames) && dictNames.length !== count)) {
+        const isArrayDictNames = Array.isArray(dictNames);
+        if (offsets.length !== count || lengths.length !== count || (isArrayDictNames && dictNames.length !== count)) {
             throw new RangeError('Group-local journal persistence columns are incomplete');
         }
-        for (let index = 0; index < count; ++index) {
-            if (!Number.isSafeInteger(offsets[index]) || offsets[index] < 0 || lengths[index] !== prepared.lengths[index]) {
-                throw new RangeError('Group-local journal persistence coordinate is invalid');
+        if (!isArrayDictNames && typeof dictNames !== 'string') {
+            throw new TypeError('Group-local journal codec is invalid');
+        }
+        const preparedLengths = prepared.lengths;
+        const ownedOffsets = offsets instanceof Float64Array ? new Float64Array(offsets) : new Float64Array(count);
+        const sameLengths = lengths === preparedLengths;
+        if (isArrayDictNames) {
+            for (let index = 0; index < count; ++index) {
+                const offset = offsets[index];
+                if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || (!sameLengths && lengths[index] !== preparedLengths[index])) {
+                    throw new RangeError('Group-local journal persistence coordinate is invalid');
+                }
+                if (typeof dictNames[index] !== 'string') {
+                    throw new TypeError('Group-local journal codec is invalid');
+                }
+                if (!(offsets instanceof Float64Array)) { ownedOffsets[index] = offset; }
             }
-            if (typeof (Array.isArray(dictNames) ? dictNames[index] : dictNames) !== 'string') {
-                throw new TypeError('Group-local journal codec is invalid');
+        } else if (sameLengths) {
+            if (offsets instanceof Float64Array) {
+                for (let index = 0; index < count; ++index) {
+                    const offset = ownedOffsets[index];
+                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset))) {
+                        throw new RangeError('Group-local journal persistence coordinate is invalid');
+                    }
+                }
+            } else {
+                for (let index = 0; index < count; ++index) {
+                    const offset = offsets[index];
+                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset))) {
+                        throw new RangeError('Group-local journal persistence coordinate is invalid');
+                    }
+                    ownedOffsets[index] = offset;
+                }
+            }
+        } else {
+            if (offsets instanceof Float64Array) {
+                for (let index = 0; index < count; ++index) {
+                    const offset = ownedOffsets[index];
+                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || lengths[index] !== preparedLengths[index]) {
+                        throw new RangeError('Group-local journal persistence coordinate is invalid');
+                    }
+                }
+            } else {
+                for (let index = 0; index < count; ++index) {
+                    const offset = offsets[index];
+                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || lengths[index] !== preparedLengths[index]) {
+                        throw new RangeError('Group-local journal persistence coordinate is invalid');
+                    }
+                    ownedOffsets[index] = offset;
+                }
             }
         }
         const group = {
             hash1s: prepared.hash1s,
             hash2s: prepared.hash2s,
-            lengths: prepared.lengths,
-            offsets: new Float64Array(offsets),
-            dictNames: Array.isArray(dictNames) ? [...dictNames] : dictNames,
+            lengths: preparedLengths,
+            offsets: ownedOffsets,
+            dictNames: isArrayDictNames ? [...dictNames] : dictNames,
         };
-        const groups = [...this._groups, group];
-        const words = this._words ?? new Uint32Array(this._limits.bloomBits >>> 5);
+        const wordCount = this._limits.bloomBits >>> 5;
+        const pHash1s = prepared.hash1s;
+        const pHash2s = prepared.hash2s;
         // All allocations and external reads finish before membership changes.
-        for (let index = 0; index < count; ++index) {
-            this._insert(words, prepared.hash1s[index], prepared.hash2s[index], prepared.lengths[index]);
+        if (wordCount >= 2) {
+            if (!this._bloomActive && this._words === null) {
+                this._bloomAccelerator = acquireNativeBloomAccelerator(wordCount);
+            }
+            if (this._bloomAccelerator !== null) {
+                this._bloomAccelerator.insert(pHash1s, pHash2s, preparedLengths);
+            } else {
+                const words = this._words ?? new Uint32Array(wordCount);
+                const pairMask = (wordCount - 1) & ~1;
+                for (let index = 0; index < count; ++index) {
+                    const length = preparedLengths[index];
+                    const first = pHash1s[index] ^ Math.imul(length, 0x9e3779b1);
+                    const second = pHash2s[index] ^ Math.imul(length, 0x85ebca6b);
+                    const wordIndex = (first >>> 5) & pairMask;
+                    words[wordIndex] |= (1 << (first & 31)) | (1 << (second & 31));
+                    words[wordIndex + 1] |= (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                }
+                this._words = words;
+            }
+        } else {
+            const words = this._words ?? new Uint32Array(wordCount);
+            let word = words[0];
+            for (let index = 0; index < count; ++index) {
+                const length = preparedLengths[index];
+                const first = pHash1s[index] ^ Math.imul(length, 0x9e3779b1);
+                const step = (pHash2s[index] ^ Math.imul(length, 0x85ebca6b)) | 1;
+                word |= (1 << (first & 31)) | (1 << ((first + step) & 31)) | (1 << ((first + (step << 1)) & 31));
+            }
+            words[0] = word;
+            this._words = words;
         }
-        this._groups = groups;
-        this._words = words;
+        this._bloomActive = true;
+        this._groups.push(group);
         this._entries += count;
-        this._journalBytes += count * (Array.isArray(dictNames) ? 28 : 20);
+        this._journalBytes += count * (isArrayDictNames ? 28 : 20);
         this._rawBytes += prepared.rawBytes;
         this._possibleDuplicateBytes += prepared.possibleDuplicateBytes;
         ++this._version;
@@ -241,6 +503,9 @@ Array.isArray(group.dictNames) ? group.dictNames[index] : group.dictNames,
         }
         this._groups = [];
         this._words = null;
+        this._bloomAccelerator?.release();
+        this._bloomAccelerator = null;
+        this._bloomActive = false;
         this._entries = 0;
         this._journalBytes = 0;
         this._seedGroup = 0;
@@ -253,6 +518,9 @@ Array.isArray(group.dictNames) ? group.dictNames[index] : group.dictNames,
         this._global = true;
         this._groups = [];
         this._words = null;
+        this._bloomAccelerator?.release();
+        this._bloomAccelerator = null;
+        this._bloomActive = false;
         this._entries = 0;
         this._journalBytes = 0;
         this._rawBytes = 0;
@@ -268,7 +536,7 @@ Array.isArray(group.dictNames) ? group.dictNames[index] : group.dictNames,
             journalEntries: this._entries,
             journalBytes: this._journalBytes,
             journalGroups: this._groups.length,
-            bloomBytes: this._words?.byteLength ?? 0,
+            bloomBytes: this._bloomActive ? (this._limits.bloomBits >>> 3) : 0,
             lastRejection: this._lastRejection,
         };
     }

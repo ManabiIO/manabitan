@@ -81,7 +81,15 @@ function expectReferences(bytes, chunk, base = 2 ** 40) {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('experimental complete reference-table fields', () => {
-    test.each([undefined, false, 0, 1, 'true', {}])('only literal true enables the ephemeral option: %s', (value) => {
+    test('defaults on when omitted and requires literal false or non-true to opt out', () => {
+        expect(snapshotTermBankExperiments({}).experimentalReferenceTableFields).toBe(true);
+        const store = encoder();
+        store.setImportExperiments(snapshotTermBankExperiments({}));
+        const chunk = fixture();
+        expectReferences(store._encodeArtifactRecordFields(chunk, [], [], 2 ** 40), chunk);
+    });
+
+    test.each([false, 0, 1, 'true', {}])('explicit non-true opts out of reference-table fields: %s', (value) => {
         const options = {};
         Reflect.set(options, 'experimentalReferenceTableFields', value);
         expect(snapshotTermBankExperiments(options).experimentalReferenceTableFields).toBe(false);
@@ -206,5 +214,53 @@ describe('experimental complete reference-table fields', () => {
         await store.beginImportSession();
         expect(store._encodeArtifactRecordFields(chunk, [], [], 2 ** 40)).toEqual(encode(chunk, false));
         await store.endImportSession();
+    });
+
+    test('encodes MRF5 packed reference runs for large deduplicated chunks and preserves exact fields', () => {
+        const count = 600;
+        const uniqueCount = 20;
+        const uniqueIndexList = new Uint32Array(count);
+        for (let i = 0; i < count; ++i) {
+            // Mix repeat runs and +1 stride runs.
+            uniqueIndexList[i] = i < 400 ? Math.floor(i / 25) : (i % uniqueCount);
+        }
+        const chunk = createArtifactTermRecordChunkWithResolvedContent(
+            {rowCount: count, scoreList: new Int32Array(count)},
+            uniqueIndexList,
+            Float64Array.from({length: uniqueCount}, (_, i) => 2 ** 40 + i * 4),
+            Uint32Array.from({length: uniqueCount}, (_, i) => 120 + i * 5),
+        );
+        const bytes = encode(chunk);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        expect(view.getUint32(0, true)).toBe(0x3546524d);
+        expect(view.getUint32(4, true)).toBe(count);
+        expect(view.getUint32(8, true)).toBe(1);
+        expect(view.getUint32(12, true)).toBe(5);
+        expect(view.getUint32(16, true)).toBe(1 | 4);
+        expect(view.getUint32(20, true)).toBe(uniqueCount);
+        expect(bytes.byteLength).toBeLessThan(count * 4);
+        expect(bytes.byteLength % 4).toBe(0);
+    });
+
+    test('encodes MRF5 packed offset runs with u8 lengths and u8 scores for large sequential chunks', () => {
+        const count = 600;
+        const uniqueIndexList = Uint32Array.from({length: count}, (_, i) => i);
+        const chunk = createArtifactTermRecordChunkWithResolvedContent(
+            {rowCount: count, scoreList: Int32Array.from({length: count}, (_, i) => (i % 7) - 3)},
+            uniqueIndexList,
+            Float64Array.from({length: count}, (_, i) => 2 ** 40 + i * 4 + (i >= 300 ? 16 : 0)),
+            Uint32Array.from({length: count}, (_, i) => 20 + (i % 200)),
+        );
+        const bytes = encode(chunk);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        expect(view.getUint32(0, true)).toBe(0x3546524d);
+        expect(view.getUint32(4, true)).toBe(count);
+        expect(view.getUint32(8, true)).toBe(7);
+        expect(view.getUint32(12, true)).toBe(5);
+        expect(view.getUint32(16, true)).toBe(2 | 8 | 16);
+        expect(view.getUint32(20, true)).toBe(0);
+        expect(view.getUint32(24, true)).toBe(2);
+        expect(bytes.byteLength).toBeLessThan(count * 3);
+        expect(bytes.byteLength % 4).toBe(0);
     });
 });

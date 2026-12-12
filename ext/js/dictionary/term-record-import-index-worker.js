@@ -30,7 +30,7 @@ self.postMessage({type: 'ready'});
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, offset?: unknown, size?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     try {
         const writerId = data.writerId;
@@ -46,7 +46,12 @@ async function handleRequest(value) {
             if (typeof data.fileHandle !== 'object' || data.fileHandle === null) { throw new TypeError('Missing import index file handle'); }
             opening.add(writerId);
             try {
-                const writer = await openSyncImportIndexWriter(/** @type {Parameters<typeof openSyncImportIndexWriter>[0]} */ (data.fileHandle), true);
+                const periodicFlushBytes = typeof data.periodicFlushBytes === 'number' ? data.periodicFlushBytes : void 0;
+                const writer = await openSyncImportIndexWriter(
+                    /** @type {Parameters<typeof openSyncImportIndexWriter>[0]} */ (data.fileHandle),
+                    true,
+                    periodicFlushBytes,
+                );
                 if (writer === null) {
                     result = 'unsupported';
                 } else {
@@ -68,6 +73,9 @@ async function handleRequest(value) {
                     break;
                 case 'truncate':
                     await writer.truncate(/** @type {number} */ (data.size));
+                    break;
+                case 'flush':
+                    await writer.flush();
                     break;
                 case 'close':
                 case 'abort':

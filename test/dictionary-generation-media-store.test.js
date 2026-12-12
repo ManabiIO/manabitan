@@ -242,8 +242,13 @@ describe('Dictionary generation media storage', () => {
         expect(restrictGenerationMediaIndex(plan, ['img/card3.webp'])).toBeNull();
         expect(restrictGenerationMediaIndex(plan, ['img/card01.webp'])).toBeNull();
         expect(restrictGenerationMediaIndex(plan, ['img/card1.webp', 'img/card1.webp'])).toBeNull();
+        const deduped = restrictGenerationMediaIndex(plan, ['img/card4.webp', 'img/card1.webp', 'img/card4.webp'], true);
+        if (deduped === null) { throw new Error('Deduplicated image selection was declined'); }
+        expect(deduped.descriptor.count).toBe(2);
+        expect(restrictGenerationMediaIndex(plan, ['img/card1.webp', 'img/card3.webp'], true)).toBeNull();
         const subset = restrictGenerationMediaIndex(plan, ['img/card4.webp', 'img/card1.webp']);
         if (subset === null) { throw new Error('Image selection was declined'); }
+        expect(deduped.index).toEqual(subset.index);
         expect(subset.descriptor.count).toBe(2);
         const store = new DictionaryGenerationMediaStore();
         await store.write(generation, blob, subset);
@@ -652,5 +657,120 @@ describe('Dictionary generation media storage', () => {
         expect(createGenerationMediaIndex([...records, records[0]], blob.size)).toBeNull();
         expect(createGenerationMediaIndex([...records, {...records[0], path: 'img/card01.webp'}], blob.size)).toBeNull();
         expect(createGenerationMediaIndex([{...records[0], packedOffset: blob.size}, ...records.slice(1)], blob.size)).toBeNull();
+    });
+
+    test('stages source ranges via FileSystemSyncAccessHandle when supported and flushes before close', async () => {
+        const {blob, plan, inline} = createPack();
+        /** @type {Map<string, Uint8Array>} */
+        const buffers = new Map();
+        /** @type {string[]} */
+        const events = [];
+        const directory = {
+            /**
+             * @param {string} name
+             * @param {{create?: boolean}} [options]
+             * @returns {Promise<object>}
+             */
+            async getFileHandle(name, {create = false} = {}) {
+                if (!buffers.has(name)) {
+                    if (!create) { throw new DOMException('File not found', 'NotFoundError'); }
+                    buffers.set(name, new Uint8Array(0));
+                }
+                return {
+                    async getFile() {
+                        const data = buffers.get(name);
+                        if (typeof data === 'undefined') { throw new DOMException('File not found', 'NotFoundError'); }
+                        return new File([new Uint8Array(data)], name);
+                    },
+                    async createSyncAccessHandle() {
+                        events.push('sync-open');
+                        return {
+                            getSize() { return buffers.get(name)?.byteLength ?? 0; },
+                            /** @param {number} size */
+                            truncate(size) {
+                                const current = buffers.get(name) ?? new Uint8Array(0);
+                                const next = new Uint8Array(size);
+                                next.set(current.subarray(0, Math.min(current.byteLength, size)));
+                                buffers.set(name, next);
+                            },
+                            /**
+                             * @param {Uint8Array} view
+                             * @param {{at?: number}} [options]
+                             * @returns {number}
+                             */
+                            write(view, {at = 0} = {}) {
+                                const current = buffers.get(name) ?? new Uint8Array(0);
+                                const end = at + view.byteLength;
+                                const next = end > current.byteLength ? new Uint8Array(end) : current;
+                                if (next !== current) { next.set(current); }
+                                next.set(view, at);
+                                buffers.set(name, next);
+                                return view.byteLength;
+                            },
+                            flush() { events.push('sync-flush'); },
+                            close() { events.push('sync-close'); },
+                        };
+                    },
+                    async createWritable() { throw new Error('Should not fall back to createWritable'); },
+                };
+            },
+            /** @param {string} name */
+            async removeEntry(name) {
+                buffers.delete(name);
+                events.push('remove');
+            },
+            async *entries() {
+                for (const name of buffers.keys()) { yield [name, {kind: 'file'}]; }
+            },
+        };
+        vi.stubGlobal('FileSystemFileHandle', {prototype: {createWritable() {}}});
+        vi.stubGlobal('navigator', {
+            storage: {
+                getDirectory: async () => ({
+                    getDirectoryHandle: async () => directory,
+                }),
+            },
+        });
+        const database = createStagingDatabase();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        const split = Math.floor(blob.size / 2);
+        await Promise.all([
+            staged.appendRange(0, blob.slice(0, split)),
+            staged.appendRange(split, blob.slice(split)),
+        ]);
+        await staged.seal(plan);
+        await database._awaitGenerationMediaPublication(plan.descriptor);
+        expect(events).toEqual(['sync-open', 'sync-flush', 'sync-close']);
+        const reopened = new DictionaryGenerationMediaStore();
+        await expect(reopened.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({content: inline.buffer});
+        await staged.discard();
+    });
+
+    test('merges out-of-order disjoint Uint8Array ranges and rejects overlaps and gaps', async () => {
+        stubOpfs();
+        const database = createStagingDatabase();
+        const {blob, plan, inline} = createPack();
+        const allBytes = new Uint8Array(await blob.arrayBuffer());
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const cut1 = Math.floor(allBytes.byteLength / 3);
+        const cut2 = Math.floor((allBytes.byteLength * 2) / 3);
+
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        await staged.appendRange(cut2, allBytes.slice(cut2), allBytes.byteLength);
+        await staged.appendRange(0, allBytes.slice(0, cut1), allBytes.byteLength);
+        await expect(staged.appendRange(cut1 - 1, allBytes.slice(cut1 - 1, cut2), allBytes.byteLength)).rejects.toThrow('Invalid generation media source range');
+        await staged.appendRange(cut1, allBytes.slice(cut1, cut2), allBytes.byteLength);
+        await staged.seal(plan);
+        await database._awaitGenerationMediaPublication(plan.descriptor);
+        const reopened = new DictionaryGenerationMediaStore();
+        await expect(reopened.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({content: inline.buffer});
+        await staged.discard();
+
+        const gapped = database.stageGenerationMediaPayloadRanges(geometry);
+        await gapped.appendRange(0, allBytes.slice(0, cut1), allBytes.byteLength);
+        await gapped.appendRange(cut2, allBytes.slice(cut2), allBytes.byteLength);
+        await expect(gapped.seal(plan)).rejects.toThrow('do not match the validated span');
+        await gapped.discard();
     });
 });

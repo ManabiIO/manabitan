@@ -15,7 +15,19 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import {decodeRawTermContentBlockReference, decodeRawTermContentCompactBlockReference, getRawTermContentBlockCompressionDictName, RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES, RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES, RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX} from './raw-term-content.js';
+import {
+    decodeRawTermContentBlockReference,
+    decodeRawTermContentCompactBlockReference,
+    decodeRawTermContentPackedBlockHeader,
+    decodeRawTermContentPackedBlockReferenceWord,
+    getRawTermContentBlockCompressionDictName,
+    isRawTermContentPackedBlockDictName,
+    RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX,
+    RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
+    RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES,
+} from './raw-term-content.js';
 import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES, TERM_CONTENT_BLOCK_ENVELOPE_MAGIC} from './term-content-block-envelope.js';
 import {getLegacyTermContentZstdCodecId} from './term-content-zstd-codec.js';
 import {advanceZstdFrameInspection, beginZstdFrameInspection, validateZstdFrameInspectionCursor, ZstdFrameInspectionError} from './term-content-zstd-frame-inspector.js';
@@ -83,14 +95,27 @@ export async function probeLegacyTermContentFrame(source, item, signal, cursor =
         }
         frameOffset = entryContentOffset;
         if (typeof getRawTermContentBlockCompressionDictName(entryContentDictName) !== 'undefined') {
-            const compact = entryContentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX ||
-            entryContentDictName.startsWith(RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX + ':');
-            const reference = await source.readSlice(entryContentOffset, compact ?
-                RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES :
-                RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES);
-            const block = compact ?
-decodeRawTermContentCompactBlockReference(reference, entryContentLength) :
-                decodeRawTermContentBlockReference(reference);
+            const packed = isRawTermContentPackedBlockDictName(entryContentDictName);
+            const compact = !packed && (
+                entryContentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX ||
+                entryContentDictName.startsWith(RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX + ':')
+            );
+            const reference = await source.readSlice(entryContentOffset, packed ?
+                RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES :
+                (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES));
+            let block;
+            if (packed) {
+                const decodedWord = decodeRawTermContentPackedBlockReferenceWord(reference, entryContentOffset);
+                if (decodedWord === null) {
+                    throw new ZstdFrameInspectionError('Invalid legacy term content block reference');
+                }
+                const headerBytes = await source.readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedWord.entryOffset, entryContentLength);
+            } else {
+                block = compact ?
+                    decodeRawTermContentCompactBlockReference(reference, entryContentLength) :
+                    decodeRawTermContentBlockReference(reference);
+            }
             if (block === null || block.entryLength !== entryContentLength ||
             block.blockCompressedLength <= TERM_CONTENT_BLOCK_ENVELOPE_BYTES) {
                 throw new ZstdFrameInspectionError('Invalid legacy term content block reference');

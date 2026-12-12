@@ -36,9 +36,10 @@ const WRITE_TIME_BUDGET_MS = 6;
  * Once acquired, every failure belongs to this writer and must fail import.
  * @param {{createSyncAccessHandle?: () => Promise<SyncAccessHandle>}} fileHandle
  * @param {boolean} [periodicFlush=false] Only the dedicated I/O worker opts in.
+ * @param {number} [periodicFlushBytes]
  * @returns {Promise<SyncImportIndexWriter|null>}
  */
-export async function openSyncImportIndexWriter(fileHandle, periodicFlush = false) {
+export async function openSyncImportIndexWriter(fileHandle, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES) {
     if (typeof fileHandle.createSyncAccessHandle !== 'function') {
         return null;
     }
@@ -55,7 +56,7 @@ export async function openSyncImportIndexWriter(fileHandle, periodicFlush = fals
         }
         throw error;
     }
-    return new SyncImportIndexWriter(access, periodicFlush);
+    return new SyncImportIndexWriter(access, periodicFlush, periodicFlushBytes);
 }
 
 /** Ordered, bounded writes to an unpublished generation-bound index sidecar. */
@@ -63,8 +64,9 @@ export class SyncImportIndexWriter {
     /**
      * @param {SyncAccessHandle} access
      * @param {boolean} [periodicFlush=false]
+     * @param {number} [periodicFlushBytes]
      */
-    constructor(access, periodicFlush = false) {
+    constructor(access, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES) {
         /** @type {SyncAccessHandle} */
         this._access = access;
         /** @type {number} */
@@ -73,6 +75,12 @@ export class SyncImportIndexWriter {
         this._unflushedBytes = 0;
         /** @type {boolean} */
         this._periodicFlush = periodicFlush;
+        /** @type {number} */
+        this._periodicFlushBytes = (
+            typeof periodicFlushBytes === 'number' && Number.isSafeInteger(periodicFlushBytes) && periodicFlushBytes > 0 ?
+                periodicFlushBytes :
+                MAX_UNFLUSHED_BYTES
+        );
         /** @type {boolean} */
         this._closing = false;
         /** @type {boolean} */
@@ -180,6 +188,16 @@ export class SyncImportIndexWriter {
         });
     }
 
+    /** Flushes any buffered bytes written so far without closing the handle. */
+    async flush() {
+        await this._enqueue(() => {
+            if (!this._aborted && this._unflushedBytes > 0) {
+                this._access.flush();
+                this._unflushedBytes = 0;
+            }
+        });
+    }
+
     /** @returns {Promise<void>} */
     async close() {
         await this._finish(false);
@@ -283,7 +301,7 @@ export class SyncImportIndexWriter {
             offset += written;
             this._position += written;
             this._unflushedBytes += written;
-            if (this._periodicFlush && !this._aborted && this._unflushedBytes >= MAX_UNFLUSHED_BYTES) {
+            if (this._periodicFlush && !this._aborted && this._unflushedBytes >= this._periodicFlushBytes) {
                 // Persist bounded batches while parser workers can still make progress.
                 // Successful close must also flush the final index header and tail.
                 this._access.flush();

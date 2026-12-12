@@ -92,7 +92,7 @@ describe('generic span compression with the real codec', () => {
         const {source, offsets, lengths, packed} = makeSource();
         const prepared = prepareWrappedTermContentZstdSpans(source, offsets, lengths, packed.length, null, options);
         finishWrappedTermContentZstdSpans(prepared);
-        expect(() => prepareWrappedTermContentZstdSpans(source, offsets, lengths, packed.length, null)).toThrow('unavailable');
+        expect(() => prepareWrappedTermContentZstdSpans(source, offsets, lengths, packed.length, null, {experimentalGenericSpanCompression: false})).toThrow('unavailable');
         const store = new TermContentBlockStore(new TermContentOpfsStore());
         store.setCompressionExperiments({experimentalGenericSpanCompression: false});
         expect(store.getDiagnostics().compressionExperiments).toMatchObject({experimentalGenericSpanCompression: false});

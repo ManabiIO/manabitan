@@ -16,7 +16,19 @@
  */
 
 import {getLegacyTermContentZstdCodecId} from './term-content-zstd-codec.js';
-import {decodeRawTermContentBlockReference, decodeRawTermContentCompactBlockReference, getRawTermContentBlockCompressionDictName, RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES, RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES, RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX} from './raw-term-content.js';
+import {
+    decodeRawTermContentBlockReference,
+    decodeRawTermContentCompactBlockReference,
+    decodeRawTermContentPackedBlockHeader,
+    decodeRawTermContentPackedBlockReferenceWord,
+    getRawTermContentBlockCompressionDictName,
+    isRawTermContentPackedBlockDictName,
+    RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX,
+    RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
+    RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES,
+} from './raw-term-content.js';
 import {advanceZstdFrameInspection, beginZstdFrameInspection, validateZstdFrameInspectionCursor} from './term-content-zstd-frame-inspector.js';
 
 /** @typedef {import('./term-content-layout.js').FrameIdentity} FrameIdentity */
@@ -101,11 +113,22 @@ export async function inspectTermContentTrainingReference(source, reference, sig
     const blockCodec = getRawTermContentBlockCompressionDictName(selector);
     if (typeof blockCodec !== 'undefined') {
         if (cursor !== null) { throw new TypeError('Unexpected legacy frame cursor on a block reference'); }
-        const compact = selector === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX || selector.startsWith(RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX + ':');
-        const bytes = await source.readSlice(offset, compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES);
+        const packed = isRawTermContentPackedBlockDictName(selector);
+        const compact = !packed && (selector === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX || selector.startsWith(RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX + ':'));
+        const bytes = await source.readSlice(offset, packed ? RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES : (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES));
         check(source, signal);
         if (!(bytes instanceof Uint8Array)) { throw new Error('Content training reference is temporarily unavailable'); }
-        const block = compact ? decodeRawTermContentCompactBlockReference(bytes, length) : decodeRawTermContentBlockReference(bytes);
+        let block;
+        if (packed) {
+            const decodedWord = decodeRawTermContentPackedBlockReferenceWord(bytes, offset);
+            if (decodedWord === null) { throw new TypeError('Content training block reference is inconsistent'); }
+            const headerBytes = await source.readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            check(source, signal);
+            if (!(headerBytes instanceof Uint8Array)) { throw new Error('Content training reference is temporarily unavailable'); }
+            block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedWord.entryOffset, length);
+        } else {
+            block = compact ? decodeRawTermContentCompactBlockReference(bytes, length) : decodeRawTermContentBlockReference(bytes);
+        }
         if (block === null || block.entryLength !== length) { throw new TypeError('Content training block reference is inconsistent'); }
         return await eligible(source, {kind: 'block',
             logicalOffset: block.blockOffset,

@@ -146,6 +146,7 @@ describe('direct source ZIP media entries', () => {
             () => {},
             (_geometry, offset, blob) => {
                 events.push('stage')
+                if (!(blob instanceof Blob)) { throw new TypeError('Expected Blob payload range') }
                 streamed.push({offset, blob})
             },
         )

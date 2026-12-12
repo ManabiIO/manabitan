@@ -18,21 +18,21 @@
 import {getLegacyTermContentZstdCodecId} from './term-content-zstd-codec.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {
-    compress,
     createCCtx,
     createDCtx,
     compressUsingDict,
     compressUsingDictWithPrefix,
     decompressUsingDict,
+    finishPreparedBatchSpanCompression,
     finishPreparedSpanCompression,
     freeCCtx,
     freeDCtx,
     init,
+    prepareBatchSpanCompression,
     prepareSpanCompression,
 } from '../../lib/zstd-wasm.js';
 import {log} from '../core/log.js';
-import {safePerformance} from '../core/safe-performance.js';
-import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES, wrapCompressedTermContentBlock} from './term-content-block-envelope.js';
+import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES} from './term-content-block-envelope.js';
 
 let isInitialized = false;
 /** @type {Promise<void>|null} */
@@ -56,8 +56,30 @@ let compressionPoolPromise = null;
 const COMPRESSION_WORKER_COUNT = 4;
 const COMPRESSION_WORKER_READY_TIMEOUT_MS = 30_000;
 const COMPRESSION_JOB_TIMEOUT_MS = 60_000;
-const JMDICT_COMPRESSION_LEVEL = -2;
+const JMDICT_COMPRESSION_LEVEL = 1;
+const GENERIC_COMPRESSION_LEVEL = 1;
+const MIN_PARALLEL_SPAN_BYTES = 384 * 1024;
+const MIN_PARALLEL_SPAN_BYTES_LOW_CORE = 768 * 1024;
 const EMPTY_COMPRESSION_DICTIONARY = new Uint8Array(0);
+
+/**
+ * @typedef {{
+ *   compressionDictName: null,
+ *   blockBatches: Uint8Array[],
+ *   blockBatchCounts: Uint32Array,
+ *   blockCompressedLengths: Uint32Array,
+ *   blockUncompressedLengths: Uint32Array,
+ *   blockStartIndexes: Uint32Array,
+ *   uniqueLengths: Uint32Array,
+ *   uniqueHash1s?: Uint32Array,
+ *   uniqueHash2s?: Uint32Array,
+ *   uncompressedBytes: number,
+ *   compressedBytes: number,
+ *   packMs: number,
+ *   compressMs: number,
+ *   envelopeMs: number,
+ * }} PrecompressedTermContentBlocks
+ */
 
 export class ZstdDictionaryUnavailableError extends Error {
     /**
@@ -150,15 +172,20 @@ function validateTermContentCompressionBlockPlan(sourceOffsets, sourceLengths, b
 export class TermContentCompressionPool {
     /**
      * @param {Worker[]} workers
+     * @param {{batchSpans?: boolean}} [options]
      */
-    constructor(workers) {
+    constructor(workers, {batchSpans = false} = {}) {
         if (workers.length === 0) { throw new RangeError('Term content compression pool requires a worker'); }
         /** @type {Worker[]} */
         this._workers = workers;
-        /** @type {Map<number, {resolve: (value: {bytes: Uint8Array, envelopeMs: number}) => void, reject: (reason?: unknown) => void, resolveSourceConsumed: (() => void)|null, rejectSourceConsumed: ((reason?: unknown) => void)|null, sourceConsumedSettled: boolean, timeoutId: ReturnType<typeof setTimeout>}>} */
+        /** @type {boolean} */
+        this._batchSpans = batchSpans;
+        /** @type {Map<number, {resolve: (value: {bytes: Uint8Array, blockCompressedLengths?: Uint32Array, envelopeMs: number}) => void, reject: (reason?: unknown) => void, resolveSourceConsumed: (() => void)|null, rejectSourceConsumed: ((reason?: unknown) => void)|null, sourceConsumedSettled: boolean, timeoutId: ReturnType<typeof setTimeout>}>} */
         this._pending = new Map();
         /** @type {number} */
         this._nextId = 1;
+        /** @type {number} */
+        this._nextWorkerIndex = 0;
         /** @type {boolean} */
         this._failed = false;
         for (const worker of workers) {
@@ -301,8 +328,24 @@ export class TermContentCompressionPool {
         const lengths = new Uint32Array(metadata, sourceOffsets.byteLength, sourceLengths.length);
         offsets.set(sourceOffsets);
         lengths.set(sourceLengths);
+        const baseWorkerIndex = blockLengths.length === 1 ?
+            (this._nextWorkerIndex++ % this._workers.length) :
+            0;
+        if (this._batchSpans && blockLengths.length > this._workers.length) {
+            return this._beginCompressWrappedSpansBatched(
+                source,
+                offsets,
+                lengths,
+                blockStartIndexes,
+                blockLengths,
+                dictName,
+                compressionExperiments,
+                envelopeMsByWorker,
+                baseWorkerIndex,
+            );
+        }
         const jobs = Array.from(blockLengths, (contentBytes, blockIndex) => {
-            const workerIndex = blockIndex % this._workers.length;
+            const workerIndex = (baseWorkerIndex + blockIndex) % this._workers.length;
             const start = blockStartIndexes[blockIndex];
             const end = blockStartIndexes[blockIndex + 1];
             return this._dispatchWithSourceConsumed(
@@ -342,9 +385,108 @@ export class TermContentCompressionPool {
                 /** @type {unknown} */ (results)
             );
             const chunks = successfulResults.map((result, blockIndex) => {
-                envelopeMsByWorker[blockIndex % this._workers.length] += result.envelopeMs;
+                envelopeMsByWorker[(baseWorkerIndex + blockIndex) % this._workers.length] += result.envelopeMs;
                 return result.bytes;
             });
+            return {chunks, envelopeMs: Math.max(0, ...envelopeMsByWorker), wrapped: /** @type {true} */ (true)};
+        });
+        void sourceConsumed.catch(() => {});
+        void completion.catch(() => {});
+        return {sourceConsumed, completion};
+    }
+
+    /**
+     * @param {Uint8Array} source
+     * @param {Uint32Array} offsets
+     * @param {Uint32Array} lengths
+     * @param {Uint32Array} blockStartIndexes
+     * @param {Uint32Array} blockLengths
+     * @param {string|null} dictName
+     * @param {ReturnType<typeof snapshotTermBankExperiments>} compressionExperiments
+     * @param {Float64Array} envelopeMsByWorker
+     * @param {number} baseWorkerIndex
+     * @returns {{sourceConsumed: Promise<void>, completion: Promise<{chunks: Uint8Array[], envelopeMs: number, wrapped: true}>}}
+     */
+    _beginCompressWrappedSpansBatched(
+        source,
+        offsets,
+        lengths,
+        blockStartIndexes,
+        blockLengths,
+        dictName,
+        compressionExperiments,
+        envelopeMsByWorker,
+        baseWorkerIndex,
+    ) {
+        const workerCount = Math.min(this._workers.length, blockLengths.length);
+        /** @type {Array<{workerIndex: number, blockStart: number, blockEnd: number, job: {sourceConsumed: Promise<void>, completion: Promise<{bytes: Uint8Array, blockCompressedLengths?: Uint32Array, envelopeMs: number}>}}>} */
+        const slices = [];
+        let cursor = 0;
+        for (let sliceIndex = 0; sliceIndex < workerCount; ++sliceIndex) {
+            const remainingBlocks = blockLengths.length - cursor;
+            const remainingWorkers = workerCount - sliceIndex;
+            const count = Math.ceil(remainingBlocks / remainingWorkers);
+            const blockStart = cursor;
+            const blockEnd = cursor + count;
+            cursor = blockEnd;
+            const spanStart = blockStartIndexes[blockStart];
+            const spanEnd = blockStartIndexes[blockEnd];
+            const workerIndex = (baseWorkerIndex + sliceIndex) % this._workers.length;
+            const sliceBlockLengths = blockLengths.slice(blockStart, blockEnd);
+            const job = this._dispatchWithSourceConsumed(
+                workerIndex,
+                {
+                    source,
+                    sourceOffsets: offsets.subarray(spanStart, spanEnd),
+                    sourceLengths: lengths.subarray(spanStart, spanEnd),
+                    blockLengths: sliceBlockLengths,
+                    dictName,
+                    wrap: true,
+                    notifySourceConsumed: true,
+                    compressionExperiments,
+                },
+            );
+            slices.push({workerIndex, blockStart, blockEnd, job});
+        }
+        const noFailure = Symbol();
+        /** @type {unknown} */
+        let firstSourceFailure = noFailure;
+        const sourceConsumed = Promise.all(slices.map(({job}) => job.sourceConsumed.catch((error) => {
+            if (firstSourceFailure === noFailure) { firstSourceFailure = error; }
+        }))).then(() => {
+            if (firstSourceFailure !== noFailure) { throw firstSourceFailure; }
+        });
+        /** @type {unknown} */
+        let firstCompletionFailure = noFailure;
+        const completion = Promise.all(slices.map(({job}) => job.completion.catch((error) => {
+            if (firstCompletionFailure === noFailure) { firstCompletionFailure = error; }
+            return null;
+        }))).then((results) => {
+            if (firstCompletionFailure !== noFailure) { throw firstCompletionFailure; }
+            /** @type {Uint8Array[]} */
+            const chunks = new Array(blockLengths.length);
+            for (let sliceIndex = 0; sliceIndex < slices.length; ++sliceIndex) {
+                const {workerIndex, blockStart, blockEnd} = slices[sliceIndex];
+                const expectedCount = blockEnd - blockStart;
+                const result = /** @type {{bytes: Uint8Array, blockCompressedLengths?: Uint32Array, envelopeMs: number}} */ (results[sliceIndex]);
+                const compressedLengths = result.blockCompressedLengths;
+                if (!(compressedLengths instanceof Uint32Array) || compressedLengths.length !== expectedCount) {
+                    throw new Error('Term content compression worker returned invalid batch block lengths');
+                }
+                envelopeMsByWorker[workerIndex] += result.envelopeMs;
+                let offset = 0;
+                for (let i = 0; i < expectedCount; ++i) {
+                    const length = compressedLengths[i];
+                    if (offset + length > result.bytes.byteLength) {
+                        throw new Error('Term content compression worker returned out-of-bounds batch slice');
+                    }
+                    chunks[blockStart + i] = result.bytes.subarray(offset, offset + length);
+                    offset += length;
+                }
+                if (offset !== result.bytes.byteLength) {
+                    throw new Error('Term content compression worker returned trailing batch bytes');
+                }
+            }
             return {chunks, envelopeMs: Math.max(0, ...envelopeMsByWorker), wrapped: /** @type {true} */ (true)};
         });
         void sourceConsumed.catch(() => {});
@@ -411,7 +553,7 @@ export class TermContentCompressionPool {
     /**
      * @param {number} workerIndex
      * @param {Record<string, unknown>} message
-     * @returns {{sourceConsumed: Promise<void>, completion: Promise<{bytes: Uint8Array, envelopeMs: number}>}}
+     * @returns {{sourceConsumed: Promise<void>, completion: Promise<{bytes: Uint8Array, blockCompressedLengths?: Uint32Array, envelopeMs: number}>}}
      */
     _dispatchWithSourceConsumed(workerIndex, message) {
         const {sourceConsumed, completion} = this._startDispatch(workerIndex, message, [], true);
@@ -423,7 +565,7 @@ export class TermContentCompressionPool {
      * @param {Record<string, unknown>} message
      * @param {Transferable[]} transfer
      * @param {boolean} trackSourceConsumed
-     * @returns {{sourceConsumed: Promise<void>|null, completion: Promise<{bytes: Uint8Array, envelopeMs: number}>}}
+     * @returns {{sourceConsumed: Promise<void>|null, completion: Promise<{bytes: Uint8Array, blockCompressedLengths?: Uint32Array, envelopeMs: number}>}}
      */
     _startDispatch(workerIndex, message, transfer, trackSourceConsumed) {
         const id = this._nextId++;
@@ -437,7 +579,7 @@ export class TermContentCompressionPool {
                 rejectSourceConsumed = reject;
             }) :
             null;
-        /** @type {Promise<{bytes: Uint8Array, envelopeMs: number}>} */
+        /** @type {Promise<{bytes: Uint8Array, blockCompressedLengths?: Uint32Array, envelopeMs: number}>} */
         const completion = new Promise((resolve, reject) => {
             const timeoutId = setTimeout(() => {
                 this._fail(new Error(`Term content compression worker timed out after ${COMPRESSION_JOB_TIMEOUT_MS}ms`));
@@ -466,7 +608,7 @@ export class TermContentCompressionPool {
      */
     _onMessage(event) {
         const rawData = /** @type {unknown} */ (event.data);
-        const data = /** @type {{type?: unknown, id?: unknown, compressed?: unknown, envelopeMs?: unknown, error?: unknown, sourceConsumed?: unknown}} */ (rawData);
+        const data = /** @type {{type?: unknown, id?: unknown, compressed?: unknown, blockCompressedLengths?: unknown, envelopeMs?: unknown, error?: unknown, sourceConsumed?: unknown}} */ (rawData);
         const id = typeof data?.id === 'number' ? data.id : -1;
         const pending = this._pending.get(id);
         if (typeof pending === 'undefined') { return; }
@@ -504,6 +646,7 @@ export class TermContentCompressionPool {
         }
         pending.resolve({
             bytes: new Uint8Array(data.compressed),
+            ...(data.blockCompressedLengths instanceof Uint32Array ? {blockCompressedLengths: data.blockCompressedLengths} : {}),
             envelopeMs: typeof data.envelopeMs === 'number' && Number.isFinite(data.envelopeMs) && data.envelopeMs >= 0 ? data.envelopeMs : 0,
         });
     }
@@ -559,6 +702,18 @@ export function prewarmTermContentCompression() {
 }
 
 /**
+ * Returns immutable compiled codec assets when Zstd is ready so parser workers
+ * can instantiate their own native compressors without re-fetching or compiling.
+ * @returns {{module: WebAssembly.Module, dictionary: Uint8Array}|null}
+ */
+export function getCompiledTermContentZstdAssets() {
+    if (!isInitialized || compiledModule === null || jmdictDict === null) {
+        return null;
+    }
+    return {module: compiledModule, dictionary: jmdictDict};
+}
+
+/**
  * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
  * @returns {Promise<void>}
  */
@@ -589,7 +744,10 @@ async function initializeCodec(assets) {
             // Compression workers never decode import blocks. Keep their native
             // decoder allocation lazy, while preserving ordinary initialization.
             /* eslint-disable @stylistic/semi */
-            if (Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') !== true) {
+            if (
+                Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') !== true &&
+                Reflect.get(globalThis, '__manabitanTermBankParserWorker') !== true
+            ) {
                 nextDctx = Number(createDCtx())
                 if (nextDctx === 0) {
                     throw new Error('Failed to create zstd decompression context')
@@ -803,18 +961,42 @@ export function beginCompressWrappedTermContentZstdSpansBatch(
     options = {},
 ) {
     options = snapshotTermBankExperiments(options);
-    if (blockLengths.length === 1) {
+    let totalContentBytes = 0;
+    for (let i = 0; i < blockLengths.length; ++i) { totalContentBytes += blockLengths[i]; }
+    const hardwareConcurrency = globalThis.navigator?.hardwareConcurrency ?? 4;
+    const minParallelSpanBytes = hardwareConcurrency <= 2 ? MIN_PARALLEL_SPAN_BYTES_LOW_CORE : MIN_PARALLEL_SPAN_BYTES;
+    if (blockLengths.length === 1 || totalContentBytes < minParallelSpanBytes) {
         const completion = Promise.resolve().then(() => {
             validateTermContentCompressionBlockPlan(sourceOffsets, sourceLengths, blockStartIndexes, blockLengths);
-            const result = compressWrappedTermContentZstdSpans(
+            if (blockLengths.length === 1) {
+                const result = compressWrappedTermContentZstdSpans(
+                    source,
+                    sourceOffsets,
+                    sourceLengths,
+                    blockLengths[0],
+                    dictName,
+                    options,
+                );
+                return {chunks: [result.bytes], envelopeMs: result.envelopeMs, wrapped: /** @type {true} */ (true)};
+            }
+            const prepared = prepareWrappedTermContentZstdSpansBatch(
                 source,
                 sourceOffsets,
                 sourceLengths,
-                blockLengths[0],
+                blockLengths,
                 dictName,
                 options,
             );
-            return {chunks: [result.bytes], envelopeMs: result.envelopeMs, wrapped: /** @type {true} */ (true)};
+            const {bytes, blockCompressedLengths, envelopeMs} = finishWrappedTermContentZstdSpansBatch(prepared);
+            /** @type {Uint8Array[]} */
+            const chunks = new Array(blockCompressedLengths.length);
+            let offset = 0;
+            for (let i = 0; i < blockCompressedLengths.length; ++i) {
+                const length = blockCompressedLengths[i];
+                chunks[i] = bytes.subarray(offset, offset + length);
+                offset += length;
+            }
+            return {chunks, envelopeMs, wrapped: /** @type {true} */ (true)};
         });
         const sourceConsumed = completion.then(() => {});
         // Completion-only callers must not leave a rejected sibling promise
@@ -869,7 +1051,8 @@ async function initializeCompressionPool() {
     if (compressionPoolPromise !== null) { return await compressionPoolPromise; }
     if (
         typeof Worker === 'undefined' ||
-        Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') === true
+        Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') === true ||
+        Reflect.get(globalThis, '__manabitanTermBankParserWorker') === true
     ) {
         return null;
     }
@@ -894,7 +1077,7 @@ async function initializeCompressionPool() {
                 worker.postMessage({type: 'initialize', module: compiledModule, dictionary: jmdictDict})
             }
             await Promise.all(readyPromises);
-            compressionPool = new TermContentCompressionPool(workers);
+            compressionPool = new TermContentCompressionPool(workers, {batchSpans: true});
             return compressionPool;
         } catch (error) {
             // Terminating a worker does not settle its readiness wait. Join
@@ -981,6 +1164,13 @@ export function resolveTermContentZstdDictName(dictionaryTitle) {
 }
 
 /**
+ * @returns {boolean}
+ */
+export function isTermContentZstdInitialized() {
+    return isInitialized;
+}
+
+/**
  * @param {Uint8Array} content
  * @param {string|null} dictName
  * @returns {Uint8Array}
@@ -993,17 +1183,17 @@ export function compressTermContentZstd(content, dictName) {
     if (dictName === 'jmdict' && jmdictDict !== null) {
         return compressUsingDict(cctx, content, jmdictDict, JMDICT_COMPRESSION_LEVEL);
     }
-    return compress(content, 1);
+    return compressUsingDict(cctx, content, EMPTY_COMPRESSION_DICTIONARY, GENERIC_COMPRESSION_LEVEL);
 }
 
 /**
  * @param {Uint8Array} content
  * @param {string|null} dictName
- * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @param {import('dictionary-importer').ImportExperiments} [_options]
  * @returns {{bytes: Uint8Array, envelopeMs: number}}
  * @throws {Error} If Zstd is unavailable or compression fails.
  */
-export function compressWrappedTermContentZstd(content, dictName, options = {}) {
+export function compressWrappedTermContentZstd(content, dictName, _options = {}) {
     if (!isInitialized || cctx === null) {
         throw new Error('Term content zstd not initialized');
     }
@@ -1018,21 +1208,15 @@ export function compressWrappedTermContentZstd(content, dictName, options = {}) 
         ));
         return {bytes: output, envelopeMs: 0};
     }
-    if (options.experimentalGenericSpanCompression === true) {
-        const output = requireCompressedBytes(compressUsingDictWithPrefix(
-            cctx,
-            content,
-            EMPTY_COMPRESSION_DICTIONARY,
-            TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
-            1,
-            true,
-        ));
-        return {bytes: output, envelopeMs: 0};
-    }
-    const compressed = requireCompressedBytes(compress(content, 1));
-    const start = safePerformance.now();
-    const output = wrapCompressedTermContentBlock(compressed);
-    return {bytes: output, envelopeMs: safePerformance.now() - start};
+    const output = requireCompressedBytes(compressUsingDictWithPrefix(
+        cctx,
+        content,
+        EMPTY_COMPRESSION_DICTIONARY,
+        TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
+        GENERIC_COMPRESSION_LEVEL,
+        true,
+    ));
+    return {bytes: output, envelopeMs: 0};
 }
 
 /**
@@ -1064,7 +1248,7 @@ export function compressWrappedTermContentZstdSpans(source, sourceOffsets, sourc
  * @throws {Error} If the dictionary is unavailable or a span is invalid.
  */
 export function prepareWrappedTermContentZstdSpans(source, sourceOffsets, sourceLengths, contentBytes, dictName, options = {}) {
-    if (!isInitialized || cctx === null || jmdictDict === null || (dictName !== 'jmdict' && options.experimentalGenericSpanCompression !== true)) {
+    if (!isInitialized || cctx === null || (dictName === 'jmdict' && jmdictDict === null) || (dictName !== 'jmdict' && options.experimentalGenericSpanCompression === false)) {
         throw new Error('Term content zstd dictionary is unavailable');
     }
     return prepareSpanCompression(
@@ -1073,9 +1257,37 @@ export function prepareWrappedTermContentZstdSpans(source, sourceOffsets, source
         sourceOffsets,
         sourceLengths,
         contentBytes,
-        dictName === 'jmdict' ? jmdictDict : EMPTY_COMPRESSION_DICTIONARY,
+        dictName === 'jmdict' && jmdictDict !== null ? jmdictDict : EMPTY_COMPRESSION_DICTIONARY,
         TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
-        dictName === 'jmdict' ? JMDICT_COMPRESSION_LEVEL : 1,
+        dictName === 'jmdict' ? JMDICT_COMPRESSION_LEVEL : GENERIC_COMPRESSION_LEVEL,
+        true,
+    );
+}
+
+/**
+ * Copies multiple blocks of span bytes into retained Zstd memory in one pass.
+ * @param {Uint8Array} source
+ * @param {Uint32Array} sourceOffsets
+ * @param {Uint32Array} sourceLengths
+ * @param {Uint32Array} blockLengths
+ * @param {string|null} dictName
+ * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @returns {ReturnType<typeof prepareBatchSpanCompression>}
+ * @throws {Error} If the dictionary is unavailable or a span is invalid.
+ */
+export function prepareWrappedTermContentZstdSpansBatch(source, sourceOffsets, sourceLengths, blockLengths, dictName, options = {}) {
+    if (!isInitialized || cctx === null || (dictName === 'jmdict' && jmdictDict === null) || (dictName !== 'jmdict' && options.experimentalGenericSpanCompression === false)) {
+        throw new Error('Term content zstd dictionary is unavailable');
+    }
+    return prepareBatchSpanCompression(
+        cctx,
+        source,
+        sourceOffsets,
+        sourceLengths,
+        blockLengths,
+        dictName === 'jmdict' && jmdictDict !== null ? jmdictDict : EMPTY_COMPRESSION_DICTIONARY,
+        TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
+        dictName === 'jmdict' ? JMDICT_COMPRESSION_LEVEL : GENERIC_COMPRESSION_LEVEL,
         true,
     );
 }
@@ -1087,6 +1299,23 @@ export function prepareWrappedTermContentZstdSpans(source, sourceOffsets, source
 export function finishWrappedTermContentZstdSpans(prepared) {
     const output = requireCompressedBytes(finishPreparedSpanCompression(prepared));
     return {bytes: output, envelopeMs: 0};
+}
+
+/**
+ * @param {ReturnType<typeof prepareBatchSpanCompression>} prepared
+ * @returns {{bytes: Uint8Array, blockCompressedLengths: Uint32Array, envelopeMs: number}}
+ * @throws {TypeError} If the native output buffer or block lengths array is invalid.
+ */
+export function finishWrappedTermContentZstdSpansBatch(prepared) {
+    const rawResult = /** @type {{bytes: Uint8Array, blockCompressedLengths: Uint32Array}} */ (
+        finishPreparedBatchSpanCompression(prepared)
+    );
+    const bytes = requireCompressedBytes(rawResult.bytes);
+    const blockCompressedLengths = rawResult.blockCompressedLengths;
+    if (!(blockCompressedLengths instanceof Uint32Array)) {
+        throw new TypeError('Invalid Zstd batch block lengths output');
+    }
+    return {bytes, blockCompressedLengths, envelopeMs: 0};
 }
 
 /**
@@ -1117,6 +1346,24 @@ jmdictDict :
     // A null dictionary clears any preceding dictionary in the shared context.
     return decompressUsingDict(dctx, content, dictionary, options)
     /* eslint-enable @stylistic/semi */
+}
+
+Reflect.set(decompressTermContentZstd, 'supportsEnvelopedDecode', true);
+
+/**
+ * Verifies the MBC2 checksum envelope and decompresses the enclosed Zstd frame
+ * in a single WASM copy without hashing the payload in JavaScript.
+ * @param {Uint8Array} storedBlock
+ * @param {string|null} dictName
+ * @param {{defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout'}} [options]
+ * @returns {Uint8Array}
+ * @throws {Error}
+ */
+export function decompressEnvelopedTermContentZstd(storedBlock, dictName, options = {}) {
+    return decompressTermContentZstd(storedBlock, dictName, /** @type {Parameters<typeof decompressTermContentZstd>[2] & {verifyEnvelope?: boolean}} */ ({
+        ...options,
+        verifyEnvelope: true,
+    }));
 }
 
 /**

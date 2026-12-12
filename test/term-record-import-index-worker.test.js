@@ -269,6 +269,31 @@ describe('retained lookup envelope ownership', () => {
         expect(digest(readFileSync(file.filePath))).toBe(digest(expected))
         client.dispose()
     })
+
+    test('splits uncached worker chunks into zero-copy header, payload, and recordFields with exact chunk count', async () => {
+        const {file, store, state, original, route, encoded} = await retainedFixture({}, 2 * 1024 * 1024 * 1024, true)
+        route.cachedBytes = 32 * 1024 * 1024
+        const {contentOffsetBase, lookupIndexBytes, recordFields, recordFieldsFormat} = encoded
+        const expectedContiguous = store._createLookupIndexChunk(2, 1, contentOffsetBase, lookupIndexBytes, recordFields, recordFieldsFormat)
+        const payloadCopy = new Uint8Array(lookupIndexBytes)
+        const fieldsCopy = new Uint8Array(recordFields)
+        await store._appendEncodedChunk(state, 2, 1, 'raw', contentOffsetBase, payloadCopy, fieldsCopy, recordFieldsFormat, null, true, true)
+        expect(state.pendingLookupIndexChunks).toHaveLength(4)
+        expect(state.pendingLookupIndexChunkCount).toBe(2)
+        expect(route.shards.get(state)?.chunks[1].bytes).toBeNull()
+        const expected = new Uint8Array(original.byteLength + expectedContiguous.byteLength)
+        expected.set(original)
+        expected.set(expectedContiguous, original.byteLength)
+        const {client, writer} = await openWorker(file)
+        state.lookupIndexWritable = writer
+        await store._flushPendingLookupIndexChunks(state)
+        expect(state.lookupIndexChunkCount).toBe(2)
+        expect(payloadCopy.byteLength).toBe(0)
+        expect(fieldsCopy.byteLength).toBe(0)
+        await writer.close()
+        expect(digest(readFileSync(file.filePath))).toBe(digest(expected))
+        client.dispose()
+    })
 })
 /* eslint-enable @stylistic/semi */
 

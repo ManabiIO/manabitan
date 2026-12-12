@@ -6,6 +6,7 @@
 
 import {readFile} from 'node:fs/promises'
 import {beforeAll, describe, expect, test} from 'vitest'
+import {decodeRawTermContentTokenBinary, isRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js'
 import {
     consumeLastTermBankWasmParseProfile,
     parseTermBankWithWasmColumnChunks,
@@ -51,9 +52,11 @@ async function parse(sources, fused = true) {
         }
         for (let row = 0; row < chunk.rowCount; ++row) {
             const start = contentBytesBaseOffset + contentMetaList[row * 4]
-            const text = decoder.decode(contentBytesBuffer.subarray(start, start + contentMetaList[row * 4 + 1]))
-            expect(text.startsWith('MBR6')).toBe(true)
-            glossaries.push(JSON.parse(text.slice(text.lastIndexOf('\0') + 1)))
+            const entryBytes = contentBytesBuffer.subarray(start, start + contentMetaList[row * 4 + 1])
+            expect(isRawTermContentTokenBinary(entryBytes)).toBe(true)
+            const decoded = decodeRawTermContentTokenBinary(entryBytes, decoder)
+            if (decoded === null) { throw new Error('Invalid token binary entry') }
+            glossaries.push(JSON.parse(decoded.glossaryJson))
         }
         mediaRows.push(...chunk.mediaRows.map(({index}) => index))
     }, 2048, {

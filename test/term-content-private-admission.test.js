@@ -79,22 +79,22 @@ describe('private content persistence admission', () => {
         },
     )
 
-    test('keeps shared JMdict content on the reservation route', () => {
+    test('keeps shared JMdict content on the reservation route with dictless block compression', () => {
         const {database, session} = createPersistence('JMdict')
         const reserve = vi.spyOn(session, 'tryBeginAppendSpans').mockReturnValue(null)
         const source = new Uint8Array(new SharedArrayBuffer(3))
         const spans = {buffer: source, offsets: Uint32Array.of(0), lengths: Uint32Array.of(3)}
         expect(database._tryBeginPersistArtifactTermContent('JMdict', spans)).toBeNull()
-        expect(reserve).toHaveBeenCalledExactlyOnceWith('JMdict', source, spans.offsets, spans.lengths, 'jmdict')
+        expect(reserve).toHaveBeenCalledExactlyOnceWith('JMdict', source, spans.offsets, spans.lengths, null)
     })
 
-    test('leaves generic shared content on ordinary persistence', () => {
+    test('admits generic shared content onto the reservation route by default', () => {
         const {database, session} = createPersistence('VNDB Characters by Bee')
-        const reserve = vi.spyOn(session, 'tryBeginAppendSpans')
+        const reserve = vi.spyOn(session, 'tryBeginAppendSpans').mockReturnValue(null)
         const source = new Uint8Array(new SharedArrayBuffer(3))
         const spans = {buffer: source, offsets: Uint32Array.of(0), lengths: Uint32Array.of(3)}
         expect(database._tryBeginPersistArtifactTermContent('VNDB Characters by Bee', spans)).toBeNull()
-        expect(reserve).not.toHaveBeenCalled()
+        expect(reserve).toHaveBeenCalledExactlyOnceWith('VNDB Characters by Bee', source, spans.offsets, spans.lengths, null)
     })
 
     test.each([

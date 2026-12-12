@@ -25,12 +25,102 @@ const RAW_TERM_CONTENT_BLOCK_REFERENCE_MAGIC = new Uint8Array([0x4d, 0x42, 0x52,
 const RAW_TERM_CONTENT_BLOCK_REFERENCE_MAGIC_U32 = 0x3552424d;
 const RAW_TERM_CONTENT_TOKEN_MAGIC = new Uint8Array([0x4d, 0x42, 0x52, 0x36]);
 const RAW_TERM_CONTENT_TOKEN_HEADER_BYTES = 4;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER = 0x01;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_MARKER = 0x02;
 const U32_RANGE = 0x100000000;
 const JSON_TOKEN_INLINE_SCAN_MAX_BYTES = 64;
+
+/**
+ * Builds dense 32-entry lookup tables for RFC-8259 control-byte JSON tokens.
+ * @param {Array<[number, string]>} entries
+ * @returns {{bytes: Array<Uint8Array|null>, lengths: Uint8Array}}
+ */
+function buildGlossaryTokenTable(entries) {
+    const encoder = new TextEncoder();
+    /** @type {Array<Uint8Array|null>} */
+    const bytes = new Array(32).fill(null);
+    const lengths = new Uint8Array(32);
+    for (const [code, text] of entries) {
+        const encoded = encoder.encode(text);
+        bytes[code] = encoded;
+        lengths[code] = encoded.byteLength;
+    }
+    return {bytes, lengths};
+}
+
+const COMPACT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
+    [0x01, '[{"type":"structured-content","content":['],
+    [0x02, '[{"type":"structured-content","content":'],
+    [0x03, '{"tag":"div","data":{"content":"'],
+    [0x04, '{"tag":"details","data":{"content":"'],
+    [0x05, '{"tag":"summary","data":{"content":"'],
+    [0x06, '{"tag":"span","data":{"content":"'],
+    [0x07, '{"tag":"div","content":['],
+    [0x08, '{"tag":"li","content":['],
+    [0x0b, '{"tag":"ul","content":['],
+    [0x0c, '{"tag":"ol","content":['],
+    [0x0e, '{"tag":"span","content":'],
+    [0x0f, '{"tag":"li","content":"'],
+    [0x10, '{"tag":"div","content":"'],
+    [0x11, '{"tag":"a","href":"?query='],
+    [0x12, '{"tag":"a","href":"'],
+    [0x13, '{"tag":"span","title":"'],
+    [0x14, '{"tag":"span","style":{'],
+    [0x15, '{"tag":"span","lang":"'],
+    [0x16, '{"tag":"'],
+    [0x17, '},"content":['],
+    [0x18, '},"content":"'],
+    [0x19, '},"content":'],
+    [0x1a, '{"content":"'],
+    [0x1b, '{"tag":"ol","data":{"content":"'],
+    [0x1c, '{"tag":"li","data":{"content":"'],
+    [0x1d, '{"tag":"ul","data":{"content":"'],
+    [0x1e, '{"tag":"div","style":{'],
+    [0x1f, '{"type":"'],
+]);
+
+const SPACED_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
+    [0x01, '[{"type": "structured-content", "content": ['],
+    [0x02, '[{"type": "structured-content", "content": '],
+    [0x03, '{"tag": "div", "data": {"content": "'],
+    [0x04, '{"tag": "ul", "data": {"content": "'],
+    [0x05, '{"tag": "span", "data": {"content": "'],
+    [0x06, '{"tag": "div", "content": ['],
+    [0x07, '{"tag": "li", "content": "'],
+    [0x08, '{"tag": "li", "content": ['],
+    [0x0b, '{"tag": "ruby", "content": ['],
+    [0x0c, '{"tag": "rt", "content": "'],
+    [0x0e, '{"tag": "span", "title": "'],
+    [0x0f, '{"tag": "span", "lang": "'],
+    [0x10, '{"tag": "span", "content": '],
+    [0x11, '{"tag": "span", "style": {'],
+    [0x12, '{"tag": "a", "href": "'],
+    [0x13, '{"tag": "div", "style": {'],
+    [0x14, '{"tag": "'],
+    [0x15, '}, "content": ['],
+    [0x16, '}, "content": "'],
+    [0x17, '}, "content": '],
+    [0x18, '{"class": "'],
+    [0x19, '{"tag": "div", "data": {"class": "'],
+    [0x1a, '{"content": "'],
+    [0x1b, '{"tag": "td", "data": {"class": "'],
+    [0x1c, '{"tag": "ul", "content": ['],
+    [0x1d, '{"tag": "th", "content": "'],
+    [0x1e, '{"tag": "div", "lang": "'],
+    [0x1f, '{"tag": "img", "path": "'],
+]);
 
 export const RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES = 28;
 
 export const RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES = 20;
+
+export const RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES = 4;
+
+export const RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES = 16;
+
+export const RAW_TERM_CONTENT_PACKED_BLOCK_MAX_GROUP_ENTRIES = 4096;
+
+export const RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET = 0xfffff;
 
 export const RAW_TERM_CONTENT_DICT_NAME = 'raw-v2';
 
@@ -43,6 +133,8 @@ export const RAW_TERM_CONTENT_TOKEN_DICT_NAME = 'raw-v6';
 export const RAW_TERM_CONTENT_BLOCK_DICT_NAME_PREFIX = 'raw-block-v1';
 
 export const RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX = 'raw-block-v2';
+
+export const RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX = 'raw-block-v3';
 
 /**
  * @param {Uint8Array} bytes
@@ -77,7 +169,21 @@ export function getRawTermContentBlockCompressionDictName(contentDictName) {
     if (contentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX) { return null; }
     const compactPrefix = `${RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX}:`;
     if (contentDictName.startsWith(compactPrefix)) { return contentDictName.substring(compactPrefix.length); }
+    if (contentDictName === RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX) { return null; }
+    const packedPrefix = `${RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX}:`;
+    if (contentDictName.startsWith(packedPrefix)) { return contentDictName.substring(packedPrefix.length); }
     return void 0;
+}
+
+/**
+ * @param {string} contentDictName
+ * @returns {boolean}
+ */
+export function isRawTermContentPackedBlockDictName(contentDictName) {
+    return (
+        contentDictName === RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX ||
+        contentDictName.startsWith(`${RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX}:`)
+    );
 }
 
 /**
@@ -100,6 +206,9 @@ export function getRawTermContentBlockReferenceBytes(contentDictName) {
     ) {
         return RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
     }
+    if (isRawTermContentPackedBlockDictName(contentDictName)) {
+        return RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES;
+    }
     return void 0;
 }
 
@@ -109,6 +218,92 @@ export function getRawTermContentBlockReferenceBytes(contentDictName) {
  */
 export function createRawTermContentCompactBlockDictName(compressionDictName) {
     return compressionDictName === null ? RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX : `${RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX}:${compressionDictName}`;
+}
+
+/**
+ * @param {string|null} compressionDictName
+ * @returns {string}
+ */
+export function createRawTermContentPackedBlockDictName(compressionDictName) {
+    return compressionDictName === null ? RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX : `${RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX}:${compressionDictName}`;
+}
+
+/**
+ * @param {DataView} view
+ * @param {number} offset
+ * @param {number} blockOffset
+ * @param {number} blockCompressedLength
+ * @param {number} blockUncompressedLength
+ * @throws {RangeError} When a block header field lies outside supported bounds.
+ */
+export function writeRawTermContentPackedBlockHeader(
+    view,
+    offset,
+    blockOffset,
+    blockCompressedLength,
+    blockUncompressedLength,
+) {
+    if (
+        !Number.isSafeInteger(blockOffset) || blockOffset < 0 ||
+        !Number.isSafeInteger(blockCompressedLength) || blockCompressedLength <= 0 || blockCompressedLength >= U32_RANGE ||
+        !Number.isSafeInteger(blockUncompressedLength) || blockUncompressedLength <= 0 || blockUncompressedLength >= U32_RANGE ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset + RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES > view.byteLength ||
+        !Number.isSafeInteger(blockOffset + blockCompressedLength)
+    ) {
+        throw new RangeError('Invalid packed term-content block header');
+    }
+    view.setUint32(offset, blockOffset, true);
+    view.setUint32(offset + 4, Math.floor(blockOffset / U32_RANGE), true);
+    view.setUint32(offset + 8, blockCompressedLength, true);
+    view.setUint32(offset + 12, blockUncompressedLength, true);
+}
+
+/**
+ * @param {Uint8Array} bytes
+ * @param {number} contentOffset
+ * @returns {{headerOffset: number, entryOffset: number}|null}
+ */
+export function decodeRawTermContentPackedBlockReferenceWord(bytes, contentOffset) {
+    if (
+        bytes.byteLength !== RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES ||
+        !Number.isSafeInteger(contentOffset) ||
+        contentOffset < RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES
+    ) { return null; }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const word = view.getUint32(0, true);
+    const entryIndex = word >>> 20;
+    const entryOffset = word & RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET;
+    const headerOffset = contentOffset - RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - (entryIndex * RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES);
+    if (!Number.isSafeInteger(headerOffset) || headerOffset < 0) { return null; }
+    return {headerOffset, entryOffset};
+}
+
+/**
+ * @param {Uint8Array} headerBytes
+ * @param {number} entryOffset
+ * @param {number} entryLength
+ * @returns {{blockOffset: number, blockCompressedLength: number, blockUncompressedLength: number, entryOffset: number, entryLength: number}|null}
+ */
+export function decodeRawTermContentPackedBlockHeader(headerBytes, entryOffset, entryLength) {
+    if (
+        headerBytes.byteLength !== RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES ||
+        !Number.isSafeInteger(entryOffset) || entryOffset < 0 ||
+        !Number.isSafeInteger(entryLength) || entryLength <= 0 || entryLength >= U32_RANGE
+    ) { return null; }
+    const view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+    const blockOffset = view.getUint32(0, true) + view.getUint32(4, true) * U32_RANGE;
+    const blockCompressedLength = view.getUint32(8, true);
+    const blockUncompressedLength = view.getUint32(12, true);
+    if (
+        !Number.isSafeInteger(blockOffset) ||
+        blockCompressedLength <= 0 ||
+        blockUncompressedLength <= 0 ||
+        !Number.isSafeInteger(blockOffset + blockCompressedLength) ||
+        entryOffset + entryLength > blockUncompressedLength
+    ) {
+        return null;
+    }
+    return {blockOffset, blockCompressedLength, blockUncompressedLength, entryOffset, entryLength};
 }
 
 /**
@@ -591,6 +786,73 @@ export function decodeRawTermContentTokenHeader(bytes, textDecoder) {
 }
 
 /**
+ * Decodes the glossary JSON payload of a raw-v6 token binary record, expanding
+ * RFC-8259 structured-content control-byte tokens when a 0x01 or 0x02 marker
+ * is present.
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} length
+ * @param {TextDecoder} textDecoder
+ * @returns {string|null}
+ */
+export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, textDecoder) {
+    if (length <= 0 || offset < 0 || offset + length > bytes.byteLength) {
+        return null;
+    }
+    const marker = bytes[offset];
+    if (
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER &&
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_MARKER
+    ) {
+        return decodeRawTermBytes(bytes.subarray(offset, offset + length), textDecoder);
+    }
+    if (length < 2) {
+        return null;
+    }
+    const table = marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER ?
+        COMPACT_GLOSSARY_TOKEN_TABLE :
+        SPACED_GLOSSARY_TOKEN_TABLE;
+    const {bytes: tokenBytes, lengths: tokenLengths} = table;
+    const start = offset + 1;
+    const end = offset + length;
+    let expandedLength = 0;
+    for (let i = start; i < end; ++i) {
+        const b = bytes[i];
+        if (b < 0x20) {
+            if (b === 0x09 || b === 0x0a || b === 0x0d) {
+                ++expandedLength;
+            } else {
+                const tokenLen = tokenLengths[b];
+                if (tokenLen === 0) { return null; }
+                expandedLength += tokenLen;
+            }
+        } else {
+            ++expandedLength;
+        }
+    }
+    const expanded = new Uint8Array(expandedLength);
+    let outPos = 0;
+    let runStart = start;
+    for (let i = start; i < end; ++i) {
+        const b = bytes[i];
+        if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
+            if (i > runStart) {
+                expanded.set(bytes.subarray(runStart, i), outPos);
+                outPos += i - runStart;
+            }
+            const token = /** @type {Uint8Array} */ (tokenBytes[b]);
+            expanded.set(token, outPos);
+            outPos += token.byteLength;
+            runStart = i + 1;
+        }
+    }
+    if (end > runStart) {
+        expanded.set(bytes.subarray(runStart, end), outPos);
+    }
+    return textDecoder.decode(expanded);
+}
+
+/**
  * @param {Uint8Array} bytes
  * @param {TextDecoder} textDecoder
  * @returns {{rules: string, definitionTags: string, termTags: string, glossaryJson: string}|null}
@@ -600,10 +862,15 @@ export function decodeRawTermContentTokenBinary(bytes, textDecoder) {
     if (header === null) {
         return null;
     }
-    const glossaryJson = decodeRawTermBytes(bytes.subarray(
+    const glossaryJson = decodeRawTermContentTokenGlossaryJson(
+        bytes,
         header.glossaryJsonOffset,
-        header.glossaryJsonOffset + header.glossaryJsonLength,
-    ), textDecoder);
+        header.glossaryJsonLength,
+        textDecoder,
+    );
+    if (glossaryJson === null) {
+        return null;
+    }
     return {rules: header.rules, definitionTags: header.definitionTags, termTags: header.termTags, glossaryJson};
 }
 
