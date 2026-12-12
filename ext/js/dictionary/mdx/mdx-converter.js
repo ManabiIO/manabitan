@@ -22,6 +22,7 @@ import {
 } from '../../../lib/zip.js';
 import * as parse5 from '../../../lib/parse5.js';
 import {base64ToArrayBuffer} from '../../data/array-buffer-util.js';
+import {getCssUrlTokens, readCssEscape} from '../../data/css-url.js';
 import {getImageMediaTypeFromFileName} from '../../media/media-util.js';
 import {MDX} from './vendor/js-mdict/mdx.js';
 import {MDD} from './vendor/js-mdict/mdd.js';
@@ -794,53 +795,6 @@ function decodeStylesheetAsset(bytes) {
 }
 
 /**
- * Parse a CSS url() token without treating escaped closing parentheses as the
- * end of an unquoted value.
- * @param {string} value
- * @param {number} startIndex
- * @returns {{path: string, endIndex: number}|null}
- */
-function readCssUrlFunction(value, startIndex) {
-    if (value.slice(startIndex, startIndex + 4).toLowerCase() !== 'url(') { return null; }
-    let index = startIndex + 4;
-    while (index < value.length && isCssWhitespace(value[index])) { index += 1; }
-    if (index >= value.length) { return null; }
-
-    const quote = value[index] === '"' || value[index] === "'" ? value[index++] : '';
-    let path = '';
-    while (index < value.length) {
-        const character = value[index];
-        if (quote.length > 0) {
-            if (character === quote) {
-                index += 1;
-                while (index < value.length && isCssWhitespace(value[index])) { index += 1; }
-                return value[index] === ')' ? {path, endIndex: index + 1} : null;
-            }
-            if (/[\n\r\f]/u.test(character)) { return null; }
-        } else {
-            if (character === ')') { return {path, endIndex: index + 1}; }
-            if (isCssWhitespace(character)) {
-                while (index < value.length && isCssWhitespace(value[index])) { index += 1; }
-                return value[index] === ')' ? {path, endIndex: index + 1} : null;
-            }
-            if (character === '"' || character === "'" || character === '(' || /[\n\r\f]/u.test(character)) {
-                return null;
-            }
-        }
-        if (character === '\\') {
-            const escape = readCssEscape(value, index);
-            if (escape === null) { return null; }
-            path += escape.value;
-            index = escape.endIndex;
-            continue;
-        }
-        path += character;
-        index += character.length;
-    }
-    return null;
-}
-
-/**
  * @param {string} stylesheet
  * @param {string} assetPrefix
  * @param {string|null} sourceAssetPath
@@ -850,95 +804,18 @@ function readCssUrlFunction(value, startIndex) {
 function rewriteCssAssetUrls(stylesheet, assetPrefix, sourceAssetPath, assetReferences = null) {
     const output = [];
     let lastIndex = 0;
-    for (let index = 0; index < stylesheet.length;) {
-        if (stylesheet.startsWith('/*', index)) {
-            const commentEnd = stylesheet.indexOf('*/', index + 2);
-            index = commentEnd < 0 ? stylesheet.length : commentEnd + 2;
-            continue;
-        }
-        const character = stylesheet[index];
-        if (character === '"' || character === "'") {
-            const quote = character;
-            index += 1;
-            while (index < stylesheet.length) {
-                if (stylesheet[index] === '\\') {
-                    const escape = readCssEscape(stylesheet, index);
-                    index = escape === null ? index + 1 : escape.endIndex;
-                    continue;
-                }
-                if (stylesheet[index] === quote) {
-                    index += 1;
-                    break;
-                }
-                index += 1;
-            }
-            continue;
-        }
-        if (stylesheet.slice(index, index + 4).toLowerCase() !== 'url(') {
-            index += 1;
-            continue;
-        }
-        const previous = index > 0 ? stylesheet[index - 1] : '';
-        const previousCodePoint = previous.codePointAt(0) ?? 0;
-        if (/[A-Za-z0-9_-]/u.test(previous) || previousCodePoint >= 0x80) {
-            index += 1;
-            continue;
-        }
-        const token = readCssUrlFunction(stylesheet, index);
-        if (token === null) {
-            index += 1;
-            continue;
-        }
-        const assetKey = normalizeReferencedAssetKey(token.path, assetPrefix, sourceAssetPath);
-        if (assetKey !== null && assetReferences !== null) {
-            assetReferences.add(assetKey);
-        }
-        if (assetKey !== null) {
-            output.push(
-                stylesheet.slice(lastIndex, index),
-                `url("${escapeCssString(`${assetPrefix}${assetKey}`)}")`,
-            );
-            lastIndex = token.endIndex;
-        }
-        index = token.endIndex;
+    for (const {path, startIndex, endIndex} of getCssUrlTokens(stylesheet)) {
+        const assetKey = normalizeReferencedAssetKey(path, assetPrefix, sourceAssetPath);
+        if (assetKey === null) { continue; }
+        assetReferences?.add(assetKey);
+        output.push(
+            stylesheet.slice(lastIndex, startIndex),
+            `url("${escapeCssString(`${assetPrefix}${assetKey}`)}")`,
+        );
+        lastIndex = endIndex;
     }
     output.push(stylesheet.slice(lastIndex));
     return output.join('');
-}
-
-/**
- * @param {string} value
- * @param {number} startIndex
- * @returns {{value: string, endIndex: number}|null}
- */
-function readCssEscape(value, startIndex) {
-    if (value[startIndex] !== '\\' || startIndex + 1 >= value.length) { return null; }
-    let endIndex = startIndex + 1;
-    if (/[\n\r\f]/u.test(value[endIndex])) { return null; }
-
-    const hexMatch = value.slice(endIndex).match(/^[\da-f]{1,6}/iu);
-    if (hexMatch !== null) {
-        endIndex += hexMatch[0].length;
-        const codePoint = Number.parseInt(hexMatch[0], 16);
-        const decoded = (
-            codePoint === 0 ||
-            codePoint > 0x10ffff ||
-            (codePoint >= 0xd800 && codePoint <= 0xdfff)
-        ) ?
-            '\ufffd' :
-            String.fromCodePoint(codePoint);
-        if (endIndex < value.length) {
-            if (value[endIndex] === '\r' && value[endIndex + 1] === '\n') {
-                endIndex += 2;
-            } else if (isCssWhitespace(value[endIndex])) {
-                endIndex += 1;
-            }
-        }
-        return {value: decoded, endIndex};
-    }
-
-    const decoded = value[endIndex];
-    return {value: decoded, endIndex: endIndex + decoded.length};
 }
 
 /**

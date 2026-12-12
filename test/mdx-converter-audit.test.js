@@ -5,6 +5,7 @@
 import {expect, test} from 'vitest';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
 import {createMdxImportData} from '../ext/js/dictionary/mdx/mdx-converter.js';
+import {getMdictMediaPathsFromCss} from '../ext/js/display/dictionary-css-media-resolver.js';
 import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-loader.js';
 import {makeFixturePng, makeMdictFixture} from './util/mdict-binary-fixture.js';
 
@@ -80,6 +81,22 @@ test('mixed good, absent, unreadable and unsupported images leave importable row
     importer._formatStructuredContent(/** @type {import('dictionary-data').TermGlossaryStructuredContent} */ (entry.glossary[0]), entry, requirements);
     const {media} = await importer._resolveAsyncRequirements(requirements, fileMap);
     expect(media).toMatchObject([{path: 'mdict-media/good.png', content: png.buffer}]);
+});
+
+test('conversion and display agree on quoted CSS continuations and malformed URL tokens', async () => {
+    const css = '.one{background:url("a\\\r\nb.png")}.two{background:url(bad(url(decoy.png))}';
+    const mdx = makeMdictFixture([{key: 'word', value: '<div class="one">entry</div>'}]);
+    const png = makeFixturePng([5, 10, 15, 255]);
+    const mdd = makeMdictFixture([
+        {key: 'theme.css', value: css},
+        {key: 'ab.png', value: png},
+        {key: 'decoy.png', value: png},
+    ], {mdd: true});
+    const {files} = await createMdxImportData('css.mdx', {}, mdx.bytes, [{name: 'css.mdd', bytes: mdd.bytes}]);
+    const stylesheet = new TextDecoder().decode(files.get('styles.css'));
+    expect(getMdictMediaPathsFromCss(stylesheet)).toEqual(['mdict-media/ab.png']);
+    expect(files.get('mdict-media/ab.png')).toEqual(png);
+    expect(files.has('mdict-media/decoy.png')).toBe(false);
 });
 
 test('above-root paths cannot shadow or reference a sibling image', async () => {
