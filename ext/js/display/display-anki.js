@@ -29,6 +29,8 @@ import {PopupMenu} from '../dom/popup-menu.js';
 import {querySelectorNotNull} from '../dom/query-selector.js';
 import {TemplateRendererProxy} from '../templates/template-renderer-proxy.js';
 
+const ANKI_NOTE_TYPE_MISMATCH = 'Cannot overwrite an Anki note of a different note type';
+
 /**
  * @typedef {object} SaveNoteBuildOptions
  * @property {import('anki-templates-internal').Context} context
@@ -266,7 +268,9 @@ export class DisplayAnki {
         this._displayTagsAndFlags = displayTagsAndFlags;
         this._duplicateScope = duplicateScope;
         this._duplicateScopeCheckAllModels = duplicateScopeCheckAllModels;
-        this._duplicateBehavior = duplicateBehavior;
+        // A previous prevent/overwrite selection stays in the profile when
+        // duplicate checking is off. It must not govern the next save.
+        this._duplicateBehavior = checkForDuplicates ? duplicateBehavior : 'new';
         this._screenshotFormat = format;
         this._screenshotQuality = quality;
         this._scanLength = scanLength;
@@ -395,7 +399,7 @@ export class DisplayAnki {
 
         const saveButtonIndex = container.querySelectorAll('.action-button-container').length;
         if ([0, 1].includes(saveButtonIndex)) {
-            saveButton.dataset.hotkey = `["addNote${saveButtonIndex + 1}","title","Add ${cardFormat.name} note"]`;
+            saveButton.dataset.hotkey = JSON.stringify([`addNote${saveButtonIndex + 1}`, 'title', saveButton.title]);
             // eslint-disable-next-line no-underscore-dangle
             this._display._hotkeyHelpController.setHotkeyLabel(saveButton, `Add ${cardFormat.name} note ({0})`);
         } else {
@@ -555,13 +559,19 @@ export class DisplayAnki {
     async _updateDictionaryEntryDetails() {
         if (!this._display.getOptions()?.anki.enable) { return; }
         const {dictionaryEntries} = this._display;
+        const optionsGeneration = this._optionsGeneration;
         /** @type {?import('core').TokenObject} */
         const token = {};
         this._updateDictionaryEntryDetailsToken = token;
+        const isCurrent = () => (
+            this._updateDictionaryEntryDetailsToken === token &&
+            this._display.dictionaryEntries === dictionaryEntries &&
+            this._optionsGeneration === optionsGeneration
+        );
         if (this._updateSaveButtonsPromise !== null) {
             await this._updateSaveButtonsPromise;
         }
-        if (this._updateDictionaryEntryDetailsToken !== token) { return; }
+        if (!isCurrent()) { return; }
 
         const {promise, resolve} = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());
         try {
@@ -569,14 +579,13 @@ export class DisplayAnki {
             const fetchAdditionalInfo = this._isAdditionalInfoEnabled();
             const lazyFetchDuplicateNoteIds = this._shouldFetchDuplicateNoteIdsLazily(fetchAdditionalInfo);
             if (this._checkForDuplicates === true && this._noteDupeCheckFirst === true) {
-                const optionsGeneration = this._optionsGeneration;
                 try {
                     const quickCheckCurrent = await this._quickDupeCheck(dictionaryEntries, token, optionsGeneration);
                     if (quickCheckCurrent === false) { return; }
                 } catch (error) {
                     log.error(error);
                 }
-                if (this._updateDictionaryEntryDetailsToken !== token || this._display.dictionaryEntries !== dictionaryEntries || this._optionsGeneration !== optionsGeneration) { return; }
+                if (!isCurrent()) { return; }
             }
             const fetchDuplicateNoteIds = !lazyFetchDuplicateNoteIds && this._isDuplicateNoteIdLookupEnabled(fetchAdditionalInfo);
             const preload = this._dictionaryEntryDetailsPreload;
@@ -586,13 +595,15 @@ export class DisplayAnki {
                     preload.promise :
                     this._getDictionaryEntryDetails(dictionaryEntries, fetchDuplicateNoteIds)
             );
-            if (this._updateDictionaryEntryDetailsToken !== token) { return; }
+            if (!isCurrent()) { return; }
             this._dictionaryEntryDetails = dictionaryEntryDetails;
             this._updateSaveButtons(dictionaryEntryDetails);
             // eslint-disable-next-line no-underscore-dangle
             this._display._hotkeyHelpController.setupNode(document.documentElement);
             if (lazyFetchDuplicateNoteIds) {
-                void this._populateLazyDuplicateNoteIds(dictionaryEntries, token);
+                void this._populateLazyDuplicateNoteIds(dictionaryEntries, token).catch((error) => {
+                    if (isCurrent()) { log.error(error); }
+                });
             }
         } finally {
             resolve();
@@ -682,6 +693,14 @@ export class DisplayAnki {
                     // If entry has noteIds, show the "add duplicate" button.
                     if (Array.isArray(noteIds) && noteIds.length > 0) {
                         this._updateSaveButtonForDuplicateBehavior(button, noteIds);
+                        if (this._duplicateBehavior === 'overwrite') {
+                            const targetId = noteIds.find((id) => id !== INVALID_NOTE_ID);
+                            const target = noteInfos?.find((info) => info?.noteId === targetId);
+                            if (target && target.modelName !== this._cardFormats[cardFormatIndex].model) {
+                                button.disabled = true;
+                                button.title = ANKI_NOTE_TYPE_MISMATCH;
+                            }
+                        }
                     } else if (isDuplicate && this._duplicateBehavior === 'prevent') {
                         this._updateSaveButtonForDuplicateBehavior(button, [INVALID_NOTE_ID]);
                     }
@@ -766,9 +785,9 @@ export class DisplayAnki {
         for (const item of noteInfos) {
             if (item === null) { continue; }
             for (const cardInfo of item.cardsInfo) {
-                if (cardInfo.flags !== 0) {
-                    displayFlags.add(this._getFlagName(cardInfo.flags));
-                }
+                // Anki stores the user flag in the low three bits of flags.
+                const flag = cardInfo.flags & 7;
+                if (flag !== 0) { displayFlags.add(this._getFlagName(flag)); }
             }
         }
 
@@ -860,8 +879,8 @@ export class DisplayAnki {
         let overwrite;
         let suspendNewCards;
         let forceSync;
-        /** @type {import('settings').AnkiDuplicateBehavior} */
-        let duplicateBehavior = this._duplicateBehavior;
+        const duplicateBehavior = this._duplicateBehavior;
+        const enforceDuplicateCheck = this._checkForDuplicates && duplicateBehavior !== 'new';
         /** @type {SaveNoteBuildOptions|null} */
         let noteBuildOptions = null;
         const snapshotErrors = [];
@@ -873,7 +892,6 @@ export class DisplayAnki {
             overwrite = button.dataset.overwrite === 'true';
             suspendNewCards = this._suspendNewCards;
             forceSync = this._forceSync;
-            duplicateBehavior = this._duplicateBehavior;
             const dictionaries = structuredClone(this._dictionaries);
             const noteContext = structuredClone(this._noteContext);
             if (noteContext === null) { throw new Error('Note context not initialized'); }
@@ -930,7 +948,9 @@ export class DisplayAnki {
         let saveCompleted = false;
         let cooldownElapsed = false;
         const updateSaveButton = () => {
-            if (saveCompleted && cooldownElapsed && snapshotErrors.length === 0 && isCurrentSaveOwner() && (duplicateBehavior !== 'prevent' || allErrors.length > 0)) {
+            // Media, suspension or sync can warn even when the note was added.
+            // In prevent mode, only a failed insertion should allow another try.
+            if (saveCompleted && cooldownElapsed && snapshotErrors.length === 0 && isCurrentSaveOwner() && (duplicateBehavior !== 'prevent' || !details.isDuplicate)) {
                 button.disabled = false;
             }
         };
@@ -968,7 +988,10 @@ export class DisplayAnki {
                     await this._updateAnkiNote(overwrittenNote, allErrors, noteBuildOptions.ankiConnectionIdentity);
                 }
             } else {
-                await this._addNewAnkiNote(note, allErrors, button, dictionaryEntryIndex, isCurrentSaveOwner, suspendNewCards, forceSync, noteBuildOptions.ankiConnectionIdentity);
+                // A different popup may have saved this note since the initial
+                // probe. Let Anki enforce the same scope at insertion time.
+                const noteToAdd = enforceDuplicateCheck ? {...note, options: {...note.options, allowDuplicate: false}} : note;
+                await this._addNewAnkiNote(noteToAdd, allErrors, button, dictionaryEntryIndex, isCurrentSaveOwner, suspendNewCards, forceSync, noteBuildOptions.ankiConnectionIdentity);
             }
         } catch (e) {
             allErrors.push(toError(e));
@@ -1073,6 +1096,7 @@ export class DisplayAnki {
         const currentNoteInfos = await this._display.application.api.getAnkiNotesInfo([overwriteId], ankiConnectionIdentity);
         const overwriteInfo = currentNoteInfos.find((info) => info !== null && info.noteId === overwriteId);
         if (!overwriteInfo) { return null; }
+        if (overwriteInfo.modelName !== note.modelName) { throw new Error(ANKI_NOTE_TYPE_MISMATCH); }
         const existingFields = overwriteInfo.fields;
         const newValues = note.fields;
 
@@ -1144,7 +1168,8 @@ export class DisplayAnki {
             } else {
                 if (suspendNewCards) {
                     try {
-                        await this._display.application.api.suspendAnkiCardsForNote(noteId, ankiConnectionIdentity);
+                        const suspended = await this._display.application.api.suspendAnkiCardsForNote(noteId, ankiConnectionIdentity);
+                        if (suspended === 0) { allErrors.push(new Error('The note was added, but Anki did not suspend any cards')); }
                     } catch (e) {
                         allErrors.push(toError(e));
                     }
@@ -1487,22 +1512,36 @@ export class DisplayAnki {
     async _populateLazyDuplicateNoteIds(dictionaryEntries, token) {
         const currentDetails = this._dictionaryEntryDetails;
         if (currentDetails === null) { return; }
+        const optionsGeneration = this._optionsGeneration;
 
         const duplicateDetails = await this._getDictionaryEntryDetails(
             dictionaryEntries,
             true,
-            (dictionaryEntryIndex, cardFormatIndex) => currentDetails[dictionaryEntryIndex]?.noteMap.get(cardFormatIndex)?.isDuplicate === true,
+            (dictionaryEntryIndex, cardFormatIndex) => {
+                const details = currentDetails[dictionaryEntryIndex]?.noteMap.get(cardFormatIndex);
+                return details?.isDuplicate === true && !details.noteIds?.some((id) => id !== INVALID_NOTE_ID);
+            },
         );
-        if (this._updateDictionaryEntryDetailsToken !== token || this._dictionaryEntryDetails === null) { return; }
+        if (
+            this._updateDictionaryEntryDetailsToken !== token ||
+            this._display.dictionaryEntries !== dictionaryEntries ||
+            this._optionsGeneration !== optionsGeneration ||
+            this._dictionaryEntryDetails !== currentDetails
+        ) { return; }
 
         let hasUpdates = false;
         for (let dictionaryEntryIndex = 0; dictionaryEntryIndex < duplicateDetails.length; ++dictionaryEntryIndex) {
             for (const [cardFormatIndex, updatedDetails] of duplicateDetails[dictionaryEntryIndex].noteMap.entries()) {
                 if (!Array.isArray(updatedDetails.noteIds) || updatedDetails.noteIds.length === 0) { continue; }
-                const existingDetails = this._dictionaryEntryDetails[dictionaryEntryIndex].noteMap.get(cardFormatIndex);
+                const existingDetails = currentDetails[dictionaryEntryIndex].noteMap.get(cardFormatIndex);
                 if (typeof existingDetails === 'undefined') { continue; }
 
-                existingDetails.noteIds = updatedDetails.noteIds;
+                // A save may have completed after this duplicate search began.
+                const validNoteIds = updatedDetails.noteIds.filter((id) => id !== INVALID_NOTE_ID);
+                const savedNoteIds = existingDetails.noteIds?.filter((id) => id !== INVALID_NOTE_ID) ?? [];
+                existingDetails.noteIds = savedNoteIds.length > 0 ?
+                    [...new Set([...savedNoteIds, ...validNoteIds])] :
+                    updatedDetails.noteIds;
                 if (Array.isArray(updatedDetails.noteInfos)) {
                     existingDetails.noteInfos = updatedDetails.noteInfos;
                 }
@@ -1511,7 +1550,6 @@ export class DisplayAnki {
                 if (saveButton !== null) {
                     this._updateSaveButtonForDuplicateBehavior(saveButton, updatedDetails.noteIds);
                 }
-                const validNoteIds = updatedDetails.noteIds.filter((id) => id !== INVALID_NOTE_ID);
                 if (validNoteIds.length > 0) {
                     this._updateViewNoteButton(dictionaryEntryIndex, cardFormatIndex, validNoteIds);
                 }
