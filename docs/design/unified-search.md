@@ -10,14 +10,17 @@ The extension's full search renderer remains intact. Search input debounces for
 100 ms, suspends during IME composition, invalidates obsolete entry actions before
 waiting, replaces browser history for live results and preserves the input/caret.
 Explicit submission retains existing behavior. Pasted queries longer than 256
-UTF-16 code units retain explicit submission instead of live enumeration.
+Unicode code points retain explicit submission instead of live enumeration.
 
 `japaneseSearchQueries` keeps the literal input first. It adds width normalization
 and the existing converter's Hepburn/Kunrei/Nihon-style spellings, with bounded
 macron/circumflex alternatives. These are search alternatives, never authoritative
-readings and never edits to the host's title/content query. Literal results win;
-there is no homophone fusion or ranking by invented definitions. English gloss
-search is not implemented. Remaining Latin syllables are not silently removed.
+readings and never edits to the host's title/content query. A complete literal
+match wins. If only a leading word matches, search checks the remaining spellings
+for a full match before falling back to that word. Results keep the translator's
+ordering and dictionary identities. Remaining Latin syllables are not silently
+removed. The web worker can also try prefix completion and glossary search after
+the spelling checks.
 
 ## Worker API
 

@@ -101,6 +101,51 @@ async function showSuppliedContent(display, content) {
     await display._setContentTermsOrKanji('terms', new URLSearchParams({query: '日本', lookup: 'false'}), token);
 }
 
+describe('Display spelling alternatives', () => {
+    test.for([256, 257])('uses the live search code point limit for a %i-character query', async (length, {window}) => {
+        const {display, termsFind} = createDisplay(window.document);
+        const prefix = '𠮷'.repeat(length - 2);
+        await display._findDictionaryEntries(false, prefix + 'no', '', true, optionsContext);
+        expect(termsFind.mock.calls.map(([query]) => query)).toEqual(length === 256 ? [prefix + 'no', prefix + 'の'] : [prefix + 'no']);
+    });
+
+    test('a complete kana match beats a shorter leading word without enabling prefix search', async ({window}) => {
+        const {display, termsFind, kanjiFind} = createDisplay(window.document);
+        termsFind.mockResolvedValueOnce({dictionaryEntries: [{id: 1}], originalTextLength: 2});
+        termsFind.mockResolvedValueOnce({dictionaryEntries: [healthyEntry], originalTextLength: 3});
+        const result = await display._findDictionaryEntries(false, '日本go', '', true, optionsContext);
+        expect(result.dictionaryEntries).toEqual([healthyEntry]);
+        expect(termsFind.mock.calls.map(([query, details]) => [query, details])).toEqual([
+            ['日本go', {primaryReading: ''}], ['日本ご', {primaryReading: ''}],
+        ]);
+        expect(kanjiFind).not.toHaveBeenCalled();
+    });
+
+    test('a later incomplete miss retains the known leading word and reports the warning', async ({window}) => {
+        const {display, termsFind, kanjiFind} = createDisplay(window.document);
+        termsFind.mockResolvedValueOnce({dictionaryEntries: [healthyEntry], originalTextLength: 2});
+        termsFind.mockResolvedValueOnce({dictionaryEntries: [], originalTextLength: 0, dictionaryAvailability: degraded});
+        const result = await display._findDictionaryEntries(false, '日本go', '', true, optionsContext);
+        expect(result).toEqual({dictionaryEntries: [healthyEntry], dictionaryAvailability: degraded});
+        expect(kanjiFind).not.toHaveBeenCalled();
+    });
+
+    test.for([
+        {source: 'tōkyō', isKanji: false}, {source: '東京', isKanji: true}, {source: '猫', isKanji: false},
+    ])('a superseded $source lookup starts no further spelling or fallback requests', async ({source, isKanji}, {window}) => {
+        const {display, termsFind, kanjiFind} = createDisplay(window.document);
+        const pending = Promise.withResolvers();
+        (isKanji ? kanjiFind : termsFind).mockReturnValueOnce(pending.promise);
+        const stale = display._findDictionaryEntries(isKanji, source, '', true, optionsContext);
+        display._setContentToken = {};
+        pending.resolve(isKanji ? [] : {dictionaryEntries: [], originalTextLength: 0});
+        await stale;
+        expect(termsFind).toHaveBeenCalledTimes(isKanji ? 0 : 1);
+        expect(kanjiFind).toHaveBeenCalledTimes(isKanji ? 1 : 0);
+        expect(display._reportTermsFindSnapshot).not.toHaveBeenCalled();
+    });
+});
+
 describe('Display incomplete lookup rendering', () => {
     test('replacement lookup retires old definitions before a delayed failure', async ({window}) => {
         const {display, termsFind} = createDisplay(window.document);

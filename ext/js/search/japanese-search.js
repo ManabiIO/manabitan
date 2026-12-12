@@ -18,6 +18,23 @@
 import {convertToHiragana} from '../language/ja/japanese-wanakana.js';
 
 /**
+ * Live input and spelling alternatives share a Unicode code point limit.
+ * @param {string} value
+ * @returns {boolean}
+ */
+export function isWithinSearchLengthLimit(value) {
+    if (value.length <= 256) { return true; }
+    if (value.length > 512) { return false; }
+    let characters = 0;
+    for (let index = 0; index < value.length;) {
+        const codePoint = value.codePointAt(index);
+        index += typeof codePoint === 'number' && codePoint > 0xffff ? 2 : 1;
+        if (++characters > 256) { return false; }
+    }
+    return true;
+}
+
+/**
  * Search alternatives, not a transliteration of the user's editable text.
  * Keep literal spelling first, preserve Han compatibility characters, and bound
  * ambiguous long-vowel expansion. Use the existing converter/deinflector.
@@ -26,15 +43,7 @@ import {convertToHiragana} from '../language/ja/japanese-wanakana.js';
  * @returns {string[]}
  */
 export function japaneseSearchQueries(value) {
-    let characters = 0;
-    for (let index = 0; index < value.length;) {
-        const codePoint = value.codePointAt(index);
-        index += typeof codePoint === 'number' && codePoint > 0xffff ? 2 : 1;
-        if (++characters > 256) {
-            throw new RangeError('Use a dictionary query of 256 characters or fewer.');
-        }
-    }
-    if (value.includes('\0')) {
+    if (!isWithinSearchLengthLimit(value) || value.includes('\0')) {
         throw new RangeError('Use a dictionary query of 256 characters or fewer.');
     }
     const raw = value.trim();
@@ -87,7 +96,7 @@ export function isJapanesePrefixCandidate(query) {
 
 /**
  * Exact/deinflected results retain the translator's ordering. Only try spelling
- * alternatives when the literal query has no result; never fuse homophones or
+ * alternatives when the literal query has no full match; never fuse homophones or
  * override an installed dictionary's lexical identities with a surface key.
  *
  * An optional prefix lookup runs only after every exact/deinflected candidate
@@ -96,7 +105,7 @@ export function isJapanesePrefixCandidate(query) {
  * @template {{dictionaryEntries: unknown[], originalTextLength?: number, dictionaryAvailability?: import('translator').DictionaryAvailability[]}} T
  * @param {string} text
  * @param {(query: string) => Promise<T>} lookup
- * @param {() => void} [guard]
+ * @param {() => void|boolean} [guard] Throw to abort, or return false to retire a superseded display lookup.
  * @param {((query: string) => Promise<T>) | null} [prefixLookup]
  * @returns {Promise<{result: T|null, matchedQuery: string, matchType: 'exact'|'prefix'}>}
  */
@@ -104,36 +113,29 @@ export async function findJapaneseSearch(text, lookup, guard = () => {}, prefixL
     const queries = japaneseSearchQueries(text);
     /** @type {{result: T, matchedQuery: string, matchType: 'exact'} | null} */
     let leadingResult = null;
-    for (const query of queries) {
-        guard();
-        const result = await lookup(query);
-        guard();
-        if (result.dictionaryAvailability?.length) {
-            return {result, matchedQuery: query, matchType: 'exact'};
-        }
-        if (result.dictionaryEntries.length > 0) {
-            // Older callers and test doubles do not provide the translator's
-            // span, so keep their established first-hit behavior.
-            if (prefixLookup === null || typeof result.originalTextLength !== 'number' || result.originalTextLength >= query.length) {
-                return {result, matchedQuery: query, matchType: 'exact'};
+    for (const matchType of /** @type {const} */ (['exact', 'prefix'])) {
+        const find = matchType === 'exact' ? lookup : prefixLookup;
+        if (find === null) { break; }
+        for (const query of queries) {
+            if (matchType === 'prefix' && (!isJapanesePrefixCandidate(query) || query.endsWith('*'))) { continue; }
+            if (guard() === false) { return {result: null, matchedQuery: text, matchType}; }
+            const result = await find(query);
+            if (guard() === false) { return {result: null, matchedQuery: text, matchType}; }
+            if (result.dictionaryAvailability?.length) {
+                // Stop on an incomplete lookup. A warning-only response must
+                // not erase healthy results from an earlier spelling.
+                if (leadingResult !== null && result.dictionaryEntries.length === 0) {
+                    return {...leadingResult, result: {...leadingResult.result, dictionaryAvailability: result.dictionaryAvailability}};
+                }
+                return {result, matchedQuery: query, matchType};
+            }
+            if (result.dictionaryEntries.length === 0) { continue; }
+            // The translator reports the original span in UTF-16 units for
+            // this spelling. Callers without a span retain first-hit behavior.
+            if (matchType === 'prefix' || typeof result.originalTextLength !== 'number' || result.originalTextLength >= query.length) {
+                return {result, matchedQuery: query, matchType};
             }
             leadingResult ??= {result, matchedQuery: query, matchType: 'exact'};
-        }
-    }
-    if (prefixLookup !== null) {
-        for (const query of queries) {
-            if (!isJapanesePrefixCandidate(query) || query.endsWith('*')) {
-                continue;
-            }
-            guard();
-            const result = await prefixLookup(query);
-            guard();
-            if (result.dictionaryAvailability?.length) {
-                return {result, matchedQuery: query, matchType: 'prefix'};
-            }
-            if (result.dictionaryEntries.length > 0) {
-                return {result, matchedQuery: query, matchType: 'prefix'};
-            }
         }
     }
     return leadingResult ?? {result: null, matchedQuery: text.trim(), matchType: 'exact'};
