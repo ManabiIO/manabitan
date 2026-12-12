@@ -111,6 +111,37 @@ test('ordinary repeated hover still avoids redundant API work', async () => {
     expect(lookup).toHaveBeenCalledTimes(1);
 });
 
+test('changing profile modifiers on the same word refreshes the lookup once', async () => {
+    const {scanner, lookup, sources} = setup();
+    const selected = source('猫');
+    sources.push(selected, selected.clone(), selected.clone());
+    await scan(scanner);
+    const shifted = input();
+    shifted.modifiers = ['shift'];
+    shifted.modifierKeys = ['shift'];
+    await scanner._searchAt(1, 1, shifted);
+    await scanner._searchAt(1, 1, {...shifted, modifierKeys: ['shift']});
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(lookup.mock.lastCall?.[2].modifierKeys).toEqual(['shift']);
+});
+
+test('changing from terms to kanji at the same position replaces the popup result', async () => {
+    const {scanner, lookup, sources, success} = setup();
+    const selected = source('猫');
+    sources.push(selected, selected.clone(), selected.clone());
+    const kanjiFind = vi.fn().mockResolvedValue([{type: 'kanji'}]);
+    Reflect.set(scanner, '_searchKanji', true);
+    Reflect.get(scanner, '_api').kanjiFind = kanjiFind;
+    await scan(scanner);
+    const kanjiOnly = input();
+    kanjiOnly.input = /** @type {import('text-scanner').InputConfig} */ (/** @type {unknown} */ ({searchTerms: false, searchKanji: true}));
+    await scanner._searchAt(1, 1, kanjiOnly);
+    await scanner._searchAt(1, 1, kanjiOnly);
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(kanjiFind).toHaveBeenCalledOnce();
+    expect(success.mock.lastCall?.[0].type).toBe('kanji');
+});
+
 test('searchLast without a selected source reports no work', async () => {
     const {scanner, lookup} = setup();
     expect(await scanner.searchLast()).toBe(false);

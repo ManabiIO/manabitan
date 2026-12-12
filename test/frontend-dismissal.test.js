@@ -357,14 +357,47 @@ test('disabling pointer scanning alone does not invalidate an explicit script lo
     expect(show).toHaveBeenCalledTimes(1);
 });
 
-test('Escape preserves modifier-key scanning at the last mouse position', async () => {
+test('moving without a matching modifier discards a scheduled hover', async () => {
+    const {scanner, lookup, show} = setup();
+    await move(scanner);
+    const event = Object.assign(new MouseEvent('pointermove', {clientX: 4, clientY: 5}), {pointerType: 'mouse', isPrimary: true});
+    window.dispatchEvent(event);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+});
+
+test.each(/** @type {const} */ (['mouseMove', 'click']))('pointer exit discards a queued hover but preserves an explicit click (%s)', async (eventType) => {
+    const {scanner, lookup, show} = setup();
+    const pending = /** @type {PromiseWithResolvers<import('api').ApiReturn<'termsFind'>>} */ (Promise.withResolvers());
+    lookup.mockReturnValueOnce(pending.promise);
+    const active = scan(scanner);
+    await scanner._searchAt(2, 2, {...input(), eventType});
+    const event = Object.assign(new MouseEvent('pointerout'), {pointerType: 'mouse', isPrimary: true});
+    window.dispatchEvent(event);
+    pending.resolve(hit());
+    await active;
+    await vi.advanceTimersByTimeAsync(20);
+    const count = eventType === 'click' ? 2 : 1;
+    expect(lookup).toHaveBeenCalledTimes(count);
+    expect(show).toHaveBeenCalledTimes(count);
+});
+
+test('Escape preserves the last mouse position when modifier scanning is toggled live', async () => {
     const {frontend, scanner, lookup, show} = setup();
     vi.stubGlobal('PointerEvent', MouseEvent);
     Reflect.set(scanner, '_lastMouseMove', new MouseEvent('pointermove', {clientX: 12, clientY: 34}));
     Reflect.set(scanner, '_modifierKeySet', () => true);
     Reflect.set(scanner, '_getMatchingInputGroupFromEvent', () => input());
+    scanner.setOptions({scanWithoutMousemove: true});
     frontend._onApiClosePopup();
-    Reflect.get(scanner, '_onKeyDown').call(scanner, new KeyboardEvent('keydown', {key: 'Shift', shiftKey: true}));
+    window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Shift', shiftKey: true}));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledTimes(1);
+
+    scanner.setOptions({scanWithoutMousemove: false});
+    window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Shift', shiftKey: true}));
     await vi.advanceTimersByTimeAsync(20);
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(show).toHaveBeenCalledTimes(1);

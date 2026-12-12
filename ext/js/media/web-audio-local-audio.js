@@ -16,6 +16,8 @@
  */
 
 
+const AUDIO_RESUME_TIMEOUT_MS = 15_000;
+
 /** @type {?AudioContext} */
 let sharedAudioContext = null;
 
@@ -103,9 +105,18 @@ export class WebAudioLocalAudio {
             if (this._audioContext.state !== 'running') {
                 /** @type {Promise<void>} */
                 const cancelled = new Promise((resolve) => { this._playCleanup = resolve; });
-                // Retiring a token prevents stale playback, but by itself does
-                // not release callers waiting for an unrelated user gesture.
-                await Promise.race([this._audioContext.resume(), cancelled]);
+                // Autoplay policy can leave resume() pending until an unrelated
+                // user gesture. Retire this request without closing the shared context.
+                /** @type {?import('core').Timeout} */
+                let timer = null;
+                const timeout = new Promise((_resolve, reject) => {
+                    timer = setTimeout(() => reject(new Error('Audio context resume timed out')), AUDIO_RESUME_TIMEOUT_MS);
+                });
+                try {
+                    await Promise.race([this._audioContext.resume(), cancelled, timeout]);
+                } finally {
+                    if (timer !== null) { clearTimeout(timer); }
+                }
             }
             // A pause or newer play request can supersede this one during resume.
             if (this._playToken !== token) { return; }

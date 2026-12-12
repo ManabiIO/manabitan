@@ -146,6 +146,8 @@ export class TextScanner extends EventDispatcher {
         /** @type {number} */
         this._scanLength = 1;
         /** @type {boolean} */
+        this._scanWithoutMousemove = false;
+        /** @type {boolean} */
         this._layoutAwareScan = false;
         /** @type {boolean} */
         this._preventMiddleMouseOnPage = false;
@@ -543,11 +545,17 @@ export class TextScanner extends EventDispatcher {
         this._activeLookupSequence = null;
         this._pendingLookup = false;
         this._queuedLookup = null;
+        this._cancelScheduledMouseMove();
+        this._isMouseOverText = false;
+    }
+
+    /** Discard obsolete hover points without cancelling clicks or active reads. */
+    _cancelScheduledMouseMove() {
+        if (this._queuedLookup?.inputInfo.eventType === 'mouseMove') { this._queuedLookup = null; }
         this._queuedMouseMoveLookup = null;
         this._scanTimerClear();
         if (this._mouseMoveLookupTimer !== null) { clearTimeout(this._mouseMoveLookupTimer); }
         this._mouseMoveLookupTimer = null;
-        this._isMouseOverText = false;
     }
 
     /**
@@ -562,6 +570,26 @@ export class TextScanner extends EventDispatcher {
         optionsContext.modifierKeys = [...modifierKeys];
         optionsContext.pointerType = pointerType;
         return optionsContext;
+    }
+
+    /**
+     * Modifier keys select profiles, and input groups can change the requested
+     * dictionaries even when the pointer stays on the same word.
+     * @param {import('text-scanner').InputInfo} inputInfo
+     * @param {boolean} searchTerms
+     * @param {boolean} searchKanji
+     * @returns {boolean}
+     */
+    _isSameLookupInput(inputInfo, searchTerms, searchKanji) {
+        const previous = this._inputInfoCurrent;
+        if (previous === null) { return true; } // External lookup owns the anchor.
+        const {input, modifierKeys} = previous;
+        return (
+            searchTerms === (this._searchTerms && (input === null || input.searchTerms)) &&
+            searchKanji === (this._searchKanji && (input === null || input.searchKanji)) &&
+            modifierKeys.length === inputInfo.modifierKeys.length &&
+            modifierKeys.every((key, index) => key === inputInfo.modifierKeys[index])
+        );
     }
 
     /**
@@ -620,7 +648,11 @@ export class TextScanner extends EventDispatcher {
                 textSource.setStartOffset(this._scanLength, this._layoutAwareScan, true);
             }
 
-            if (!isManual && rescanRequest === null && !this._textSourceCurrentIncomplete && this._textSourceCurrent !== null && this._textSourceCurrent.hasSameStart(textSource)) {
+            if (
+                !isManual && rescanRequest === null && !this._textSourceCurrentIncomplete &&
+                this._textSourceCurrent !== null && this._textSourceCurrent.hasSameStart(textSource) &&
+                this._isSameLookupInput(inputInfo, searchTerms, searchKanji)
+            ) {
                 // A repeated hover is not a new lookup, but the frontend must
                 // still know that the pointer returned to cancel pending hide.
                 this.trigger('searchSame', {inputInfo});
@@ -790,6 +822,7 @@ export class TextScanner extends EventDispatcher {
      * @param {KeyboardEvent} e
      */
     _onKeyDown(e) {
+        if (!this._scanWithoutMousemove) { return; }
         const modifiers = getActiveModifiers(e);
         if (this._lastMouseMove !== null && modifiers.length > 0 && this._modifierKeySet(modifiers)) {
             if (this._inputtingText()) { return; }
@@ -870,7 +903,7 @@ export class TextScanner extends EventDispatcher {
 
     /** */
     _onMouseOut() {
-        this._scanTimerClear();
+        this._cancelScheduledMouseMove();
         this.clearMousePosition();
     }
 
@@ -1100,7 +1133,7 @@ export class TextScanner extends EventDispatcher {
      */
     _onMousePointerOver(e) {
         if (this._ignoreElements !== null && this._ignoreElements().includes(/** @type {Element} */ (e.target))) {
-            this._scanTimerClear();
+            this._cancelScheduledMouseMove();
         }
     }
 
@@ -1117,7 +1150,7 @@ export class TextScanner extends EventDispatcher {
      * @returns {void}
      */
     _onMousePointerMove(e) {
-        this._scanTimerClear();
+        this._cancelScheduledMouseMove();
         this._lastMouseMove = e;
 
         const inputInfo = this._getMatchingInputGroupFromEvent('mouse', 'mouseMove', e);
@@ -1303,10 +1336,7 @@ export class TextScanner extends EventDispatcher {
         const eventListenerInfos = [];
         eventListenerInfos.push(...this._getClickEventListeners(capture));
         if (!this._searchOnClickOnly) {
-            eventListenerInfos.push(...this._getPointerEventListeners(capture));
-            if (this._scanWithoutMousemove) {
-                eventListenerInfos.push(...this._getKeyboardEventListeners(capture));
-            }
+            eventListenerInfos.push(...this._getPointerEventListeners(capture), ...this._getKeyboardEventListeners(capture));
         }
         if (this._searchOnClick) {
             eventListenerInfos.push(...this._getSearchOnClickEventListeners(capture));

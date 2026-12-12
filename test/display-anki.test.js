@@ -27,6 +27,7 @@ import {Backend} from '../ext/js/background/backend.js';
 import {DisplayAnki} from '../ext/js/display/display-anki.js';
 import {Display} from '../ext/js/display/display.js';
 import {ExtensionError} from '../ext/js/core/extension-error.js';
+import {HotkeyHelpController} from '../ext/js/input/hotkey-help-controller.js';
 import {AnkiTemplateRenderer} from '../ext/js/templates/anki-template-renderer.js';
 import {TemplateRenderer} from '../ext/js/templates/template-renderer.js';
 import {createDomTest} from './fixtures/dom-test.js';
@@ -467,6 +468,66 @@ describe('DisplayAnki accepted save lifecycle', () => {
         }
     }
 
+    for (const behavior of /** @type {const} */ (['prevent', 'overwrite', 'new'])) {
+        test(`${behavior} applies the accepted duplicate policy at insertion after a clean probe`, async ({window}) => {
+            const {anki, api, showError} = await prepareSave(window, behavior, 'valid definition', false);
+            anki._duplicateScope = 'deck-root';
+            anki._duplicateScopeCheckAllModels = true;
+            // Another popup saved this headword after our clean probe.
+            api.addAnkiNote.mockImplementation(async (/** @type {import('anki').Note} */ note) => {
+                if (!note.options.allowDuplicate) { throw new Error('Duplicate note'); }
+                return 42;
+            });
+
+            const saving = anki._saveAnkiNote(0, 0);
+            anki._checkForDuplicates = false;
+            await saving;
+
+            expect(api.addAnkiNote.mock.calls[0][0].options).toEqual({
+                allowDuplicate: behavior === 'new',
+                duplicateScope: 'deck',
+                duplicateScopeOptions: {deckName: 'Deck', checkChildren: true, checkAllModels: true},
+            });
+            expect(api.updateAnkiNote).not.toHaveBeenCalled();
+            expect(showError).toHaveBeenCalledTimes(behavior === 'new' ? 0 : 1);
+        });
+    }
+
+    for (const behavior of /** @type {const} */ (['prevent', 'overwrite'])) {
+        test('disabled duplicate checking ignores the hidden ' + behavior + ' setting on subsequent saves', async ({window}) => {
+            const {anki, api, options, button} = await prepareSave(window, behavior, 'valid definition', false);
+            options.anki.checkForDuplicates = false;
+            anki._onOptionsUpdated({options});
+            await anki._saveAnkiNote(0, 0);
+            expect(api.addAnkiNote.mock.calls[0][0].options.allowDuplicate).toBe(true);
+            await vi.advanceTimersByTimeAsync(3000);
+            expect(button.disabled).toBe(false);
+            expect(button.dataset.overwrite).toBeUndefined();
+            await anki._saveAnkiNote(0, 0);
+            expect(api.addAnkiNote).toHaveBeenCalledTimes(2);
+            expect(api.updateAnkiNote).not.toHaveBeenCalled();
+        });
+    }
+
+    test.for(['suspend', 'sync'])('a successful prevent-mode save stays locked after a %s warning', async (step, {window}) => {
+        const {anki, api, button, showError} = await prepareSave(window, 'prevent', 'valid definition');
+        anki._suspendNewCards = step === 'suspend';
+        anki._forceSync = step === 'sync';
+        api.suspendAnkiCardsForNote = vi.fn(async () => 0);
+        api.forceSync.mockRejectedValue(new Error('Sync failed'));
+
+        await anki._saveAnkiNote(0, 0);
+        await vi.advanceTimersByTimeAsync(3000);
+        await anki._saveAnkiNote(0, 0);
+
+        expect(showError).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({
+            message: step === 'suspend' ? 'The note was added, but Anki did not suspend any cards' : 'Sync failed',
+        })]);
+        expect(button.disabled).toBe(true);
+        expect(api.addAnkiNote).toHaveBeenCalledOnce();
+        expect(anki._getViewNoteButton(0)?.dataset.noteIds).toBe('42');
+    });
+
     test('a failed prevent-mode save becomes retryable after its cooldown already elapsed', async ({window}) => {
         const {anki, api, button, showError} = await prepareSave(window, 'prevent', 'valid definition');
         const pending = Promise.withResolvers();
@@ -528,6 +589,17 @@ describe('DisplayAnki accepted save lifecycle', () => {
         expect(api.getAnkiNotesInfo).toHaveBeenCalledExactlyOnceWith([42], 'test-anki-connection');
         expect(api.updateAnkiNote).not.toHaveBeenCalled();
         expect(showError).toHaveBeenCalledWith([expect.objectContaining({message: 'Could not determine which duplicate note to overwrite'})]);
+    });
+
+    test('an overwrite cannot replace matching fields after the target changes note type', async ({window}) => {
+        const {anki, api, existing, showError} = await prepareSave(window, 'overwrite', 'new content');
+        api.getAnkiNotesInfo.mockResolvedValue([{...existing, modelName: 'Different model'}]);
+
+        await anki._saveAnkiNote(0, 0);
+
+        expect(api.updateAnkiNote).not.toHaveBeenCalled();
+        expect(api.addAnkiNote).not.toHaveBeenCalled();
+        expect(showError).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({message: 'Cannot overwrite an Anki note of a different note type'})]);
     });
 
     test('a completed add cannot attach its note ID to a replacement result', async ({window}) => {
@@ -938,6 +1010,32 @@ describe('DisplayAnki preload and save flow', () => {
         expect(viewNoteButton?.dataset.noteIds).toBe('123');
     });
 
+    test('an all-model duplicate of another note type remains viewable but cannot be overwritten', async ({window}) => {
+        setupDocument(window.document);
+        const {display, api} = createDisplay(window.document, [createTermEntry()], {
+            getAnkiNoteInfo: vi.fn(async () => [{
+                canAdd: true,
+                valid: true,
+                isDuplicate: true,
+                noteIds: [123, 456],
+                noteInfos: [createNoteInfo(456, 'term'), {...createNoteInfo(123, 'term'), modelName: 'Other'}],
+            }]),
+        });
+        const anki = new DisplayAnki(display, createDisplayAudio());
+        anki._checkForDuplicates = true;
+        anki._duplicateScopeCheckAllModels = true;
+        anki._duplicateBehavior = 'overwrite';
+        anki._cardFormats = [createFastProbeCardFormat()];
+
+        await anki._updateDictionaryEntryDetails();
+        await anki._saveAnkiNote(0, 0);
+
+        expect(anki._saveButtonFind(0, 0)?.disabled).toBe(true);
+        expect(anki._getViewNoteButton(0)?.dataset.noteIds).toBe('123 456');
+        expect(api.getAnkiNotesInfo).not.toHaveBeenCalled();
+        expect(api.updateAnkiNote).not.toHaveBeenCalled();
+    });
+
     test('preload fast path skips template fetching for standard duplicate probes', async ({window}) => {
         setupDocument(window.document);
         const dictionaryEntries = [createTermEntry()];
@@ -1060,6 +1158,92 @@ describe('DisplayAnki preload and save flow', () => {
         }], false);
         const saveButton = display.dictionaryEntryNodes[0].querySelector('.action-button[data-action="save-note"]');
         expect(saveButton?.disabled).toBe(true);
+    });
+
+    test('quotes and backslashes in a format name do not stop later save buttons from rendering', async ({window}) => {
+        setupDocument(window.document);
+        const {display} = createDisplay(window.document, [createTermEntry(), createTermEntry()]);
+        display._hotkeyHelpController = new HotkeyHelpController();
+        const anki = new DisplayAnki(display, createDisplayAudio());
+        const name = 'My "sentence" \\ 日本語';
+        anki._cardFormats = [{...createFastProbeCardFormat(), name}];
+        await anki._updateDictionaryEntryDetails();
+        expect(anki._saveButtonFind(0, 0)?.title).toBe(`Add ${name} note`);
+        expect(anki._saveButtonFind(1, 0)?.title).toBe(`Add ${name} note`);
+    });
+
+    test('flag metadata outside the user flag bits cannot disrupt the remaining rows', async ({window}) => {
+        setupDocument(window.document);
+        const infos = [8, 12].map((flags, i) => {
+            const note = createNoteInfo(i + 1, 'term');
+            note.cardsInfo[0].flags = flags;
+            return {canAdd: true, valid: true, isDuplicate: true, noteIds: [note.noteId], noteInfos: [note]};
+        });
+        const {display} = createDisplay(window.document, [createTermEntry(), createTermEntry()], {
+            getAnkiNoteInfo: vi.fn(async () => infos),
+        });
+        const anki = new DisplayAnki(display, createDisplayAudio());
+        anki._checkForDuplicates = true;
+        anki._cardFormats = [createFastProbeCardFormat()];
+        anki._displayTagsAndFlags = 'always';
+        await anki._updateDictionaryEntryDetails();
+        const buttons = window.document.querySelectorAll('button[data-action="view-flags"]');
+        expect(buttons).toHaveLength(1);
+        expect(buttons[0].getAttribute('title')).toBe('Card flags: Blue');
+    });
+
+    test('a complete duplicate response does not issue a second Anki search', async ({window}) => {
+        setupDocument(window.document);
+        const {display, api} = createDisplay(window.document, [createTermEntry()], {
+            getAnkiNoteInfo: vi.fn(async () => [{canAdd: true, valid: true, isDuplicate: true, noteIds: [123]}]),
+        });
+        const anki = new DisplayAnki(display, createDisplayAudio());
+        anki._checkForDuplicates = true;
+        anki._cardFormats = [createFastProbeCardFormat()];
+        await anki._updateDictionaryEntryDetails();
+        expect(api.getAnkiNoteInfo).toHaveBeenCalledOnce();
+        expect(anki._getViewNoteButton(0)?.dataset.noteIds).toBe('123');
+    });
+
+    test('a delayed duplicate result retains notes added while the search was in flight', async ({window}) => {
+        setupDocument(window.document);
+        const pending = Promise.withResolvers();
+        const {display} = createDisplay(window.document, [createTermEntry()], {
+            getAnkiNoteInfo: vi.fn().mockResolvedValueOnce([{canAdd: true, valid: true, isDuplicate: true, noteIds: null}])
+                .mockImplementationOnce(() => pending.promise),
+        });
+        const anki = new DisplayAnki(display, createDisplayAudio());
+        anki._checkForDuplicates = true;
+        anki._cardFormats = [createFastProbeCardFormat()];
+        const populate = vi.spyOn(anki, '_populateLazyDuplicateNoteIds');
+        await anki._updateDictionaryEntryDetails();
+        const button = anki._saveButtonFind(0, 0);
+        if (!button) { throw new Error('Missing save button'); }
+        await anki._addNewAnkiNote(createCollectionNote('term'), [], button, 0);
+        pending.resolve([{canAdd: true, valid: true, isDuplicate: true, noteIds: [456]}]);
+        await populate.mock.results[0].value;
+        expect(anki._dictionaryEntryDetails?.[0].noteMap.get(0)?.noteIds).toEqual([42, 456]);
+        expect(anki._getViewNoteButton(0)?.dataset.noteIds).toBe('42 456');
+    });
+
+    test('a delayed duplicate search cannot publish a prior profile’s note ID', async ({window}) => {
+        setupDocument(window.document);
+        const pending = Promise.withResolvers();
+        const {display} = createDisplay(window.document, [createTermEntry()], {
+            getAnkiNoteInfo: vi.fn().mockResolvedValueOnce([{canAdd: true, valid: true, isDuplicate: true, noteIds: null}])
+                .mockImplementationOnce(() => pending.promise),
+        });
+        const anki = new DisplayAnki(display, createDisplayAudio());
+        anki._checkForDuplicates = true;
+        anki._cardFormats = [createFastProbeCardFormat()];
+        const populate = vi.spyOn(anki, '_populateLazyDuplicateNoteIds');
+        await anki._updateDictionaryEntryDetails();
+        const oldDetails = anki._dictionaryEntryDetails;
+        anki._onOptionsUpdated({options: createTemplateOptions(createFastProbeCardFormat(), 'different profile')});
+        pending.resolve([{canAdd: true, valid: true, isDuplicate: true, noteIds: [456]}]);
+        await populate.mock.results[0].value;
+        expect(oldDetails?.[0].noteMap.get(0)?.noteIds).toBeNull();
+        expect(anki._getViewNoteButton(0)).toBeNull();
     });
 
     test('new duplicate mode fetches duplicate note ids lazily after the initial status check', async ({window}) => {
@@ -1562,6 +1746,19 @@ describe('DisplayAnki render-overlapped duplicate preparation', () => {
         await expect(promise).rejects.toThrow('obsolete');
         expect(update).not.toHaveBeenCalled();
         expect(anki._dictionaryEntryDetailsPreload).toBeNull();
+    });
+
+    test('a full duplicate probe cannot publish overwrite targets after the profile changes', async ({window}) => {
+        const pending = Promise.withResolvers();
+        const {anki, update} = setup(window.document, {getAnkiNoteInfo: vi.fn(() => pending.promise)});
+        anki._duplicateBehavior = 'overwrite';
+        const completion = anki._updateDictionaryEntryDetails();
+        anki._onOptionsUpdated({options: createTemplateOptions(createFastProbeCardFormat(), 'different profile')});
+        pending.resolve([{canAdd: true, valid: true, isDuplicate: true, noteIds: [456]}]);
+        await completion;
+        expect(anki._dictionaryEntryDetails).toBeNull();
+        expect(update).not.toHaveBeenCalled();
+        expect(anki._updateSaveButtonsPromise).toBeNull();
     });
 
     test('completion rejection releases the update lock', async ({window}) => {

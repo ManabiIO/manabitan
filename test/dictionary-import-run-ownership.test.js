@@ -205,6 +205,44 @@ test('obsolete mode-exit completion does not publish callbacks or UI state to a 
     expect(Reflect.get(globalThis, '__manabitanImportStepTimingHistory')).toBe(currentHistory);
 });
 
+test.each([
+    ['empty selection', [], /select/i],
+    ['unmatched resource', ['book.mdd'], /without a matching MDX/u],
+    ['two sources', ['one.zip', 'two.zip'], /one dictionary/u],
+    ['mixed valid and invalid', ['one.zip', 'orphan.mdd'], /without a matching MDX/u],
+])('replacement refuses %s before entering import mode', async (_label, names, reason) => {
+    const {controller, mode, importZip} = setup();
+    const done = vi.fn();
+    await controller.importFiles(names.map((name) => new File(['x'], name)), {}, done, {replacementDictionaryTitle: 'Old'});
+    expect(mode).not.toHaveBeenCalled();
+    expect(importZip).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledExactlyOnceWith({ok: false, errors: [expect.any(Error)], importedTitles: []});
+    expect(done.mock.calls[0][0].errors[0].message).toMatch(reason);
+});
+
+test('a replacement honors its explicit standalone import setting', async () => {
+    const {controller, importZip} = setup();
+    Reflect.set(controller, '_getUseImportSession', () => true);
+    const done = vi.fn();
+    await controller.importFiles([new File(['x'], 'one.zip')], {}, done, {replacementDictionaryTitle: 'Old', useImportSession: false});
+    expect(importZip.mock.calls[0].slice(3, 5)).toEqual([false, false]);
+    expect(done).toHaveBeenCalledExactlyOnceWith({ok: true, errors: [], importedTitles: ['Test']});
+});
+
+test('busy and empty URL requests settle without modifying the running import', async () => {
+    const {controller, mode, showErrors} = setup();
+    Reflect.set(controller, '_modifying', true);
+    const done = vi.fn();
+    await controller.importFiles([new File(['x'], 'dictionary.zip')], {}, done);
+    await controller.importFilesFromURLs('   ', {}, done);
+    expect(done).toHaveBeenCalledTimes(2);
+    expect(done.mock.calls[0][0].errors[0].message).toMatch(/in progress/u);
+    expect(done.mock.calls[1][0].errors[0].message).toMatch(/URL/u);
+    expect(mode).not.toHaveBeenCalled();
+    expect(showErrors).not.toHaveBeenCalled();
+    expect(controller._modifying).toBe(true);
+});
+
 test('healthy imports complete all files and publish once', async () => {
     const {controller, mode, importZip, completion} = setup();
     const done = vi.fn();

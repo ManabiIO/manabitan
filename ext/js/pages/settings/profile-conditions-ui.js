@@ -625,6 +625,10 @@ class ProfileConditionGroupUI {
         const child2 = this._children[index];
         if (child !== child2) { return false; }
 
+        // Persist the final removal in one edit. An intermediate empty group
+        // could survive if the second write fails or the settings page closes.
+        if (this._children.length === 1) { return this._parent.removeConditionGroup(this); }
+
         this._children.splice(index, 1);
         child.cleanup();
 
@@ -633,10 +637,6 @@ class ProfileConditionGroupUI {
         }
 
         void this._parent.updateConditionGroups((conditionGroups) => { conditionGroups[this._index].conditions.splice(index, 1); });
-
-        if (this._children.length === 0) {
-            this.removeSelf();
-        }
 
         return true;
     }
@@ -760,6 +760,7 @@ class ProfileConditionUI {
     /** */
     cleanup() {
         this._eventListeners.removeAllEventListeners();
+        this._clearValueInputListeners();
         this._value = '';
 
         if (this._node === null) { return; }
@@ -910,17 +911,22 @@ class ProfileConditionUI {
         select.value = value;
     }
 
+    /** */
+    _clearValueInputListeners() {
+        this._inputEventListeners.removeAllEventListeners();
+        if (this._kbmInputField !== null) {
+            this._kbmInputField.cleanup();
+            this._kbmInputField = null;
+        }
+    }
+
     /**
      * @param {string} value
      * @param {import('profile-conditions-ui').Operator} operator
      * @returns {boolean}
      */
     _updateValueInput(value, {type, validate, normalize}) {
-        this._inputEventListeners.removeAllEventListeners();
-        if (this._kbmInputField !== null) {
-            this._kbmInputField.cleanup();
-            this._kbmInputField = null;
-        }
+        this._clearValueInputListeners();
 
         let inputType = 'text';
         /** @type {?string} */

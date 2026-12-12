@@ -406,10 +406,12 @@ test('operator change does not persist an invalid flags input value', async () =
     }
 });
 
-test('deleting the last condition cascades its group removal in the same-tab queue', async () => {
+test('deleting the last condition removes its group in a single write', async () => {
     const {backend, settingsController} = createHarness();
+    const modify = vi.spyOn(settingsController, 'modifyGlobalSettings');
     const options = /** @type {import('settings').Options} */ (Reflect.get(backend, '_options'));
     options.profiles[0].conditionGroups = [{conditions: [{type: 'popupLevel', operator: 'equal', value: '0'}]}];
+    const expectedConditionGroups = structuredClone(options.profiles[0].conditionGroups);
     const {ui, dom, restore} = createConditionsUI(settingsController, async () => getBackendOptions(backend));
     try {
         await ui.prepare(0, 'a');
@@ -419,6 +421,36 @@ test('deleting the last condition cascades its group removal in the same-tab que
 
         const {profiles} = getBackendOptions(backend);
         expect(profiles[0].conditionGroups).toStrictEqual([]);
+        expect(modify).toHaveBeenCalledExactlyOnceWith([{
+            action: 'setProfileConditionGroups', profileId: 'a', expectedConditionGroups, value: [],
+        }]);
+        expect(dom.window.document.querySelector('.profile-condition-group')).toBeNull();
+    } finally {
+        ui.cleanup();
+        restore();
+    }
+});
+
+test('a detached condition input cannot change the next group after deletion', async () => {
+    const {backend, settingsController} = createHarness();
+    const groups = getBackendOptions(backend).profiles[0].conditionGroups;
+    groups.push(
+        {conditions: [{type: 'url', operator: 'matchDomain', value: 'first.example'}]},
+        {conditions: [{type: 'url', operator: 'matchDomain', value: 'second.example'}]},
+    );
+    const {ui, dom, restore} = createConditionsUI(settingsController, async () => getBackendOptions(backend));
+    try {
+        await ui.prepare(0, 'a');
+        const removed = /** @type {HTMLInputElement} */ (queryElement(dom, '.profile-condition-input'));
+        queryElement(dom, '.profile-condition-menu-button').dispatchEvent(new dom.window.CustomEvent('menuClose', {detail: {action: 'delete'}}));
+        await flush();
+        expect(removed.isConnected).toBe(false);
+        removed.value = 'stale.example';
+        removed.dispatchEvent(new dom.window.Event('change'));
+        await flush();
+        expect(getBackendOptions(backend).profiles[0].conditionGroups).toStrictEqual([
+            {conditions: [{type: 'url', operator: 'matchDomain', value: 'second.example'}]},
+        ]);
     } finally {
         ui.cleanup();
         restore();

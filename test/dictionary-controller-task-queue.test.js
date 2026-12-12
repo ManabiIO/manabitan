@@ -28,6 +28,31 @@ function controller() {
 }
 
 describe('DictionaryController active and pending tasks', () => {
+    test.each(['integrity', 'updates'])('keeps confirmed work pending until the %s check settles', async (check) => {
+        const value = controller();
+        const gate = Promise.withResolvers();
+        const update = vi.fn().mockResolvedValue(void 0);
+        Object.assign(value, {
+            _dictionaryTaskQueue: [],
+            _dictionaries: [],
+            _dictionaryEntries: [{dictionaryTitle: 'Book', checkForUpdate: () => gate.promise}],
+            _settingsController: {application: {api: {getDictionaryCounts: () => gate.promise}}},
+            _clearMutationErrors: vi.fn(),
+            _setButtonsEnabled: vi.fn(),
+            _checkUpdatesButton: null,
+            _setCounts: vi.fn(),
+            _updateDictionary: update,
+        });
+        const running = check === 'updates' ? value._checkForUpdates() : value._checkIntegrity();
+        value._enqueueTask({type: 'update', dictionaryTitle: 'Book', downloadUrl: 'first'});
+        value._enqueueTask({type: 'update', dictionaryTitle: 'Book', downloadUrl: 'latest'});
+        expect(update).not.toHaveBeenCalled();
+        gate.resolve(check === 'updates' ? true : {counts: [], total: {}});
+        await running;
+        expect(update).toHaveBeenCalledExactlyOnceWith('Book', 'latest');
+        expect(value.isDictionaryInTaskQueue('Book')).toBe(false);
+    });
+
     test('runs a delete queued while the same dictionary update is active', async () => {
         const value = controller();
         /** @type {() => void} */

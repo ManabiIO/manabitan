@@ -1648,6 +1648,7 @@ export class DictionaryController {
                 this._checkUpdatesButton.disabled = true;
             }
             this._checkingUpdates = false;
+            if (this._dictionaryTaskQueue.length > 0) { void this._runTaskQueue(); }
         }
     }
 
@@ -1674,6 +1675,7 @@ export class DictionaryController {
         } finally {
             this._setButtonsEnabled(true);
             this._checkingIntegrity = false;
+            if (this._dictionaryTaskQueue.length > 0) { void this._runTaskQueue(); }
         }
     }
 
@@ -1770,7 +1772,9 @@ export class DictionaryController {
 
     /** */
     async _runTaskQueue() {
-        if (this._isTaskQueueRunning) { return; }
+        // A confirmation or file picker can finish while a check owns the
+        // controls. Leave the task queued until that check releases them.
+        if (this._isTaskQueueRunning || this._checkingIntegrity || this._checkingUpdates) { return; }
         this._isTaskQueueRunning = true;
         try {
             while (this._dictionaryTaskQueue.length > 0) {

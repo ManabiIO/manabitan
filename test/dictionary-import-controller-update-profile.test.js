@@ -81,6 +81,45 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         expect(getImportPerformanceFlags.call(controller).zipUseWebWorkers).toBe(true);
     });
 
+    test('counts dropped entries once across batches, including the parent folder', async () => {
+        const controller = createControllerForInternalTests();
+        const entry = {isFile: true, name: 'book.zip'};
+        const items = (/** @type {number} */ count) => {
+            const batches = [Array.from({length: 500}, () => entry), Array.from({length: count - 500}, () => entry), []];
+            const reader = {readEntries: (/** @type {Function} */ success) => success(batches.shift())};
+            return /** @type {DataTransferItemList} */ (/** @type {unknown} */ ([
+                {webkitGetAsEntry: () => ({isDirectory: true, createReader: () => reader})},
+            ]));
+        };
+        await expect(controller._getAllFileEntries(items(999))).resolves.toHaveLength(999);
+        await expect(controller._getAllFileEntries(items(1000))).rejects.toThrow('item count');
+    });
+
+    test('a drop keeps identically named files from separate directories paired by entry path', async () => {
+        const controller = createControllerForInternalTests();
+        vi.stubGlobal('document', {querySelectorAll: () => []});
+        const files = ['a/Book.mdx', 'b/Book.mdd', 'b/Book.mdx', 'a/Book.mdd'].map((path) => {
+            const file = new File([path], path.slice(2));
+            return {file, entry: {isFile: true, name: file.name, fullPath: path, file: (/** @type {Function} */ resolve) => resolve(file)}};
+        });
+        const imported = vi.fn();
+        Object.assign(controller, {
+            _importFileDrop: {classList: {remove: vi.fn()}},
+            _importModal: {setVisible: vi.fn()},
+            _showErrors: vi.fn(),
+            _importDictionaries: async (/** @type {AsyncGenerator} */ sources) => {
+                for await (const source of sources) { imported(source); }
+            },
+        });
+        const items = files.map(({entry}) => ({webkitGetAsEntry: () => entry}));
+        await controller._onFileDrop(/** @type {DragEvent} */ (/** @type {unknown} */ ({preventDefault: vi.fn(), dataTransfer: {items}})));
+        await vi.waitFor(() => expect(imported).toHaveBeenCalledTimes(2), {timeout: 300});
+        expect(imported.mock.calls[0][0].mdxFile).toBe(files[0].file);
+        expect(imported.mock.calls[0][0].mddFiles[0]).toBe(files[3].file);
+        expect(imported.mock.calls[1][0].mdxFile).toBe(files[2].file);
+        expect(imported.mock.calls[1][0].mddFiles[0]).toBe(files[1].file);
+    });
+
     test('rejects directory enumeration when the browser reports a read error', async () => {
         const controller = createControllerForInternalTests();
         const expectedError = new DOMException('Directory became unavailable', 'NotReadableError');

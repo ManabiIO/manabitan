@@ -30,6 +30,7 @@ import {snapshotTermBankExperiments} from '../../dictionary/term-bank-experiment
 import {DictionaryController} from './dictionary-controller.js';
 
 const OPFS_REQUIRED_USER_MESSAGE = 'Manabitan requires OPFS storage support.';
+const MAX_DROP_ENTRIES = 1000;
 const MDX_CONVERSION_PROGRESS_TOTAL = 1000;
 const MDX_UPLOAD_PROGRESS_RATIO = 0.45;
 
@@ -405,8 +406,6 @@ export class DictionaryImportController {
         this._importFileInput = querySelectorNotNull(document, '#dictionary-import-file-input');
         /** @type {HTMLButtonElement} */
         this._importFileDrop = querySelectorNotNull(document, '#dictionary-drop-file-zone');
-        /** @type {number} */
-        this._importFileDropItemCount = 0;
         /** @type {HTMLInputElement} */
         this._importButton = querySelectorNotNull(document, '#dictionary-import-button');
         /** @type {HTMLInputElement} */
@@ -1131,14 +1130,14 @@ export class DictionaryImportController {
      * @param {import('settings-controller').EventArgument<'importDictionaryFromUrl'>} details
      */
     _onEventImportDictionaryFromUrl({url, profilesDictionarySettings, onImportDone, importDetailsOverrides}) {
-        this._observeImportTask(this.importFilesFromURLs(url, profilesDictionarySettings, onImportDone, importDetailsOverrides ?? null));
+        this._startImportRequest((done) => this.importFilesFromURLs(url, profilesDictionarySettings, done, importDetailsOverrides ?? null), onImportDone);
     }
 
     /**
      * @param {import('settings-controller').EventArgument<'importDictionaryFromFile'>} details
      */
     _onEventImportDictionaryFromFile({files, profilesDictionarySettings, onImportDone, importDetailsOverrides}) {
-        this._observeImportTask(this.importFiles(files, profilesDictionarySettings, onImportDone, importDetailsOverrides ?? null));
+        this._startImportRequest((done) => this.importFiles(files, profilesDictionarySettings, done, importDetailsOverrides ?? null), onImportDone);
     }
 
     /**
@@ -1219,6 +1218,10 @@ export class DictionaryImportController {
         /** @type {import('./modal.js').Modal} */ (this._importModal).setVisible(false);
         /** @type {File[]} */
         const fileArray = [];
+        // Files returned by FileSystemFileEntry.file() typically have no
+        // webkitRelativePath. Keep the entry path until companion pairing.
+        /** @type {Map<File, string>} */
+        const dropPaths = new Map();
         let fileEntries;
         try {
             fileEntries = await this._getAllFileEntries(e.dataTransfer.items);
@@ -1231,18 +1234,22 @@ export class DictionaryImportController {
         for (const fileEntry of fileEntries) {
             if (!fileEntry) { continue; }
             try {
-                fileArray.push(await new Promise((resolve, reject) => { fileEntry.file(resolve, reject); }));
+                /** @type {File} */
+                const file = await new Promise((resolve, reject) => { fileEntry.file(resolve, reject); });
+                fileArray.push(file);
+                if (fileEntry.fullPath) { dropPaths.set(file, fileEntry.fullPath); }
             } catch (error) {
                 log.error(error);
             }
         }
         if (fileArray.length === 0) { return; }
-        this._observeImportTask(this.importFiles(fileArray, null, null));
+        this._observeImportTask(this.importFiles(fileArray, null, null, null, dropPaths));
     }
 
     /**
      * @param {DataTransferItemList} dataTransferItemList
      * @returns {Promise<FileSystemFileEntry[]>}
+     * @throws {Error} If the drop exceeds the item limit.
      */
     async _getAllFileEntries(dataTransferItemList) {
         /** @type {(FileSystemFileEntry)[]} */
@@ -1252,13 +1259,10 @@ export class DictionaryImportController {
         for (let i = 0; i < dataTransferItemList.length; i++) {
             entries.push(dataTransferItemList[i].webkitGetAsEntry());
         }
-        this._importFileDropItemCount = entries.length - 1;
-        while (entries.length > 0) {
-            this._importFileDropItemCount += 1;
-            this._validateDirectoryItemCount();
-
-            /** @type {(FileSystemEntry | null) | undefined} */
-            const entry = entries.shift();
+        // The growing list includes both visited and pending entries. Count
+        // each exactly once and keep concurrent drops independent.
+        if (entries.length > MAX_DROP_ENTRIES) { throw new Error('Directory upload item count too large'); }
+        for (const entry of entries) {
             if (!entry) { continue; }
             if (entry.isFile) {
                 const extension = entry.name.substring(entry.name.lastIndexOf('.'), entry.name.length).toLowerCase();
@@ -1269,7 +1273,7 @@ export class DictionaryImportController {
             } else if (entry.isDirectory) {
                 // @ts-expect-error - ts does not recognize `if (entry.isDirectory)` as verifying `entry` is type `FileSystemDirectoryEntry` and instanceof does not work
                 // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
-                entries.push(...await this._readAllDirectoryEntries(entry.createReader()));
+                entries.push(...await this._readAllDirectoryEntries(entry.createReader(), MAX_DROP_ENTRIES - entries.length));
             }
         }
         return fileEntries;
@@ -1277,15 +1281,16 @@ export class DictionaryImportController {
 
     /**
      * @param {FileSystemDirectoryReader} directoryReader
-     * @returns {Promise<(FileSystemEntry)[]>}
+     * @param {number} [remaining]
+     * @returns {Promise<FileSystemEntry[]>}
+     * @throws {Error} If the drop exceeds the item limit.
      */
-    async _readAllDirectoryEntries(directoryReader) {
+    async _readAllDirectoryEntries(directoryReader, remaining = MAX_DROP_ENTRIES) {
         const entries = [];
         /** @type {(FileSystemEntry)[]} */
         let readEntries = await this._readDirectoryEntries(directoryReader);
         while (readEntries.length > 0) {
-            this._importFileDropItemCount += readEntries.length;
-            this._validateDirectoryItemCount();
+            if (entries.length + readEntries.length > remaining) { throw new Error('Directory upload item count too large'); }
 
             entries.push(...readEntries);
             readEntries = await this._readDirectoryEntries(directoryReader);
@@ -1305,18 +1310,6 @@ export class DictionaryImportController {
                 reject(error);
             }
         });
-    }
-
-    /**
-     * @throws
-     */
-    _validateDirectoryItemCount() {
-        if (this._importFileDropItemCount > 1000) {
-            this._importFileDropItemCount = 0;
-            const errorText = 'Directory upload item count too large';
-            this._showErrors([new Error(errorText)]);
-            throw new Error(errorText);
-        }
     }
 
     /**
@@ -1408,7 +1401,10 @@ export class DictionaryImportController {
         /** @type {Partial<import('dictionary-importer').ImportDetails>|null} */ importDetailsOverrides = null,
     ) {
         const urls = this._normalizeImportUrls(text);
-        if (urls.length === 0) { return; }
+        if (urls.length === 0) {
+            await onImportDone?.({ok: false, errors: [new Error('Enter a dictionary URL')], importedTitles: []});
+            return;
+        }
 
         const importProgressTracker = new ImportProgressTracker(this._getUrlImportSteps(), urls.length);
         const onProgress = importProgressTracker.onProgress.bind(importProgressTracker);
@@ -1447,17 +1443,23 @@ export class DictionaryImportController {
      * @param {import('settings-controller').ProfilesDictionarySettings} profilesDictionarySettings
      * @param {import('settings-controller').ImportDictionaryDoneCallback} onImportDone
      * @param {Partial<import('dictionary-importer').ImportDetails>|null} importDetailsOverrides
+     * @param {ReadonlyMap<File, string>} [dropPaths]
      */
     async importFiles(
         files,
         profilesDictionarySettings,
         onImportDone,
         /** @type {Partial<import('dictionary-importer').ImportDetails>|null} */ importDetailsOverrides = null,
+        dropPaths,
     ) {
-        if (files.length === 0) { return; }
-        const {sources, errors} = this._createImportSourcesFromFiles(files);
+        const {sources, errors} = this._createImportSourcesFromFiles(files, dropPaths);
         if (sources.length === 0) {
-            if (errors.length > 0) { this._showErrors(errors); }
+            if (errors.length > 0) {
+                this._showErrors(errors);
+            } else {
+                errors.push(new Error('Select a dictionary to import'));
+            }
+            await onImportDone?.({ok: false, errors, importedTitles: []});
             return;
         }
         const importProgressTracker = new ImportProgressTracker(this._getFileImportSteps(), sources.length);
@@ -1556,6 +1558,30 @@ export class DictionaryImportController {
         if (source.type === 'zip') { return 'ZIP archive'; }
         const mddCount = source.mddFiles.length;
         return mddCount > 0 ? `MDX dictionary with ${mddCount} matching MDD file${mddCount === 1 ? '' : 's'}` : 'MDX dictionary';
+    }
+
+    /**
+     * Settings actions wait for the callback even if setup or the watchdog
+     * rejects the import promise. Publish only the first result.
+     * @param {(done: import('settings-controller').ImportDictionaryDoneCallback) => Promise<void>} start
+     * @param {import('settings-controller').ImportDictionaryDoneCallback} onImportDone
+     */
+    _startImportRequest(start, onImportDone) {
+        if (onImportDone === null) {
+            this._observeImportTask(start(null));
+            return;
+        }
+        let completed = false;
+        /** @param {import('settings-controller').ImportDictionaryDoneResult} result */
+        const done = async (result) => {
+            if (completed) { return; }
+            completed = true;
+            await onImportDone(result);
+        };
+        this._observeImportTask(start(done).catch(async (error) => {
+            log.error(error);
+            await done({ok: false, errors: [toError(error)], importedTitles: []});
+        }));
     }
 
     /**
@@ -2130,10 +2156,11 @@ export class DictionaryImportController {
 
     /**
      * @param {File[]} files
+     * @param {ReadonlyMap<File, string>} [dropPaths]
      * @returns {{sources: DictionaryImportSource[], errors: Error[]}}
      */
-    _createImportSourcesFromFiles(files) {
-        return createMdictImportSources(files);
+    _createImportSourcesFromFiles(files, dropPaths) {
+        return createMdictImportSources(files, dropPaths);
     }
 
     /**
@@ -2213,7 +2240,17 @@ export class DictionaryImportController {
         /** @type {Partial<import('dictionary-importer').ImportDetails>|null} */ importDetailsOverrides = null,
         /** @type {Error[]} */ initialErrors = [],
     ) {
-        if (this._modifying) { return; }
+        if (this._modifying) {
+            await onImportDone?.({ok: false, errors: [new Error('A dictionary operation is already in progress')], importedTitles: []});
+            return;
+        }
+        // One replacement token owns exactly one complete source, including
+        // any companion volumes. Ordinary batches may still import valid groups.
+        if (importDetailsOverrides?.replacementDictionaryTitle && (initialErrors.length > 0 || importProgressTracker.dictionaryCount !== 1)) {
+            const errors = initialErrors.length > 0 ? initialErrors : [new Error('Select exactly one dictionary for replacement')];
+            await onImportDone?.({ok: false, errors, importedTitles: []});
+            return;
+        }
         const importRunGeneration = ++this._activeImportRunGeneration;
         const importOwnerId = crypto.randomUUID();
         this._activeImportOwnerId = importOwnerId;
@@ -2242,7 +2279,7 @@ export class DictionaryImportController {
         let errors = [...initialErrors];
         /** @type {string[]} */
         const importedTitles = [];
-        const useImportSession = this._getUseImportSession();
+        const useImportSession = importDetailsOverrides?.useImportSession ?? this._getUseImportSession();
         /** @type {DeferredDictionaryFinalization[]|null} */
         const deferredFinalizations = useImportSession ? [] : null;
         log.log(`[ImportTiming] import session reuse enabled=${String(useImportSession)} (globalOverride=${String(this._getUseImportSession())})`);

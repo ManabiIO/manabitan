@@ -40,3 +40,22 @@ test('event-driven file and URL imports attach rejection ownership', () => {
     });
     expect(urlTask.catchSpy).toHaveBeenCalledOnce();
 });
+
+test('an import rejection settles the requesting settings action exactly once', async () => {
+    const controller = /** @type {DictionaryImportController} */ (Object.create(DictionaryImportController.prototype));
+    const failure = new Error('Import failed during setup');
+    const onImportDone = vi.fn();
+    controller.importFiles = async () => { throw failure; };
+    controller._onEventImportDictionaryFromFile({files: [], profilesDictionarySettings: null, onImportDone, importDetailsOverrides: null});
+    await vi.waitFor(() => expect(onImportDone).toHaveBeenCalledWith({ok: false, errors: [failure], importedTitles: []}));
+
+    const success = {ok: true, errors: [], importedTitles: ['Book']};
+    controller.importFilesFromURLs = async (_url, _settings, done) => {
+        await done?.(success);
+        throw new Error('Post-import notification failed');
+    };
+    controller._onEventImportDictionaryFromUrl({url: 'https://example.invalid/book.zip', profilesDictionarySettings: null, onImportDone, importDetailsOverrides: null});
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(onImportDone).toHaveBeenLastCalledWith(success);
+    expect(onImportDone).toHaveBeenCalledTimes(2);
+});
