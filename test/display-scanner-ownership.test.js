@@ -149,6 +149,11 @@ for (const source of /** @type {const} */ (['definitions', 'parser'])) {
         try {
             await invalidate(display, boundary);
             if (boundary === 'frame-hidden') { display._onMessageVisibilityChanged({value: true}); }
+            if (source === 'parser' && boundary === 'draft') {
+                expect(display._queryParserContainer.hidden).toBe(true);
+                expect(display._queryParser.text).toBe('');
+                display._setQuery('new', 'new', 0);
+            }
             display._container.innerHTML = '<span class="click-scannable">new</span>';
             await scan();
             expect(api.termsFind).toHaveBeenCalledTimes(2);

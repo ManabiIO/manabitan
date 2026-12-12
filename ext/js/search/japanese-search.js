@@ -39,10 +39,11 @@ export function isWithinSearchLengthLimit(value) {
  * Keep literal spelling first, preserve Han compatibility characters, and bound
  * ambiguous long-vowel expansion. Use the existing converter/deinflector.
  * @param {string} value
+ * @param {boolean} [preferLiteral] Dictionary cross-references may include significant whitespace.
  * @throws {RangeError} The query exceeds the length limit or contains NUL.
  * @returns {string[]}
  */
-export function japaneseSearchQueries(value) {
+export function japaneseSearchQueries(value, preferLiteral = false) {
     if (!isWithinSearchLengthLimit(value) || value.includes('\0')) {
         throw new RangeError('Use a dictionary query of 256 characters or fewer.');
     }
@@ -50,7 +51,7 @@ export function japaneseSearchQueries(value) {
     if (!raw) {
         return [];
     }
-    const result = [raw];
+    const result = preferLiteral && value !== raw ? [value, raw] : [raw];
     const normalized = raw.replace(/[^\uF900-\uFAFF\u{2F800}-\u{2FA1F}]+/gu, (part) => part.normalize('NFC')).replace(/[\uff01-\uff9f]+/g, (part) => part.normalize('NFKC'));
     /** @param {string} text */
     const add = (text) => {
@@ -107,10 +108,11 @@ export function isJapanesePrefixCandidate(query) {
  * @param {(query: string) => Promise<T>} lookup
  * @param {() => void|boolean} [guard] Throw to abort, or return false to retire a superseded display lookup.
  * @param {((query: string) => Promise<T>) | null} [prefixLookup]
+ * @param {boolean} [preferLiteral] Try the original cross-reference before trimmed alternatives.
  * @returns {Promise<{result: T|null, matchedQuery: string, matchType: 'exact'|'prefix'}>}
  */
-export async function findJapaneseSearch(text, lookup, guard = () => {}, prefixLookup = null) {
-    const queries = japaneseSearchQueries(text);
+export async function findJapaneseSearch(text, lookup, guard = () => {}, prefixLookup = null, preferLiteral = false) {
+    const queries = japaneseSearchQueries(text, preferLiteral);
     /** @type {{result: T, matchedQuery: string, matchType: 'exact'} | null} */
     let leadingResult = null;
     for (const matchType of /** @type {const} */ (['exact', 'prefix'])) {

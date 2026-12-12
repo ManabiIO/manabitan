@@ -130,6 +130,42 @@ test('changed search context retires a delayed grant before settings publication
     expect(controller._clipboardMonitorEnabled).toBe(false);
 });
 
+test('navigation within the same profile cannot leave a failed clipboard enable running', async ({window}) => {
+    const {controller, state, save, start} = await setup(window);
+    const saving = Promise.withResolvers();
+    vi.spyOn(controller, '_requestPermissions').mockResolvedValue(true);
+    save.mockReturnValueOnce(saving.promise);
+    controller._clipboardMonitorEnableCheckbox.checked = true;
+    const enabling = controller._setClipboardMonitorEnabled(true);
+    const observed = expect(enabling).rejects.toThrow('Save failed');
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    state.context = {depth: 0, url: 'https://example.test/?query=cat'};
+    await controller._onDisplayOptionsUpdated({options: state.options});
+    saving.reject(new Error('Save failed'));
+    await observed;
+    expect(controller._clipboardMonitorEnableCheckbox.checked).toBe(false);
+    expect(controller._clipboardMonitorEnabled).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+});
+
+test('a saved enable starts polling once after same-profile navigation', async ({window}) => {
+    const {controller, state, save, start} = await setup(window);
+    const saving = Promise.withResolvers();
+    vi.spyOn(controller, '_requestPermissions').mockResolvedValue(true);
+    save.mockReturnValueOnce(saving.promise);
+    const enabling = controller._setClipboardMonitorEnabled(true);
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    state.context = {depth: 0, url: 'https://example.test/?query=dog'};
+    await controller._onDisplayOptionsUpdated({options: state.options});
+    expect(start).not.toHaveBeenCalled();
+    saving.resolve([{result: true}]);
+    await enabling;
+    state.options.clipboard.enableSearchPageMonitor = true;
+    await controller._onDisplayOptionsUpdated({options: state.options});
+    expect(controller._clipboardMonitorEnableCheckbox.checked).toBe(true);
+    expect(start).toHaveBeenCalledOnce();
+});
+
 test('successful clipboard grant saves the setting and starts monitoring', async ({window}) => {
     const {controller, state, save, start} = await setup(window);
     vi.spyOn(controller, '_requestPermissions').mockResolvedValue(true);

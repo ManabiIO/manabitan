@@ -443,7 +443,7 @@ export class SearchDisplayController {
         this._searchBackButton.hidden = !showBackButton;
 
         if (!preserveSearchInput && this._queryInput.value !== query) {
-            this._queryInput.value = query.trimEnd();
+            this._queryInput.value = this._display.wildcardsEnabled ? query.trimEnd() : query;
             this._updateSearchHeight(true);
         }
         this._setIntroVisible(!valid, animate);
@@ -927,21 +927,23 @@ export class SearchDisplayController {
         const targetContext = structuredClone(optionsContext);
         const isCurrent = () => (
             generation === this._clipboardMonitorEnableGeneration &&
-            this._display.getOptionsProfileId() === profileId &&
-            this._display.getOptionsContext() === optionsContext
+            this._display.getOptionsProfileId() === profileId
         );
         try {
             if (profileId === null) { throw new Error('Search profile identity is unavailable'); }
-            let modify = true;
             if (value) {
-                value = await this._requestPermissions(['clipboardRead']);
-                modify = value;
+                const granted = await this._requestPermissions(['clipboardRead']);
+                if (!isCurrent()) { return; }
+                if (!granted || this._display.getOptionsContext() !== optionsContext) {
+                    this._clipboardMonitorEnableCheckbox.checked = this._clipboardMonitorEnabled;
+                    return;
+                }
+            } else {
+                if (!isCurrent()) { return; }
+                // Stop immediately. Start only after the enable is committed.
+                this._clipboardMonitorEnabled = false;
+                this._updateClipboardMonitorEnabled();
             }
-            if (!isCurrent()) { return; }
-
-            this._clipboardMonitorEnabled = value;
-            this._updateClipboardMonitorEnabled();
-            if (!modify) { return; }
 
             /** @type {import('settings-modifications').ScopedModificationSet} */
             const modification = {
@@ -958,7 +960,15 @@ export class SearchDisplayController {
             }
             if (results[0].error) { throw ExtensionError.deserialize(results[0].error); }
             if (results[0].result !== value) { throw new Error('Clipboard monitor update was not acknowledged'); }
-            if (isCurrent()) { this._clipboardMonitorOptionsValue = value; }
+            // A submitted write belongs to the profile even if navigating to
+            // another lookup replaced the context while the save was in flight.
+            if (isCurrent()) {
+                this._clipboardMonitorOptionsValue = value;
+                if (value) {
+                    this._clipboardMonitorEnabled = true;
+                    this._updateClipboardMonitorEnabled();
+                }
+            }
         } catch (error) {
             if (isCurrent()) {
                 const options = await this._getSearchProfileOptions(profileId);
