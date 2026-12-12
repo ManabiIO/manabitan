@@ -93,8 +93,8 @@ describe('dictionary provider update check deadline', () => {
             expect(checkButton.textContent).toBe('2 updates');
         } finally {
             vi.useRealTimers();
-            vi.unstubAllGlobals();
             harness.cleanup();
+            vi.unstubAllGlobals();
         }
     });
 
@@ -144,8 +144,8 @@ describe('dictionary provider update check deadline', () => {
             expect(mutationButtons.every((button) => !button.disabled)).toBe(true);
         } finally {
             vi.useRealTimers();
-            vi.unstubAllGlobals();
             harness.cleanup();
+            vi.unstubAllGlobals();
         }
     });
 
@@ -201,8 +201,95 @@ describe('dictionary provider update check deadline', () => {
             expect(bodyEntry.updateDownloadUrl).toBeNull();
         } finally {
             vi.useRealTimers();
-            vi.unstubAllGlobals();
             harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('integrity details show both missing and unexpected records even when one count is zero', async ({window}) => {
+        const {harness, entries} = await setup(window);
+        try {
+            const details = window.document.createElement('div');
+            entries[0].setCounts({terms: 0, kanji: 2, termMeta: 0, kanjiMeta: 0});
+            entries[0]._setupDetails(details);
+            await Promise.resolve();
+            expect(details.querySelector('[data-type="terms"] .dictionary-details-entry-info')?.textContent).toBe('Expected: 1 (Database: 0)');
+            expect(details.querySelector('[data-type="kanji"] .dictionary-details-entry-info')?.textContent).toBe('Expected: 0 (Database: 2)');
+            expect(details.querySelector('[data-type="termMeta"]')).toBeNull();
+        } finally {
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('rebuilding rows releases blocked requests and queued mutations immediately', async ({window}) => {
+        vi.useFakeTimers();
+        const {harness, dictionary, mutationButton} = await setup(window);
+        try {
+            const body = vi.fn(() => new Promise(() => {}));
+            const cancel = vi.fn().mockResolvedValue(void 0);
+            vi.stubGlobal('fetch', vi.fn((url) => (url.includes('/A/') ?
+                new Promise(() => {}) :
+                Promise.resolve({ok: true, json: body, body: {cancel}}))));
+            const options = await dictionary._settingsController.getOptions();
+            const update = vi.spyOn(dictionary, '_updateDictionary').mockResolvedValue(void 0);
+            const running = dictionary._checkForUpdates();
+            dictionary._enqueueTask({type: 'update', dictionaryTitle: 'A', downloadUrl: 'https://example.test/A.zip'});
+            await Promise.resolve();
+            expect(body).toHaveBeenCalledOnce();
+            expect(update).not.toHaveBeenCalled();
+            dictionary._updateCurrentEntries(options);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(dictionary._checkingUpdates).toBe(false);
+            expect(cancel).toHaveBeenCalledOnce();
+            expect(mutationButton.disabled).toBe(false);
+            expect(update).toHaveBeenCalledOnce();
+            await running;
+        } finally {
+            vi.useRealTimers();
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('checks each title once, updates every alias, and permits retry after no updates', async ({window}) => {
+        const {harness, dictionary, checkButton} = await setup(window);
+        try {
+            const options = await dictionary._settingsController.getOptions();
+            options.dictionaries.push({...options.dictionaries[0], alias: 'Second A'});
+            dictionary._updateCurrentEntries(options);
+            const fetchIndex = vi.fn((url) => Promise.resolve(indexResponse(url.includes('/A/') ? 'A' : 'B')));
+            vi.stubGlobal('fetch', fetchIndex);
+            await dictionary._checkForUpdates();
+            expect(fetchIndex).toHaveBeenCalledTimes(2);
+            expect(checkButton.textContent).toBe('2 updates');
+            const rows = dictionary._dictionaryEntries;
+            expect(rows.map((row) => row.updateDownloadUrl)).toEqual(['https://example.test/A.zip', 'https://example.test/B.zip', 'https://example.test/A.zip']);
+            for (const row of rows) { row._dictionaryInfo.revision = '2'; }
+            await dictionary._checkForUpdates();
+            expect(checkButton.textContent).toBe('No updates');
+            expect(checkButton.disabled).toBe(false);
+            expect(rows.every((row) => row.updateDownloadUrl === null && row._updatesAvailable.hidden)).toBe(true);
+        } finally {
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('rejects unusable provider download URLs before advertising an update', async ({window}) => {
+        const {harness, entries} = await setup(window);
+        try {
+            for (const downloadUrl of ['', './latest.zip', 'file:///book.zip']) {
+                const response = indexResponse('A');
+                response.json = async () => ({title: 'A', revision: '2', format: 3, downloadUrl});
+                vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+                await expect(entries[0].checkForUpdate()).rejects.toThrow('download URL');
+                expect(entries[0].updateDownloadUrl).toBeNull();
+                expect(entries[0]._updatesAvailable.hidden).toBe(true);
+            }
+        } finally {
+            harness.cleanup();
+            vi.unstubAllGlobals();
         }
     });
 
@@ -239,8 +326,8 @@ describe('dictionary provider update check deadline', () => {
             expect(checkButton.disabled).toBe(false);
         } finally {
             vi.useRealTimers();
-            vi.unstubAllGlobals();
             harness.cleanup();
+            vi.unstubAllGlobals();
         }
     });
 
@@ -261,8 +348,8 @@ describe('dictionary provider update check deadline', () => {
             expect(checkButton.disabled).toBe(false);
             expect(cancelBody).toHaveBeenCalledTimes(2);
         } finally {
-            vi.unstubAllGlobals();
             harness.cleanup();
+            vi.unstubAllGlobals();
         }
     });
 });
