@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {MAX_CHECKPOINT_SHARD_NAME_LENGTH} from './dictionary-import-journal.js';
 import {openSyncImportIndexWriter, SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
 import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain} from './term-lookup-route.js';
@@ -3942,7 +3943,7 @@ export class TermRecordOpfsStore {
             } catch (error) {
                 throw new Error(`Cannot read authoritative source container during dictionary rename: ${state.fileName}`, {cause: error});
             }
-            const nextFileName = this._getShardSegmentFileName(toName, shardInfo.contentDictName, shardInfo.segmentIndex);
+            const nextFileName = this._getNewShardSegmentFileName(toName, shardInfo.contentDictName, shardInfo.segmentIndex);
             const existingTargetState = this._shardStateByFileName.get(nextFileName);
             if (typeof existingTargetState !== 'undefined') {
                 if (hasLiveTargetRecords) {
@@ -9480,7 +9481,7 @@ null,
                 return existing;
             }
             const nextSegmentIndex = existing.segmentIndex + 1;
-            const nextFileName = this._getShardSegmentFileName(dictionaryName, normalizedContentDictName, nextSegmentIndex);
+            const nextFileName = this._getNewShardSegmentFileName(dictionaryName, normalizedContentDictName, nextSegmentIndex);
             const nextFileHandle = await this._recordsDirectoryHandle.getFileHandle(nextFileName, {create: true});
             const created = this._createShardState(
                 nextFileName,
@@ -9494,7 +9495,7 @@ null,
             this._activeAppendShardStateByKey.set(logicalKey, created);
             return created;
         }
-        const fileName = this._getShardSegmentFileName(dictionaryName, normalizedContentDictName, 0);
+        const fileName = this._getNewShardSegmentFileName(dictionaryName, normalizedContentDictName, 0);
         const fileHandle = await this._recordsDirectoryHandle.getFileHandle(fileName, {create: true});
         const created = this._createShardState(
             fileName,
@@ -9628,7 +9629,7 @@ null,
         const decodedShardInfo = this._decodeShardInfoFromShardFileName(state.logicalKey ?? state.fileName);
         const dictionaryName = decodedShardInfo?.dictionaryName ?? this._decodeShardInfoFromShardFileName(state.fileName)?.dictionaryName ?? '';
         const sharedContentDictName = String(state.sharedContentDictName ?? 'raw');
-        const nextFileName = this._getShardSegmentFileName(dictionaryName, sharedContentDictName, nextSegmentIndex);
+        const nextFileName = this._getNewShardSegmentFileName(dictionaryName, sharedContentDictName, nextSegmentIndex);
         const nextFileHandle = await this._recordsDirectoryHandle?.getFileHandle(nextFileName, {create: true});
         if (typeof nextFileHandle === 'undefined') {
             return false;
@@ -10140,6 +10141,23 @@ null,
             return baseFileName;
         }
         return `${baseFileName.slice(0, -SHARD_FILE_SUFFIX.length)}${SHARD_FILE_SEGMENT_SEPARATOR}${segmentIndex}${SHARD_FILE_SUFFIX}`;
+    }
+
+    /**
+     * Every new file must fit in the next import's rollback journal. Keep
+     * existing names readable so older oversized dictionaries can be removed.
+     * @param {string} dictionaryName
+     * @param {string} contentDictName
+     * @param {number} segmentIndex
+     * @returns {string}
+     * @throws {RangeError} If the encoded name cannot be checkpointed.
+     */
+    _getNewShardSegmentFileName(dictionaryName, contentDictName, segmentIndex) {
+        const fileName = this._getShardSegmentFileName(dictionaryName, contentDictName, segmentIndex);
+        if (fileName.length + LOOKUP_INDEX_FILE_SUFFIX.length > MAX_CHECKPOINT_SHARD_NAME_LENGTH) {
+            throw new RangeError('Encoded dictionary name is too long for the import journal');
+        }
+        return fileName;
     }
 
     /**

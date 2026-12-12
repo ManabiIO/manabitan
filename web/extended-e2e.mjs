@@ -84,6 +84,31 @@ export async function runExtended({context, page, origin, fixtures, check, impor
             await page.evaluate((title) => runtime.deleteDictionary(title), reverseTitle);
         }
     });
+    await check('supplementary titles survive restart and longer imports remain removable by exact title', async () => {
+        const title = '𠮷'.repeat(256);
+        const longer = title + '𠮷';
+        assert.equal((await importFile('web-title-256.zip')).summary.title, title);
+        const preview = await page.evaluate(async () => (await runtime.search('辞書検査')).preview);
+        assert.equal(preview.items[0].senses[0].text, 'Unicode fixture');
+        await page.evaluate(async (name) => {
+            await runtime.setDefault('installed', name);
+            await runtime.setEnabled(name, false);
+        }, title);
+        assert.equal((await importFile('web-title-257.zip')).summary.title, longer);
+        const code = await page.evaluate((name) => runtime.setDefault('installed', name).then(() => null, (e) => e.code), longer);
+        assert.equal(code, 'invalid_request');
+        const restored = await page.evaluate(async () => {
+            await runtime.close();
+            window.runtime = createRuntime();
+            return runtime.open();
+        });
+        assert.equal(restored.preferences.defaultTitle, title);
+        assert.ok(restored.preferences.disabled.includes(title));
+        const after = await page.evaluate((name) => runtime.deleteDictionary(name), longer);
+        assert.ok(!after.dictionaries.some((d) => d.title === longer));
+        assert.ok(after.dictionaries.some((d) => d.title === title));
+        await page.evaluate((name) => runtime.deleteDictionary(name), title);
+    });
     await check('recommendations reuse the existing ManabiTan Japanese catalog', async () => {
         const catalog = await page.evaluate(async () => (await import('/vendor/web/presets.js')).recommendedDictionaries());
         assert.ok(catalog.some((d) => d.name === 'Jitendex'));

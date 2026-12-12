@@ -1,5 +1,31 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-import type {Preferences} from './protocol.js';
+import {isValidText, record, type Preferences} from './protocol.js';
+
+export const MAX_PREFERENCE_BYTES = 1024 * 1024;
+
+/**
+ * Use the same title and count limits on both sides of the OPFS write.
+ * @param value
+ */
+export function validatePreferences(value: unknown): asserts value is Preferences {
+    if (!record(value) || value.version !== 1 || !Array.isArray(value.disabled) || value.disabled.length > 4096 ||
+        !value.disabled.every((name) => isValidText(name)) ||
+        typeof value.defaultChoice !== 'string' || !['unasked', 'declined', 'installed', 'deleted'].includes(value.defaultChoice) ||
+        !(value.defaultTitle === null || isValidText(value.defaultTitle))) {
+        throw new Error('Invalid dictionary settings. Restore or reset them explicitly.');
+    }
+}
+
+/**
+ * Check the actual encoded size, including JSON escapes, before opening a writer.
+ * @param preferences
+ */
+export function encodePreferences(preferences: Preferences) {
+    validatePreferences(preferences);
+    const bytes = new TextEncoder().encode(JSON.stringify(preferences));
+    if (bytes.byteLength > MAX_PREFERENCE_BYTES) {throw new Error('Dictionary settings are too large');}
+    return bytes;
+}
 
 /**
  * A failed deletion must never change preferences. Call only after it commits.

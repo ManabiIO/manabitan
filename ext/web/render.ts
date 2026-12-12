@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 import {StructuredContentGenerator} from '../js/display/structured-content-generator.js';
+import {isValidText} from './protocol.js';
 import {MAX_WEB_IMAGE_BYTES} from './media-response.js';
 import type {ManabiTanWebClient, LookupResult} from './client.js';
 import type {UrlContentManager} from '../../types/ext/structured-content';
@@ -116,10 +117,15 @@ export class ReaderMedia implements UrlContentManager {
     prepareLink(element: HTMLAnchorElement, href: string, internal: boolean) {
         if (internal) {
             const text = new URL(href).searchParams.get('query');
+            // Never navigate to a different headword by clipping a link target.
+            if (!isValidText(text)) {
+                element.removeAttribute('href');
+                return;
+            }
             element.href = '#';
             element.addEventListener('click', (event) => {
                 event.preventDefault();
-                if (text && !this.disposed) {this.lookup(text.slice(0, 256));}
+                if (!this.disposed) {this.lookup(text);}
             }, {signal: this.controller.signal});
             return;
         }
@@ -309,7 +315,27 @@ function renderResultsWithManager(container: HTMLElement, result: LookupResult, 
         }
         fragment.append(article);
     }
-    if (result.dictionaryEntries.length === 0) {
+    const unavailable = result.dictionaryAvailability ?? [];
+    if (unavailable.length > 8) {truncated = true;}
+    for (const {dictionary, status} of unavailable.slice(0, 8)) {
+        const notice = document.createElement('p');
+        const name = clipDisplayText(dictionary, 256);
+        switch (status) {
+            case 'reimportRequired':
+                notice.textContent = `Reimport “${name}” to search it again.`;
+                break;
+            case 'repairing':
+                notice.textContent = `“${name}” is being repaired. Try again later.`;
+                break;
+            case 'repairPending':
+                notice.textContent = `“${name}” is awaiting repair. Try again later.`;
+                break;
+            default:
+                notice.textContent = `“${name}” is temporarily unavailable. Try again later.`;
+        }
+        fragment.append(notice);
+    }
+    if (unavailable.length === 0 && result.dictionaryEntries.length === 0) {
         const text = document.createElement('p');
         text.textContent = 'No matching dictionary entries.';
         fragment.append(text);

@@ -1137,6 +1137,18 @@ describe('TermRecordOpfsStore', () => {
         await expect(Reflect.get(store, '_awaitQueuedWritesForShard').call(store, state)).rejects.toBe(writeError);
     });
 
+    test('reserves room for the lookup index before creating a new shard', async () => {
+        const store = new TermRecordOpfsStore();
+        const files = new Map();
+        Reflect.set(store, '_recordsDirectoryHandle', createFakeDirectoryHandle(files));
+        const title = 'a'.repeat(4096 - 'dict-.mbtr.mbti'.length);
+        const longer = title + 'a';
+        await expect(store._getOrCreateShardState(longer)).rejects.toThrow('too long for the import journal');
+        expect(files.size).toBe(0);
+        expect(store._getNewShardSegmentFileName(title, 'raw', 0) + '.mbti').toHaveLength(4096);
+        expect(store._getShardSegmentFileName(longer, 'raw', 0)).toBe(`dict-${longer}.mbtr`);
+    });
+
     test('restores shard lengths and removes shards created after a checkpoint', async () => {
         const store = new TermRecordOpfsStore();
         const existingName = store._getShardSegmentFileName('JMdict', 'raw', 0);

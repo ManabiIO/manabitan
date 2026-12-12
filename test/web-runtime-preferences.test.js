@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 import {describe, expect, test} from 'vitest';
-import {preferencesAfterDeletion, reconcilePreferences} from '../ext/web/preferences.js';
+import {encodePreferences, MAX_PREFERENCE_BYTES, preferencesAfterDeletion, reconcilePreferences, validatePreferences} from '../ext/web/preferences.js';
 
 /** @type {import('../ext/web/protocol.js').Preferences} */
 const configured = {version: 1, disabled: ['Jitendex', 'Other'], defaultChoice: 'installed', defaultTitle: 'Jitendex'};
@@ -43,5 +43,40 @@ describe('web dictionary preference persistence', () => {
             disabled: ['Other'],
         });
         expect(reconcilePreferences(declined, new Set(['Jitendex', 'Other']))).toBe(declined);
+    });
+});
+
+describe('web dictionary preference limits', () => {
+    test('every admitted supplementary title can be read back without changing its spelling', () => {
+        const title = '𠮷'.repeat(256);
+        const next = {...configured, defaultTitle: title, disabled: [title]};
+        const restored = JSON.parse(new TextDecoder().decode(encodePreferences(next)));
+        validatePreferences(restored);
+        expect(restored).toEqual(next);
+        for (const invalid of [{defaultTitle: title + 'a'}, {disabled: [title + 'a']}, {disabled: ['a\0b']}, {defaultChoice: ['installed']}]) {
+            expect(() => validatePreferences({...next, ...invalid})).toThrow('Invalid dictionary settings');
+        }
+    });
+
+    test('rejects excess disabled titles before writing a snapshot the worker cannot reopen', () => {
+        const disabled = Array.from({length: 4096}, (_, i) => String(i));
+        expect(() => encodePreferences({...configured, disabled})).not.toThrow();
+        expect(() => encodePreferences({...configured, disabled: [...disabled, 'extra']})).toThrow('Invalid dictionary settings');
+    });
+
+    test('checks the complete UTF-8 snapshot including escaped characters at the byte boundary', () => {
+        const disabled = Array.from({length: 1024}, (_, i) => '𠮷'.repeat(250) + String(i));
+        const next = {...configured, disabled};
+        const size = () => new TextEncoder().encode(JSON.stringify(next)).byteLength;
+        let left = MAX_PREFERENCE_BYTES - size();
+        while (left > 259) {
+            disabled.push('語'.repeat(85));
+            left -= 258;
+        }
+        disabled.push('a'.repeat(left - 3));
+        expect(encodePreferences(next)).toHaveLength(MAX_PREFERENCE_BYTES);
+        disabled[disabled.length - 1] = disabled[disabled.length - 1].slice(1) + '"';
+        expect(size()).toBe(MAX_PREFERENCE_BYTES + 1);
+        expect(() => encodePreferences(next)).toThrow('too large');
     });
 });

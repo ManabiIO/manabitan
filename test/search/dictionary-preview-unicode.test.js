@@ -27,6 +27,39 @@ function entries(term, reading, dictionary, tag) {
 }
 
 describe('dictionary search preview Unicode clipping', () => {
+    test('compact results distinguish an unavailable dictionary from an ordinary miss', () => {
+        expect(dictionaryPreview([])).toEqual({items: [], hasMore: false});
+        expect(dictionaryPreview([], [{dictionary: 'Unavailable', generationId: 'private', status: 'repairPending', reason: 'internal'}])).toEqual({
+            items: [],
+            hasMore: false,
+            incomplete: true,
+        });
+    });
+
+    test('identifies the definition that supplied the visible sense', () => {
+        const rows = entries('生', 'なま', 'Displayed', 'noun');
+        const first = rows[0].definitions[0];
+        rows[0].definitions.unshift(
+            {...first, id: 42, dictionary: 'Another reading', headwordIndices: [1]},
+            {...first, id: 43, dictionary: 'Empty', entries: ['   ']},
+        );
+        const {items: [item]} = dictionaryPreview(rows);
+        expect(item.senses.map(({source}) => source)).toEqual(['Displayed']);
+        expect(JSON.parse(item.id)).toEqual([0, 'Displayed', 1, '生', 'なま']);
+        rows[0].definitions.splice(1);
+        expect(dictionaryPreview(rows).items[0].senses).toEqual([]);
+        expect(JSON.parse(dictionaryPreview(rows).items[0].id)).toEqual([0, null, null, '生', 'なま']);
+    });
+
+    test('whitespace does not consume the visible text limit or hide later words', () => {
+        const indent = ' \n\t'.repeat(150);
+        expect(glossaryPreview([indent, {tag: 'span', content: indent + 'house' + indent + 'cat'}])).toBe('house cat');
+        expect(glossaryPreview(['house', indent, 'cat'], 9)).toBe('house cat');
+        expect(glossaryPreview('house' + indent + 'cat', 7)).toBe('house c…');
+        expect(glossaryPreview(['house cat', '    '], 9)).toBe('house cat');
+        expect(glossaryPreview(' '.repeat(1_000_000) + 'unreachable')).toBe('…');
+    });
+
     test('a supplementary character split by display limits is omitted, not corrupted', () => {
         const term = 'a'.repeat(255) + '𠮷';
         const reading = 'b'.repeat(255) + '𠮷';

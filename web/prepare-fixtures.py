@@ -31,6 +31,8 @@ write('web-glossary.zip','Web Glossary',[[
         {'tag':'span','content':'house or home'},
         {'type':'image','path':'ignored.png','title':'home diagram','description':'residential building'}]}],3,''],
 ]],None)
+for length in (256,257):
+    write(f'web-title-{length}.zip','𠮷'*length,[[['辞書検査','じしょけんさ','','',0,[' '*320+'Unicode fixture'],1,'']]])
 write('web-interrupted.zip','Web Interrupted',(
     [[f'中断検査{bank*2000+i}','ちゅうだんけんさ','','',0,[f'Interrupted import fixture {bank*2000+i} '+('文書。'*80)],bank*2000+i,''] for i in range(2000)]
     for bank in range(80)))

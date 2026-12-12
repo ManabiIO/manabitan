@@ -26,6 +26,9 @@
 export function glossaryPreview(value, maximum = 220) {
     maximum = Math.max(1, Math.min(220, Math.trunc(maximum) || 220));
     const stack = [{value, depth: 0}];
+    // Count visible text after collapsing whitespace, while keeping work on
+    // indentation and other non-displaying input bounded across the whole sense.
+    let remaining = 4096;
     let output = '',
         visited = 0,
         omitted = false;
@@ -37,7 +40,17 @@ export function glossaryPreview(value, maximum = 220) {
         }
         const content = item.value;
         if (typeof content === 'string') {
-            output += content.slice(0, maximum + 1) + ' ';
+            const raw = content.slice(0, remaining);
+            remaining -= raw.length;
+            const words = raw.replace(/\s+/g, ' ').trim();
+            if (words.length > 0) {
+                if (output.length > 0) { output += ' '; }
+                output += words;
+            }
+            if (raw.length < content.length) {
+                omitted = true;
+                break;
+            }
         } else if (Array.isArray(content)) {
             const permitted = Math.max(0, Math.min(content.length, 256 - visited, 256 - stack.length));
             if (permitted < content.length) { omitted = true; }
@@ -56,13 +69,8 @@ export function glossaryPreview(value, maximum = 220) {
             }
         }
     }
-    output = output.replace(/\s+/g, ' ').trim();
     const truncated = omitted || output.length > maximum || stack.length > 0;
-    let clipped = output.slice(0, maximum);
-    if (/[\uD800-\uDBFF]$/.test(clipped)) {
-        clipped = clipped.slice(0, -1);
-    }
-    return clipped + (truncated ? '…' : '');
+    return clipPreviewText(output, maximum) + (truncated ? '…' : '');
 }
 
 /**
@@ -78,9 +86,10 @@ function clipPreviewText(value, maximum) {
 
 /**
  * @param {import('dictionary').TermDictionaryEntry[]} entries
- * @returns {{items: {id: string, term: string, reading: string, senses: {source: string, text: string, tags: string[]}[]}[], hasMore: boolean}}
+ * @param {import('translator').DictionaryAvailability[]} [dictionaryAvailability]
+ * @returns {{items: {id: string, term: string, reading: string, senses: {source: string, text: string, tags: string[]}[]}[], hasMore: boolean, incomplete?: boolean}}
  */
-export function dictionaryPreview(entries) {
+export function dictionaryPreview(entries, dictionaryAvailability = []) {
     const items = [];
     for (const entry of entries.slice(0, 2)) {
         const headword = entry.headwords[0];
@@ -88,21 +97,27 @@ export function dictionaryPreview(entries) {
             continue;
         }
         const senses = [];
+        let firstSense;
+        let firstApplicable;
         // Respect definition/headword restrictions instead of pairing the first
         // gloss for another spelling with this preview's visible headword.
         for (const definition of entry.definitions.slice(0, 16)) {
             if (definition.headwordIndices.length > 0 && !definition.headwordIndices.includes(headword.headwordIndex)) {
                 continue;
             }
+            firstApplicable ??= definition;
             const text = glossaryPreview(definition.entries);
             if (text) {
+                firstSense ??= definition;
                 senses.push({source: clipPreviewText(definition.dictionary, 256), text, tags: definition.tags.slice(0, 4).map((tag) => clipPreviewText(tag.name, 40))});
             }
             if (senses.length === 2) {
                 break;
             }
         }
-        const definition = entry.definitions[0];
+        // The first row can be restricted to a different spelling. For an
+        // image-only entry retain an applicable identity even without text.
+        const definition = firstSense ?? firstApplicable;
         const term = clipPreviewText(headword.term, 256);
         const reading = clipPreviewText(headword.reading, 256);
         items.push({id: JSON.stringify([items.length, definition ? clipPreviewText(definition.dictionary, 256) : null, definition?.id, term, reading]),
@@ -110,5 +125,5 @@ export function dictionaryPreview(entries) {
             reading,
             senses});
     }
-    return {items, hasMore: entries.length > 2};
+    return {items, hasMore: entries.length > 2, ...(dictionaryAvailability.length > 0 ? {incomplete: true} : {})};
 }
