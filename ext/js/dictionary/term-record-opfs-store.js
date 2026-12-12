@@ -1941,12 +1941,10 @@ export class TermRecordOpfsStore {
         this._compactLookupIndexChunkCount = 0;
         /** @type {ExactLookupRoute|null} */
         this._exactLookupRoute = null;
-        /** @type {{route: ExactLookupRoute, shards: Map<TermRecordShardState, Promise<{recordFile: File, indexFile: File, recordHeader: Uint8Array, indexHeader: Uint8Array, syncAccess: FileSystemSyncAccessHandle|null, claimed: boolean}|null>>}|null} */
+        /** @type {{route: ExactLookupRoute, shards: Map<TermRecordShardState, Promise<{recordFile: File, indexFile: File, recordHeader: Uint8Array, indexHeader: Uint8Array}|null>>}|null} */
         this._prewarmedExactLookupRoute = null;
-        /* eslint-disable @stylistic/semi */
         /** @type {WeakSet<Uint8Array>} */
-        this._retainedLookupIndexChunks = new WeakSet()
-        /* eslint-enable @stylistic/semi */
+        this._retainedLookupIndexChunks = new WeakSet();
         /** @type {boolean} */
         this._exactLookupRouteAbandoned = false;
         /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
@@ -4236,10 +4234,9 @@ export class TermRecordOpfsStore {
      * @param {File} file
      * @param {boolean} [yieldBetweenReads=true]
      * @param {Promise<FileSystemSyncAccessHandle|null>|null} [preopenedAccessPromise=null]
-     * @param {boolean} [borrowPreopened=false]
      * @returns {Promise<{read: (start: number, end: number) => Promise<Uint8Array>, close: () => void}|null>}
      */
-    async _openRangedLookupIndexReader(fileHandle, file, yieldBetweenReads = true, preopenedAccessPromise = null, borrowPreopened = false) {
+    async _openRangedLookupIndexReader(fileHandle, file, yieldBetweenReads = true, preopenedAccessPromise = null) {
         const {scheduler} = /** @type {{scheduler?: {yield: () => Promise<void>}}} */ (globalThis);
         if (typeof fileHandle.createSyncAccessHandle !== 'function') { return null; }
         if (yieldBetweenReads && typeof scheduler?.yield !== 'function') { return null; }
@@ -4248,9 +4245,7 @@ export class TermRecordOpfsStore {
         const close = () => {
             const handle = access;
             access = null;
-            if (!borrowPreopened) {
-                try { handle?.close(); } catch (_) { /* Use the snapshot if direct reads are unavailable. */ }
-            }
+            try { handle?.close(); } catch (_) { /* Use the snapshot if direct reads are unavailable. */ }
         };
         try {
             if (preopenedAccessPromise !== null) {
@@ -5651,15 +5646,13 @@ EMPTY_BYTES;
                     typeof indexFileHandle.createSyncAccessHandle === 'function'
                 );
                 /** @type {Promise<FileSystemSyncAccessHandle|null>|null} */
-                const preopenedRangedAccessPromise = prewarmed !== null ?
-                    (prewarmed.syncAccess !== null ? Promise.resolve(prewarmed.syncAccess) : null) :
-                    (needsRangedReaderForSelection ?
-                        /** @type {{createSyncAccessHandle: (options: {mode: 'read-only'}) => Promise<FileSystemSyncAccessHandle>}} */ (indexFileHandle)
-                            .createSyncAccessHandle({mode: 'read-only'})
-                            .catch(() => null) :
-                        null);
+                const preopenedRangedAccessPromise = needsRangedReaderForSelection ?
+                    /** @type {{createSyncAccessHandle: (options: {mode: 'read-only'}) => Promise<FileSystemSyncAccessHandle>}} */ (indexFileHandle)
+                        .createSyncAccessHandle({mode: 'read-only'})
+                        .catch(() => null) :
+                    null;
                 const closePreopenedAccess = () => {
-                    if (preopenedRangedAccessPromise === null || prewarmed !== null) { return; }
+                    if (preopenedRangedAccessPromise === null) { return; }
                     void preopenedRangedAccessPromise.then((handle) => {
                         try {
                             handle?.close();
@@ -5723,7 +5716,6 @@ EMPTY_BYTES;
                         indexFile,
                         selection === null,
                         preopenedRangedAccessPromise,
-                        prewarmed !== null && prewarmed.syncAccess !== null,
                     );
                 } else {
                     closePreopenedAccess();
@@ -6130,30 +6122,23 @@ EMPTY_BYTES;
     }
 
     /**
-     * Releases any pre-opened file snapshots and read-only SyncAccessHandles
-     * held for the published exact-lookup route before mutations or disposal.
+     * Releases any pre-opened file snapshots held for the published
+     * exact-lookup route before mutations or disposal.
      * @returns {Promise<void>}
      */
     async _clearPrewarmedExactLookupRoute() {
         const prewarmed = this._prewarmedExactLookupRoute;
         if (prewarmed === null) { return; }
         this._prewarmedExactLookupRoute = null;
-        const pending = [...prewarmed.shards.values()];
         prewarmed.shards.clear();
-        if (pending.length === 0) { return; }
-        const results = await Promise.allSettled(pending);
-        for (const result of results) {
-            if (result.status === 'fulfilled' && result.value !== null && result.value.syncAccess !== null) {
-                try { result.value.syncAccess.close(); } catch (_) { /* NOP */ }
-                result.value.syncAccess = null;
-            }
-        }
     }
 
     /**
-     * Best-effort background prewarm of native OPFS file snapshots, headers,
-     * and read-only SyncAccessHandle for the just-published exact-lookup route.
-     * All header, generation, dimension, and integrity checks still run on lookup.
+     * Best-effort background prewarm of read-only native OPFS file snapshots
+     * and headers for the just-published exact-lookup route (never opening
+     * background SyncAccessHandles so concurrent readers and Firefox OPFS never
+     * hit handle-lock contention). All header, generation, dimension, and
+     * integrity checks still run on lookup.
      */
     prewarmExactLookupRoute() {
         const route = this._exactLookupRoute;
@@ -6164,61 +6149,30 @@ EMPTY_BYTES;
             return;
         }
         void this._clearPrewarmedExactLookupRoute();
-        /** @type {Map<TermRecordShardState, Promise<{recordFile: File, indexFile: File, recordHeader: Uint8Array, indexHeader: Uint8Array, syncAccess: FileSystemSyncAccessHandle|null, claimed: boolean}|null>>} */
+        /** @type {Map<TermRecordShardState, Promise<{recordFile: File, indexFile: File, recordHeader: Uint8Array, indexHeader: Uint8Array}|null>>} */
         const shards = new Map();
         const entry = {route, shards};
         this._prewarmedExactLookupRoute = entry;
         for (const [state, shard] of route.shards) {
             const indexFileHandle = shard.indexFileHandle;
             if (indexFileHandle === null) { continue; }
-            // Keep prewarm strictly on read-only File snapshots (no background
-            // SyncAccessHandles) so concurrent readers and Firefox OPFS never
-            // hit handle-lock contention.
-            const needsSyncAccess = false;
             const promise = (async () => {
-                /** @type {FileSystemSyncAccessHandle|null} */
-                let syncAccess = null;
-                const closeSyncAccess = () => {
-                    if (syncAccess === null) { return; }
-                    const handle = syncAccess;
-                    syncAccess = null;
-                    try {
-                        handle.close();
-                    } catch (_) {
-                        // Ignore handle close failures during prewarm teardown.
-                    }
-                };
                 try {
-                    const syncAccessPromise = needsSyncAccess ?
-                        /** @type {{createSyncAccessHandle: (options: {mode: 'read-only'}) => Promise<FileSystemSyncAccessHandle>}} */ (indexFileHandle).createSyncAccessHandle({mode: 'read-only'}).catch(() => null) :
-                        Promise.resolve(null);
-                    const [recordFile, indexFile, openedAccess] = await Promise.all([
+                    const [recordFile, indexFile] = await Promise.all([
                         state.fileHandle.getFile(),
                         indexFileHandle.getFile(),
-                        syncAccessPromise,
                     ]);
-                    syncAccess = openedAccess;
                     if (
                         this._prewarmedExactLookupRoute !== entry || this._exactLookupRoute !== route ||
                         this._importSessionActive || this._storageMutationActive ||
                         typeof File === 'undefined' || !(recordFile instanceof File) || !(indexFile instanceof File) ||
                         recordFile.size < BINARY_HEADER_PREFIX_BYTES || indexFile.size < LOOKUP_INDEX_FILE_HEADER_BYTES
                     ) {
-                        closeSyncAccess();
                         return null;
                     }
-                    const readIndexHeader = () => {
-                        if (syncAccess !== null) {
-                            const buf = new Uint8Array(LOOKUP_INDEX_FILE_HEADER_BYTES);
-                            if (syncAccess.read(buf, {at: 0}) === LOOKUP_INDEX_FILE_HEADER_BYTES) {
-                                return Promise.resolve(buf);
-                            }
-                        }
-                        return this._readFileRange(indexFile, 0, LOOKUP_INDEX_FILE_HEADER_BYTES);
-                    };
                     const [recordHeader, indexHeader] = await Promise.all([
                         this._readFileRange(recordFile, 0, BINARY_HEADER_PREFIX_BYTES),
-                        readIndexHeader(),
+                        this._readFileRange(indexFile, 0, LOOKUP_INDEX_FILE_HEADER_BYTES),
                     ]);
                     if (
                         this._prewarmedExactLookupRoute !== entry || this._exactLookupRoute !== route ||
@@ -6226,12 +6180,10 @@ EMPTY_BYTES;
                         recordHeader.byteLength !== BINARY_HEADER_PREFIX_BYTES ||
                         indexHeader.byteLength !== LOOKUP_INDEX_FILE_HEADER_BYTES
                     ) {
-                        closeSyncAccess();
                         return null;
                     }
-                    return {recordFile, indexFile, recordHeader, indexHeader, syncAccess, claimed: false};
+                    return {recordFile, indexFile, recordHeader, indexHeader};
                 } catch (_) {
-                    closeSyncAccess();
                     return null;
                 }
             })();

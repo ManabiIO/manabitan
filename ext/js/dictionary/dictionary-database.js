@@ -7769,6 +7769,9 @@ db.selectObjects(`
                     const tagMap = this._stagedBulkImportTagMetaByDictionary.get(tag.dictionary);
                     if (tagMap !== null && typeof tagMap !== 'undefined' && !tagMap.has(tag.name)) {
                         tagMap.set(tag.name, tag);
+                        if (tagMap.size > 4096) {
+                            this._stagedBulkImportTagMetaByDictionary.set(tag.dictionary, null);
+                        }
                     }
                 }
             }
@@ -13456,8 +13459,7 @@ null :
             typeof SharedArrayBuffer !== 'function' ||
             !(pendingContentSpans.buffer.buffer instanceof SharedArrayBuffer)
         ) {
-            // eslint-disable-next-line @stylistic/semi
-            return null
+            return null;
         }
         const operation = this._termContentBlockImportSession.tryBeginAppendSpans(
             dictionary,

@@ -16,7 +16,7 @@
  */
 
 import {createTermKeyHashState, finishTermKeyHashState, hashTermKeyBytes} from './term-key-hash.js';
-import {encodePersistedTermLookupIndex, parseChecksummedPersistedTermLookupIndex, registerNativeLookupIndexAccelerators} from './term-lookup-index.js';
+import {registerNativeLookupIndexAccelerators} from './term-lookup-index.js';
 
 const MAX_COMPACT_INDEX_BYTES = 8 * 1024 * 1024;
 const MAX_LZ4_WORK_BYTES = 32 * 1024 * 1024;
@@ -26,7 +26,6 @@ const QUERY_BASE_EXACT_REQUEST_WORD_COUNT = 28;
 const EMPTY_U8 = new Uint8Array(0);
 const EMPTY_U16 = new Uint16Array(0);
 const EMPTY_U32 = new Uint32Array(0);
-const DEFAULT_BLOOM_WORD_COUNT = (1 << 24) >>> 5;
 const MAX_BLOOM_WORD_COUNT = (1 << 26) >>> 5;
 const MAX_BLOOM_BATCH_ENTRIES = 65536;
 
@@ -301,96 +300,6 @@ export function loadNativeLookupChecks() {
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
             });
         }
-        setTimeout(() => {
-            try {
-                const wasmMemory = instance.exports.memory;
-                if (wasmMemory instanceof WebAssembly.Memory && wasmMemory.buffer.byteLength < 4 * 1024 * 1024) {
-                    const neededPages = Math.ceil((4 * 1024 * 1024 - wasmMemory.buffer.byteLength) / 65536);
-                    wasmMemory.grow(neededPages);
-                }
-                const sample = new Uint8Array(64 * 1024);
-                for (let i = 0; i < 16; ++i) { checksum(sample); }
-                const enc = new TextEncoder();
-                const warmRows = [];
-                for (let i = 0; i < 24; ++i) {
-                    warmRows.push({
-                        expressionBytes: enc.encode(`k${i}`),
-                        readingBytes: (i & 1) === 0 ? enc.encode(`r${i}`) : null,
-                        sequence: (i & 2) === 0 ? i + 1 : null,
-                    });
-                }
-                const payload = encodePersistedTermLookupIndex(warmRows);
-                const parsed = parseChecksummedPersistedTermLookupIndex(payload);
-                for (let i = 0; i < 32; ++i) { validate(payload, parsed); }
-                if (decompressLz4 !== null) {
-                    const warmLz4 = new Uint8Array([0x50, 0x61, 0x62, 0x63, 0x64, 0x65]);
-                    for (let i = 0; i < 16; ++i) { decompressLz4(warmLz4, 5); }
-                }
-                if (decodeBaseColumns !== null) {
-                    const warmCols = new Uint8Array([0x80, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00]);
-                    for (let i = 0; i < 16; ++i) { decodeBaseColumns(warmCols, 8, 4, 2, true, true); }
-                }
-                if (queryBaseExact !== null) {
-                    const warmBytes = new Uint8Array([0x61, 0x62, 0x63, 0x64]);
-                    const warmLens = new Uint8Array([2, 2]);
-                    const warmExpr = new Uint16Array([0, 1]);
-                    const warmSeq = new Int32Array(0);
-                    const warmQ = [{bytes: new Uint8Array([0x61, 0x62]), hash: 1}];
-                    for (let i = 0; i < 16; ++i) {
-                        queryBaseExact({
-                            storedKeyBytes: warmBytes,
-                            keyBytesLength: 4,
-                            useLz4Keys: false,
-                            keyLengths: warmLens,
-                            useU8KeyLengths: true,
-                            keyCount: 2,
-                            expressionKeys: warmExpr,
-                            rowCount: 2,
-                            readingKeys: EMPTY_U16,
-                            readingPostingCount: 0,
-                            noReadings: true,
-                            sequenceKeys: warmSeq,
-                            sequenceKeyCount: 0,
-                            sequenceRowKeys: EMPTY_U16,
-                            useUniformSequence: true,
-                            exactQueryKeys: warmQ,
-                            skipRowValidation: true,
-                        });
-                    }
-                }
-                const bloom = acquireNativeBloomAccelerator(DEFAULT_BLOOM_WORD_COUNT);
-                if (bloom !== null) {
-                    try {
-                        const warmH1 = new Uint32Array(256);
-                        const warmH2 = new Uint32Array(256);
-                        const warmLen = new Uint32Array(256);
-                        for (let i = 0; i < 256; ++i) {
-                            warmH1[i] = (i * 2654435761) >>> 0;
-                            warmH2[i] = (i * 2246822519) >>> 0;
-                            warmLen[i] = 64 + (i & 63);
-                        }
-                        for (let i = 0; i < 16; ++i) {
-                            bloom.probe(warmH1, warmH2, warmLen);
-                            bloom.insert(warmH1, warmH2, warmLen);
-                        }
-                        if (bloomPoolInstance !== null) {
-                            const {memory: bMem, __heap_base: bHeap, bloomClear: bClear} = bloomPoolInstance.exports;
-                            if (bMem instanceof WebAssembly.Memory && bHeap instanceof WebAssembly.Global && typeof bHeap.value === 'number' && typeof bClear === 'function') {
-                                const bWordsStart = Math.ceil(bHeap.value / 16) * 16 + 16;
-                                const targetBytes = bWordsStart + DEFAULT_BLOOM_WORD_COUNT * 4 + 32768 * 12;
-                                if (bMem.buffer.byteLength < targetBytes) {
-                                    bMem.grow(Math.ceil((targetBytes - bMem.buffer.byteLength) / 65536));
-                                }
-                                bClear(bWordsStart, DEFAULT_BLOOM_WORD_COUNT);
-                                bloomPoolDirty = false;
-                            }
-                        }
-                    } finally {
-                        bloom.release();
-                    }
-                }
-            } catch (_) { /* NOP */ }
-        }, 25);
         return {validate, checksum};
     })().catch(() => null);
     return validatorPromise;

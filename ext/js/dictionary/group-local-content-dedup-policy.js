@@ -496,7 +496,7 @@ export class GroupLocalContentDedupPolicy {
                     group.hash2s[index],
                     group.offsets[index],
                     group.lengths[index],
-Array.isArray(group.dictNames) ? group.dictNames[index] : group.dictNames,
+                    Array.isArray(group.dictNames) ? group.dictNames[index] : group.dictNames,
                 );
             }
             this._seedEntry = 0;
@@ -552,40 +552,5 @@ Array.isArray(group.dictNames) ? group.dictNames[index] : group.dictNames,
             throw new Error('Group-local dedup reservation is no longer current');
         }
         return prepared;
-    }
-
-    /**
-     * @param {number} hash1
-     * @param {number} hash2
-     * @param {number} length
-     * @returns {boolean}
-     */
-    _mightContain(hash1, hash2, length) {
-        const words = this._words;
-        if (words === null) { return false; }
-        const mask = this._limits.bloomBits - 1;
-        const first = hash1 ^ Math.imul(length, 0x9e3779b1);
-        const step = (hash2 ^ Math.imul(length, 0x85ebca6b)) | 1;
-        for (let probe = 0; probe < 3; ++probe) {
-            const bit = (first + Math.imul(probe, step)) & mask;
-            if ((words[bit >>> 5] & (1 << (bit & 31))) === 0) { return false; }
-        }
-        return true;
-    }
-
-    /**
-     * @param {Uint32Array} words
-     * @param {number} hash1
-     * @param {number} hash2
-     * @param {number} length
-     */
-    _insert(words, hash1, hash2, length) {
-        const mask = this._limits.bloomBits - 1;
-        const first = hash1 ^ Math.imul(length, 0x9e3779b1);
-        const step = (hash2 ^ Math.imul(length, 0x85ebca6b)) | 1;
-        for (let probe = 0; probe < 3; ++probe) {
-            const bit = (first + Math.imul(probe, step)) & mask;
-            words[bit >>> 5] |= 1 << (bit & 31);
-        }
     }
 }
