@@ -48,6 +48,55 @@ export async function runExtended({context, page, origin, fixtures, check, impor
         assert.equal(full.prefix, false);
         assert.ok(full.lookup.dictionaryEntries.length > 0);
     });
+    await check('interrupted settings writes preserve startup and same-title reinstall', async () => {
+        const {summary: {title}} = await importFile('web-title-256.zip');
+        const opened = await page.evaluate(() => runtime.open());
+        assert.ok(opened.dictionaries.some((d) => d.title === title));
+        const first = await page.evaluate(async (name) => {
+            const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('manabitan-web');
+            const file = await directory.getFileHandle('preferences.json', {create: true});
+            const lock = await file.createWritable({mode: 'exclusive'});
+            try {
+                await runtime.setEnabled(name, false).then(() => { throw new Error('Expected a blocked settings write'); }, () => {});
+            } finally {
+                await lock.abort();
+            }
+            await runtime.close();
+            window.runtime = createRuntime();
+            return {bytes: (await file.getFile()).size, status: await runtime.open()};
+        }, title);
+        assert.equal(first.bytes, 0);
+        assert.deepEqual(first.status.preferences.disabled, []);
+        const outcome = await page.evaluate(async (name) => {
+            const archive = document.querySelector('#archive').files[0];
+            await runtime.setDefault('installed', name);
+            await runtime.setEnabled(name, false);
+            const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('manabitan-web');
+            const file = await directory.getFileHandle('preferences.json');
+            const lock = await file.createWritable({mode: 'exclusive'});
+            let code, blocked;
+            try {
+                code = await runtime.deleteDictionary(name).then(() => null, (error) => error.code);
+                blocked = await runtime.importDictionary(archive).then(() => null, (error) => error.code);
+                await runtime.lookup('猫');
+            } finally {
+                await lock.abort();
+            }
+            const reinstalled = await runtime.importDictionary(archive);
+            await runtime.close();
+            window.runtime = createRuntime();
+            const restored = await runtime.open();
+            const preview = await runtime.search('辞書検査');
+            return {code, blocked, saved: reinstalled.status.preferences, restored: restored.preferences, text: preview.preview.items[0]?.senses[0]?.text};
+        }, title);
+        assert.equal(outcome.code, 'preferences_pending');
+        assert.equal(outcome.blocked, 'preferences_blocked');
+        assert.equal(outcome.saved.defaultChoice, 'deleted');
+        assert.deepEqual(outcome.saved.disabled, []);
+        assert.deepEqual(outcome.restored, outcome.saved);
+        assert.equal(outcome.text, 'Unicode fixture');
+        await page.evaluate((name) => runtime.deleteDictionary(name), title);
+    });
     await check('English definition search is indexed, bounded and lower priority than Japanese lookup', async () => {
         const imported = await importFile('web-glossary.zip');
         const reverseTitle = imported.summary.title;

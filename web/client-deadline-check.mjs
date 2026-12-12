@@ -97,6 +97,41 @@ async function scenario(name, action, openInitially = true) {
     }
 }
 try {
+    await scenario('only simultaneous opens share the initial snapshot', async ({client, worker}) => {
+        const first = client.open();
+        assert.equal(first, client.open());
+        const updated = track(client.setEnabled('Fixture', false));
+        const snapshot = client.open();
+        const refreshed = track(snapshot);
+        assert.equal(client.open(), snapshot);
+        const request = worker.request('status');
+        assert.ok(request && request.id > worker.request('enable').id);
+        worker.emit(worker.request('open').id, {result: {dictionaries: []}});
+        await first;
+        assert.equal(client.open(), snapshot);
+        const status = {preferences: {disabled: ['Fixture']}};
+        worker.emit(worker.request('enable').id, {result: status});
+        worker.emit(request.id, {result: status});
+        assert.deepEqual(await refreshed, {ok: true, value: status});
+        assert.equal((await updated).ok, true);
+        const latest = track(client.open());
+        const next = worker.requests.at(-1);
+        assert.equal(next.operation, 'status');
+        assert.notEqual(next.id, request.id);
+        worker.emit(next.id, {result: status});
+        assert.equal((await latest).ok, true);
+        assert.equal(worker.requests.filter((item) => item.operation === 'open').length, 1);
+    }, false);
+    await scenario('a busy open does not terminate a pending close', async ({client, worker}) => {
+        const opened = track(client.open());
+        const closed = track(client.close());
+        worker.emit(worker.request('open').id, {error: {name: 'WebRuntimeError', code: 'storage_busy', message: 'Storage busy'}});
+        assert.equal((await opened).code, 'storage_busy');
+        assert.equal(worker.terminated, false);
+        worker.emit(worker.request('close').id, {result: null});
+        assert.equal((await closed).ok, true);
+        assert.equal(worker.terminated, true);
+    }, false);
     await scenario('storage busy open can retry after another owner releases the lock', async ({client, worker}) => {
         const first = track(client.open());
         const initialRequest = worker.request('open');
