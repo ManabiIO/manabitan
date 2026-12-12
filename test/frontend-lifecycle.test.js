@@ -10,6 +10,8 @@
 import {afterEach, beforeAll, describe, expect, vi} from 'vitest';
 import {Frontend} from '../ext/js/app/frontend.js';
 import {PopupFactory} from '../ext/js/app/popup-factory.js';
+import {PopupProxy} from '../ext/js/app/popup-proxy.js';
+import {Popup} from '../ext/js/app/popup.js';
 import {CrossFrameAPI} from '../ext/js/comm/cross-frame-api.js';
 import {EventDispatcher} from '../ext/js/core/event-dispatcher.js';
 import {log} from '../ext/js/core/log.js';
@@ -292,6 +294,96 @@ test('failed retired popup acquisition cannot evict its cache replacement', asyn
     pending.reject(error);
     expect(await observed).toBe(error);
     expect(frontend._popupCache.get('default')).toBe(replacement);
+});
+
+for (const failure of ['rejected', 'synchronous', 'unsent']) {
+    test(`a ${failure} readiness broadcast immediately releases the listener and uses the local popup`, async ({window: _window}) => {
+        const {frontend, api} = createFrontend();
+        const messages = {addListener: vi.fn(), removeListener: vi.fn()};
+        vi.stubGlobal('chrome', {runtime: {onMessage: messages}});
+        const local = /** @type {Popup} */ (Object.create(Popup.prototype));
+        vi.spyOn(frontend, '_getDefaultPopup').mockResolvedValue(local);
+        const error = new Error('Tab unavailable');
+        if (failure === 'rejected') { api.broadcastTab.mockRejectedValueOnce(error); }
+        if (failure === 'synchronous') {
+            api.broadcastTab.mockImplementationOnce(() => { throw error; });
+        }
+        if (failure === 'unsent') { api.broadcastTab.mockResolvedValueOnce(false); }
+        vi.useFakeTimers();
+        try {
+            const pending = frontend._getIframeProxyPopup();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(messages.addListener).toHaveBeenCalledOnce();
+            expect(messages.removeListener).toHaveBeenCalledExactlyOnceWith(messages.addListener.mock.calls[0][0]);
+            expect(vi.getTimerCount()).toBe(0);
+            expect(await pending).toBe(local);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+}
+
+test('readiness from the requested frame wins even if the broadcast later rejects', async ({window: _window}) => {
+    const {frontend, api} = createFrontend();
+    const messages = {addListener: vi.fn(), removeListener: vi.fn()};
+    vi.stubGlobal('chrome', {runtime: {onMessage: messages}});
+    const broadcast = /** @type {PromiseWithResolvers<boolean>} */ (Promise.withResolvers());
+    api.broadcastTab.mockReturnValueOnce(broadcast.promise);
+    vi.useFakeTimers();
+    try {
+        const ready = frontend._waitForFrontendReady(0, 10000);
+        const listener = messages.addListener.mock.calls[0][0];
+        const respond = vi.fn(() => { throw new Error('Channel closed'); });
+        listener({action: 'frontendReady', params: {frameId: 2}}, {}, respond);
+        expect(respond).not.toHaveBeenCalled();
+        listener({action: 'frontendReady', params: {frameId: 0}}, {}, respond);
+        await ready;
+        expect(respond).toHaveBeenCalledOnce();
+        expect(messages.removeListener).toHaveBeenCalledExactlyOnceWith(listener);
+        expect(vi.getTimerCount()).toBe(0);
+        broadcast.reject(new Error('Tab closed'));
+        await Promise.resolve();
+        expect(messages.removeListener).toHaveBeenCalledOnce();
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+for (const failure of ['missing', 'disconnected']) {
+    test(`a ${failure} root popup after readiness falls back to the local frame`, async ({window: _window}) => {
+        const {frontend} = createFrontend();
+        const local = /** @type {Popup} */ (Object.create(Popup.prototype));
+        vi.spyOn(frontend, '_getDefaultPopup').mockResolvedValue(local);
+        vi.spyOn(frontend, '_waitForFrontendReady').mockResolvedValue(void 0);
+        const invoke = vi.spyOn(frontend._application.crossFrame, 'invoke');
+        if (failure === 'missing') { invoke.mockResolvedValue(/** @type {never} */ ({popupId: null})); } else {
+            invoke.mockRejectedValue(new Error('Root disconnected'));
+        }
+        expect(await frontend._getIframeProxyPopup()).toBe(local);
+        expect(invoke).toHaveBeenCalledExactlyOnceWith(0, 'frontendGetPopupInfo', void 0);
+    });
+}
+
+test('a proxy checks the host hierarchy before hiding a popup under the pointer', async ({window: _window}) => {
+    const {frontend, application} = createFrontend();
+    const host = new PopupFactory(application);
+    const root = /** @type {Popup} */ (Object.create(Popup.prototype));
+    const child = /** @type {Popup} */ (Object.create(Popup.prototype));
+    Object.assign(root, {_parent: null, _child: child, _isPointerOverPopup: false});
+    Object.assign(child, {_parent: root, _child: null, _isPointerOverPopup: true});
+    Reflect.get(host, '_popups').set('root', root);
+    const invoke = vi.fn(async () => await host._onApiIsPointerOver({id: 'root'}));
+    Reflect.set(application.crossFrame, 'invoke', invoke);
+    frontend._popup = new PopupProxy(application, 'root', 0, 0, null);
+    vi.spyOn(frontend._textScanner, 'hasSelection').mockReturnValue(true);
+    vi.spyOn(frontend, '_waitForClearSelectionDelay').mockResolvedValue(void 0);
+    const clear = vi.spyOn(frontend, '_clearSelection').mockImplementation(() => {});
+    await frontend._clearSelectionDelayed(0, false, false);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(0, 'popupFactoryIsPointerOver', {id: 'root'});
+    expect(clear).not.toHaveBeenCalled();
+    Reflect.set(child, '_isPointerOverPopup', false);
+    await frontend._clearSelectionDelayed(0, false, false);
+    expect(clear).toHaveBeenCalledExactlyOnceWith(false);
 });
 
 test('root-frame offset fallback owns popup refresh rejection', async ({window: _window}) => {

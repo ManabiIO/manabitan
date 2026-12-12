@@ -21,6 +21,7 @@ import {EventListenerCollection} from '../core/event-listener-collection.js';
 import {log} from '../core/log.js';
 import {promiseAnimationFrame} from '../core/promise-animation-frame.js';
 import {safePerformance} from '../core/safe-performance.js';
+import {deferPromise} from '../core/utilities.js';
 import {setProfile} from '../data/profiles-util.js';
 import {addFullscreenChangeEventListener, getFullscreenElement} from '../dom/document-util.js';
 import {TextSourceElement} from '../dom/text-source-element.js';
@@ -666,37 +667,8 @@ export class Frontend {
      * @private
      */
     async _isPointerOverAnyPopup() {
-        if (this._isPointerOverPopup) {
-            return true;
-        }
-
-        let childPopup = this._popup?.child;
-        while (typeof childPopup !== 'undefined' && childPopup !== null) {
-            try {
-                const isOver = childPopup.isPointerOver();
-                if (isOver) {
-                    return true;
-                }
-                childPopup = childPopup.child;
-            } catch (e) {
-                log.warn(new Error('Error checking child popup pointer state'));
-            }
-        }
-
-        let parentPopup = this._popup?.parent;
-        while (typeof parentPopup !== 'undefined' && parentPopup !== null) {
-            try {
-                const isOver = parentPopup.isPointerOver();
-                if (isOver) {
-                    return true;
-                }
-                parentPopup = parentPopup.parent;
-            } catch (e) {
-                log.warn(new Error('Error checking parent popup pointer state'));
-            }
-        }
-
-        return false;
+        if (this._isPointerOverPopup) { return true; }
+        return this._popup !== null && await this._popupFactory.isPointerOverHierarchy(this._popup);
     }
 
     /**
@@ -1388,16 +1360,16 @@ export class Frontend {
      */
     async _getIframeProxyPopup() {
         const targetFrameId = 0; // Root frameId
+        let popupId;
         try {
             await this._waitForFrontendReady(targetFrameId, 10000);
+            ({popupId} = await this._application.crossFrame.invoke(targetFrameId, 'frontendGetPopupInfo', void 0));
         } catch (e) {
-            // Root frame not available
-            return await this._getDefaultPopup();
+            // The root can disappear between the ready signal and the query.
+            popupId = null;
         }
-
-        const {popupId} = await this._application.crossFrame.invoke(targetFrameId, 'frontendGetPopupInfo', void 0);
         if (popupId === null) {
-            return null;
+            return await this._getDefaultPopup();
         }
 
         const popup = await this._popupFactory.getOrCreatePopup({
@@ -1669,42 +1641,37 @@ export class Frontend {
      * @returns {Promise<void>}
      */
     async _waitForFrontendReady(frameId, timeout) {
-        return new Promise((resolve, reject) => {
-            /** @type {?import('core').Timeout} */
-            let timeoutId = null;
-
-            const cleanup = () => {
-                if (timeoutId !== null) {
-                    clearTimeout(timeoutId);
-                    timeoutId = null;
-                }
-                chrome.runtime.onMessage.removeListener(onMessage);
-            };
-            /** @type {import('extension').ChromeRuntimeOnMessageCallback<import('application').ApiMessageAny>} */
-            const onMessage = (message, _sender, sendResponse) => {
-                try {
-                    const {action} = message;
-                    if (action === 'frontendReady' && message.params.frameId === frameId) {
-                        cleanup();
-                        resolve();
-                        sendResponse();
-                    }
-                } catch (e) {
-                    // NOP
-                }
-            };
-
+        const {promise, resolve, reject} = /** @type {import('core').DeferredPromiseDetails<void>} */ (deferPromise());
+        /** @type {import('extension').ChromeRuntimeOnMessageCallback<import('application').ApiMessageAny>} */
+        const onMessage = (message, _sender, sendResponse) => {
+            if (message?.action !== 'frontendReady' || message.params?.frameId !== frameId) { return; }
+            resolve();
+            try {
+                sendResponse();
+            } catch (e) {
+                // The sender may have closed the response channel already.
+            }
+        };
+        /** @type {?import('core').Timeout} */
+        let timeoutId = null;
+        chrome.runtime.onMessage.addListener(onMessage);
+        try {
             if (timeout !== null) {
                 timeoutId = setTimeout(() => {
-                    timeoutId = null;
-                    cleanup();
                     reject(new Error(`Wait for frontend ready timed out after ${timeout}ms`));
                 }, timeout);
             }
-
-            chrome.runtime.onMessage.addListener(onMessage);
-            void this._application.api.broadcastTab({action: 'frontendRequestReadyBroadcast', params: {frameId: this._application.frameId}});
-        });
+            // A ready event can arrive before the broadcast settles. Observe
+            // both outcomes without delaying the winner or leaking a rejection.
+            void this._application.api.broadcastTab({action: 'frontendRequestReadyBroadcast', params: {frameId: this._application.frameId}}).then(
+                (sent) => { if (!sent) { reject(new Error('Unable to request frontend readiness')); } },
+                reject,
+            );
+            await promise;
+        } finally {
+            if (timeoutId !== null) { clearTimeout(timeoutId); }
+            chrome.runtime.onMessage.removeListener(onMessage);
+        }
     }
 
     /**
