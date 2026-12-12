@@ -15,9 +15,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {readFile} from 'node:fs/promises';
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {snapshotTermBankExperiments} from '../ext/js/dictionary/term-bank-experiments.js';
+import {compressWrappedTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 
 /** @typedef {Parameters<DictionaryDatabase['_bulkAddArtifactTermsChunkWithContentDedup']>[0]} ArtifactChunk */
 /** @typedef {NonNullable<ArtifactChunk['contentDedupPlan']> & {uniqueRowIndexes: Uint32Array}} ContentPlan */
@@ -482,5 +484,101 @@ describe('bounded source-group content dedup', () => {
             default: throw new Error('Unknown fixture');
         }
         expect(Reflect.get(database, '_canUseGroupLocalContentDedup').call(database, chunk)).toBe(false);
+    });
+
+    test('accepts omitted contentMetaList on precompressed group-local chunks and reconstructs it on fallback', async () => {
+        const [wasmBytes, dictBytes] = await Promise.all([
+            readFile(new URL('../ext/lib/zstd.wasm', import.meta.url)),
+            readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)),
+        ]);
+        await initializeTermContentZstd(
+            {module: await WebAssembly.compile(wasmBytes), dictionary: new Uint8Array(dictBytes)},
+            {prewarmWorkers: false},
+        );
+        const rawBytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+        const wrappedBlock = compressWrappedTermContentZstd(rawBytes, null).bytes;
+        const makePrecompressed = () => ({
+            compressionDictName: null,
+            blockBatches: [new Uint8Array(wrappedBlock)],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrappedBlock.byteLength]),
+            blockUncompressedLengths: new Uint32Array([rawBytes.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 2]),
+            uniqueLengths: new Uint32Array([3, 3]),
+            uniqueHash1s: new Uint32Array([10, 30]),
+            uniqueHash2s: new Uint32Array([20, 40]),
+            uncompressedBytes: rawBytes.byteLength,
+            compressedBytes: wrappedBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        });
+
+        // Fast path: omitted contentMetaList + precompressed block append + ownedValidatedOffsets.
+        {
+            const {database, persist, run} = createDatabase();
+            const {chunk, plan} = createChunk();
+            chunk.contentBytesBuffer = new Uint8Array(0);
+            chunk.contentMetaList = new Uint32Array(0);
+            chunk.contentMetaByUniqueIndex = true;
+            chunk.precompressedTermContent = makePrecompressed();
+            const precompressedOffsets = new Float64Array([500, 600]);
+            Reflect.set(database, '_termContentZstdInitialized', true);
+            Reflect.set(database, '_termContentBlockImportSession', {
+                appendPrecompressedBlocks: vi.fn(async () => ({
+                    contentOffsets: precompressedOffsets,
+                    contentLengths: chunk.precompressedTermContent?.uniqueLengths,
+                    contentDictName: 'raw-block-v3',
+                    compressedBytes: wrappedBlock.byteLength,
+                    uncompressedBytes: rawBytes.byteLength,
+                    packMs: 0,
+                    compressMs: 0,
+                    envelopeMs: 0,
+                    referenceMs: 0,
+                    opfsAppendMs: 0,
+                })),
+            });
+            await run(chunk);
+            expect(persist).not.toHaveBeenCalled();
+            expect(plan.resolvedOffsets).toEqual(precompressedOffsets);
+            const seed = vi.fn();
+            getPolicy(database).fallback(seed);
+            expect(seed.mock.calls).toEqual([
+                [10, 20, 500, 3, 'raw-block-v3'],
+                [30, 40, 600, 3, 'raw-block-v3'],
+            ]);
+        }
+
+        // Fallback path: appendPrecompressedBlocks returns null -> decompress and reconstruct unique metadata.
+        {
+            const {database, persist, run} = createDatabase();
+            const {chunk, plan} = createChunk();
+            chunk.contentBytesBuffer = new Uint8Array(0);
+            chunk.contentMetaList = new Uint32Array(0);
+            chunk.contentMetaByUniqueIndex = true;
+            chunk.precompressedTermContent = makePrecompressed();
+            Reflect.set(database, '_termContentZstdInitialized', true);
+            Reflect.set(database, '_termContentBlockImportSession', {
+                appendPrecompressedBlocks: vi.fn(async () => null),
+            });
+            await run(chunk);
+            expect(persist).toHaveBeenCalledTimes(1);
+            expect(chunk.contentBytesBuffer).toEqual(rawBytes);
+            expect(chunk.contentMetaList).toEqual(new Uint32Array([0, 3, 10, 20, 3, 3, 30, 40]));
+            expect(chunk.contentMetaByUniqueIndex).toBe(true);
+            expect(plan.resolvedOffsets).toEqual(new Float64Array([100, 200]));
+        }
+
+        // Guard: non-unique chunk with an empty contentMetaList must not silently reconstruct.
+        {
+            const {database} = createDatabase();
+            const {chunk} = createChunk();
+            chunk.contentBytesBuffer = new Uint8Array(0);
+            chunk.contentMetaList = new Uint32Array(0);
+            chunk.contentMetaByUniqueIndex = false;
+            chunk.precompressedTermContent = makePrecompressed();
+            expect(() => Reflect.get(database, '_materializePrecompressedTermContent').call(database, chunk))
+                .toThrow('Precompressed term content fallback row metadata length mismatch');
+        }
     });
 });

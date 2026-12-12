@@ -446,6 +446,7 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
             level,
         );
     }
+    if (useFastCompress2 && module._ZSTD_isError(size) !== 0) { buffers.configuredFastLevel = 0; }
     checkResult(size);
     if (writeBlockEnvelope && module._manabitan_write_block_envelope(buffers.destination, prefixBytes + size) !== 1) {
         throw new Error('Failed to write Zstd block integrity envelope');
@@ -774,6 +775,7 @@ export function finishPreparedBatchSpanCompression(prepared) {
                 level,
             );
         }
+        if (useFastCompress2 && module._ZSTD_isError(size) !== 0) { buffers.configuredFastLevel = 0; }
         checkResult(size);
         const totalBlockBytes = prefixBytes + size;
         if (writeBlockEnvelope && module._manabitan_write_block_envelope(destinationCursor, totalBlockBytes) !== 1) {
@@ -849,6 +851,7 @@ export function finishPreparedSpanCompression(prepared) {
             level,
         );
     }
+    if (useFastCompress2 && module._ZSTD_isError(size) !== 0) { buffers.configuredFastLevel = 0; }
     checkResult(size);
     if (writeBlockEnvelope && module._manabitan_write_block_envelope(buffers.destination, prefixBytes + size) !== 1) {
         throw new Error('Failed to write Zstd block integrity envelope');

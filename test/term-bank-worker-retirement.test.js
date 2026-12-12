@@ -7,11 +7,13 @@ import {TextReader, Uint8ArrayWriter, ZipWriter} from '@zip.js/zip.js';
 import {afterEach, beforeAll, beforeEach, describe, expect, test, vi} from 'vitest';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
 import {
+    cancelPrestartedParallelTermBankRun,
     consumeLastParallelParserSkipReason,
     consumeLastTermBankWasmParseProfile,
     disposeParallelTermBankParser,
     parseTermBankWithWasmColumnChunksParallelCompressedLazy,
     parseTermBankWithWasmColumnChunksParallelLazy,
+    prestartParallelTermBankCompressedLazy,
     prewarmParallelTermBankParser,
     registerFinalParallelTermBankSourceRun,
     setTermBankWasmModule,
@@ -360,6 +362,47 @@ describe('final import source worker retirement', () => {
         expect(await parse(plan)).toBe(true);
         expect(workers).toHaveLength(3);
         expect(workers.every((worker) => worker.terminateCount === 0)).toBe(true);
+    });
+
+    test('caps prestart lead groups to double-buffer depth until finishWithSink attaches', async () => {
+        const count = 12;
+        let activated = 0;
+        const loaders = Array.from({length: count}, (_, index) => async () => {
+            ++activated;
+            return {
+                filename: `term_bank_${index + 1}.json`,
+                bytes: new Uint8Array([0x5b, 0x5d]),
+                compressionMethod: /** @type {0} */ (0),
+                compressedSize: 2,
+                uncompressedSize: 2,
+                signature: 0,
+            };
+        });
+        const sizes = Array.from({length: count}, () => 16 * 1024 * 1024);
+        const options = {emitContentSlab: true, precompressTermContentBlocks: true};
+        expect(prestartParallelTermBankCompressedLazy(loaders, sizes, 3, options, () => false, false)).toBe(true);
+        try {
+            // 3 workers * 2 double-buffered lead groups = 6; stays capped below full lead (9) before sink attaches.
+            await vi.waitFor(() => expect(jobs).toHaveLength(6));
+            await vi.waitFor(() => expect(jobs.every((job) => job.completed)).toBe(true));
+            await new Promise((resolve) => { setTimeout(resolve, 10); });
+            expect(activated).toBe(6);
+            expect(jobs).toHaveLength(6);
+
+            let received = 0;
+            expect(await parseTermBankWithWasmColumnChunksParallelCompressedLazy(
+                loaders,
+                sizes,
+                3,
+                () => { ++received; },
+                options,
+            )).toBe(true);
+            expect(activated).toBe(count);
+            expect(jobs).toHaveLength(count);
+            expect(received).toBe(count);
+        } finally {
+            await cancelPrestartedParallelTermBankRun(loaders);
+        }
     });
 });
 
