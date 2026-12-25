@@ -113,6 +113,9 @@ const TYPED_ARRAY_TAG_DESCRIPTOR = Object.getOwnPropertyDescriptor(Object.getPro
 const COLUMNAR_BLOCK_MAGIC = 0x3543424d;
 const COLUMNAR_BLOCK_HEADER_BYTES = 24;
 const COLUMNAR_BLOCK_CHECKPOINT_STRIDE = 256;
+const COLUMNAR_BLOCK_FLAG_GLOSS_BACKREFS = 0x80000000;
+const COLUMNAR_BLOCK_FLAG_SPLIT_META = 0x40000000;
+const COLUMNAR_BLOCK_FLAGS_MASK = 0xc0000000;
 
 /**
  * @typedef {{
@@ -126,6 +129,23 @@ const COLUMNAR_BLOCK_CHECKPOINT_STRIDE = 256;
  *   checkpointStart: number,
  *   checkpointCount: number,
  *   glossPlaneStart: number,
+ *   hasGlossBackrefs: boolean,
+ *   splitMeta: boolean,
+ *   rCount: number,
+ *   dCount: number,
+ *   tCount: number,
+ *   rStarts: Uint32Array|null,
+ *   rEnds: Uint32Array|null,
+ *   dStarts: Uint32Array|null,
+ *   dEnds: Uint32Array|null,
+ *   tStarts: Uint32Array|null,
+ *   tEnds: Uint32Array|null,
+ *   rIdsStart: number,
+ *   rIdsEnd: number,
+ *   dIdsStart: number,
+ *   dIdsEnd: number,
+ *   tIdsStart: number,
+ *   tIdsEnd: number,
  * }} ParsedColumnarContentBlock
  */
 
@@ -149,6 +169,26 @@ function getParsedColumnarContentBlock(block) {
 
 /**
  * @param {Uint8Array} block
+ * @param {number} pos
+ * @param {number} end
+ * @param {number} count
+ * @returns {{starts: Uint32Array, ends: Uint32Array, nextPos: number}|null}
+ */
+function parseNullTerminatedMetaTable(block, pos, end, count) {
+    const starts = new Uint32Array(count);
+    const ends = new Uint32Array(count);
+    for (let i = 0; i < count; ++i) {
+        starts[i] = pos;
+        const nulPos = block.indexOf(0, pos);
+        if (nulPos < 0 || nulPos >= end) { return null; }
+        ends[i] = nulPos + 1;
+        pos = nulPos + 1;
+    }
+    return {starts, ends, nextPos: pos};
+}
+
+/**
+ * @param {Uint8Array} block
  * @returns {ParsedColumnarContentBlock|null}
  */
 function parseColumnarContentBlock(block) {
@@ -159,7 +199,11 @@ function parseColumnarContentBlock(block) {
     const metaCount = view.getUint32(8, true);
     const metaTableBytes = view.getUint32(12, true);
     const metaIdsBytes = view.getUint32(16, true);
-    const checkpointStride = view.getUint32(20, true);
+    const rawStride = view.getUint32(20, true);
+    const flags = (rawStride & COLUMNAR_BLOCK_FLAGS_MASK) >>> 0;
+    const checkpointStride = rawStride & 0x3fffffff;
+    const hasGlossBackrefs = (flags & COLUMNAR_BLOCK_FLAG_GLOSS_BACKREFS) !== 0;
+    const splitMeta = (flags & COLUMNAR_BLOCK_FLAG_SPLIT_META) !== 0;
     if (
         entryCount === 0 || entryCount > 65536 ||
         metaCount === 0 || metaCount > 65535 ||
@@ -168,12 +212,64 @@ function parseColumnarContentBlock(block) {
         return null;
     }
     const checkpointCount = checkpointStride !== 0 ? Math.ceil(entryCount / checkpointStride) : 0;
-    const checkpointBytes = checkpointCount * 8;
+    const checkpointBytes = checkpointCount * (splitMeta ? 16 : 8);
     const metaTableEnd = COLUMNAR_BLOCK_HEADER_BYTES + metaTableBytes;
     const metaIdsEnd = metaTableEnd + metaIdsBytes;
     const glossPlaneStart = metaIdsEnd + checkpointBytes;
     if (glossPlaneStart >= block.byteLength) {
         return null;
+    }
+    if (splitMeta) {
+        if (metaTableBytes < 12 || metaIdsBytes < 12) { return null; }
+        const tblHdr = new DataView(block.buffer, block.byteOffset + COLUMNAR_BLOCK_HEADER_BYTES, 12);
+        const rCount = tblHdr.getUint32(0, true);
+        const dCount = tblHdr.getUint32(4, true);
+        const tCount = tblHdr.getUint32(8, true);
+        if (rCount === 0 || dCount === 0 || tCount === 0 || rCount + dCount + tCount !== metaCount) { return null; }
+        const rTbl = parseNullTerminatedMetaTable(block, COLUMNAR_BLOCK_HEADER_BYTES + 12, metaTableEnd, rCount);
+        if (rTbl === null) { return null; }
+        const dTbl = parseNullTerminatedMetaTable(block, rTbl.nextPos, metaTableEnd, dCount);
+        if (dTbl === null) { return null; }
+        const tTbl = parseNullTerminatedMetaTable(block, dTbl.nextPos, metaTableEnd, tCount);
+        if (tTbl === null || tTbl.nextPos !== metaTableEnd) { return null; }
+        const idsHdr = new DataView(block.buffer, block.byteOffset + metaTableEnd, 12);
+        const rIdsBytes = idsHdr.getUint32(0, true);
+        const dIdsBytes = idsHdr.getUint32(4, true);
+        const tIdsBytes = idsHdr.getUint32(8, true);
+        if (12 + rIdsBytes + dIdsBytes + tIdsBytes !== metaIdsBytes) { return null; }
+        const rIdsStart = metaTableEnd + 12;
+        const rIdsEnd = rIdsStart + rIdsBytes;
+        const dIdsEnd = rIdsEnd + dIdsBytes;
+        const tIdsEnd = dIdsEnd + tIdsBytes;
+        return {
+            entryCount,
+            metaCount,
+            metaStarts: new Uint32Array(0),
+            metaEnds: new Uint32Array(0),
+            metaIdsStart: metaTableEnd,
+            metaIdsEnd,
+            checkpointStride,
+            checkpointStart: metaIdsEnd,
+            checkpointCount,
+            glossPlaneStart,
+            hasGlossBackrefs,
+            splitMeta: true,
+            rCount,
+            dCount,
+            tCount,
+            rStarts: rTbl.starts,
+            rEnds: rTbl.ends,
+            dStarts: dTbl.starts,
+            dEnds: dTbl.ends,
+            tStarts: tTbl.starts,
+            tEnds: tTbl.ends,
+            rIdsStart,
+            rIdsEnd,
+            dIdsStart: rIdsEnd,
+            dIdsEnd,
+            tIdsStart: dIdsEnd,
+            tIdsEnd,
+        };
     }
     const metaStarts = new Uint32Array(metaCount);
     const metaEnds = new Uint32Array(metaCount);
@@ -200,7 +296,72 @@ function parseColumnarContentBlock(block) {
         checkpointStart: metaIdsEnd,
         checkpointCount,
         glossPlaneStart,
+        hasGlossBackrefs,
+        splitMeta: false,
+        rCount: 0,
+        dCount: 0,
+        tCount: 0,
+        rStarts: null,
+        rEnds: null,
+        dStarts: null,
+        dEnds: null,
+        tStarts: null,
+        tEnds: null,
+        rIdsStart: 0,
+        rIdsEnd: 0,
+        dIdsStart: 0,
+        dIdsEnd: 0,
+        tIdsStart: 0,
+        tIdsEnd: 0,
     };
+}
+
+/**
+ * Resolves a single optional `0x07 + LEB128(delta)` glossary backreference
+ * against the literal target entry in O(checkpointStride) time with no chaining.
+ * @param {Uint8Array} block
+ * @param {ParsedColumnarContentBlock} parsed
+ * @param {number} entryIndex
+ * @param {number} gPos
+ * @param {number} gEnd
+ * @returns {{start: number, end: number}|null}
+ */
+function resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd) {
+    if (!parsed.hasGlossBackrefs || block[gPos] !== 0x07) {
+        return {start: gPos, end: gEnd};
+    }
+    let pos = gPos + 1;
+    let delta = 0;
+    let shift = 0;
+    for (;;) {
+        if (pos >= gEnd || shift > 21) { return null; }
+        const b = block[pos++];
+        delta |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) { break; }
+        shift += 7;
+    }
+    if (pos !== gEnd || delta <= 0 || delta > entryIndex) { return null; }
+    const targetIdx = entryIndex - delta;
+    let tPos = parsed.glossPlaneStart;
+    let skip = targetIdx;
+    if (parsed.checkpointStride > 0) {
+        const cpIdx = Math.floor(targetIdx / parsed.checkpointStride);
+        if (cpIdx >= parsed.checkpointCount) { return null; }
+        const cpGlossOffset = parsed.splitMeta ? 12 : 4;
+        const cpWidth = parsed.splitMeta ? 16 : 8;
+        const cpView = new DataView(block.buffer, block.byteOffset + parsed.checkpointStart + (cpIdx * cpWidth) + cpGlossOffset, 4);
+        tPos = parsed.glossPlaneStart + cpView.getUint32(0, true);
+        if (tPos >= block.byteLength) { return null; }
+        skip = targetIdx - (cpIdx * parsed.checkpointStride);
+    }
+    for (let s = 0; s < skip; ++s) {
+        const nul = block.indexOf(0, tPos);
+        if (nul < 0 || nul === tPos) { return null; }
+        tPos = nul + 1;
+    }
+    const tEnd = block.indexOf(0, tPos);
+    if (tEnd < 0 || tEnd === tPos || block[tPos] === 0x07) { return null; }
+    return {start: tPos, end: tEnd};
 }
 
 /**
@@ -226,6 +387,100 @@ function extractColumnarContentBlockEntry(block, entryIndex) {
         checkpointCount,
         glossPlaneStart,
     } = parsed;
+    if (parsed.splitMeta) {
+        const rStarts = /** @type {Uint32Array} */ (parsed.rStarts);
+        const rEnds = /** @type {Uint32Array} */ (parsed.rEnds);
+        const dStarts = /** @type {Uint32Array} */ (parsed.dStarts);
+        const dEnds = /** @type {Uint32Array} */ (parsed.dEnds);
+        const tStarts = /** @type {Uint32Array} */ (parsed.tStarts);
+        const tEnds = /** @type {Uint32Array} */ (parsed.tEnds);
+        let rPos = parsed.rIdsStart;
+        let dPos = parsed.dIdsStart;
+        let tPos = parsed.tIdsStart;
+        let gPos = glossPlaneStart;
+        let skip = entryIndex;
+        if (checkpointStride > 0) {
+            const cpIdx = Math.floor(entryIndex / checkpointStride);
+            if (cpIdx >= checkpointCount) { return null; }
+            const cpView = new DataView(block.buffer, block.byteOffset + checkpointStart + (cpIdx * 16), 16);
+            rPos = parsed.rIdsStart + cpView.getUint32(0, true);
+            dPos = parsed.dIdsStart + cpView.getUint32(4, true);
+            tPos = parsed.tIdsStart + cpView.getUint32(8, true);
+            gPos = glossPlaneStart + cpView.getUint32(12, true);
+            if (rPos >= parsed.rIdsEnd || dPos >= parsed.dIdsEnd || tPos >= parsed.tIdsEnd || gPos >= block.byteLength) { return null; }
+            skip = entryIndex - (cpIdx * checkpointStride);
+        }
+        for (let s = 0; s < skip; ++s) {
+            let sh = 0;
+            for (;;) {
+                if (rPos >= parsed.rIdsEnd || sh > 21) { return null; }
+                if ((block[rPos++] & 0x80) === 0) { break; }
+                sh += 7;
+            }
+            sh = 0;
+            for (;;) {
+                if (dPos >= parsed.dIdsEnd || sh > 21) { return null; }
+                if ((block[dPos++] & 0x80) === 0) { break; }
+                sh += 7;
+            }
+            sh = 0;
+            for (;;) {
+                if (tPos >= parsed.tIdsEnd || sh > 21) { return null; }
+                if ((block[tPos++] & 0x80) === 0) { break; }
+                sh += 7;
+            }
+            const nulPos = block.indexOf(0, gPos);
+            if (nulPos < 0 || nulPos === gPos) { return null; }
+            gPos = nulPos + 1;
+        }
+        let rId = 0;
+        let dId = 0;
+        let tId = 0;
+        let sh = 0;
+        for (;;) {
+            if (rPos >= parsed.rIdsEnd || sh > 21) { return null; }
+            const b = block[rPos++];
+            rId |= (b & 0x7f) << sh;
+            if ((b & 0x80) === 0) { break; }
+            sh += 7;
+        }
+        sh = 0;
+        for (;;) {
+            if (dPos >= parsed.dIdsEnd || sh > 21) { return null; }
+            const b = block[dPos++];
+            dId |= (b & 0x7f) << sh;
+            if ((b & 0x80) === 0) { break; }
+            sh += 7;
+        }
+        sh = 0;
+        for (;;) {
+            if (tPos >= parsed.tIdsEnd || sh > 21) { return null; }
+            const b = block[tPos++];
+            tId |= (b & 0x7f) << sh;
+            if ((b & 0x80) === 0) { break; }
+            sh += 7;
+        }
+        if (rId >= parsed.rCount || dId >= parsed.dCount || tId >= parsed.tCount) { return null; }
+        const gEnd = block.indexOf(0, gPos);
+        if (gEnd < 0 || gEnd === gPos) { return null; }
+        const gloss = resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd);
+        if (gloss === null) { return null; }
+        const rLen = rEnds[rId] - rStarts[rId];
+        const dLen = dEnds[dId] - dStarts[dId];
+        const tLen = tEnds[tId] - tStarts[tId];
+        const gLen = gloss.end - gloss.start;
+        const out = new Uint8Array(4 + rLen + dLen + tLen + gLen);
+        out[0] = 0x4d;
+        out[1] = 0x42;
+        out[2] = 0x52;
+        out[3] = 0x36;
+        let wp = 4;
+        out.set(block.subarray(rStarts[rId], rEnds[rId]), wp); wp += rLen;
+        out.set(block.subarray(dStarts[dId], dEnds[dId]), wp); wp += dLen;
+        out.set(block.subarray(tStarts[tId], tEnds[tId]), wp); wp += tLen;
+        out.set(block.subarray(gloss.start, gloss.end), wp);
+        return out;
+    }
     let mPos = metaIdsStart;
     let gPos = glossPlaneStart;
     let skip = entryIndex;
@@ -266,17 +521,19 @@ function extractColumnarContentBlockEntry(block, entryIndex) {
     if (metaId >= metaCount) { return null; }
     const gEnd = block.indexOf(0, gPos);
     if (gEnd < 0 || gEnd === gPos) { return null; }
+    const gloss = resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd);
+    if (gloss === null) { return null; }
 
     const mStart = metaStarts[metaId];
     const mLen = metaEnds[metaId] - mStart;
-    const gLen = gEnd - gPos;
+    const gLen = gloss.end - gloss.start;
     const out = new Uint8Array(4 + mLen + gLen);
     out[0] = 0x4d;
     out[1] = 0x42;
     out[2] = 0x52;
     out[3] = 0x36;
     out.set(block.subarray(mStart, mStart + mLen), 4);
-    out.set(block.subarray(gPos, gEnd), 4 + mLen);
+    out.set(block.subarray(gloss.start, gloss.end), 4 + mLen);
     return out;
 }
 
@@ -295,6 +552,206 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
     if (count === 0) { return out; }
     const parsed = getParsedColumnarContentBlock(block);
     if (parsed === null) { return out; }
+    if (parsed.splitMeta) {
+        const {
+            entryCount,
+            checkpointStride,
+            checkpointStart,
+            checkpointCount,
+            glossPlaneStart,
+            rCount,
+            dCount,
+            tCount,
+            rIdsStart,
+            rIdsEnd,
+            dIdsStart,
+            dIdsEnd,
+            tIdsStart,
+            tIdsEnd,
+        } = parsed;
+        const rStarts = /** @type {Uint32Array} */ (parsed.rStarts);
+        const rEnds = /** @type {Uint32Array} */ (parsed.rEnds);
+        const dStarts = /** @type {Uint32Array} */ (parsed.dStarts);
+        const dEnds = /** @type {Uint32Array} */ (parsed.dEnds);
+        const tStarts = /** @type {Uint32Array} */ (parsed.tStarts);
+        const tEnds = /** @type {Uint32Array} */ (parsed.tEnds);
+        const order = new Uint32Array(count);
+        for (let i = 0; i < count; ++i) { order[i] = i; }
+        order.sort((a, b) => entryIndexes[a] - entryIndexes[b]);
+        let currentCp = -1;
+        let currentIdx = -1;
+        let rPos = rIdsStart;
+        let dPos = dIdsStart;
+        let tPos = tIdsStart;
+        let gPos = glossPlaneStart;
+        let prevEntryIndex = -1;
+        /** @type {Uint8Array|null} */
+        let prevBytes = null;
+        for (let oi = 0; oi < count; ++oi) {
+            const reqPos = order[oi];
+            const entryIndex = entryIndexes[reqPos];
+            if (entryIndex < 0 || entryIndex >= entryCount) { continue; }
+            if (entryIndex === prevEntryIndex && prevBytes !== null) {
+                out[reqPos] = prevBytes;
+                continue;
+            }
+            const cpIdx = checkpointStride > 0 ? Math.floor(entryIndex / checkpointStride) : 0;
+            if (cpIdx !== currentCp || entryIndex < currentIdx) {
+                if (checkpointStride > 0) {
+                    if (cpIdx >= checkpointCount) { continue; }
+                    const cpView = new DataView(block.buffer, block.byteOffset + checkpointStart + (cpIdx * 16), 16);
+                    rPos = rIdsStart + cpView.getUint32(0, true);
+                    dPos = dIdsStart + cpView.getUint32(4, true);
+                    tPos = tIdsStart + cpView.getUint32(8, true);
+                    gPos = glossPlaneStart + cpView.getUint32(12, true);
+                    if (rPos >= rIdsEnd || dPos >= dIdsEnd || tPos >= tIdsEnd || gPos >= block.byteLength) {
+                        currentCp = -1;
+                        currentIdx = -1;
+                        continue;
+                    }
+                    currentIdx = cpIdx * checkpointStride;
+                } else {
+                    rPos = rIdsStart;
+                    dPos = dIdsStart;
+                    tPos = tIdsStart;
+                    gPos = glossPlaneStart;
+                    currentIdx = 0;
+                }
+                currentCp = cpIdx;
+            }
+            let spanValid = true;
+            while (currentIdx < entryIndex) {
+                let sh = 0;
+                for (;;) {
+                    if (rPos >= rIdsEnd || sh > 21) {
+                        spanValid = false;
+                        break;
+                    }
+                    if ((block[rPos++] & 0x80) === 0) { break; }
+                    sh += 7;
+                }
+                if (!spanValid) { break; }
+                sh = 0;
+                for (;;) {
+                    if (dPos >= dIdsEnd || sh > 21) {
+                        spanValid = false;
+                        break;
+                    }
+                    if ((block[dPos++] & 0x80) === 0) { break; }
+                    sh += 7;
+                }
+                if (!spanValid) { break; }
+                sh = 0;
+                for (;;) {
+                    if (tPos >= tIdsEnd || sh > 21) {
+                        spanValid = false;
+                        break;
+                    }
+                    if ((block[tPos++] & 0x80) === 0) { break; }
+                    sh += 7;
+                }
+                if (!spanValid) { break; }
+                const nulPos = block.indexOf(0, gPos);
+                if (nulPos < 0 || nulPos === gPos) {
+                    spanValid = false;
+                    break;
+                }
+                gPos = nulPos + 1;
+                ++currentIdx;
+            }
+            if (!spanValid) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
+            let rId = 0;
+            let dId = 0;
+            let tId = 0;
+            let sh = 0;
+            for (;;) {
+                if (rPos >= rIdsEnd || sh > 21) {
+                    spanValid = false;
+                    break;
+                }
+                const b = block[rPos++];
+                rId |= (b & 0x7f) << sh;
+                if ((b & 0x80) === 0) { break; }
+                sh += 7;
+            }
+            if (!spanValid) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
+            sh = 0;
+            for (;;) {
+                if (dPos >= dIdsEnd || sh > 21) {
+                    spanValid = false;
+                    break;
+                }
+                const b = block[dPos++];
+                dId |= (b & 0x7f) << sh;
+                if ((b & 0x80) === 0) { break; }
+                sh += 7;
+            }
+            if (!spanValid) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
+            sh = 0;
+            for (;;) {
+                if (tPos >= tIdsEnd || sh > 21) {
+                    spanValid = false;
+                    break;
+                }
+                const b = block[tPos++];
+                tId |= (b & 0x7f) << sh;
+                if ((b & 0x80) === 0) { break; }
+                sh += 7;
+            }
+            if (!spanValid || rId >= rCount || dId >= dCount || tId >= tCount) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
+            const gEnd = block.indexOf(0, gPos);
+            if (gEnd < 0 || gEnd === gPos) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
+            const gloss = resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd);
+            if (gloss === null) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
+            const rLen = rEnds[rId] - rStarts[rId];
+            const dLen = dEnds[dId] - dStarts[dId];
+            const tLen = tEnds[tId] - tStarts[tId];
+            const gLen = gloss.end - gloss.start;
+            const entry = new Uint8Array(4 + rLen + dLen + tLen + gLen);
+            entry[0] = 0x4d;
+            entry[1] = 0x42;
+            entry[2] = 0x52;
+            entry[3] = 0x36;
+            let wp = 4;
+            entry.set(block.subarray(rStarts[rId], rEnds[rId]), wp);
+            wp += rLen;
+            entry.set(block.subarray(dStarts[dId], dEnds[dId]), wp);
+            wp += dLen;
+            entry.set(block.subarray(tStarts[tId], tEnds[tId]), wp);
+            wp += tLen;
+            entry.set(block.subarray(gloss.start, gloss.end), wp);
+            out[reqPos] = entry;
+            prevEntryIndex = entryIndex;
+            prevBytes = entry;
+            gPos = gEnd + 1;
+            ++currentIdx;
+        }
+        return out;
+    }
     const {
         entryCount,
         metaCount,
@@ -393,16 +850,22 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
             currentIdx = -1;
             continue;
         }
+        const gloss = resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd);
+        if (gloss === null) {
+            currentCp = -1;
+            currentIdx = -1;
+            continue;
+        }
         const mStart = metaStarts[metaId];
         const mLen = metaEnds[metaId] - mStart;
-        const gLen = gEnd - gPos;
+        const gLen = gloss.end - gloss.start;
         const entry = new Uint8Array(4 + mLen + gLen);
         entry[0] = 0x4d;
         entry[1] = 0x42;
         entry[2] = 0x52;
         entry[3] = 0x36;
         entry.set(block.subarray(mStart, mStart + mLen), 4);
-        entry.set(block.subarray(gPos, gEnd), 4 + mLen);
+        entry.set(block.subarray(gloss.start, gloss.end), 4 + mLen);
         out[reqPos] = entry;
         prevEntryIndex = entryIndex;
         prevBytes = entry;
@@ -426,7 +889,7 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
     if (blockStartIndexes.length !== blockCount + 1 || blockStartIndexes[0] !== 0 || blockStartIndexes[blockCount] !== uniqueCount) {
         throw new RangeError('Precompressed columnar term content block index mismatch');
     }
-    /** @type {Array<{parsed: ParsedColumnarContentBlock, metaIds: Uint16Array, glossStarts: Uint32Array, glossEnds: Uint32Array}>} */
+    /** @type {Array<{parsed: ParsedColumnarContentBlock, metaIds: Uint16Array|null, rIds: Uint16Array|null, dIds: Uint16Array|null, tIds: Uint16Array|null, glossStarts: Uint32Array, glossEnds: Uint32Array}>} */
     const unpackedBlocks = new Array(blockCount);
     let totalRawBytes = 0;
     for (let b = 0; b < blockCount; ++b) {
@@ -436,46 +899,139 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
         if (parsed === null || parsed.entryCount !== expectedEntries) {
             throw new RangeError(`Precompressed columnar term content block ${b} is invalid`);
         }
-        const metaIds = new Uint16Array(expectedEntries);
-        let mPos = parsed.metaIdsStart;
-        for (let e = 0; e < expectedEntries; ++e) {
-            let value = 0;
-            let shift = 0;
-            for (;;) {
-                if (mPos >= parsed.metaIdsEnd || shift > 21) {
-                    throw new RangeError(`Precompressed columnar term content block ${b} metaId is invalid`);
+        /** @type {Uint16Array|null} */
+        let metaIds = null;
+        /** @type {Uint16Array|null} */
+        let rIds = null;
+        /** @type {Uint16Array|null} */
+        let dIds = null;
+        /** @type {Uint16Array|null} */
+        let tIds = null;
+        if (parsed.splitMeta) {
+            rIds = new Uint16Array(expectedEntries);
+            dIds = new Uint16Array(expectedEntries);
+            tIds = new Uint16Array(expectedEntries);
+            let rPos = parsed.rIdsStart;
+            let dPos = parsed.dIdsStart;
+            let tPos = parsed.tIdsStart;
+            for (let e = 0; e < expectedEntries; ++e) {
+                let val = 0;
+                let sh = 0;
+                for (;;) {
+                    if (rPos >= parsed.rIdsEnd || sh > 21) { throw new RangeError(`Precompressed columnar term content block ${b} rId is invalid`); }
+                    const byte = block[rPos++];
+                    val |= (byte & 0x7f) << sh;
+                    if ((byte & 0x80) === 0) { break; }
+                    sh += 7;
                 }
-                const byte = block[mPos++];
-                value |= (byte & 0x7f) << shift;
-                if ((byte & 0x80) === 0) { break; }
-                shift += 7;
+                if (val >= parsed.rCount) { throw new RangeError(`Precompressed columnar term content block ${b} rId out of bounds`); }
+                rIds[e] = val;
+                val = 0;
+                sh = 0;
+                for (;;) {
+                    if (dPos >= parsed.dIdsEnd || sh > 21) { throw new RangeError(`Precompressed columnar term content block ${b} dId is invalid`); }
+                    const byte = block[dPos++];
+                    val |= (byte & 0x7f) << sh;
+                    if ((byte & 0x80) === 0) { break; }
+                    sh += 7;
+                }
+                if (val >= parsed.dCount) { throw new RangeError(`Precompressed columnar term content block ${b} dId out of bounds`); }
+                dIds[e] = val;
+                val = 0;
+                sh = 0;
+                for (;;) {
+                    if (tPos >= parsed.tIdsEnd || sh > 21) { throw new RangeError(`Precompressed columnar term content block ${b} tId is invalid`); }
+                    const byte = block[tPos++];
+                    val |= (byte & 0x7f) << sh;
+                    if ((byte & 0x80) === 0) { break; }
+                    sh += 7;
+                }
+                if (val >= parsed.tCount) { throw new RangeError(`Precompressed columnar term content block ${b} tId out of bounds`); }
+                tIds[e] = val;
             }
-            if (value >= parsed.metaCount) {
-                throw new RangeError(`Precompressed columnar term content block ${b} metaId out of bounds`);
+            if (rPos !== parsed.rIdsEnd || dPos !== parsed.dIdsEnd || tPos !== parsed.tIdsEnd) {
+                throw new RangeError(`Precompressed columnar term content block ${b} split metaIds length mismatch`);
             }
-            metaIds[e] = value;
-        }
-        if (mPos !== parsed.metaIdsEnd) {
-            throw new RangeError(`Precompressed columnar term content block ${b} metaIds length mismatch`);
+        } else {
+            metaIds = new Uint16Array(expectedEntries);
+            let mPos = parsed.metaIdsStart;
+            for (let e = 0; e < expectedEntries; ++e) {
+                let value = 0;
+                let shift = 0;
+                for (;;) {
+                    if (mPos >= parsed.metaIdsEnd || shift > 21) {
+                        throw new RangeError(`Precompressed columnar term content block ${b} metaId is invalid`);
+                    }
+                    const byte = block[mPos++];
+                    value |= (byte & 0x7f) << shift;
+                    if ((byte & 0x80) === 0) { break; }
+                    shift += 7;
+                }
+                if (value >= parsed.metaCount) {
+                    throw new RangeError(`Precompressed columnar term content block ${b} metaId out of bounds`);
+                }
+                metaIds[e] = value;
+            }
+            if (mPos !== parsed.metaIdsEnd) {
+                throw new RangeError(`Precompressed columnar term content block ${b} metaIds length mismatch`);
+            }
         }
         const glossStarts = new Uint32Array(expectedEntries);
         const glossEnds = new Uint32Array(expectedEntries);
         let gPos = parsed.glossPlaneStart;
+        const rStarts = parsed.rStarts;
+        const rEnds = parsed.rEnds;
+        const dStarts = parsed.dStarts;
+        const dEnds = parsed.dEnds;
+        const tStarts = parsed.tStarts;
+        const tEnds = parsed.tEnds;
         for (let e = 0; e < expectedEntries; ++e) {
-            glossStarts[e] = gPos;
             const nulPos = block.indexOf(0, gPos);
             if (nulPos < 0 || nulPos === gPos) {
                 throw new RangeError(`Precompressed columnar term content block ${b} glossary is invalid`);
             }
-            glossEnds[e] = nulPos;
+            let gs = gPos;
+            let ge = nulPos;
+            if (parsed.hasGlossBackrefs && block[gs] === 0x07) {
+                let bp = gs + 1;
+                let delta = 0;
+                let sh = 0;
+                for (;;) {
+                    if (bp >= ge || sh > 21) {
+                        throw new RangeError(`Precompressed columnar term content block ${b} backref is invalid`);
+                    }
+                    const byte = block[bp++];
+                    delta |= (byte & 0x7f) << sh;
+                    if ((byte & 0x80) === 0) { break; }
+                    sh += 7;
+                }
+                if (bp !== ge || delta <= 0 || delta > e) {
+                    throw new RangeError(`Precompressed columnar term content block ${b} backref out of bounds`);
+                }
+                const target = e - delta;
+                gs = glossStarts[target];
+                ge = glossEnds[target];
+                if (block[gs] === 0x07) {
+                    throw new RangeError(`Precompressed columnar term content block ${b} chained backref`);
+                }
+            }
+            glossStarts[e] = gs;
+            glossEnds[e] = ge;
             gPos = nulPos + 1;
-            const metaId = metaIds[e];
-            totalRawBytes += 4 + (parsed.metaEnds[metaId] - parsed.metaStarts[metaId]) + (nulPos - glossStarts[e]);
+            if (parsed.splitMeta && rIds !== null && dIds !== null && tIds !== null && rStarts !== null && rEnds !== null && dStarts !== null && dEnds !== null && tStarts !== null && tEnds !== null) {
+                const rLen = rEnds[rIds[e]] - rStarts[rIds[e]];
+                const dLen = dEnds[dIds[e]] - dStarts[dIds[e]];
+                const tLen = tEnds[tIds[e]] - tStarts[tIds[e]];
+                totalRawBytes += 4 + rLen + dLen + tLen + (ge - gs);
+            } else if (metaIds !== null) {
+                const metaId = metaIds[e];
+                totalRawBytes += 4 + (parsed.metaEnds[metaId] - parsed.metaStarts[metaId]) + (ge - gs);
+            }
         }
         if (gPos !== block.byteLength) {
             throw new RangeError(`Precompressed columnar term content block ${b} trailing glossary bytes`);
         }
-        unpackedBlocks[b] = {parsed, metaIds, glossStarts, glossEnds};
+        unpackedBlocks[b] = {parsed, metaIds, rIds, dIds, tIds, glossStarts, glossEnds};
     }
     if (!Number.isSafeInteger(totalRawBytes) || totalRawBytes > 0x7fffffff) {
         throw new RangeError('Precompressed columnar term content unpacked size exceeds limit');
@@ -487,10 +1043,46 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
     let u = 0;
     for (let b = 0; b < blockCount; ++b) {
         const block = decodedBlocks[b];
-        const {parsed, metaIds, glossStarts, glossEnds} = unpackedBlocks[b];
+        const {parsed, metaIds, rIds, dIds, tIds, glossStarts, glossEnds} = unpackedBlocks[b];
         const entryCount = parsed.entryCount;
+        if (parsed.splitMeta && rIds !== null && dIds !== null && tIds !== null) {
+            const rStarts = /** @type {Uint32Array} */ (parsed.rStarts);
+            const rEnds = /** @type {Uint32Array} */ (parsed.rEnds);
+            const dStarts = /** @type {Uint32Array} */ (parsed.dStarts);
+            const dEnds = /** @type {Uint32Array} */ (parsed.dEnds);
+            const tStarts = /** @type {Uint32Array} */ (parsed.tStarts);
+            const tEnds = /** @type {Uint32Array} */ (parsed.tEnds);
+            for (let e = 0; e < entryCount; ++e, ++u) {
+                const rStart = rStarts[rIds[e]];
+                const rEnd = rEnds[rIds[e]];
+                const dStart = dStarts[dIds[e]];
+                const dEnd = dEnds[dIds[e]];
+                const tStart = tStarts[tIds[e]];
+                const tEnd = tEnds[tIds[e]];
+                const gStart = glossStarts[e];
+                const gEnd = glossEnds[e];
+                const entryLen = 4 + (rEnd - rStart) + (dEnd - dStart) + (tEnd - tStart) + (gEnd - gStart);
+                offsets[u] = writeOffset;
+                lengths[u] = entryLen;
+                buffer[writeOffset] = 0x4d;
+                buffer[writeOffset + 1] = 0x42;
+                buffer[writeOffset + 2] = 0x52;
+                buffer[writeOffset + 3] = 0x36;
+                let wp = writeOffset + 4;
+                buffer.set(block.subarray(rStart, rEnd), wp);
+                wp += rEnd - rStart;
+                buffer.set(block.subarray(dStart, dEnd), wp);
+                wp += dEnd - dStart;
+                buffer.set(block.subarray(tStart, tEnd), wp);
+                wp += tEnd - tStart;
+                buffer.set(block.subarray(gStart, gEnd), wp);
+                writeOffset += entryLen;
+            }
+            continue;
+        }
+        const safeMetaIds = /** @type {Uint16Array} */ (metaIds);
         for (let e = 0; e < entryCount; ++e, ++u) {
-            const metaId = metaIds[e];
+            const metaId = safeMetaIds[e];
             const mStart = parsed.metaStarts[metaId];
             const mEnd = parsed.metaEnds[metaId];
             const gStart = glossStarts[e];

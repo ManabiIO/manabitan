@@ -132,9 +132,9 @@ const PACKED_ZSTD_RECORD_FIELDS_MAGIC = 0x3646524d;
 const PACKED_LZ4_RECORD_FIELDS_MAGIC = 0x3746524d;
 const PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES = 20;
 const PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES = 1024;
-// Keep whole-chunk packed record-field frames below the default 256 KiB
-// content-reference iteration budget so every valid chunk stays iterable.
-const MAX_PACKED_RECORD_FIELDS_BYTES = 192 * 1024;
+// Keep whole-chunk packed record-field frames bounded (compressed MRF6/MRF7
+// frames stay well below the default 256 KiB content-reference iteration budget).
+const MAX_PACKED_RECORD_FIELDS_BYTES = 512 * 1024;
 // Smallest valid persisted chunk: 40-byte chunk header + 48-byte index container/base header + >=12-byte record fields.
 const MIN_LOOKUP_INDEX_CHUNK_BYTES = LOOKUP_INDEX_CHUNK_HEADER_BYTES + 48 + LOOKUP_INDEX_RECORD_FIELDS_BYTES;
 const MRF5_FLAG_UNIFORM_SCORE = 1;
@@ -1060,14 +1060,16 @@ function hasResolvedContentReferences(chunk, count) {
  * @param {Uint32Array} lengths
  * @param {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|null} [preparedLookupIndexes=null]
  * @param {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} [precompressedRecordFields=null]
- * @returns {T & {resolvedContentReferences: ResolvedContentReferences, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields}}
+ * @param {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} [precompressedRecordFieldsBySegment=null]
+ * @returns {T & {resolvedContentReferences: ResolvedContentReferences, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields, precompressedRecordFieldsBySegment?: Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>}}
  */
-export function createArtifactTermRecordChunkWithResolvedContent(chunk, uniqueIndexList, offsets, lengths, preparedLookupIndexes = null, precompressedRecordFields = null) {
+export function createArtifactTermRecordChunkWithResolvedContent(chunk, uniqueIndexList, offsets, lengths, preparedLookupIndexes = null, precompressedRecordFields = null, precompressedRecordFieldsBySegment = null) {
     const references = {uniqueIndexList, offsets, lengths};
     const result = {
         ...chunk,
         ...(preparedLookupIndexes === null ? {} : {preparedLookupIndexes}),
         ...(precompressedRecordFields === null ? {} : {precompressedRecordFields}),
+        ...(precompressedRecordFieldsBySegment === null ? {} : {precompressedRecordFieldsBySegment}),
         resolvedContentReferences: references,
     };
     resolvedContentReferenceOrigins.set(result, references);
@@ -1555,7 +1557,7 @@ function tryCompressPackedRecordFieldsWithZstd(packedFields, count, cloneOnFallb
     }
     let compressed;
     try {
-        compressed = compressTermContentZstd(packedFields, null, 3);
+        compressed = compressTermContentZstd(packedFields, null, 5);
     } catch (_) {
         return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
     }
@@ -3502,7 +3504,7 @@ export class TermRecordOpfsStore {
     }
 
     /**
-     * @param {{dictionary: string, rowCount: number, dictionaryTotalRows?: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, uniformScore?: number, sequenceList: (number|undefined)[]|Int32Array|Float64Array, fixedContentOffsetBase?: number, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields, termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>}} chunk
+     * @param {{dictionary: string, rowCount: number, dictionaryTotalRows?: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, uniformScore?: number, sequenceList: (number|undefined)[]|Int32Array|Float64Array, fixedContentOffsetBase?: number, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields, precompressedRecordFieldsBySegment?: Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>, termRecordPreinternedPlan?: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>}} chunk
      * @param {number[]|Uint32Array|Float64Array} contentOffsets
      * @param {number[]|Uint32Array} contentLengths
      * @param {string | (string|null)[]} contentDictNames
@@ -3961,7 +3963,7 @@ export class TermRecordOpfsStore {
 
     /**
      * @param {TermRecordShardState} state
-     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, uniformScore?: number, sequenceList: (number|undefined)[]|Int32Array|Float64Array, fixedContentOffsetBase?: number, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields}} chunk
+     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, uniformScore?: number, sequenceList: (number|undefined)[]|Int32Array|Float64Array, fixedContentOffsetBase?: number, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields, precompressedRecordFieldsBySegment?: Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>}} chunk
      * @param {number} firstId
      * @param {number[]|Uint32Array|Float64Array} contentOffsets
      * @param {number[]|Uint32Array} contentLengths
@@ -3990,14 +3992,24 @@ export class TermRecordOpfsStore {
             const tValidationStart = safePerformance.now();
             const useFixedContentSpan = hasFixedContentSpan(chunk, count);
             const references = useFixedContentSpan ? null : getSynchronousResolvedContentReferences(chunk, count);
+            const expectedRunCount = Math.min(runRowLimit, count - runStart);
+            const segmentPrecompressedRecordFields = (
+                !hasWholeChunkPreparedIndex &&
+                chunk.precompressedRecordFieldsBySegment instanceof Map
+            ) ?
+                (chunk.precompressedRecordFieldsBySegment.get(`${runStart}:${expectedRunCount}`) ?? null) :
+                null;
             // Scan the full private reference table whenever it has no more unique entries than input rows.
             const wholeReferenceBase = (
-                runStart === 0 && hasWholeChunkPreparedIndex && references !== null &&
+                ((runStart === 0 && hasWholeChunkPreparedIndex) || segmentPrecompressedRecordFields !== null) &&
+                references !== null &&
                 references.offsets.length <= count
             ) ?
                 getWholeReferenceOffsetBase(references, count) :
                 null;
-            let runEnd = wholeReferenceBase === null ? runStart : count;
+            let runEnd = wholeReferenceBase === null ?
+                runStart :
+                (hasWholeChunkPreparedIndex ? count : runStart + expectedRunCount);
             const runLimitEnd = Math.min(count, runStart + runRowLimit);
             let minContentOffset = Number.POSITIVE_INFINITY;
             let maxContentOffset = Number.NEGATIVE_INFINITY;
@@ -4079,6 +4091,9 @@ export class TermRecordOpfsStore {
                         ),
                         fixedContentLength: chunk.fixedContentLength,
                         resolvedContentReferences: sliceResolvedContentReferences(chunk, runStart, runEnd),
+                        ...(segmentPrecompressedRecordFields !== null && runEnd - runStart === expectedRunCount && wholeReferenceBase !== null ?
+                            {precompressedRecordFields: segmentPrecompressedRecordFields} :
+                            {}),
                     });
             // eslint-disable-next-line @stylistic/semi
             if (!isWholeChunk || materializedOmittedPlan !== null) { inheritSlicedContentReferenceOrigin(chunk, runChunk, runStart, count) }
@@ -8888,7 +8903,7 @@ view.chunks :
     }
 
     /**
-     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, uniformScore?: number, sequenceList: (number|undefined)[]|Int32Array|Float64Array, fixedContentOffsetBase?: number, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields}} chunk
+     * @param {{dictionary: string, rowCount: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: boolean[]|Uint8Array, scoreList: number[]|Int32Array|Float64Array, uniformScore?: number, sequenceList: (number|undefined)[]|Int32Array|Float64Array, fixedContentOffsetBase?: number, fixedContentLength?: number, resolvedContentReferences?: {uniqueIndexList: Uint32Array, offsets: Float64Array, lengths: Uint32Array}, precompressedRecordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields, precompressedRecordFieldsBySegment?: Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>}} chunk
      * @param {number[]|Uint32Array|Float64Array} contentOffsets
      * @param {number[]|Uint32Array} contentLengths
      * @param {import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan|null} [preinternedPlan]

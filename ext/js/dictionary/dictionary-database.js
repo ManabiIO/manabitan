@@ -12230,6 +12230,8 @@ this._readTermContentSignature(
             let preparedLookupIndexes = null;
             /** @type {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} */
             let precompressedRecordFields = null;
+            /** @type {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} */
+            let precompressedRecordFieldsBySegment = null;
             let recordAppended = false;
             if (pendingContentCount > 0) {
                 /** @type {Awaited<ReturnType<import('./term-content-block-store.js').TermContentBlockImportSession['appendPrecompressedBlocks']>>} */
@@ -12247,14 +12249,27 @@ this._readTermContentSignature(
                             chunk.dictionary,
                             chunk.precompressedTermContent,
                         );
-                        if (
-                            precompressedBlockStorage !== null &&
-                            precompressedBlockStorage.packedReferencesUsed &&
-                            typeof chunk.precompressedTermContent.recordFields === 'object' &&
-                            chunk.precompressedTermContent.recordFields !== null &&
-                            Boolean(chunk.precompressedTermContent.recordFields.inlineBlockOffsets) === Boolean(precompressedBlockStorage.inlineBlockOffsetsUsed)
-                        ) {
-                            precompressedRecordFields = chunk.precompressedTermContent.recordFields;
+                        if (precompressedBlockStorage !== null && precompressedBlockStorage.packedReferencesUsed) {
+                            const expectedInline = Boolean(precompressedBlockStorage.inlineBlockOffsetsUsed);
+                            if (
+                                typeof chunk.precompressedTermContent.recordFields === 'object' &&
+                                chunk.precompressedTermContent.recordFields !== null &&
+                                Boolean(chunk.precompressedTermContent.recordFields.inlineBlockOffsets) === expectedInline
+                            ) {
+                                precompressedRecordFields = chunk.precompressedTermContent.recordFields;
+                            }
+                            if (chunk.precompressedTermContent.recordFieldsBySegment instanceof Map) {
+                                let allInlineMatch = true;
+                                for (const rf of chunk.precompressedTermContent.recordFieldsBySegment.values()) {
+                                    if (Boolean(rf.inlineBlockOffsets) !== expectedInline) {
+                                        allInlineMatch = false;
+                                        break;
+                                    }
+                                }
+                                if (allInlineMatch && chunk.precompressedTermContent.recordFieldsBySegment.size > 0) {
+                                    precompressedRecordFieldsBySegment = chunk.precompressedTermContent.recordFieldsBySegment;
+                                }
+                            }
                         }
                     }
                     if (precompressedBlockStorage === null) {
@@ -12688,6 +12703,7 @@ this._readTermContentSignature(
                                 }
                             }
                             precompressedRecordFields = null;
+                            precompressedRecordFieldsBySegment = null;
                         }
                     }
                 }
@@ -12699,6 +12715,7 @@ this._readTermContentSignature(
                     useResolvedContentReferences,
                     precompressedRecordFields,
                     aliasedOffsets,
+                    precompressedRecordFieldsBySegment,
                 );
                 await this._appendResolvedArtifactTermRecords(
                     recordChunk,
@@ -14539,6 +14556,7 @@ null :
      * @param {boolean} useResolvedContentReferences
      * @param {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} [precompressedRecordFields=null]
      * @param {Float64Array|null} [overrideOffsets=null]
+     * @param {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} [precompressedRecordFieldsBySegment=null]
      * @returns {ArtifactTermRecordChunk}
      */
     _createResolvedArtifactTermRecordChunk(
@@ -14548,6 +14566,7 @@ null :
         useResolvedContentReferences,
         precompressedRecordFields = null,
         overrideOffsets = null,
+        precompressedRecordFieldsBySegment = null,
     ) {
         if (
             useResolvedContentReferences &&
@@ -14561,6 +14580,7 @@ null :
                 contentDedupPlan.resolvedLengths,
                 preparedLookupIndexes,
                 precompressedRecordFields,
+                precompressedRecordFieldsBySegment,
             );
         }
         return preparedLookupIndexes === null ? chunk : {...chunk, preparedLookupIndexes};

@@ -93,6 +93,7 @@ test('encodePrecompressedPackedRecordFieldsNative matches JS encoder bit-for-bit
         {name: 'uniform-score-u16-lengths', rowCount: 1600, uniqueCount: 1100, lengthBase: 280, scorePeriod: 1},
         {name: 'multi-score-u8-lengths', rowCount: 1200, uniqueCount: 850, lengthBase: 40, scorePeriod: 17},
         {name: 'large-chunk-multi-group', rowCount: 10000, uniqueCount: 7000, lengthBase: 180, scorePeriod: 300},
+        {name: 'large-60k-over-192kib-mrf5', rowCount: 60000, uniqueCount: 42000, lengthBase: 1, scorePeriod: 300},
     ];
     for (const {rowCount, uniqueCount, lengthBase, scorePeriod} of cases) {
         const uniqueIndexList = new Uint32Array(rowCount);

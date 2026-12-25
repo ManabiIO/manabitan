@@ -39,6 +39,15 @@ const V3_ROW_PATH_LENGTH_OFFSET = 20;
 const V3_ROW_CRC_OFFSET = 24;
 const MAX_V3_PATH_BYTES = 512;
 const MAX_V3_INDEX_BYTES = 32 * 1024 * 1024;
+const V4_SLOTS_PER_BLOCK = 64;
+const V4_BLOCK_HEADER_BYTES = 12;
+const V4_ROW_BYTES = 6;
+const V4_BLOCK_STRIDE_BYTES = V4_BLOCK_HEADER_BYTES + (V4_SLOTS_PER_BLOCK * V4_ROW_BYTES);
+const V4_LENGTH_MASK = 0x3fff;
+const V4_MODE_RAW = 0;
+const V4_MODE_WEBP_VP8_EVEN = 1;
+const V4_MODE_WEBP_VP8_ODD_PAD = 2;
+const V4_MODE_DROPPED = 3;
 const MAX_CONTENT_BYTES = 4 * 1024 * 1024;
 const SYNC_RANGE_SLICE_BYTES = 8 * 1024 * 1024;
 const DEFLATE_FLAG = 0x80000000;
@@ -102,21 +111,33 @@ async function streamBlobSlices(blobData, isAborted, onChunk) {
 
 /** @typedef {import('dictionary-importer').GenerationMediaV2Descriptor} GenerationMediaV2Descriptor */
 /** @typedef {import('dictionary-importer').GenerationMediaV3Descriptor} GenerationMediaV3Descriptor */
+/** @typedef {import('dictionary-importer').GenerationMediaV4Descriptor} GenerationMediaV4Descriptor */
 /** @typedef {import('dictionary-importer').GenerationMediaDescriptor} GenerationMediaDescriptor */
 /** @typedef {import('dictionary-importer').GenerationMediaGeometry} GenerationMediaGeometry */
 /** @typedef {{path: string, packedOffset: number, packedLength: number, compressionMethod: number, uncompressedLength: number, signature: number}} SourceMediaRange */
 /** @typedef {{descriptor: GenerationMediaV2Descriptor, index: Uint8Array<ArrayBuffer>}} GenerationMediaV2Index */
 /** @typedef {{descriptor: GenerationMediaV3Descriptor, index: Uint8Array<ArrayBuffer>}} GenerationMediaV3Index */
+/** @typedef {{descriptor: GenerationMediaV4Descriptor, index: Uint8Array<ArrayBuffer>}} GenerationMediaV4Index */
 /** @typedef {{descriptor: GenerationMediaDescriptor, index: Uint8Array<ArrayBuffer>}} GenerationMediaIndex */
 /** @typedef {{descriptor: GenerationMediaDescriptor, descriptorKey: string, prefixBytes: Uint8Array<ArrayBuffer>}} GenerationMediaPrefix */
 /** @typedef {{promise: Promise<void>, select: (plan: GenerationMediaIndex) => string, cancel: () => void}} StagedGenerationMediaWrite */
+
+/**
+ * @param {number} slotCount
+ * @returns {number}
+ */
+function getGenerationMediaV4IndexBytes(slotCount) {
+    return (Math.ceil(slotCount / V4_SLOTS_PER_BLOCK) * V4_BLOCK_HEADER_BYTES) + (slotCount * V4_ROW_BYTES);
+}
 
 /**
  * @param {GenerationMediaDescriptor|GenerationMediaGeometry} descriptor
  * @returns {number}
  */
 function getGenerationMediaIndexBytes(descriptor) {
-    return descriptor.version === 3 ? descriptor.indexBytes : descriptor.slotCount * ROW_BYTES;
+    if (descriptor.version === 3) { return descriptor.indexBytes; }
+    if (descriptor.version === 4) { return getGenerationMediaV4IndexBytes(descriptor.slotCount); }
+    return descriptor.slotCount * ROW_BYTES;
 }
 
 /**
@@ -134,8 +155,8 @@ function getGenerationMediaMaxDataBytes(descriptor) {
 function isGenerationMediaGeometry(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) { return false; }
     const version = /** @type {unknown} */ (Reflect.get(value, 'version'));
-    if (version === 2) {
-        const geometry = /** @type {Partial<import('dictionary-importer').GenerationMediaV2Descriptor>} */ (value);
+    if (version === 2 || version === 4) {
+        const geometry = /** @type {Partial<import('dictionary-importer').GenerationMediaV2Descriptor|import('dictionary-importer').GenerationMediaV4Descriptor>} */ (value);
         const {prefix, suffix, firstId, slotCount, count} = geometry;
         return typeof prefix === 'string' && prefix.length > 0 && prefix.length <= 128 && isPrintableAscii(prefix) &&
         typeof suffix === 'string' && suffix.length >= 2 && suffix.length <= 16 &&
@@ -165,7 +186,7 @@ function isMatchingGenerationMediaGeometry(geometry, next) {
     if (next.version !== geometry.version || next.slotCount !== geometry.slotCount || next.count > geometry.count) {
         return false;
     }
-    if (geometry.version === 2 && next.version === 2) {
+    if ((geometry.version === 2 && next.version === 2) || (geometry.version === 4 && next.version === 4)) {
         return next.prefix === geometry.prefix && next.suffix === geometry.suffix && next.firstId === geometry.firstId;
     }
     if (geometry.version === 3 && next.version === 3) {
@@ -308,6 +329,102 @@ function createGenerationMediaIndexLayout(count, getPath) {
     return {prefix, suffix, ids, firstId, slotCount, index: new Uint8Array(slotCount * ROW_BYTES)}
 }
 /* eslint-enable @stylistic/semi */
+
+/**
+ * Reserves a compact block-indexed generation media index (v4) for strictly
+ * increasing canonical integer IDs and contiguous small uncompressed/WebP
+ * payloads (6 bytes/slot + 12 bytes per 64-slot block).
+ * @param {number} count
+ * @param {(index: number) => string} getPath
+ * @returns {{geometry: () => GenerationMediaGeometry, write: (index: number, path: string, offset: number, length: number, outputLength: number, method: number, signature: number, webpMode?: number) => boolean, finish: (dataBytes: number) => GenerationMediaV4Index|null}|null}
+ */
+export function createGenerationMediaCompactIndexWriter(count, getPath) {
+    if (!Number.isInteger(count) || count <= 0 || count > MAX_ROWS) { return null; }
+    const match = /^(.*[^0-9])([1-9][0-9]*)(\.[A-Za-z0-9]+)$/.exec(getPath(0));
+    if (match === null) { return null; }
+    const [, prefix, , suffix] = match;
+    if (prefix.length > 128 || !isPrintableAscii(prefix) || suffix.length > 16 || getImageMediaTypeFromFileName(getPath(0)) === null) { return null; }
+    const ids = new Uint32Array(count);
+    let prevId = 0;
+    for (let i = 0; i < count; ++i) {
+        const id = getPathId(getPath(i), prefix, suffix);
+        if (id === null || id > 0xffffffff || id <= prevId) { return null; }
+        ids[i] = id;
+        prevId = id;
+    }
+    const firstId = ids[0];
+    const slotCount = prevId - firstId + 1;
+    if (slotCount > Math.min(MAX_ROWS, count * 1.25)) { return null; }
+    const index = new Uint8Array(getGenerationMediaV4IndexBytes(slotCount));
+    const view = new DataView(index.buffer);
+    let written = 0;
+    let expectedNextOffset = 0;
+    let settled = false;
+    return {
+        geometry() {
+            return {version: 4, prefix, suffix, firstId, slotCount, count};
+        },
+        write(i, path, offset, length, outputLength, method, signature, webpMode = V4_MODE_RAW) {
+            if (
+                settled || !Number.isInteger(i) || i !== written || i >= count ||
+                method !== 0 ||
+                (webpMode !== V4_MODE_RAW && webpMode !== V4_MODE_WEBP_VP8_EVEN && webpMode !== V4_MODE_WEBP_VP8_ODD_PAD) ||
+                !Number.isInteger(length) || length < (webpMode === V4_MODE_RAW ? 1 : 3) || length > V4_LENGTH_MASK ||
+                outputLength !== length + (webpMode === V4_MODE_WEBP_VP8_EVEN ? 23 : (webpMode === V4_MODE_WEBP_VP8_ODD_PAD ? 24 : 0)) ||
+                !Number.isInteger(signature) || signature < 0 || signature > 0xffffffff ||
+                offset !== expectedNextOffset || offset + length > MAX_DATA_BYTES ||
+                typeof path !== 'string' || getPathId(path, prefix, suffix) !== ids[i]
+            ) {
+                settled = true;
+                return false;
+            }
+            const slot = ids[i] - firstId;
+            const blockIndex = slot >>> 6;
+            const localSlot = slot & 63;
+            const row = (blockIndex * V4_BLOCK_STRIDE_BYTES) + V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
+            view.setUint16(row, (webpMode << 14) | length, true);
+            view.setUint32(row + 2, signature, true);
+            expectedNextOffset = offset + length;
+            ++written;
+            return true;
+        },
+        finish(dataBytes) {
+            if (settled) { return null; }
+            settled = true;
+            if (
+                written !== count ||
+                !Number.isSafeInteger(dataBytes) ||
+                dataBytes !== expectedNextOffset ||
+                dataBytes <= 0 ||
+                dataBytes > MAX_DATA_BYTES
+            ) {
+                return null;
+            }
+            const blockCount = Math.ceil(slotCount / V4_SLOTS_PER_BLOCK);
+            let runningOffset = 0;
+            for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+                const blockByteStart = blockIndex * V4_BLOCK_STRIDE_BYTES;
+                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
+                const blockFirstId = firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
+                view.setUint32(blockByteStart, runningOffset, true);
+                view.setUint32(blockByteStart + 4, 0, true);
+                let blockDataBytes = 0;
+                for (let localSlot = 0; localSlot < blockSlots; ++localSlot) {
+                    const row = blockByteStart + V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
+                    blockDataBytes += view.getUint16(row, true) & V4_LENGTH_MASK;
+                }
+                runningOffset += blockDataBytes;
+                view.setUint32(
+                    blockByteStart + 8,
+                    computeGenerationMediaV4BlockCrc(index, blockByteStart, blockFirstId, blockSlots),
+                    true,
+                );
+            }
+            if (runningOffset !== dataBytes) { return null; }
+            return {index, descriptor: {version: 4, prefix, suffix, firstId, slotCount, count, dataBytes}};
+        },
+    };
+}
 
 /**
  * @param {number} count
@@ -601,6 +718,67 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
         }
         return {descriptor: {...descriptor, count}, index: selected};
     }
+    if (descriptor.version === 4) {
+        for (const path of paths) {
+            const id = getPathId(path, descriptor.prefix, descriptor.suffix);
+            if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
+            const slot = id - descriptor.firstId;
+            const blockIndex = slot >>> 6;
+            const localSlot = slot & 63;
+            const row = (blockIndex * V4_BLOCK_STRIDE_BYTES) + V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
+            const modeAndLen = source.getUint16(row, true);
+            const storedLen = modeAndLen & V4_LENGTH_MASK;
+            const mode = modeAndLen >>> 14;
+            if (storedLen === 0 || mode === V4_MODE_DROPPED) { return null; }
+            if (keep[slot] !== 0) {
+                if (allowDuplicates) { continue; }
+                return null;
+            }
+            keep[slot] = 1;
+            ++count;
+        }
+        if (count === 0 || count > descriptor.count) { return null; }
+        if (count === descriptor.slotCount) {
+            return {descriptor: {...descriptor, count}, index};
+        }
+        let selected = index;
+        let target = source;
+        /** @type {Set<number>|null} */
+        let dirtyBlocks = null;
+        for (let slot = 0; slot < keep.length; ++slot) {
+            if (keep[slot] !== 0) { continue; }
+            const blockIndex = slot >>> 6;
+            const localSlot = slot & 63;
+            const row = (blockIndex * V4_BLOCK_STRIDE_BYTES) + V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
+            const modeAndLen = source.getUint16(row, true);
+            const storedLen = modeAndLen & V4_LENGTH_MASK;
+            const mode = modeAndLen >>> 14;
+            if (storedLen === 0 || mode === V4_MODE_DROPPED) { continue; }
+            if (selected === index) {
+                selected = new Uint8Array(index);
+                target = new DataView(selected.buffer);
+                dirtyBlocks = new Set();
+            }
+            // Preserve storedLen so subsequent slots in the same 64-slot block
+            // retain exact cumulative offsets while marking this slot dropped.
+            target.setUint16(row, (V4_MODE_DROPPED << 14) | storedLen, true);
+            target.setUint32(row + 2, 0, true);
+            dirtyBlocks?.add(blockIndex);
+        }
+        if (dirtyBlocks !== null) {
+            for (const blockIndex of dirtyBlocks) {
+                const blockByteStart = blockIndex * V4_BLOCK_STRIDE_BYTES;
+                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, descriptor.slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
+                const blockFirstId = descriptor.firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
+                target.setUint32(
+                    blockByteStart + 8,
+                    computeGenerationMediaV4BlockCrc(selected, blockByteStart, blockFirstId, blockSlots),
+                    true,
+                );
+            }
+        }
+        return {descriptor: {...descriptor, count}, index: selected};
+    }
     for (const path of paths) {
         const id = getPathId(path, descriptor.prefix, descriptor.suffix);
         if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
@@ -785,6 +963,26 @@ export function computeGenerationMediaCrc(bytes, start = 0, end = bytes.length) 
 function computeGenerationMediaV3RowCrc(index, row, pathStart, pathEnd) {
     let crc = updateGenerationMediaCrc(0xffffffff, index, row, row + V3_ROW_CRC_OFFSET);
     crc = updateGenerationMediaCrc(crc, index, pathStart, pathEnd);
+    return (~crc) >>> 0;
+}
+
+/**
+ * Computes CRC32 over `[blockFirstId, blockSlots, baseOffset, reserved, slotRecords]`.
+ * @param {Uint8Array} index
+ * @param {number} blockByteStart
+ * @param {number} blockFirstId
+ * @param {number} blockSlots
+ * @returns {number}
+ */
+function computeGenerationMediaV4BlockCrc(index, blockByteStart, blockFirstId, blockSlots) {
+    const meta = new Uint8Array(8);
+    const metaView = new DataView(meta.buffer);
+    metaView.setUint32(0, blockFirstId >>> 0, true);
+    metaView.setUint32(4, blockSlots >>> 0, true);
+    let crc = updateGenerationMediaCrc(0xffffffff, meta, 0, 8);
+    crc = updateGenerationMediaCrc(crc, index, blockByteStart, blockByteStart + 8);
+    const recordsStart = blockByteStart + V4_BLOCK_HEADER_BYTES;
+    crc = updateGenerationMediaCrc(crc, index, recordsStart, recordsStart + (blockSlots * V4_ROW_BYTES));
     return (~crc) >>> 0;
 }
 
@@ -1486,6 +1684,82 @@ export class DictionaryGenerationMediaStore {
             } catch (error) {
                 if (this._files.get(generationId)?.promise === filePromise) { this._files.delete(generationId); }
                 this._v3Indexes.delete(generationId);
+                throw error;
+            }
+        }
+        if (descriptor.version === 4) {
+            const id = getPathId(path, descriptor.prefix, descriptor.suffix);
+            if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
+            const filePromise = this._getFile(generationId, descriptor);
+            try {
+                const file = await filePromise;
+                const slot = id - descriptor.firstId;
+                const blockIndex = slot >>> 6;
+                const localSlot = slot & 63;
+                const blockFirstId = descriptor.firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
+                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, descriptor.slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
+                const blockFileStart = HEADER_BYTES + (blockIndex * V4_BLOCK_STRIDE_BYTES);
+                const blockByteLen = V4_BLOCK_HEADER_BYTES + (blockSlots * V4_ROW_BYTES);
+                const blockBuffer = await file.slice(blockFileStart, blockFileStart + blockByteLen).arrayBuffer();
+                if (blockBuffer.byteLength !== blockByteLen) { throw new Error('Generation media v4 block length mismatch'); }
+                const blockBytes = new Uint8Array(blockBuffer);
+                const blockView = new DataView(blockBuffer);
+                if (
+                    blockView.getUint32(4, true) !== 0 ||
+                    blockView.getUint32(8, true) !== computeGenerationMediaV4BlockCrc(blockBytes, 0, blockFirstId, blockSlots)
+                ) {
+                    throw new Error('Generation media v4 block checksum mismatch');
+                }
+                let offset = blockView.getUint32(0, true);
+                for (let k = 0; k < localSlot; ++k) {
+                    offset += blockView.getUint16(V4_BLOCK_HEADER_BYTES + (k * V4_ROW_BYTES), true) & V4_LENGTH_MASK;
+                }
+                const targetRow = V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
+                const modeAndLen = blockView.getUint16(targetRow, true);
+                const signature = blockView.getUint32(targetRow + 2, true);
+                const mode = modeAndLen >>> 14;
+                const storedLen = modeAndLen & V4_LENGTH_MASK;
+                if (storedLen === 0) {
+                    if (mode !== V4_MODE_RAW || signature !== 0) {
+                        throw new Error('Generation media empty slot has payload metadata');
+                    }
+                    return null;
+                }
+                if (mode === V4_MODE_DROPPED) { return null; }
+                if (!Number.isSafeInteger(offset) || offset < 0 || offset + storedLen > descriptor.dataBytes) {
+                    throw new Error('Generation media index points outside its data');
+                }
+                const indexBytes = getGenerationMediaV4IndexBytes(descriptor.slotCount);
+                const payloadStart = HEADER_BYTES + indexBytes + offset;
+                const content = await file.slice(payloadStart, payloadStart + storedLen).arrayBuffer();
+                if (content.byteLength !== storedLen) { throw new Error('Generation media payload length mismatch'); }
+                if (mode === V4_MODE_RAW) {
+                    return {content, method: 0, outputLength: storedLen, signature};
+                }
+                if (storedLen < 3) {
+                    throw new Error('Generation media v4 WebP payload is truncated');
+                }
+                const pad = mode === V4_MODE_WEBP_VP8_ODD_PAD ? 1 : 0;
+                const vp8Len = storedLen + 3;
+                const origLen = vp8Len + 20 + pad;
+                const out = new Uint8Array(origLen);
+                const outView = new DataView(out.buffer);
+                const src = new Uint8Array(content);
+                outView.setUint32(0, 0x46464952, true); // RIFF
+                outView.setUint32(4, origLen - 8, true);
+                outView.setUint32(8, 0x50424557, true); // WEBP
+                outView.setUint32(12, 0x20385056, true); // VP8 chunk
+                outView.setUint32(16, vp8Len, true);
+                out[20] = src[0];
+                out[21] = src[1];
+                out[22] = src[2];
+                out[23] = 0x9d;
+                out[24] = 0x01;
+                out[25] = 0x2a;
+                out.set(src.subarray(3), 26);
+                return {content: out.buffer, method: 0, outputLength: origLen, signature};
+            } catch (error) {
+                if (this._files.get(generationId)?.promise === filePromise) { this._files.delete(generationId); }
                 throw error;
             }
         }

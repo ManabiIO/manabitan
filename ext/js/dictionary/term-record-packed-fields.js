@@ -37,7 +37,7 @@ const PACKED_RECORD_FIELDS_MIN_ROWS = 512;
 const PACKED_ZSTD_RECORD_FIELDS_MAGIC = 0x3646524d;
 const PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES = 20;
 const PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES = 1024;
-const MAX_PACKED_RECORD_FIELDS_BYTES = 192 * 1024;
+const MAX_PACKED_RECORD_FIELDS_BYTES = 512 * 1024;
 const LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED = 5;
 const LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD = 6;
 const MRF5_FLAG_UNIFORM_SCORE = 1;
@@ -547,7 +547,7 @@ export function encodePrecompressedPackedRecordFields(params) {
     let format = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
     if (mrf5.byteLength >= PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
         try {
-            const compressed = compressTermContentZstd(mrf5, null, 3);
+            const compressed = compressTermContentZstd(mrf5, null, 5);
             const compressedByteLength = compressed.byteLength;
             const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressedByteLength);
             if (

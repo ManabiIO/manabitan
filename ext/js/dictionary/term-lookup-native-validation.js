@@ -1397,7 +1397,7 @@ export function createNativePackedLz4RecordFieldsValidator(instance) {
         if (srcLen < 20 || count <= 0) { return null; }
         const view = new DataView(bytes.buffer, bytes.byteOffset, 20);
         const rawLen = view.getUint32(8, true);
-        if (rawLen <= 28 || rawLen > 192 * 1024) { return null; }
+        if (rawLen <= 28 || rawLen > 512 * 1024) { return null; }
         const mrf5Ptr = align4(baseStart + srcLen);
         const runEndsPtr = align4(mrf5Ptr + rawLen);
         const needed = runEndsPtr + count * 4;

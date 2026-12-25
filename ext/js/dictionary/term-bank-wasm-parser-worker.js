@@ -45,9 +45,11 @@ import {
 const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 768 * 1024;
 const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
-const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 2.6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 3 * 1024 * 1024;
+const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
+const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 7;
+const COLUMNAR_SMALL_GROUP_MAX_BYTES = 256 * 1024;
+const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 7;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 3;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
 const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
@@ -174,6 +176,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
+            compactDedup: useMediumColumnarGroup,
         }) :
         null;
     const columnarBlocks = columnarPacked !== null;
@@ -332,7 +335,13 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
     }
     const blockCount = blockUncompressedLengths.length;
     const packMs = Math.max(0, safePerformance.now() - tPackStart);
-    const effectiveCompressionLevel = compressionLevel ?? (columnarBlocks && useMediumColumnarGroup ? COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL : DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL);
+    let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
+    if (useMediumColumnarGroup) {
+        defaultColumnarLevel = COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
+    } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
+        defaultColumnarLevel = COLUMNAR_SMALL_GROUP_ZSTD_LEVEL;
+    }
+    const effectiveCompressionLevel = compressionLevel ?? (columnarBlocks ? defaultColumnarLevel : DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL);
     const tCompressStart = safePerformance.now();
     /** @type {Uint8Array[]} */
     const blockBatches = [];
@@ -388,20 +397,53 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         return null;
     }
     const compressMs = Math.max(0, safePerformance.now() - tCompressStart - envelopeMs);
-    const recordFieldParams = experiments.experimentalReferenceTableFields === true ?
-        {
-            rowCount: chunk.rowCount,
-            uniqueIndexList: chunk.contentUniqueIndexList,
-            uniqueLengths,
-            blockStartIndexes,
-            blockUncompressedLengths,
-            scoreList: chunk.scoreList,
-            inlineBlockOffsets: blockStartIndexes.length - 1 <= RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS,
-        } :
-        null;
-    const recordFields = recordFieldParams !== null ?
-        (encodePrecompressedPackedRecordFieldsNative(wasm, recordFieldParams) ?? encodePrecompressedPackedRecordFields(recordFieldParams)) :
-        null;
+    const inlineBlockOffsets = blockStartIndexes.length - 1 <= RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS;
+    /** @type {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} */
+    let recordFields = null;
+    /** @type {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} */
+    let recordFieldsBySegment = null;
+    if (experiments.experimentalReferenceTableFields === true) {
+        if (chunk.preparedLookupIndexes instanceof Map && chunk.preparedLookupIndexes.size > 1) {
+            /** @type {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>} */
+            const bySegment = new Map();
+            for (const segKey of chunk.preparedLookupIndexes.keys()) {
+                const sep = segKey.indexOf(':');
+                if (sep <= 0) { continue; }
+                const segStart = Number(segKey.slice(0, sep));
+                const segRows = Number(segKey.slice(sep + 1));
+                if (!Number.isInteger(segStart) || !Number.isInteger(segRows) || segStart < 0 || segRows < 512 || segStart + segRows > chunk.rowCount) {
+                    continue;
+                }
+                const segParams = {
+                    rowCount: segRows,
+                    uniqueIndexList: chunk.contentUniqueIndexList.subarray(segStart, segStart + segRows),
+                    uniqueLengths,
+                    blockStartIndexes,
+                    blockUncompressedLengths,
+                    scoreList: chunk.scoreList.subarray(segStart, segStart + segRows),
+                    inlineBlockOffsets,
+                };
+                const encoded = encodePrecompressedPackedRecordFieldsNative(wasm, segParams) ?? encodePrecompressedPackedRecordFields(segParams);
+                if (encoded !== null) {
+                    bySegment.set(segKey, encoded);
+                }
+            }
+            if (bySegment.size > 0) {
+                recordFieldsBySegment = bySegment;
+            }
+        } else {
+            const recordFieldParams = {
+                rowCount: chunk.rowCount,
+                uniqueIndexList: chunk.contentUniqueIndexList,
+                uniqueLengths,
+                blockStartIndexes,
+                blockUncompressedLengths,
+                scoreList: chunk.scoreList,
+                inlineBlockOffsets,
+            };
+            recordFields = encodePrecompressedPackedRecordFieldsNative(wasm, recordFieldParams) ?? encodePrecompressedPackedRecordFields(recordFieldParams);
+        }
+    }
     return {
         compressionDictName: null,
         blockBatches,
@@ -420,6 +462,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         envelopeMs,
         ...(columnarBlocks ? {columnarBlocks: true} : {}),
         ...(recordFields !== null ? {recordFields} : {}),
+        ...(recordFieldsBySegment !== null ? {recordFieldsBySegment} : {}),
     };
 }
 
@@ -770,6 +813,11 @@ function collectChunkTransferables(chunk) {
         addView(chunk.precompressedTermContent.uniqueHash1s);
         addView(chunk.precompressedTermContent.uniqueHash2s);
         addView(chunk.precompressedTermContent.recordFields?.bytes);
+        if (chunk.precompressedTermContent.recordFieldsBySegment instanceof Map) {
+            for (const rf of chunk.precompressedTermContent.recordFieldsBySegment.values()) {
+                addView(rf.bytes);
+            }
+        }
     }
     for (const {row} of chunk.mediaRows) {
         addView(row.expressionBytes);

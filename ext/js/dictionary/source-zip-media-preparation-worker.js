@@ -80,6 +80,7 @@ async function handleValidateSlice(request, streamRanges) {
             result.uncompressedLengths.buffer,
             result.compressionMethods.buffer,
             result.signatures.buffer,
+            ...(result.webpModes instanceof Uint8Array ? [result.webpModes.buffer] : []),
         ]);
     } catch (error) {
         self.postMessage({
