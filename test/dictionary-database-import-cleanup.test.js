@@ -383,6 +383,8 @@ describe('DictionaryDatabase import cleanup', () => {
             'DELETE FROM sharedGlossaryArtifacts',
             'COMMIT',
             'RESET',
+            expect.stringContaining('UPDATE termContentStorageRoots SET logicalHighWater = 0'),
+            expect.stringContaining('UPDATE termContentStorageState SET logicalHighWater = 0'),
         ]);
     });
 
@@ -1756,5 +1758,53 @@ describe('DictionaryDatabase import cleanup', () => {
             sql: 'DELETE FROM dictionaryStorageHealth WHERE title = ?',
             bind: ['JMdict'],
         });
+    });
+
+    test('finishBulkImport detaches _bulkImportJournalRecord when COMMIT commits durably and throws so close() cannot wipe OPFS', async () => {
+        const database = new DictionaryDatabase();
+        const sessionId = 'commit-throw-session-1';
+        const rollbackSpy = vi.spyOn(database, '_rollbackBulkImport').mockResolvedValue(true);
+        Reflect.set(database, '_db', {
+            exec: vi.fn((sql) => {
+                if (sql === 'COMMIT') { throw new Error('late wasm wrapper failure after durable commit'); }
+            }),
+            selectValue: vi.fn(() => 0),
+            close: vi.fn(),
+        });
+        Reflect.set(database, '_bulkImportState', 'active');
+        Reflect.set(database, '_bulkImportTransactionOpen', true);
+        Reflect.set(database, '_bulkImportJournalRecord', {
+            sessionId,
+            dictionaryTitle: 'JMdict',
+            termRecordStorageName: 'JMdict',
+            contentStartLength: 0,
+            termContentCheckpoint: null,
+            startedAt: Date.now(),
+        });
+        Reflect.set(database, '_termContentStore', {
+            endImportSession: vi.fn(async () => {}),
+            getLogicalLength: vi.fn(() => 1024),
+            detachCommittedRoot: vi.fn(),
+        });
+        Reflect.set(database, '_termRecordStore', {
+            endImportSession: vi.fn(async () => {}),
+            stopBackgroundWork: vi.fn(async () => {}),
+            publishExactLookupRoute: vi.fn(),
+            prewarmExactLookupRoute: vi.fn(),
+        });
+        Reflect.set(database, '_importJournal', {clear: vi.fn(async () => {})});
+        vi.spyOn(database, '_createIndexesSql').mockReturnValue([]);
+        vi.spyOn(database, '_hasDurableImportPublication').mockReturnValue(true);
+        vi.spyOn(database, 'bulkUpdate').mockResolvedValue(void 0);
+
+        const finished = await database.finishBulkImport(null, {
+            primaryKey: 1,
+            summary: /** @type {any} */ ({title: 'JMdict', revision: '1', version: 3, sequenced: true, format: 3}),
+        });
+        expect(finished).toEqual(expect.objectContaining({published: true}));
+        expect(Reflect.get(database, '_bulkImportJournalRecord')).toBeNull();
+
+        await database.close();
+        expect(rollbackSpy).not.toHaveBeenCalled();
     });
 });

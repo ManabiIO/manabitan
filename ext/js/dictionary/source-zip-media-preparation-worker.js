@@ -20,11 +20,17 @@ import {createDenseZipFilenameDecoder} from './dense-zip-filenames.js';
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
 import {
+    MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT,
     PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT,
+    PARALLEL_SOURCE_ZIP_PATH_MEDIA_MIN_COUNT,
+    preparePackedExternalSourceZipMedia,
     preparePackedSourceZipMediaIndex,
+    preparePackedSourceZipMediaPathIndex,
     validatePackedSourceZipMediaSlice,
 } from './source-zip-media-pack.js';
 import {RawZipPayloadReader} from './term-bank-source-pipeline.js';
+
+const PARALLEL_EXTERNAL_SOURCE_ZIP_MEDIA_MIN_COUNT = 4096;
 
 self.addEventListener('message', (event) => { void handleMessage(event.data); }, {once: true});
 
@@ -74,6 +80,7 @@ async function handleValidateSlice(request, streamRanges) {
             result.uncompressedLengths.buffer,
             result.compressionMethods.buffer,
             result.signatures.buffer,
+            ...(result.webpModes instanceof Uint8Array ? [result.webpModes.buffer] : []),
         ]);
     } catch (error) {
         self.postMessage({
@@ -153,18 +160,22 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
             cleanup();
             resolve(null);
         };
+        const onError = () => {
+            cleanup();
+            resolve(null);
+        };
         const cleanup = () => {
             signal?.removeEventListener('abort', onAbort);
             helper?.removeEventListener('message', onMessage);
+            helper?.removeEventListener('error', onError);
+            helper?.removeEventListener('messageerror', onError);
             helper?.terminate();
             helper = null;
         };
         signal?.addEventListener('abort', onAbort, {once: true});
         helper.addEventListener('message', onMessage);
-        helper.addEventListener('error', () => {
-            cleanup();
-            resolve(null);
-        }, {once: true});
+        helper.addEventListener('error', onError, {once: true});
+        helper.addEventListener('messageerror', onError, {once: true});
         try {
             helper.postMessage({type: 'validate-slice', request, streamRanges: typeof onValidatedRange === 'function'}, [
                 request.offsets.buffer,
@@ -251,15 +262,23 @@ function buildImageEntriesFromCompactDirectory(rawDirectory) {
 /** @param {unknown} payload */
 async function prepare(payload) {
     try {
+        const payloadObject = !(payload instanceof Blob) && payload !== null && typeof payload === 'object' ? payload : null;
         /** @type {unknown} */
         const archive = payload instanceof Blob ?
             payload :
-            (payload !== null && typeof payload === 'object' ? /** @type {unknown} */ (Reflect.get(payload, 'archive')) : null);
+            (payloadObject !== null ? /** @type {unknown} */ (Reflect.get(payloadObject, 'archive')) : null);
         if (!(archive instanceof Blob)) { throw new TypeError('Missing source ZIP'); }
         /** @type {unknown} */
-        const compactDirectory = !(payload instanceof Blob) && payload !== null && typeof payload === 'object' ?
-            /** @type {unknown} */ (Reflect.get(payload, 'compactDirectory')) :
+        const compactDirectory = payloadObject !== null ?
+            /** @type {unknown} */ (Reflect.get(payloadObject, 'compactDirectory')) :
             null;
+        const allowExternalMedia = payloadObject !== null && Reflect.get(payloadObject, 'allowExternalMedia') === true;
+        const allowGenerationMedia = !(payloadObject !== null && Reflect.get(payloadObject, 'allowGenerationMedia') === false);
+        const allowPathGenerationMedia = (
+            allowGenerationMedia &&
+            payloadObject !== null &&
+            (Reflect.get(payloadObject, 'allowPathGenerationMedia') === true || allowExternalMedia)
+        );
         let imageEntries = buildImageEntriesFromCompactDirectory(compactDirectory);
         if (imageEntries === null) {
             const entries = await readDenseZipDirectory(archive);
@@ -280,34 +299,118 @@ async function prepare(payload) {
             imageEntries.length >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
             typeof Worker === 'function'
         )
-        const parallelSliceCount = hardwareConcurrency >= 8 ? 4 : 2
-        const packed = await preparePackedSourceZipMediaIndex(
-            archive,
-            imageEntries,
-            new RawZipPayloadReader(archive),
-            () => {},
-            (geometry, offset, rangeData, expectedTotalBytes) => {
-                if (
-                    rangeData instanceof Uint8Array &&
-                    rangeData.buffer instanceof ArrayBuffer &&
-                    rangeData.byteOffset === 0 &&
-                    rangeData.byteLength === rangeData.buffer.byteLength
-                ) {
-                    self.postMessage(
-                        {type: 'payload-range', geometry, offset, bytes: rangeData, ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {})},
-                        [rangeData.buffer],
-                    )
-                } else {
-                    const blob = rangeData instanceof Blob ? rangeData : new Blob([new Uint8Array(rangeData)])
-                    self.postMessage({type: 'payload-range', geometry, offset, blob, ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {})})
-                }
-            },
-            canSplitValidation ? validateSliceInHelperWorker : void 0,
-            true,
-            parallelSliceCount,
-        )
+        const parallelSliceCount = hardwareConcurrency >= 10 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
+        const rawReader = new RawZipPayloadReader(archive)
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         * @param {number} offset
+         * @param {Blob|Uint8Array} rangeData
+         * @param {number} [expectedTotalBytes]
+         */
+        const emitPayloadRange = (geometry, offset, rangeData, expectedTotalBytes) => {
+            if (
+                rangeData instanceof Uint8Array &&
+                rangeData.buffer instanceof ArrayBuffer &&
+                rangeData.byteOffset === 0 &&
+                rangeData.byteLength === rangeData.buffer.byteLength
+            ) {
+                self.postMessage(
+                    {type: 'payload-range', geometry, offset, bytes: rangeData, ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {})},
+                    [rangeData.buffer],
+                )
+            } else {
+                const blob = rangeData instanceof Blob ? rangeData : new Blob([new Uint8Array(rangeData)])
+                self.postMessage({type: 'payload-range', geometry, offset, blob, ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {})})
+            }
+        }
+        let emittedV2Range = false
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         * @param {number} offset
+         * @param {Blob|Uint8Array} rangeData
+         * @param {number} [expectedTotalBytes]
+         */
+        const emitV2PayloadRange = (geometry, offset, rangeData, expectedTotalBytes) => {
+            emittedV2Range = true
+            emitPayloadRange(geometry, offset, rangeData, expectedTotalBytes)
+        }
+        let packed = allowGenerationMedia ?
+            await preparePackedSourceZipMediaIndex(
+                archive,
+                imageEntries,
+                rawReader,
+                () => {},
+                emitV2PayloadRange,
+                canSplitValidation ? validateSliceInHelperWorker : void 0,
+                true,
+                parallelSliceCount,
+            ) :
+            null
+        if (packed === null && allowPathGenerationMedia && imageEntries.length >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
+            const canSplitPathValidation = (
+                hardwareConcurrency >= 4 &&
+                imageEntries.length >= PARALLEL_SOURCE_ZIP_PATH_MEDIA_MIN_COUNT &&
+                typeof Worker === 'function'
+            )
+            packed = await preparePackedSourceZipMediaPathIndex(
+                archive,
+                imageEntries,
+                rawReader,
+                () => {},
+                emittedV2Range ? void 0 : emitPayloadRange,
+                canSplitPathValidation ? validateSliceInHelperWorker : void 0,
+                true,
+                parallelSliceCount,
+            )
+        }
         /* eslint-enable @stylistic/semi */
         if (packed === null) {
+            if (allowExternalMedia && imageEntries.length >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
+                const canSplitExternal = (
+                    hardwareConcurrency >= 4 &&
+                    imageEntries.length >= PARALLEL_EXTERNAL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
+                    typeof Worker === 'function'
+                );
+                const externalPacked = await preparePackedExternalSourceZipMedia(
+                    archive,
+                    imageEntries,
+                    () => {},
+                    canSplitExternal ? validateSliceInHelperWorker : void 0,
+                    parallelSliceCount,
+                );
+                if (externalPacked !== null) {
+                    const {
+                        blob,
+                        filenames,
+                        packedOffsets,
+                        packedLengths,
+                        uncompressedLengths,
+                        compressionMethods,
+                        ...metrics
+                    } = externalPacked;
+                    self.postMessage(
+                        {
+                            type: 'external-result',
+                            value: {
+                                blob,
+                                filenames,
+                                packedOffsets,
+                                packedLengths,
+                                uncompressedLengths,
+                                compressionMethods,
+                                metrics,
+                            },
+                        },
+                        [
+                            packedOffsets.buffer,
+                            packedLengths.buffer,
+                            uncompressedLengths.buffer,
+                            compressionMethods.buffer,
+                        ],
+                    );
+                    return;
+                }
+            }
             self.postMessage({type: 'result', value: null});
             return;
         }

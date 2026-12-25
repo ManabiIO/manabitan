@@ -263,6 +263,10 @@ type McApiSurface = {
         params: void;
         return: void;
     };
+    connectDirectLookupPort: {
+        params: void;
+        return: void;
+    };
     importDictionaryOffscreen: {
         params: {
             archiveContent: Blob;

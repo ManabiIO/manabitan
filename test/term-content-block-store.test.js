@@ -7,9 +7,11 @@
  * (at your option) any later version.
  */
 
+import {readFile} from 'node:fs/promises';
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
-import {ByteBoundedLruCache, TermContentBlockImportSession, TermContentBlockStore, wrapCompressedTermContentBlock} from '../ext/js/dictionary/term-content-block-store.js';
+import {ByteBoundedLruCache, TermContentBlockImportSession, TermContentBlockStore, unpackColumnarContentBlocksToEntries, wrapCompressedTermContentBlock} from '../ext/js/dictionary/term-content-block-store.js';
+import {packColumnarContentBlocksNative} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES, writeCompressedTermContentBlockEnvelope} from '../ext/js/dictionary/term-content-block-envelope.js';
 import {TermContentIntegrityError, TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
 import {encodeRawTermContentBlockReference, encodeRawTermContentCompactBlockReference, RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES} from '../ext/js/dictionary/raw-term-content.js';
@@ -17,6 +19,7 @@ import {beginCompressWrappedTermContentZstdSpansBatch, compressWrappedTermConten
 
 vi.mock('../ext/js/dictionary/zstd-term-content.js', () => ({
     resolveTermContentZstdDictName: () => 'jmdict',
+    prewarmTermContentCompression: vi.fn(),
     compressTermContentZstd: (/** @type {Uint8Array} */ bytes) => Uint8Array.from(bytes),
     compressWrappedTermContentZstdBatch: vi.fn(async (/** @type {Uint8Array[]} */ chunks) => ({
         chunks: chunks.map((bytes) => Uint8Array.from(bytes)),
@@ -1673,18 +1676,18 @@ describe('precompressed term content blocks', () => {
             envelopeMs: 0,
         }, true);
         expect(result).not.toBeNull();
-        expect(result?.contentDictName).toBe('raw-block-v3');
-        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[0]), e0.byteLength, 'raw-block-v3')).toStrictEqual(e0);
-        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[1]), e1.byteLength, 'raw-block-v3')).toStrictEqual(e1);
-        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[2]), e2.byteLength, 'raw-block-v3')).toStrictEqual(e2);
+        expect(result?.contentDictName).toBe('raw-block-v4');
+        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[0]), e0.byteLength, 'raw-block-v4')).toStrictEqual(e0);
+        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[1]), e1.byteLength, 'raw-block-v4')).toStrictEqual(e1);
+        expect(await blockStore.read(/** @type {number} */ (result?.contentOffsets[2]), e2.byteLength, 'raw-block-v4')).toStrictEqual(e2);
         const batch = await blockStore.readDetailedBatch([
-            {contentOffset: /** @type {number} */ (result?.contentOffsets[0]), contentLength: e0.byteLength, contentDictName: 'raw-block-v3'},
-            {contentOffset: /** @type {number} */ (result?.contentOffsets[2]), contentLength: e2.byteLength, contentDictName: 'raw-block-v3'},
+            {contentOffset: /** @type {number} */ (result?.contentOffsets[0]), contentLength: e0.byteLength, contentDictName: 'raw-block-v4'},
+            {contentOffset: /** @type {number} */ (result?.contentOffsets[2]), contentLength: e2.byteLength, contentDictName: 'raw-block-v4'},
         ]);
         expect(batch.map((item) => (item.status === 'ok' ? item.bytes : null))).toStrictEqual([e0, e2]);
     });
 
-    test('keeps raw-block-v3 consistent when a session falls back from precompressed blocks to span appends', async () => {
+    test('keeps raw-block-v4 consistent when a session falls back from precompressed blocks to span appends', async () => {
         const contentStore = new TermContentOpfsStore();
         const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
         const session = blockStore.beginImportSession();
@@ -1704,7 +1707,7 @@ describe('precompressed term content blocks', () => {
             compressMs: 0,
             envelopeMs: 0,
         });
-        expect(first?.contentDictName).toBe('raw-block-v3');
+        expect(first?.contentDictName).toBe('raw-block-v4');
         const e1 = new TextEncoder().encode('fallback-entry-1'.repeat(8));
         const second = await session.appendSpans(
             'JMnedict',
@@ -1713,8 +1716,8 @@ describe('precompressed term content blocks', () => {
             new Uint32Array([e1.byteLength]),
             null,
         );
-        expect(second?.contentDictName).toBe('raw-block-v3');
-        expect(await blockStore.read(/** @type {number} */ (second?.contentOffsets[0]), e1.byteLength, 'raw-block-v3')).toStrictEqual(e1);
+        expect(second?.contentDictName).toBe('raw-block-v4');
+        expect(await blockStore.read(/** @type {number} */ (second?.contentOffsets[0]), e1.byteLength, 'raw-block-v4')).toStrictEqual(e1);
         session.close();
     });
 
@@ -1768,5 +1771,466 @@ describe('precompressed term content blocks', () => {
             compressMs: 0,
             envelopeMs: 0,
         }, true)).rejects.toThrow('length mismatch');
+    });
+
+    test('aliases distant raw-block-v4 offsets into a single 32-bit delta window and preserves raw-block-v3 reads', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const e0 = new TextEncoder().encode('first-chunk-entry-0'.repeat(4));
+        const b0 = wrapCompressedTermContentBlock(e0);
+        const first = await session.appendPrecompressedBlocks('Daijisen', {
+            compressionDictName: null,
+            blockBatches: [b0],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([b0.byteLength]),
+            blockUncompressedLengths: new Uint32Array([e0.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([e0.byteLength]),
+            uncompressedBytes: e0.byteLength,
+            compressedBytes: b0.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        });
+        expect(first?.contentDictName).toBe('raw-block-v4');
+
+        // Append > 64 KiB of filler so the next raw-block-v4 header slot is > 4095 slots away.
+        await contentStore.appendBatch([new Uint8Array(96 * 1024)]);
+
+        const e1 = new TextEncoder().encode('second-chunk-entry-1'.repeat(4));
+        const b1 = wrapCompressedTermContentBlock(e1);
+        const second = await session.appendPrecompressedBlocks('Daijisen', {
+            compressionDictName: null,
+            blockBatches: [b1],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([b1.byteLength]),
+            blockUncompressedLengths: new Uint32Array([e1.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([e1.byteLength]),
+            uncompressedBytes: e1.byteLength,
+            compressedBytes: b1.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        });
+        expect(second?.contentDictName).toBe('raw-block-v4');
+
+        const mixed = new Float64Array([
+            /** @type {number} */ (first?.contentOffsets[0]),
+            /** @type {number} */ (second?.contentOffsets[0]),
+        ]);
+        expect(mixed[1] - mixed[0]).toBeGreaterThan(0xfffffffe);
+        expect(session.needsInlineBlockOffsetAliasing(mixed, 'raw-block-v4')).toBe(true);
+        const aliased = await session.aliasInlineBlockOffsetsIfNeeded(mixed, 'raw-block-v4');
+        expect(aliased).not.toBeNull();
+        const aliasedOffsets = /** @type {{offsets: Float64Array, dictNames: string|(string|null)[]}} */ (aliased).offsets;
+        expect(Math.abs(aliasedOffsets[1] - aliasedOffsets[0])).toBeLessThanOrEqual(0xfffffffe);
+        session.close();
+
+        // Clear caches to verify cold OPFS reads of both aliased headers and backward-compatible raw-block-v3.
+        blockStore.clearCache();
+        expect(await blockStore.read(aliasedOffsets[0], e0.byteLength, 'raw-block-v4')).toStrictEqual(e0);
+        expect(await blockStore.read(aliasedOffsets[1], e1.byteLength, 'raw-block-v4')).toStrictEqual(e1);
+        const batch = await blockStore.readDetailedBatch([
+            {contentOffset: aliasedOffsets[0], contentLength: e0.byteLength, contentDictName: 'raw-block-v4'},
+            {contentOffset: aliasedOffsets[1], contentLength: e1.byteLength, contentDictName: 'raw-block-v4'},
+        ]);
+        expect(batch.map((item) => (item.status === 'ok' ? item.bytes : null))).toStrictEqual([e0, e1]);
+
+        // Verify backward-compatible raw-block-v3 append and read still succeed.
+        const v3Entry = new TextEncoder().encode('legacy-packed-v3-entry'.repeat(4));
+        const v3Result = await blockStore.tryAppend([v3Entry], null, true, true, true, false);
+        expect(v3Result?.contentDictName).toBe('raw-block-v3');
+        blockStore.clearCache();
+        expect(await blockStore.read(/** @type {number} */ (v3Result?.contentOffsets[0]), v3Entry.byteLength, 'raw-block-v3')).toStrictEqual(v3Entry);
+    });
+
+    test('scopes inline aliasing to activeIndexes, converts mixed raw-block-v4 + raw-v6 chunks to raw-block-v2, and leases readContextProvider', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+
+        // Append > 64 KiB of raw content so a subsequent raw-block-v4 offset is > 0xfffffffe away from byte 0.
+        const rawEntry = new TextEncoder().encode('plain-raw-v6-entry-payload');
+        const rawSpans = await contentStore.appendBatch([rawEntry, new Uint8Array(96 * 1024)]);
+        const rawOffset = rawSpans[0].offset;
+
+        const inlineEntry = new TextEncoder().encode('inline-block-v4-entry-payload'.repeat(4));
+        const inlineBlock = wrapCompressedTermContentBlock(inlineEntry);
+        const inlineResult = await session.appendPrecompressedBlocks('MixedDict', {
+            compressionDictName: null,
+            blockBatches: [inlineBlock],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([inlineBlock.byteLength]),
+            blockUncompressedLengths: new Uint32Array([inlineEntry.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([inlineEntry.byteLength]),
+            uncompressedBytes: inlineEntry.byteLength,
+            compressedBytes: inlineBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+        });
+        expect(inlineResult?.contentDictName).toBe('raw-block-v4');
+        const inlineOffset = /** @type {number} */ (inlineResult?.contentOffsets[0]);
+
+        // Split-chunk activeIndexes ignores unresolved 0 slots in the shared dedup table.
+        const splitOffsets = new Float64Array([inlineOffset, 0]);
+        /** @type {(string|null)[]} */
+        const splitDictNames = ['raw-block-v4', /** @type {string|null} */ (/** @type {unknown} */ (void 0))];
+        expect(session.needsInlineBlockOffsetAliasing(splitOffsets, splitDictNames, new Uint32Array([0]))).toBe(false);
+
+        // Mixed raw-block-v4 + raw-v6 converts only raw-block-v4 to raw-block-v2 physical offsets.
+        const mixedOffsets = new Float64Array([rawOffset, inlineOffset]);
+        /** @type {(string|null)[]} */
+        const mixedDictNames = ['raw-v6', 'raw-block-v4'];
+        expect(session.needsInlineBlockOffsetAliasing(mixedOffsets, mixedDictNames)).toBe(true);
+        const remapped = await session.aliasInlineBlockOffsetsIfNeeded(mixedOffsets, mixedDictNames);
+        expect(remapped).not.toBeNull();
+        if (remapped === null) { return; }
+        expect(remapped.offsets[0]).toBe(rawOffset);
+        expect(Array.isArray(remapped.dictNames) ? remapped.dictNames[0] : null).toBe('raw-v6');
+        expect(Array.isArray(remapped.dictNames) ? remapped.dictNames[1] : null).toBe('raw-block-v2');
+        expect(Math.abs(remapped.offsets[1] - remapped.offsets[0])).toBeLessThanOrEqual(0xfffffffe);
+        session.close();
+
+        blockStore.clearCache();
+        expect(await blockStore.read(remapped.offsets[1], inlineEntry.byteLength, 'raw-block-v2')).toStrictEqual(inlineEntry);
+
+        // readPackedBlockHeaderBytes must lease and release _readContextProvider.
+        let leased = 0;
+        let released = 0;
+        const fakeHeader = new Uint8Array(16).fill(0x5a);
+        blockStore.setReadContextProvider(() => {
+            ++leased;
+            return {
+                async readSlice() { return fakeHeader; },
+                async readSlicesDetailed() { return []; },
+                async resolveFrame() { return null; },
+                fork() { throw new Error('unexpected fork'); },
+                release() { ++released; },
+            };
+        });
+        blockStore.clearCache();
+        const readHeader = await blockStore.readPackedBlockHeaderBytes(128);
+        expect(readHeader).toStrictEqual(fakeHeader);
+        expect(leased).toBe(1);
+        expect(released).toBe(1);
+    });
+
+    test('packs, persists, checkpoint-reads, unpacks, and validates corruption on raw-block-v5 (MBC5) columnar blocks', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasmBytes);
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+
+        const encoder = new TextEncoder();
+        const entryCount = 320; // > 256 so 256-entry checkpoints are exercised
+        /** @type {Uint8Array[]} */
+        const rawEntries = [];
+        let totalRawBytes = 0;
+        for (let i = 0; i < entryCount; ++i) {
+            const rules = i % 3 === 0 ? 'v5r' : (i % 3 === 1 ? 'n' : '');
+            const defTags = i % 5 === 0 ? 'n' : 'v5r';
+            const termTags = i % 7 === 0 ? 'P' : '';
+            const glossary = `["entry-${i}-definition-payload-for-columnar-block"]`;
+            const body = encoder.encode(`${rules}\0${defTags}\0${termTags}\0${glossary}`);
+            const entry = new Uint8Array(4 + body.byteLength);
+            entry[0] = 0x4d;
+            entry[1] = 0x42;
+            entry[2] = 0x52;
+            entry[3] = 0x36;
+            entry.set(body, 4);
+            rawEntries.push(entry);
+            totalRawBytes += entry.byteLength;
+        }
+        const source = new Uint8Array(totalRawBytes);
+        const contentMeta = new Uint32Array(entryCount * 4);
+        let cursor = 0;
+        for (let i = 0; i < entryCount; ++i) {
+            source.set(rawEntries[i], cursor);
+            contentMeta[i * 4] = cursor;
+            contentMeta[i * 4 + 1] = rawEntries[i].byteLength;
+            contentMeta[i * 4 + 2] = (i + 1) * 2654435761 >>> 0;
+            contentMeta[i * 4 + 3] = (i + 7) * 2246822519 >>> 0;
+            cursor += rawEntries[i].byteLength;
+        }
+
+        const packed = packColumnarContentBlocksNative(wasm, {
+            source,
+            contentMeta,
+            uniqueRowIndexes: new Uint32Array(0),
+            uniqueCount: entryCount,
+            useUniqueMeta: true,
+            targetBytes: 1024 * 1024,
+        });
+        expect(packed).not.toBeNull();
+        if (packed === null) { return; }
+        expect(packed.blockUncompressedLengths.length).toBe(1);
+
+        // Verify fallback lossless unpacking reproduces every canonical MBR6 entry byte-for-byte.
+        const block0 = packed.packedBuffer.subarray(packed.blockOffsets[0], packed.blockOffsets[0] + packed.blockUncompressedLengths[0]);
+        const unpacked = unpackColumnarContentBlocksToEntries([block0], packed.blockStartIndexes, entryCount);
+        for (let i = 0; i < entryCount; ++i) {
+            expect(unpacked.buffer.subarray(unpacked.offsets[i], unpacked.offsets[i] + unpacked.lengths[i])).toStrictEqual(rawEntries[i]);
+        }
+
+        // Persist as raw-block-v5 through TermContentBlockStore and verify O(1) checkpoint reads.
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const wrappedBlock = wrapCompressedTermContentBlock(block0);
+        const uniqueLengths = new Uint32Array(entryCount).fill(1);
+        const persisted = await session.appendPrecompressedBlocks('jmdict', {
+            compressionDictName: null,
+            blockBatches: [wrappedBlock],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrappedBlock.byteLength]),
+            blockUncompressedLengths: packed.blockUncompressedLengths,
+            blockStartIndexes: packed.blockStartIndexes,
+            uniqueLengths,
+            uniqueHash1s: packed.uniqueHash1s,
+            uniqueHash2s: packed.uniqueHash2s,
+            uncompressedBytes: block0.byteLength,
+            compressedBytes: wrappedBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+            columnarBlocks: true,
+        });
+        session.close();
+        expect(persisted).not.toBeNull();
+        if (persisted === null) { return; }
+        expect(persisted.contentDictName).toBe('raw-block-v5');
+
+        blockStore.clearCache();
+        for (const idx of [0, 1, 127, 255, 256, 257, entryCount - 1]) {
+            expect(await blockStore.read(persisted.contentOffsets[idx], 1, 'raw-block-v5')).toStrictEqual(rawEntries[idx]);
+        }
+        const batch = await blockStore.readDetailedBatch([0, 255, 256, entryCount - 1].map((idx) => ({
+            contentOffset: persisted.contentOffsets[idx],
+            contentLength: 1,
+            contentDictName: 'raw-block-v5',
+        })));
+        expect(batch.map((r) => r.status)).toEqual(['ok', 'ok', 'ok', 'ok']);
+        expect(batch[2].status === 'ok' ? batch[2].bytes : null).toStrictEqual(rawEntries[256]);
+
+        // Corruption rejection checks on unpackColumnarContentBlocksToEntries.
+        const badMagic = new Uint8Array(block0);
+        badMagic[0] ^= 0xff;
+        expect(() => unpackColumnarContentBlocksToEntries([badMagic], packed.blockStartIndexes, entryCount)).toThrow(/invalid/);
+
+        const badStride = new Uint8Array(block0);
+        new DataView(badStride.buffer, badStride.byteOffset, 24).setUint32(20, 128, true);
+        expect(() => unpackColumnarContentBlocksToEntries([badStride], packed.blockStartIndexes, entryCount)).toThrow(/invalid/);
+
+        const truncatedGloss = block0.slice(0, block0.byteLength - 1);
+        expect(() => unpackColumnarContentBlocksToEntries([truncatedGloss], packed.blockStartIndexes, entryCount)).toThrow(/glossary|invalid/);
+
+        // Reject short uniqueRowIndexes when useUniqueMeta is false (prevents OOB WASM read).
+        expect(packColumnarContentBlocksNative(wasm, {
+            source,
+            contentMeta,
+            uniqueRowIndexes: new Uint32Array([0]),
+            uniqueCount: 10,
+            useUniqueMeta: false,
+            targetBytes: 1024 * 1024,
+        })).toBeNull();
+
+        // Reject malformed columnar block where blockUncompressedLengths[b] < countInBlock before any OPFS append.
+        const freshContentStore = new TermContentOpfsStore();
+        let appendCalls = 0;
+        freshContentStore.appendBatchWithDerivedChunks = async () => {
+            ++appendCalls;
+            throw new Error('Unexpected OPFS append');
+        };
+        const freshBlockStore = new TermContentBlockStore(freshContentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const badSession = freshBlockStore.beginImportSession();
+        await expect(badSession.appendPrecompressedBlocks('jmdict', {
+            compressionDictName: null,
+            blockBatches: [wrappedBlock],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrappedBlock.byteLength]),
+            blockUncompressedLengths: new Uint32Array([24]),
+            blockStartIndexes: new Uint32Array([0, 30]),
+            uniqueLengths: new Uint32Array(30).fill(1),
+            uniqueHash1s: new Uint32Array(30),
+            uniqueHash2s: new Uint32Array(30),
+            uncompressedBytes: 24,
+            compressedBytes: wrappedBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+            columnarBlocks: true,
+        })).rejects.toThrow(/geometry is invalid/);
+        badSession.close();
+        expect(appendCalls).toBe(0);
+    });
+
+    test('packColumnarContentBlocksNative does not double-count rawUncompressedBytes on MBC5_MAX_UNIQUE_META split', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasmBytes);
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+        const entryCount = 16385;
+        const encoder = new TextEncoder();
+        const parts = [];
+        let totalBytes = 0;
+        for (let i = 0; i < entryCount; ++i) {
+            const body = encoder.encode(`\0t${i}\0\0["g"]`);
+            const entry = new Uint8Array(4 + body.byteLength);
+            entry[0] = 0x4d;
+            entry[1] = 0x42;
+            entry[2] = 0x52;
+            entry[3] = 0x36;
+            entry.set(body, 4);
+            parts.push(entry);
+            totalBytes += entry.byteLength;
+        }
+        const source = new Uint8Array(totalBytes);
+        const contentMeta = new Uint32Array(entryCount * 4);
+        let cursor = 0;
+        for (let i = 0; i < entryCount; ++i) {
+            const entry = parts[i];
+            source.set(entry, cursor);
+            contentMeta[i * 4 + 0] = cursor;
+            contentMeta[i * 4 + 1] = entry.byteLength;
+            contentMeta[i * 4 + 2] = (i + 1) >>> 0;
+            contentMeta[i * 4 + 3] = (i + 100001) >>> 0;
+            cursor += entry.byteLength;
+        }
+        const packed = packColumnarContentBlocksNative(wasm, {
+            source,
+            contentMeta,
+            uniqueRowIndexes: new Uint32Array(0),
+            uniqueCount: entryCount,
+            useUniqueMeta: true,
+            targetBytes: 16 * 1024 * 1024,
+        });
+        expect(packed).not.toBeNull();
+        if (packed === null) { return; }
+        expect([...packed.blockStartIndexes]).toEqual([0, 16384, 16385]);
+        expect(packed.rawUncompressedBytes).toBe(totalBytes);
+    });
+
+    test('aliasInlineBlockOffsetsIfNeeded aliases mixed raw-block-v5 + non-inline chunks spanning >= 4096 header slots', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        // Create two raw-block-v5 header slots >= 4096 slots (>= 65,536 bytes) apart.
+        const hdr1 = new Uint8Array(16).fill(0x11);
+        const hdr2 = new Uint8Array(16).fill(0x22);
+        const slot1 = await blockStore.appendInlineBlockHeaderAliases([hdr1]);
+        expect(slot1).not.toBeNull();
+        await contentStore.appendBatch([new Uint8Array(70 * 1024)]);
+        const slot2 = await blockStore.appendInlineBlockHeaderAliases([hdr2]);
+        expect(slot2).not.toBeNull();
+        if (slot1 === null || slot2 === null) { return; }
+        expect(slot2 - slot1).toBeGreaterThanOrEqual(4096);
+
+        const off1 = (slot1 * 0x100000) + 5;
+        const off2 = (slot2 * 0x100000) + 7;
+        const mixedOffsets = new Float64Array([off1, 64, off2]);
+        /** @type {(string|null)[]} */
+        const mixedDictNames = ['raw-block-v5', 'raw-v6', 'raw-block-v5'];
+        expect(session.needsInlineBlockOffsetAliasing(mixedOffsets, mixedDictNames)).toBe(true);
+        const remapped = await session.aliasInlineBlockOffsetsIfNeeded(mixedOffsets, mixedDictNames);
+        expect(remapped).not.toBeNull();
+        if (remapped === null) { return; }
+        // Non-inline raw-v6 offset stays untouched; raw-block-v5 offsets are aliased into adjacent slots.
+        expect(remapped.offsets[1]).toBe(64);
+        expect(Math.abs(remapped.offsets[2] - remapped.offsets[0])).toBeLessThanOrEqual(0xfffffffe);
+        expect(Array.isArray(remapped.dictNames) ? remapped.dictNames : null).toEqual(['raw-block-v5', 'raw-v6', 'raw-block-v5']);
+        session.close();
+    });
+
+    test('readDetailedBatch extracts sorted multi-checkpoint, duplicate, and out-of-bounds MBC5 entries accurately', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasmBytes);
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+
+        const encoder = new TextEncoder();
+        const entryCount = 600; // > 2 checkpoints (stride 256)
+        /** @type {Uint8Array[]} */
+        const rawEntries = [];
+        let totalRawBytes = 0;
+        for (let i = 0; i < entryCount; ++i) {
+            const body = encoder.encode(`r${i % 4}\0d${i % 5}\0t${i % 3}\0["batch-entry-${i}"]`);
+            const entry = new Uint8Array(4 + body.byteLength);
+            entry[0] = 0x4d;
+            entry[1] = 0x42;
+            entry[2] = 0x52;
+            entry[3] = 0x36;
+            entry.set(body, 4);
+            rawEntries.push(entry);
+            totalRawBytes += entry.byteLength;
+        }
+        const source = new Uint8Array(totalRawBytes);
+        const contentMeta = new Uint32Array(entryCount * 4);
+        let cursor = 0;
+        for (let i = 0; i < entryCount; ++i) {
+            source.set(rawEntries[i], cursor);
+            contentMeta[i * 4] = cursor;
+            contentMeta[i * 4 + 1] = rawEntries[i].byteLength;
+            contentMeta[i * 4 + 2] = (i + 1) * 2654435761 >>> 0;
+            contentMeta[i * 4 + 3] = (i + 11) * 2246822519 >>> 0;
+            cursor += rawEntries[i].byteLength;
+        }
+        const packed = packColumnarContentBlocksNative(wasm, {
+            source,
+            contentMeta,
+            uniqueRowIndexes: new Uint32Array(0),
+            uniqueCount: entryCount,
+            useUniqueMeta: true,
+            targetBytes: 2 * 1024 * 1024,
+        });
+        expect(packed).not.toBeNull();
+        if (packed === null) { return; }
+        const block0 = packed.packedBuffer.subarray(packed.blockOffsets[0], packed.blockOffsets[0] + packed.blockUncompressedLengths[0]);
+        const wrappedBlock = wrapCompressedTermContentBlock(block0);
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const persisted = await session.appendPrecompressedBlocks('jmdict', {
+            compressionDictName: null,
+            blockBatches: [wrappedBlock],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrappedBlock.byteLength]),
+            blockUncompressedLengths: packed.blockUncompressedLengths,
+            blockStartIndexes: packed.blockStartIndexes,
+            uniqueLengths: new Uint32Array(entryCount).fill(1),
+            uniqueHash1s: packed.uniqueHash1s,
+            uniqueHash2s: packed.uniqueHash2s,
+            uncompressedBytes: block0.byteLength,
+            compressedBytes: wrappedBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+            columnarBlocks: true,
+        });
+        session.close();
+        expect(persisted).not.toBeNull();
+        if (persisted === null) { return; }
+
+        blockStore.clearCache();
+        // Mix reverse order, duplicates, checkpoint boundaries, and an out-of-bounds entry index.
+        const requested = [599, 256, 0, 255, 512, 256, 511, 1, 599, 257];
+        const baseSlotOffset = Math.floor(persisted.contentOffsets[0] / 0x100000) * 0x100000;
+        const batchRequests = requested.map((idx) => ({
+            contentOffset: persisted.contentOffsets[idx],
+            contentLength: 1,
+            contentDictName: 'raw-block-v5',
+        }));
+        batchRequests.push({
+            contentOffset: baseSlotOffset + entryCount + 5,
+            contentLength: 1,
+            contentDictName: 'raw-block-v5',
+        });
+        const results = await blockStore.readDetailedBatch(batchRequests);
+        for (let i = 0; i < requested.length; ++i) {
+            const result = results[i];
+            expect(result.status).toBe('ok');
+            expect(result.status === 'ok' ? result.bytes : null).toStrictEqual(rawEntries[requested[i]]);
+        }
+        expect(results[requested.length].status).toBe('corrupt');
     });
 });

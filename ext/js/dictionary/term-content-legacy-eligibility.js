@@ -18,9 +18,11 @@
 import {
     decodeRawTermContentBlockReference,
     decodeRawTermContentCompactBlockReference,
+    decodeRawTermContentInlineBlockOffset,
     decodeRawTermContentPackedBlockHeader,
     decodeRawTermContentPackedBlockReferenceWord,
     getRawTermContentBlockCompressionDictName,
+    isRawTermContentInlineBlockDictName,
     isRawTermContentPackedBlockDictName,
     RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
@@ -95,26 +97,36 @@ export async function probeLegacyTermContentFrame(source, item, signal, cursor =
         }
         frameOffset = entryContentOffset;
         if (typeof getRawTermContentBlockCompressionDictName(entryContentDictName) !== 'undefined') {
-            const packed = isRawTermContentPackedBlockDictName(entryContentDictName);
-            const compact = !packed && (
+            const inlineBlock = isRawTermContentInlineBlockDictName(entryContentDictName);
+            const packed = !inlineBlock && isRawTermContentPackedBlockDictName(entryContentDictName);
+            const compact = !inlineBlock && !packed && (
                 entryContentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX ||
                 entryContentDictName.startsWith(RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX + ':')
             );
-            const reference = await source.readSlice(entryContentOffset, packed ?
-                RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES :
-                (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES));
             let block;
-            if (packed) {
-                const decodedWord = decodeRawTermContentPackedBlockReferenceWord(reference, entryContentOffset);
-                if (decodedWord === null) {
+            if (inlineBlock) {
+                const decodedInline = decodeRawTermContentInlineBlockOffset(entryContentOffset);
+                if (decodedInline === null) {
                     throw new ZstdFrameInspectionError('Invalid legacy term content block reference');
                 }
-                const headerBytes = await source.readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
-                block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedWord.entryOffset, entryContentLength);
+                const headerBytes = await source.readSlice(decodedInline.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedInline.entryOffset, entryContentLength);
             } else {
-                block = compact ?
-                    decodeRawTermContentCompactBlockReference(reference, entryContentLength) :
-                    decodeRawTermContentBlockReference(reference);
+                const reference = await source.readSlice(entryContentOffset, packed ?
+                    RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES :
+                    (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES));
+                if (packed) {
+                    const decodedWord = decodeRawTermContentPackedBlockReferenceWord(reference, entryContentOffset);
+                    if (decodedWord === null) {
+                        throw new ZstdFrameInspectionError('Invalid legacy term content block reference');
+                    }
+                    const headerBytes = await source.readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                    block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedWord.entryOffset, entryContentLength);
+                } else {
+                    block = compact ?
+                        decodeRawTermContentCompactBlockReference(reference, entryContentLength) :
+                        decodeRawTermContentBlockReference(reference);
+                }
             }
             if (block === null || block.entryLength !== entryContentLength ||
             block.blockCompressedLength <= TERM_CONTENT_BLOCK_ENVELOPE_BYTES) {

@@ -1208,7 +1208,7 @@ function migrateCssSelectorSegment(selector, glossaryRootSelector) {
             const {value, endIndex} = readCssIdentifier(selector, index);
             if (value !== null) {
                 const lower = value.toLowerCase();
-                parts.push(['html', 'body'].includes(lower) ? glossaryRootSelector : `[${STRUCTURED_TAG_ATTR}="${lower}"]`);
+                parts.push(['html', 'body'].includes(lower) ? glossaryRootSelector : `[${STRUCTURED_TAG_ATTR}="${escapeCssString(lower)}"]`);
                 index = endIndex;
                 expectTagName = false;
                 continue;
@@ -1327,7 +1327,7 @@ function scopeCssSelectorSubject(selector, glossaryRootSelector) {
 /**
  * @param {string} stylesheet
  * @param {number} blockStartIndex
- * @returns {number}
+ * @returns {{endIndex: number, unterminatedComment: boolean, unterminatedQuote: string}}
  */
 function findMatchingCssBrace(stylesheet, blockStartIndex) {
     let depth = 0;
@@ -1337,23 +1337,26 @@ function findMatchingCssBrace(stylesheet, blockStartIndex) {
         if (stylesheet.startsWith('/*', index) && quote.length === 0) {
             const commentEnd = stylesheet.indexOf('*/', index + 2);
             if (commentEnd < 0) {
-                return stylesheet.length - 1;
+                return {endIndex: stylesheet.length, unterminatedComment: true, unterminatedQuote: ''};
             }
             index = commentEnd + 1;
             continue;
         }
         if (quote.length > 0) {
             if (character === '\\') {
-                index += 1;
-            } else if (character === quote) {
+                const escape = readCssEscape(stylesheet, index, true);
+                index = (escape !== null ? escape.endIndex : stylesheet.length) - 1;
+            } else if (character === '\n' || character === '\r' || character === '\f' || character === quote) {
                 quote = '';
             }
             continue;
         }
         switch (character) {
-            case '\\':
-                index += 1;
+            case '\\': {
+                const escape = readCssEscape(stylesheet, index);
+                index = (escape !== null ? escape.endIndex : stylesheet.length) - 1;
                 break;
+            }
             case '"':
             case "'":
                 quote = character;
@@ -1362,11 +1365,11 @@ function findMatchingCssBrace(stylesheet, blockStartIndex) {
                 depth += 1;
                 break;
             case '}':
-                if (--depth === 0) { return index; }
+                if (--depth === 0) { return {endIndex: index, unterminatedComment: false, unterminatedQuote: ''}; }
                 break;
         }
     }
-    return stylesheet.length - 1;
+    return {endIndex: stylesheet.length, unterminatedComment: false, unterminatedQuote: quote};
 }
 
 /**
@@ -1418,10 +1421,10 @@ function rewriteCssRuleSelectors(stylesheet, glossaryRootSelector, scopeSelector
             }
             if (quote.length > 0) {
                 if (character === '\\') {
-                    cursor += 2;
+                    cursor = readCssEscape(stylesheet, cursor, true)?.endIndex ?? stylesheet.length;
                     continue;
                 }
-                if (character === quote) { quote = ''; }
+                if (character === '\n' || character === '\r' || character === '\f' || character === quote) { quote = ''; }
                 cursor += 1;
                 continue;
             }
@@ -1448,8 +1451,14 @@ function rewriteCssRuleSelectors(stylesheet, glossaryRootSelector, scopeSelector
                 break;
             } else if (character === '{' && parenDepth === 0 && bracketDepth === 0) {
                 const prelude = stylesheet.slice(preludeStart, cursor);
-                const blockEnd = findMatchingCssBrace(stylesheet, cursor);
+                const {endIndex: blockEnd, unterminatedComment, unterminatedQuote} = findMatchingCssBrace(stylesheet, cursor);
                 let body = stylesheet.slice(cursor + 1, blockEnd);
+                if (unterminatedComment) {
+                    body = `${body}*/`;
+                }
+                if (unterminatedQuote.length > 0) {
+                    body = `${body}${unterminatedQuote}`;
+                }
                 // Ignore punctuation inside comments before splitting selector lists.
                 const stripped = trimCssWhitespace(stripCssCommentsOutsideStrings(prelude));
                 if (stripped.startsWith('@')) {

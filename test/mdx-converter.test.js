@@ -1745,4 +1745,29 @@ describe('convertMdxToArchive', () => {
             color: 'rgb(1, 2, 3)',
         });
     });
+
+    test('terminates CSS strings at unescaped newlines and closes EOF quotes in inline styles', async () => {
+        mockState.mdxFactory = () => ({
+            header: {
+                Title: 'Bad CSS String Dict',
+                Description: '',
+            },
+            entries: [{
+                keyText: 'BadCss',
+                definition: '<style>.a {\n  content: "unterminated;\n}\np { color: red; }</style><p class="a">ok</p>',
+            }],
+        });
+
+        const result = await convertMdxToArchive(
+            'bad-css-string.mdx',
+            {enableAudio: false},
+            new Uint8Array([1]),
+            [],
+        );
+        const zip = await loadArchive(result.archiveContent);
+        const css = await zip.file('styles.css')?.async('string') ?? '';
+        // `p { color: red; }` must be migrated and scoped rather than swallowed into `.a`.
+        expect(css).not.toMatch(/\np\s*\{\s*color:\s*red;\s*\}/);
+        expect(css).toContain('data-sc-class~="a"');
+    });
 });

@@ -344,6 +344,7 @@ describe('First-lookup fast paths', () => {
             warmSlices,
         });
         Reflect.set(database, '_termRecordStore', {
+            getDictionaryHealth: () => ({status: 'healthy'}),
             getByIdsAsync: vi.fn(async () => new Map([[1, {
                 dictionary: 'JMdict',
                 expression: '日本',
@@ -377,5 +378,54 @@ describe('First-lookup fast paths', () => {
         expect(await database._resolveOnlineContentFrame(identity)).toBeNull();
         expect(await database._resolveOnlineContentFrame(identity)).toBeNull();
         expect(getState).toHaveBeenCalledTimes(1);
+    });
+
+    test('_fetchTermRowsByIds handles _termContentStore without isLoadedForRead when direct read returns null', async () => {
+        const database = new DictionaryDatabase();
+        const ensureLoadedForRead = vi.fn(async () => {});
+        const beginDirectReadSession = vi.fn(async () => null);
+        Reflect.set(database, '_termContentStore', {
+            ensureLoadedForRead,
+            beginDirectReadSession,
+            warmSlices: vi.fn(async () => {}),
+        });
+        Reflect.set(database, '_termRecordStore', {
+            getDictionaryHealth: () => ({status: 'healthy'}),
+            getByIdsAsync: vi.fn(async () => new Map([[1, {
+                dictionary: 'JMdict',
+                expression: '日本',
+                reading: 'にほん',
+                expressionReverse: '本日',
+                readingReverse: 'んほに',
+                entryContentOffset: 0,
+                entryContentLength: 12,
+                entryContentDictName: 'raw',
+                score: 0,
+                sequence: 1,
+            }]])),
+        });
+        const expectedRow = /** @type {any} */ ({id: 1, dictionary: 'JMdict', expression: '日本', reading: 'にほん', glossary: ['Japan']});
+        vi.spyOn(database, '_deserializeTermRow').mockResolvedValueOnce(expectedRow);
+
+        const rows = await database._fetchTermRowsByIds([1]);
+        expect(rows.get(1)).toBe(expectedRow);
+        expect(ensureLoadedForRead).toHaveBeenCalledOnce();
+        expect(beginDirectReadSession).toHaveBeenCalledOnce();
+    });
+
+    test('scopes raw-v4 term content cache keys by dictionary and blocks raw-v3/raw-v4 dedup collisions', () => {
+        const database = new DictionaryDatabase();
+        const areCompat = Reflect.get(database, '_areDedupContentDictNamesCompatible').bind(database);
+        expect(areCompat('raw-v3', 'raw-v4')).toBe(false);
+        expect(areCompat('raw-v4', 'raw-v3')).toBe(false);
+        expect(areCompat('raw-v4', 'raw-v4')).toBe(true);
+        expect(areCompat('raw', 'raw-v4')).toBe(false);
+
+        const groupByKey = Reflect.get(database, '_groupTermRecordEntriesByContentCacheKey').bind(database);
+        const groups = groupByKey([
+            [1, {id: 1, dictionary: 'DictA', expression: '語', reading: 'ご', expressionReverse: null, readingReverse: null, score: 0, sequence: null, entryContentOffset: 0, entryContentLength: 24, entryContentDictName: 'raw-v4'}],
+            [2, {id: 2, dictionary: 'DictB', expression: '語', reading: 'ご', expressionReverse: null, readingReverse: null, score: 0, sequence: null, entryContentOffset: 0, entryContentLength: 24, entryContentDictName: 'raw-v4'}],
+        ]);
+        expect(groups).toHaveLength(2);
     });
 });

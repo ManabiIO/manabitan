@@ -33,6 +33,7 @@ export const GROUP_LOCAL_CONTENT_DEDUP_LIMITS = Object.freeze({
  * @property {Uint32Array} hash1s
  * @property {Uint32Array} hash2s
  * @property {Uint32Array} lengths
+ * @property {Uint32Array} bloomLengths
  * @property {number} rawBytes
  * @property {number} possibleDuplicateBytes
  */
@@ -258,7 +259,7 @@ export class GroupLocalContentDedupPolicy {
             return null;
         }
         const token = Object.freeze({});
-        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths: ownedLengths, rawBytes, possibleDuplicateBytes});
+        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths: ownedLengths, bloomLengths: ownedLengths, rawBytes, possibleDuplicateBytes});
         return token;
     }
 
@@ -269,10 +270,11 @@ export class GroupLocalContentDedupPolicy {
      * @param {Uint32Array} hash1s
      * @param {Uint32Array} hash2s
      * @param {Uint32Array} lengths
+     * @param {Uint32Array|null} [rawLengths=null]
      * @returns {object|null}
      * @throws {RangeError} If columns or accumulated byte counts are invalid.
      */
-    preparePrepacked(hash1s, hash2s, lengths) {
+    preparePrepacked(hash1s, hash2s, lengths, rawLengths = null) {
         this._lastRejection = null;
         if (this._global || this._discarded) {
             this._lastRejection = 'global';
@@ -281,6 +283,7 @@ export class GroupLocalContentDedupPolicy {
         const count = lengths.length;
         if (
             count <= 0 || hash1s.length !== count || hash2s.length !== count ||
+            (rawLengths !== null && rawLengths.length !== count) ||
             this._entries + count > this._limits.journalMaxEntries ||
             this._journalBytes + count * 28 > this._limits.journalMaxBytes ||
             this._groups.length >= this._limits.journalMaxGroups
@@ -288,20 +291,21 @@ export class GroupLocalContentDedupPolicy {
             this._lastRejection = 'journal-limit';
             return null;
         }
+        const bloomLengths = rawLengths ?? lengths;
         let rawBytes = 0;
         let possibleDuplicateBytes = 0;
         const wordCount = this._limits.bloomBits >>> 5;
         if (!this._bloomActive) {
             for (let index = 0; index < count; ++index) {
-                rawBytes += lengths[index];
+                rawBytes += bloomLengths[index];
             }
         } else if (this._bloomAccelerator !== null) {
-            ({rawBytes, possibleDuplicateBytes} = this._bloomAccelerator.probe(hash1s, hash2s, lengths));
+            ({rawBytes, possibleDuplicateBytes} = this._bloomAccelerator.probe(hash1s, hash2s, bloomLengths));
         } else if (this._words !== null && wordCount >= 2) {
             const words = this._words;
             const pairMask = (wordCount - 1) & ~1;
             for (let index = 0; index < count; ++index) {
-                const length = lengths[index];
+                const length = bloomLengths[index];
                 rawBytes += length;
                 const first = hash1s[index] ^ Math.imul(length, 0x9e3779b1);
                 const second = hash2s[index] ^ Math.imul(length, 0x85ebca6b);
@@ -317,7 +321,7 @@ export class GroupLocalContentDedupPolicy {
         } else if (this._words !== null) {
             const word = this._words[0];
             for (let index = 0; index < count; ++index) {
-                const length = lengths[index];
+                const length = bloomLengths[index];
                 rawBytes += length;
                 const first = hash1s[index] ^ Math.imul(length, 0x9e3779b1);
                 const step = (hash2s[index] ^ Math.imul(length, 0x85ebca6b)) | 1;
@@ -340,7 +344,7 @@ export class GroupLocalContentDedupPolicy {
             return null;
         }
         const token = Object.freeze({});
-        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths, rawBytes, possibleDuplicateBytes});
+        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths, bloomLengths, rawBytes, possibleDuplicateBytes});
         return token;
     }
 
@@ -372,7 +376,24 @@ export class GroupLocalContentDedupPolicy {
             throw new TypeError('Group-local journal codec is invalid');
         }
         const preparedLengths = prepared.lengths;
+        const preparedBloomLengths = prepared.bloomLengths;
         const sameLengths = lengths === preparedLengths;
+        let matchesBloomLengths = false;
+        if (!sameLengths && preparedBloomLengths !== preparedLengths && count > 0) {
+            if (lengths === preparedBloomLengths) {
+                matchesBloomLengths = true;
+            } else {
+                let matchesPrepared = true;
+                for (let index = 0; index < count; ++index) {
+                    if (lengths[index] !== preparedLengths[index]) {
+                        matchesPrepared = false;
+                        break;
+                    }
+                }
+                matchesBloomLengths = !matchesPrepared;
+            }
+        }
+        const expectedLengths = matchesBloomLengths ? preparedBloomLengths : preparedLengths;
         const adoptOwnedValidatedOffsets = (
             options?.ownedValidatedOffsets === true &&
             offsets instanceof Float64Array &&
@@ -387,15 +408,16 @@ export class GroupLocalContentDedupPolicy {
         if (adoptOwnedValidatedOffsets) {
             // Freshly created, validated Float64Array owned by this journal group.
         } else if (isArrayDictNames) {
+            const copiedFromFloat64 = offsets instanceof Float64Array;
             for (let index = 0; index < count; ++index) {
-                const offset = offsets[index];
-                if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || (!sameLengths && lengths[index] !== preparedLengths[index])) {
+                const offset = copiedFromFloat64 ? ownedOffsets[index] : offsets[index];
+                if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || (!sameLengths && lengths[index] !== expectedLengths[index])) {
                     throw new RangeError('Group-local journal persistence coordinate is invalid');
                 }
                 if (typeof dictNames[index] !== 'string') {
                     throw new TypeError('Group-local journal codec is invalid');
                 }
-                if (!(offsets instanceof Float64Array)) { ownedOffsets[index] = offset; }
+                if (!copiedFromFloat64) { ownedOffsets[index] = offset; }
             }
         } else if (sameLengths) {
             if (offsets instanceof Float64Array) {
@@ -418,14 +440,14 @@ export class GroupLocalContentDedupPolicy {
             if (offsets instanceof Float64Array) {
                 for (let index = 0; index < count; ++index) {
                     const offset = ownedOffsets[index];
-                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || lengths[index] !== preparedLengths[index]) {
+                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || lengths[index] !== expectedLengths[index]) {
                         throw new RangeError('Group-local journal persistence coordinate is invalid');
                     }
                 }
             } else {
                 for (let index = 0; index < count; ++index) {
                     const offset = offsets[index];
-                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || lengths[index] !== preparedLengths[index]) {
+                    if (offset < 0 || ((offset | 0) !== offset && !Number.isSafeInteger(offset)) || lengths[index] !== expectedLengths[index]) {
                         throw new RangeError('Group-local journal persistence coordinate is invalid');
                     }
                     ownedOffsets[index] = offset;
@@ -435,25 +457,32 @@ export class GroupLocalContentDedupPolicy {
         const group = {
             hash1s: prepared.hash1s,
             hash2s: prepared.hash2s,
-            lengths: preparedLengths,
+            lengths: matchesBloomLengths ? preparedBloomLengths : preparedLengths,
             offsets: ownedOffsets,
             dictNames: isArrayDictNames ? [...dictNames] : dictNames,
         };
         const wordCount = this._limits.bloomBits >>> 5;
         const pHash1s = prepared.hash1s;
         const pHash2s = prepared.hash2s;
+        const pBloomLengths = prepared.bloomLengths;
         // All allocations and external reads finish before membership changes.
         if (wordCount >= 2) {
-            if (!this._bloomActive && this._words === null) {
+            if (!this._bloomActive && this._words === null && this._bloomAccelerator === null) {
                 this._bloomAccelerator = acquireNativeBloomAccelerator(wordCount);
             }
             if (this._bloomAccelerator !== null) {
-                this._bloomAccelerator.insert(pHash1s, pHash2s, preparedLengths);
+                try {
+                    this._bloomAccelerator.insert(pHash1s, pHash2s, pBloomLengths);
+                } catch (error) {
+                    this._bloomAccelerator.release();
+                    this._bloomAccelerator = null;
+                    throw error;
+                }
             } else {
                 const words = this._words ?? new Uint32Array(wordCount);
                 const pairMask = (wordCount - 1) & ~1;
                 for (let index = 0; index < count; ++index) {
-                    const length = preparedLengths[index];
+                    const length = pBloomLengths[index];
                     const first = pHash1s[index] ^ Math.imul(length, 0x9e3779b1);
                     const second = pHash2s[index] ^ Math.imul(length, 0x85ebca6b);
                     const wordIndex = (first >>> 5) & pairMask;
@@ -466,7 +495,7 @@ export class GroupLocalContentDedupPolicy {
             const words = this._words ?? new Uint32Array(wordCount);
             let word = words[0];
             for (let index = 0; index < count; ++index) {
-                const length = preparedLengths[index];
+                const length = pBloomLengths[index];
                 const first = pHash1s[index] ^ Math.imul(length, 0x9e3779b1);
                 const step = (pHash2s[index] ^ Math.imul(length, 0x85ebca6b)) | 1;
                 word |= (1 << (first & 31)) | (1 << ((first + step) & 31)) | (1 << ((first + (step << 1)) & 31));

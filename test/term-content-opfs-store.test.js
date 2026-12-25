@@ -220,6 +220,23 @@ describe('TermContentOpfsStore', () => {
         expect(await reopened.readSlice(0, 7)).toStrictEqual(Uint8Array.of(1, 2, 3, 4, 5, 6, 7));
     });
 
+    test('streams appendBlob through the active sync access handle without falling back to a writable stream', async () => {
+        const {store, checkpoint, native, events, readBytes} = await createFirstSyncContentFixture();
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        await store.beginImportSession(checkpoint);
+        const prefix = await store.appendBatch([Uint8Array.of(1, 2, 3)]);
+        const payload = Uint8Array.from({length: 1024}, (_, i) => (i * 17 + 5) & 0xff);
+        const span = await store.appendBlob(new Blob([payload]));
+        expect(prefix).toEqual([{offset: 0, length: 3}]);
+        expect(span).toEqual({offset: 3, length: payload.byteLength});
+        await store.endImportSession();
+        expect(events).toEqual(['acquire', 'flush', 'close']);
+        expect(native.truncate).not.toHaveBeenCalled();
+        const stored = readBytes();
+        expect(stored.subarray(0, 3)).toStrictEqual(Uint8Array.of(1, 2, 3));
+        expect(stored.subarray(3)).toStrictEqual(payload);
+    });
+
     test('rejects extent drift before flush and only restores after definite close', async () => {
         const {store, checkpoint, native, events, readBytes} = await createFirstSyncContentFixture({extentMismatch: true});
         expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
@@ -1413,6 +1430,73 @@ describe('TermContentOpfsStore', () => {
         expect(Reflect.get(store, '_length')).toBe(maxSegmentBytes + 2);
     });
 
+    test.each(['blob', 'uint8array'])('rolls %s writes from a writable segment into a sync-handle segment without losing tail bytes', async (kind) => {
+        const maxSegmentBytes = 128 * 1024 * 1024;
+        /** @type {Uint8Array[]} */
+        const firstWritten = [];
+        const firstWritable = {
+            write: vi.fn(/** @type {(data: Blob|Uint8Array) => Promise<void>} */ (async (data) => {
+                firstWritten.push(data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data));
+            })),
+            close: vi.fn(async () => {}),
+        };
+        /** @type {number[]} */
+        const secondBytes = [];
+        const secondSyncAccess = {
+            getSize: () => secondBytes.length,
+            write: vi.fn((/** @type {Uint8Array} */ bytes, /** @type {{at?: number}} */ options = {}) => {
+                const start = options.at ?? secondBytes.length;
+                for (let i = 0; i < bytes.byteLength; ++i) {
+                    secondBytes[start + i] = bytes[i];
+                }
+                return bytes.byteLength;
+            }),
+            truncate: vi.fn(() => {}),
+            flush: vi.fn(() => {}),
+            close: vi.fn(() => {}),
+        };
+        const firstFileHandle = {createWritable: vi.fn(async () => firstWritable)};
+        const secondFileHandle = {
+            createSyncAccessHandle: vi.fn(async () => secondSyncAccess),
+            getFile: vi.fn(async () => ({size: 0})),
+        };
+        vi.stubGlobal('navigator', {
+            storage: {
+                getDirectory: vi.fn(async () => ({
+                    getFileHandle: vi.fn(async () => secondFileHandle),
+                })),
+            },
+        });
+
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_writable', firstWritable);
+        Reflect.set(store, '_fileHandle', firstFileHandle);
+        Reflect.set(store, '_length', maxSegmentBytes - 2);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle: firstFileHandle,
+            fileLength: maxSegmentBytes - 2,
+            startOffset: 0,
+            readFile: null,
+        }]);
+
+        const payload = Uint8Array.of(10, 20, 30, 40, 50);
+        await Reflect.get(store, '_writeDataToActiveSegments').call(
+            store,
+            kind === 'blob' ? new Blob([payload]) : payload,
+            true,
+        );
+        await Reflect.get(store, '_closeWritable').call(store);
+
+        expect(firstWritten).toEqual([Uint8Array.of(10, 20)]);
+        expect(Uint8Array.from(secondBytes)).toStrictEqual(Uint8Array.of(30, 40, 50));
+        expect(secondSyncAccess.flush).toHaveBeenCalledTimes(1);
+        expect(secondSyncAccess.close).toHaveBeenCalledTimes(1);
+        expect(Reflect.get(store, '_length')).toBe(maxSegmentBytes + 3);
+    });
+
     test('reopens and retries a Blob write when Chromium closes the stream', async () => {
         const closingError = new Error('Cannot write to a closed or closing stream');
         const firstWritable = {write: vi.fn(async () => { throw closingError; })};
@@ -1945,5 +2029,456 @@ describe('TermContentOpfsStore', () => {
         }]);
         await expect(store.warmSlices([{offset: 0, length: file.size}])).rejects.toBe(unexpected);
         expect(Reflect.get(store, '_readPageOperations').size).toBe(0);
+    });
+
+    test('single-chunk first legacy sync write fast path records write metrics', async () => {
+        const store = new TermContentOpfsStore();
+        /** @type {number[]} */
+        const writes = [];
+        const fileHandle = {};
+        let position = 0;
+        const fakeWriter = {
+            get position() { return position; },
+            async writeChunks(/** @type {Uint8Array[]} */ chunks) {
+                for (const c of chunks) {
+                    writes.push(c.byteLength);
+                    position += c.byteLength;
+                }
+            },
+        };
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: 0,
+            startOffset: 0,
+        }]);
+        Reflect.set(store, '_activeSegmentIndex', 0);
+        Reflect.set(store, '_firstLegacySyncWriter', {
+            active: true,
+            fileHandle,
+            writer: fakeWriter,
+        });
+        Reflect.set(store, '_length', 0);
+        const payload = new Uint8Array(128);
+        await /** @type {{_writeDataToActiveSegmentsInternal: (data: Uint8Array, recordMetrics: boolean) => Promise<void>}} */ (/** @type {unknown} */ (store))._writeDataToActiveSegmentsInternal(payload, true);
+        expect(writes).toEqual([128]);
+        const metrics = Reflect.get(store, '_writeDrainMetrics');
+        expect(metrics.writeCallCount).toBe(1);
+        expect(metrics.singleChunkWriteCount).toBe(1);
+        expect(metrics.totalWriteBytes).toBe(128);
+    });
+
+    test('beginDirectReadSession declines while pending, queued, or in-flight writes exist', async () => {
+        const store = new TermContentOpfsStore();
+        const createSyncAccessHandle = vi.fn(async () => ({
+            read: () => 0,
+            getSize: () => 64,
+            close: () => {},
+        }));
+        const fileHandle = {createSyncAccessHandle};
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_length', 64);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: 64,
+            startOffset: 0,
+            readFile: null,
+        }]);
+        for (const field of ['_pendingWriteBytes', '_queuedWriteBytes', '_inFlightWriteBytes']) {
+            Reflect.set(store, field, 16);
+            expect(await store.beginDirectReadSession()).toBeNull();
+            Reflect.set(store, field, 0);
+        }
+        expect(createSyncAccessHandle).not.toHaveBeenCalled();
+    });
+
+    test('_fetchTermRowsByIds does not crash or retry beginDirectReadSession when already loaded', async () => {
+        const db = new DictionaryDatabase();
+        const beginDirectReadSession = vi.fn(async () => { throw new Error('read-only sync access unsupported'); });
+        const ensureLoadedForRead = vi.fn(async () => {});
+        Reflect.set(db, '_termContentStore', {
+            isLoadedForRead: () => true,
+            beginDirectReadSession,
+            ensureLoadedForRead,
+        });
+        const cachedRow = /** @type {import('dictionary-database').DatabaseTermEntryWithId} */ ({
+            id: 1,
+            dictionary: 'Dict',
+            expression: '日本',
+            reading: 'にほん',
+            definitionTags: '',
+            rules: '',
+            score: 0,
+            glossary: ['Japan'],
+            sequence: 1,
+            termTags: '',
+        });
+        Reflect.get(db, '_termRowCache').set(1, cachedRow);
+        const rows = await /** @type {{_fetchTermRowsByIds: (ids: Iterable<number>) => Promise<Map<number, unknown>>}} */ (/** @type {unknown} */ (db))._fetchTermRowsByIds([1]);
+        expect(rows.get(1)).toBe(cachedRow);
+        expect(beginDirectReadSession).toHaveBeenCalledTimes(1);
+        expect(ensureLoadedForRead).toHaveBeenCalledTimes(1);
+    });
+
+    test('_deserializeMediaRow copies SharedArrayBuffer-backed external media into an ArrayBuffer', async () => {
+        const db = new DictionaryDatabase();
+        const shared = new SharedArrayBuffer(4);
+        const sharedView = new Uint8Array(shared);
+        sharedView.set([10, 20, 30, 40]);
+        Reflect.set(db, '_readRetainedTermContentBytes', vi.fn(async () => sharedView));
+        const media = await /** @type {{_deserializeMediaRow: (row: unknown) => Promise<import('dictionary-database').MediaDataArrayBufferContent>}} */ (/** @type {unknown} */ (db))._deserializeMediaRow({
+            dictionary: 'Dict',
+            path: 'img.png',
+            mediaType: 'image/png',
+            width: 0,
+            height: 0,
+            content: new ArrayBuffer(0),
+            contentOffset: 0,
+            contentLength: 4,
+            contentCompressionMethod: 0,
+            contentUncompressedLength: 4,
+        });
+        expect(media.content).toBeInstanceOf(ArrayBuffer);
+        expect([...new Uint8Array(media.content)]).toEqual([10, 20, 30, 40]);
+    });
+
+    test('Uint8Array write crossing segment boundary stays on sync writers without falling back to createWritable', async () => {
+        const store = new TermContentOpfsStore();
+        const seg0Limit = 128 * 1024 * 1024;
+        const seg0Initial = seg0Limit - 16;
+        /** @type {number[]} */
+        const seg0Writes = [];
+        /** @type {number[]} */
+        const seg1Writes = [];
+        let seg0Position = seg0Initial;
+        let seg1Position = 0;
+        let createWritableCalls = 0;
+        const seg0Handle = {
+            createWritable: vi.fn(async () => {
+                ++createWritableCalls;
+                throw new Error('Unexpected createWritable fallback on segment 0');
+            }),
+        };
+        const seg1Handle = {
+            getFile: async () => ({size: 0}),
+            createSyncAccessHandle: async () => ({
+                getSize: () => seg1Position,
+                write: (/** @type {Uint8Array} */ buf, /** @type {{at?: number}} */ opts) => {
+                    expect(opts?.at).toBe(seg1Position);
+                    seg1Writes.push(buf.byteLength);
+                    seg1Position += buf.byteLength;
+                    return buf.byteLength;
+                },
+                flush: () => {},
+                close: () => {},
+            }),
+            createWritable: vi.fn(async () => {
+                ++createWritableCalls;
+                throw new Error('Unexpected createWritable fallback on segment 1');
+            }),
+        };
+        const reservation = {
+            access: {close: () => {}},
+            writer: /** @type {unknown} */ (null),
+            fileHandle: seg0Handle,
+            active: true,
+            released: false,
+            releaseError: null,
+        };
+        const fakeSeg0Writer = {
+            get position() { return seg0Position; },
+            async writeChunks(/** @type {Uint8Array[]} */ chunks) {
+                for (const c of chunks) {
+                    seg0Writes.push(c.byteLength);
+                    seg0Position += c.byteLength;
+                }
+            },
+            async close() { reservation.released = true; },
+            async abort() { reservation.released = true; },
+        };
+        reservation.writer = fakeSeg0Writer;
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle: seg0Handle,
+            fileLength: seg0Initial,
+            startOffset: 0,
+            readFile: null,
+        }]);
+        Reflect.set(store, '_activeSegmentIndex', 0);
+        Reflect.set(store, '_length', seg0Initial);
+        Reflect.set(store, '_firstLegacySyncWriter', reservation);
+        Reflect.set(store, '_getStorageDirectory', async () => ({
+            getFileHandle: async () => seg1Handle,
+        }));
+        const payload = new Uint8Array(40);
+        await /** @type {{_writeDataToActiveSegmentsInternal: (data: Uint8Array, recordMetrics: boolean) => Promise<void>}} */ (/** @type {unknown} */ (store))._writeDataToActiveSegmentsInternal(payload, true);
+        expect(seg0Writes).toEqual([16]);
+        expect(seg1Writes).toEqual([24]);
+        expect(createWritableCalls).toBe(0);
+    });
+
+    test('_runMutationExclusive awaits and closes in-flight direct read handle opens and blocks concurrent direct sessions', async () => {
+        const store = new TermContentOpfsStore();
+        const openGate = deferPromise();
+        const closeHandle = vi.fn();
+        const fakeAccess = {
+            getSize: () => 64,
+            read: () => 64,
+            close: closeHandle,
+        };
+        const fileHandle = {
+            createSyncAccessHandle: vi.fn(async () => {
+                await openGate.promise;
+                return fakeAccess;
+            }),
+        };
+        Reflect.set(store, '_fileHandle', fileHandle);
+        Reflect.set(store, '_length', 64);
+        Reflect.set(store, '_loadedForRead', true);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle,
+            fileLength: 64,
+            startOffset: 0,
+            readFile: null,
+        }]);
+
+        const directSessionPromise = store.beginDirectReadSession();
+        await vi.waitFor(() => expect(fileHandle.createSyncAccessHandle).toHaveBeenCalledTimes(1));
+
+        let callbackEntered = false;
+        let closeCountBeforeCallback = -1;
+        /** @type {(() => void)|null} */
+        let concurrentSession = () => {};
+        const mutationPromise = /** @type {{_runMutationExclusive: (cb: () => Promise<void>) => Promise<void>}} */ (/** @type {unknown} */ (store))
+            ._runMutationExclusive(async () => {
+                callbackEntered = true;
+                closeCountBeforeCallback = closeHandle.mock.calls.length;
+                concurrentSession = await store.beginDirectReadSession();
+            });
+
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+        expect(callbackEntered).toBe(false);
+
+        openGate.resolve(void 0);
+        await mutationPromise;
+        expect(await directSessionPromise).toBeNull();
+        expect(callbackEntered).toBe(true);
+        expect(closeCountBeforeCallback).toBe(1);
+        expect(concurrentSession).toBeNull();
+        expect(fileHandle.createSyncAccessHandle).toHaveBeenCalledTimes(1);
+    });
+
+    test('sticky _queuedWriteError does not deadlock prepare() or activateCommittedRoot() on recovery', async () => {
+        const store = new TermContentOpfsStore();
+        Reflect.set(store, '_queuedWriteError', new Error('transient close error'));
+        Reflect.set(store, '_hasStorageDirectoryApi', () => false);
+
+        await expect(store.prepare()).resolves.toBeUndefined();
+        expect(Reflect.get(store, '_queuedWriteError')).toBeNull();
+
+        Reflect.set(store, '_queuedWriteError', new Error('transient close error 2'));
+        await expect(store.activateCommittedRoot({storageEpoch: 1, logicalHighWater: 128})).resolves.toBeUndefined();
+        expect(Reflect.get(store, '_queuedWriteError')).toBeNull();
+        expect(store.getLogicalLength()).toBe(128);
+
+        store.detachCommittedRoot();
+        expect(Reflect.get(store, '_committedRoot')).toBeNull();
+    });
+
+    test('prepare() aborts stale errored sync/async writers without re-poisoning _queuedWriteError and detachCommittedRoot() cleans up open writers', async () => {
+        const store = new TermContentOpfsStore();
+        const abortSync = vi.fn(async () => {
+            reservation.released = true;
+            throw new Error('stale sync failure');
+        });
+        const closeSync = vi.fn(async () => { throw new Error('must not commit close on reopen'); });
+        const reservation = {
+            writer: {abort: abortSync, close: closeSync},
+            released: false,
+            releaseError: null,
+        };
+        const abortWritable = vi.fn(async () => {});
+        const closeWritable = vi.fn(async () => {});
+        Reflect.set(store, '_firstLegacySyncWriter', reservation);
+        Reflect.set(store, '_writable', {abort: abortWritable, close: closeWritable});
+        Reflect.set(store, '_queuedWriteError', new Error('stale failure'));
+        Reflect.set(store, '_hasStorageDirectoryApi', () => false);
+
+        await expect(store.prepare()).resolves.toBeUndefined();
+        expect(abortSync).toHaveBeenCalledOnce();
+        expect(closeSync).not.toHaveBeenCalled();
+        expect(abortWritable).toHaveBeenCalledOnce();
+        expect(closeWritable).not.toHaveBeenCalled();
+        expect(Reflect.get(store, '_firstLegacySyncWriter')).toBeNull();
+        expect(Reflect.get(store, '_writable')).toBeNull();
+        expect(Reflect.get(store, '_queuedWriteError')).toBeNull();
+
+        // detachCommittedRoot() must abort open writers on _mutationQueue and clear import/error state.
+        await store.activateCommittedRoot({storageEpoch: 2, logicalHighWater: 64});
+        let detachAbortFinished = false;
+        const detachAbortWritable = vi.fn(async () => {
+            await new Promise((resolve) => { setTimeout(resolve, 10); });
+            detachAbortFinished = true;
+        });
+        const detachAbortSync = vi.fn(async () => {
+            detachRes.released = true;
+        });
+        const detachRes = {
+            writer: {abort: detachAbortSync, close: vi.fn()},
+            released: false,
+            releaseError: null,
+        };
+        Reflect.set(store, '_writable', {abort: detachAbortWritable, close: vi.fn()});
+        Reflect.set(store, '_firstLegacySyncWriter', detachRes);
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_queuedWriteError', new Error('arena error'));
+
+        store.detachCommittedRoot();
+        expect(Reflect.get(store, '_writable')).toBeNull();
+        expect(Reflect.get(store, '_importSessionActive')).toBe(false);
+        expect(Reflect.get(store, '_queuedWriteError')).toBeNull();
+        // An immediate prepare() must wait for the detached handle abort on _mutationQueue.
+        await store.prepare();
+        expect(detachAbortFinished).toBe(true);
+        expect(detachAbortWritable).toHaveBeenCalledOnce();
+        expect(detachAbortSync).toHaveBeenCalledOnce();
+    });
+
+    test('detachCommittedRoot() cleans up legacy open writers and aborts a suspended reopen racing with detach', async () => {
+        const store = new TermContentOpfsStore();
+        const legacyAbortWritable = vi.fn(async () => {});
+        const legacyAbortSync = vi.fn(async () => { legacyRes.released = true; });
+        const legacyRes = {
+            writer: {abort: legacyAbortSync, close: vi.fn()},
+            released: false,
+            releaseError: null,
+        };
+        Reflect.set(store, '_committedRoot', null);
+        Reflect.set(store, '_writable', {abort: legacyAbortWritable, close: vi.fn()});
+        Reflect.set(store, '_firstLegacySyncWriter', legacyRes);
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_hasStorageDirectoryApi', () => false);
+
+        store.detachCommittedRoot();
+        expect(Reflect.get(store, '_writable')).toBeNull();
+        expect(Reflect.get(store, '_firstLegacySyncWriter')).toBeNull();
+        expect(Reflect.get(store, '_importSessionActive')).toBe(false);
+        await store.prepare();
+        expect(legacyAbortWritable).toHaveBeenCalledOnce();
+        expect(legacyAbortSync).toHaveBeenCalledOnce();
+
+        // A suspended _reopenWritableAtActiveSegmentOffset() resuming after detach must abort its new stream.
+        /** @type {(value: unknown) => void} */
+        let resolveCreateWritable = () => {};
+        const racedAbort = vi.fn(async () => {});
+        const racedStream = {seek: vi.fn(async () => {}), abort: racedAbort, close: vi.fn(async () => {})};
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle: {
+                createWritable: vi.fn(() => new Promise((resolve) => { resolveCreateWritable = resolve; })),
+            },
+            fileLength: 16,
+            startOffset: 0,
+            readFile: null,
+        }]);
+        const reopen = Reflect.get(store, '_reopenWritableAtActiveSegmentOffset').call(store);
+        store.detachCommittedRoot();
+        resolveCreateWritable(racedStream);
+        await expect(reopen).rejects.toThrow(/detached while reopening writable stream/);
+        expect(racedAbort).toHaveBeenCalledOnce();
+        expect(Reflect.get(store, '_writable')).toBeNull();
+    });
+
+    test('reset() aborts the newly opened writable stream if truncate(0) fails', async () => {
+        const store = new TermContentOpfsStore();
+        const truncateError = new Error('truncate I/O failure');
+        const abort = vi.fn(async () => {});
+        const close = vi.fn(async () => {});
+        const mockRoot = {
+            getFileHandle: vi.fn(async () => ({
+                createWritable: vi.fn(async () => ({
+                    truncate: vi.fn(async () => { throw truncateError; }),
+                    abort,
+                    close,
+                })),
+            })),
+        };
+        Reflect.set(store, '_hasStorageDirectoryApi', () => true);
+        Reflect.set(store, '_getStorageDirectory', async () => mockRoot);
+        Reflect.set(store, '_segmentStates', []);
+
+        await expect(store.reset()).rejects.toBe(truncateError);
+        expect(abort).toHaveBeenCalledWith(truncateError);
+        expect(close).not.toHaveBeenCalled();
+    });
+
+    test('detachCommittedRoot during a queued write prevents reopening/leaking a writable and clears session state', async () => {
+        const store = new TermContentOpfsStore();
+        let createWritableCount = 0;
+        const staleAbort = vi.fn(async () => {});
+        const leakedAbort = vi.fn(async () => {});
+        /** @type {() => void} */
+        let releaseWrite = () => {};
+        const mockFileHandle = {
+            createWritable: vi.fn(async () => {
+                ++createWritableCount;
+                const id = createWritableCount;
+                if (id === 1) {
+                    return {
+                        seek: vi.fn(async () => {}),
+                        write: vi.fn(() => new Promise((resolve) => {
+                            releaseWrite = () => { resolve(void 0); };
+                        })),
+                        abort: staleAbort,
+                        close: vi.fn(async () => {}),
+                    };
+                }
+                return {
+                    seek: vi.fn(async () => {}),
+                    write: vi.fn(async () => {}),
+                    abort: leakedAbort,
+                    close: vi.fn(async () => {}),
+                };
+            }),
+        };
+        Reflect.set(store, '_fileHandle', mockFileHandle);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle: mockFileHandle,
+            fileLength: 0,
+            startOffset: 0,
+        }]);
+        Reflect.set(store, '_writable', await mockFileHandle.createWritable());
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_writeCoalesceTargetBytes', 4);
+        Reflect.set(store, '_queuedWriteChunks', [new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6, 7, 8])]);
+        Reflect.set(store, '_queuedWriteBytes', 8);
+
+        const drainPromise = store._drainQueuedWrites();
+        await Promise.resolve();
+        await Promise.resolve();
+        store.detachCommittedRoot();
+        releaseWrite();
+        await drainPromise.catch(() => {});
+        expect(createWritableCount).toBe(1);
+        expect(Reflect.get(store, '_writable')).toBeNull();
+
+        // Early-return path with no open writers must still clear session/pending state.
+        const idleStore = new TermContentOpfsStore();
+        Reflect.set(idleStore, '_importSessionActive', true);
+        Reflect.set(idleStore, '_pendingWriteBytes', 16);
+        idleStore.detachCommittedRoot();
+        expect(Reflect.get(idleStore, '_importSessionActive')).toBe(false);
+        expect(Reflect.get(idleStore, '_pendingWriteBytes')).toBe(0);
     });
 });

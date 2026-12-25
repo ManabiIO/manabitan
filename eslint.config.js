@@ -70,6 +70,7 @@ const manabitanHeaderFiles = [
     'ext/js/dictionary/term-content-frame-codec-worker-owner.js',
     'ext/js/dictionary/term-content-frame-codec-worker.js',
     'ext/js/background/term-content-optimization-control.js',
+    'ext/js/background/import-response-port-relay.js',
     'dev/bin/build-zstd-trainer-wasm.js',
     'ext/js/comm/dictionary-import-owner-client.js',
     'ext/js/dictionary/dictionary-zip-read-scope.js',

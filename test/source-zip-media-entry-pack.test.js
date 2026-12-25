@@ -9,8 +9,8 @@ import {readFile} from 'node:fs/promises'
 import {crc32, deflateRawSync} from 'node:zlib'
 import {beforeAll, describe, expect, test, vi} from 'vitest'
 import {createGenerationMediaIndex} from '../ext/js/dictionary/dictionary-generation-media-store.js'
-import {preparePackedSourceZipMedia, preparePackedSourceZipMediaEntries, preparePackedSourceZipMediaIndex} from '../ext/js/dictionary/source-zip-media-pack.js'
-import {setTermBankWasmModule} from '../ext/js/dictionary/term-bank-wasm-parser.js'
+import {preparePackedSourceZipMedia, preparePackedSourceZipMediaEntries, preparePackedSourceZipMediaIndex, preparePackedSourceZipMediaPathIndex} from '../ext/js/dictionary/source-zip-media-pack.js'
+import {setTermBankWasmModule, validateAndPackCompressedZipMediaBatchWasm} from '../ext/js/dictionary/term-bank-wasm-parser.js'
 import {RawZipPayloadReader} from '../ext/js/dictionary/term-bank-source-pipeline.js'
 
 /** @typedef {Parameters<typeof preparePackedSourceZipMediaEntries>[1][number]} ZipEntry */
@@ -116,7 +116,7 @@ describe('direct source ZIP media entries', () => {
         for (const file of files) { Object.freeze(file) }
         Object.freeze(files)
         const indexed = await preparePackedSourceZipMediaIndex(archive, files, new RawZipPayloadReader(archive), () => {})
-        if (indexed === null) { throw new Error('Expected directly indexed source media') }
+        if (indexed === null || indexed.blob === null) { throw new Error('Expected directly indexed source media') }
         expect(indexed).not.toHaveProperty('records')
         expect(indexed.plan).toEqual(createGenerationMediaIndex(packed.records, packed.blob.size))
         expect(archive.ranges).toEqual(ranges)
@@ -150,7 +150,7 @@ describe('direct source ZIP media entries', () => {
                 streamed.push({offset, blob})
             },
         )
-        if (indexed === null) { throw new Error('Expected directly indexed source media') }
+        if (indexed === null || indexed.blob === null) { throw new Error('Expected directly indexed source media') }
         expect(streamed).toHaveLength(1)
         expect(events[0]).toBe('stage')
         expect(events[1]).toBe('read')
@@ -368,5 +368,140 @@ describe('direct source ZIP media entries', () => {
         const {archive, files} = fixture()
         expect(await prepare(/** @type {'entries'|'requirements'} */ (mode), archive, files.slice(1))).toBeNull()
         expect(archive.ranges).toEqual([])
+    })
+
+    test('builds a v3 sorted-path media index for mixed subdirectories, mixed extensions, and 28-byte local extra fields', async () => {
+        const count = 2048
+        const extraLen = 28
+        // Use high-entropy 1024-byte image payload so header + 28B extra stays well below 12.5% range overhead.
+        const rawImage = Uint8Array.from({length: 1024}, (_, i) => ((i * 73) ^ (i >>> 3) ^ ((i * i) & 0xff)) & 0xff)
+        const rawImageCrc = crc32(rawImage)
+        const deflated = new Uint8Array(deflateRawSync(rawImage))
+        /** @type {BlobPart[]} */
+        const parts = []
+        /** @type {ZipEntry[]} */
+        const files = []
+        let offset = 0
+        for (let i = 0; i < count; ++i) {
+            const filename = i % 3 === 0 ?
+                `images/gaiji/g${String(i).padStart(5, '0')}.gif` :
+                `images/ref/r${String(i).padStart(5, '0')}.webp`
+            const rawFilename = encoder.encode(filename)
+            const method = i % 2 === 0 ? 0 : 8
+            const payload = method === 0 ? rawImage : deflated
+            const header = new Uint8Array(30 + rawFilename.length + extraLen)
+            const view = new DataView(header.buffer)
+            view.setUint32(0, 0x04034b50, true)
+            view.setUint16(8, method, true)
+            view.setUint16(26, rawFilename.length, true)
+            view.setUint16(28, extraLen, true)
+            header.set(rawFilename, 30)
+            files.push(/** @type {ZipEntry} */ (/** @type {unknown} */ ({
+                filename,
+                rawFilename,
+                offset,
+                compressionMethod: method,
+                signature: rawImageCrc,
+                compressedSize: payload.length,
+                uncompressedSize: rawImage.length,
+                encrypted: false,
+            })))
+            parts.push(header, payload)
+            offset += header.length + payload.length
+        }
+        const archive = new SparseMediaArchive(parts)
+        const onRangeReady = vi.fn()
+        const indexed = await preparePackedSourceZipMediaPathIndex(archive, files, new RawZipPayloadReader(archive), () => {}, onRangeReady, void 0, true, 4)
+        expect(indexed).not.toBeNull()
+        if (indexed === null || indexed.blob === null) { return }
+        expect(indexed.plan.descriptor.version).toBe(3)
+        expect(indexed.plan.descriptor.count).toBe(count)
+        expect(indexed.plan.descriptor.slotCount).toBe(count)
+        expect(indexed.plan.descriptor.dataBytes).toBe(indexed.blob.size)
+        expect(onRangeReady).toHaveBeenCalled()
+
+        // Media v3 on (32 MiB, 128 MiB] archives must also succeed without
+        // onRangeReady and when a helper slice returns null mid-stream.
+        const indexedNoRange = await preparePackedSourceZipMediaPathIndex(archive, files, new RawZipPayloadReader(archive), () => {})
+        expect(indexedNoRange).not.toBeNull()
+        expect(indexedNoRange?.plan.descriptor).toEqual(indexed.plan.descriptor)
+
+        const emittedIntervals = /** @type {Array<{start: number, end: number}>} */ ([])
+        const indexedFallback = await preparePackedSourceZipMediaPathIndex(
+            archive,
+            files,
+            new RawZipPayloadReader(archive),
+            () => {},
+            (_geometry, rangeOffset, rangeData) => {
+                const len = rangeData instanceof Uint8Array ? rangeData.byteLength : rangeData.size
+                emittedIntervals.push({start: rangeOffset, end: rangeOffset + len})
+            },
+            async () => null,
+            true,
+            2,
+        )
+        expect(indexedFallback).not.toBeNull()
+        expect(indexedFallback?.plan.descriptor).toEqual(indexed.plan.descriptor)
+        emittedIntervals.sort((a, b) => a.start - b.start)
+        let cursor = 0
+        for (const interval of emittedIntervals) {
+            expect(interval.start).toBe(cursor)
+            cursor = interval.end
+        }
+        expect(cursor).toBe(indexed.blob.size)
+    })
+
+    test('validateAndPackCompressedZipMediaBatchWasm packs store, promotes bloated deflate, preserves tight deflate, supports staging buffers, and rejects bad CRC32', async () => {
+        const storedRaw = Uint8Array.from({length: 64}, (_, i) => (i * 37) & 0xff)
+        // High-entropy payload where raw DEFLATE is strictly larger than raw bytes
+        const bloatedRaw = Uint8Array.from({length: 128}, (_, i) => ((i * 73) ^ (i >>> 1) ^ 0xa5) & 0xff)
+        const bloatedDeflate = new Uint8Array(deflateRawSync(bloatedRaw))
+        expect(bloatedDeflate.byteLength).toBeGreaterThan(bloatedRaw.byteLength)
+        // Highly repetitive payload where raw DEFLATE is strictly smaller than raw bytes
+        const tightRaw = new Uint8Array(256).fill(0x41)
+        const tightDeflate = new Uint8Array(deflateRawSync(tightRaw))
+        expect(tightDeflate.byteLength).toBeLessThan(tightRaw.byteLength)
+
+        const sources = [
+            {
+                bytes: storedRaw,
+                compressionMethod: /** @type {const} */ (0),
+                compressedSize: storedRaw.byteLength,
+                uncompressedSize: storedRaw.byteLength,
+                signature: crc32(storedRaw) >>> 0,
+            },
+            {
+                bytes: bloatedDeflate,
+                compressionMethod: /** @type {const} */ (8),
+                compressedSize: bloatedDeflate.byteLength,
+                uncompressedSize: bloatedRaw.byteLength,
+                signature: crc32(bloatedRaw) >>> 0,
+            },
+            {
+                bytes: tightDeflate,
+                compressionMethod: /** @type {const} */ (8),
+                compressedSize: tightDeflate.byteLength,
+                uncompressedSize: tightRaw.byteLength,
+                signature: crc32(tightRaw) >>> 0,
+            },
+        ]
+
+        const expectedLen = storedRaw.byteLength + bloatedRaw.byteLength + tightDeflate.byteLength
+        const direct = await validateAndPackCompressedZipMediaBatchWasm(sources)
+        expect(direct.compactBytes).toBe(expectedLen)
+        expect(direct.bytes.byteLength).toBe(expectedLen)
+        expect(direct.bytes.subarray(0, storedRaw.byteLength)).toStrictEqual(storedRaw)
+        expect(direct.bytes.subarray(storedRaw.byteLength, storedRaw.byteLength + bloatedRaw.byteLength)).toStrictEqual(bloatedRaw)
+        expect(direct.bytes.subarray(storedRaw.byteLength + bloatedRaw.byteLength)).toStrictEqual(tightDeflate)
+
+        const staging = new Uint8Array(new ArrayBuffer(expectedLen + 32))
+        staging.fill(0xee)
+        const staged = await validateAndPackCompressedZipMediaBatchWasm(sources, staging, 16)
+        expect(staged.bytes.buffer).toBe(staging.buffer)
+        expect(staged.bytes.byteOffset).toBe(16)
+        expect(staged.bytes).toStrictEqual(direct.bytes)
+
+        const badSources = sources.map((s, i) => (i === 1 ? {...s, signature: (s.signature ^ 1) >>> 0} : s))
+        await expect(validateAndPackCompressedZipMediaBatchWasm(badSources)).rejects.toThrow(/CRC32/)
     })
 })

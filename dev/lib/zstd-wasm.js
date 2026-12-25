@@ -39,6 +39,8 @@ const ZSTD_RESET_SESSION_AND_PARAMETERS = 3;
 const ZSTD_C_COMPRESSION_LEVEL = 100;
 const ZSTD_C_HASH_LOG = 102;
 const ZSTD_C_MIN_MATCH = 105;
+const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
+const LARGE_LEVEL1_HASH_LOG = 14;
 const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
 
@@ -220,11 +222,13 @@ function getOrCreateDDict(module, dictionary) {
  * @param {number} context
  * @param {{configuredFastLevel: number}} buffers
  * @param {number} level
+ * @param {number} [sourceBytes=0]
  * @returns {boolean}
  */
-function configureFastDictlessContext(module, context, buffers, level) {
+function configureFastDictlessContext(module, context, buffers, level, sourceBytes = 0) {
+    const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     if (
-        level > -1 ||
+        (level > -1 && !capLargeLevel1) ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
         typeof module._ZSTD_CCtx_setParameter !== 'function' ||
         typeof module._ZSTD_compress2 !== 'function'
@@ -232,19 +236,20 @@ function configureFastDictlessContext(module, context, buffers, level) {
         buffers.configuredFastLevel = 0;
         return false;
     }
-    if (buffers.configuredFastLevel === level) {
+    const configKey = capLargeLevel1 ? 1001 : level;
+    if (buffers.configuredFastLevel === configKey) {
         return true;
     }
     if (
         module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) !== 0 ||
         module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) !== 0 ||
-        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, FAST_BLOCK_HASH_LOG)) !== 0 ||
-        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) !== 0
+        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) !== 0 ||
+        (!capLargeLevel1 && module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) !== 0)
     ) {
         buffers.configuredFastLevel = 0;
         return false;
     }
-    buffers.configuredFastLevel = level;
+    buffers.configuredFastLevel = configKey;
     return true;
 }
 
@@ -405,7 +410,7 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
     if (prefixBytes > 0 && !writeBlockEnvelope) {
         module.HEAPU8.fill(0, buffers.destination, buffers.destination + prefixBytes);
     }
-    const useFastCompress2 = useCompressCCtx && configureFastDictlessContext(module, context, buffers, level);
+    const useFastCompress2 = useCompressCCtx && configureFastDictlessContext(module, context, buffers, level, content.byteLength);
     if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
     let size;
     if (cdict !== 0) {
@@ -970,12 +975,6 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
             frameSource = source + TERM_CONTENT_BLOCK_ENVELOPE_BYTES;
             frameLength = content.byteLength - TERM_CONTENT_BLOCK_ENVELOPE_BYTES;
         }
-        const frameSizeValue = module._ZSTD_getFrameContentSize(frameSource, frameLength);
-        const frameSize = typeof frameSizeValue === 'bigint' ? Number(frameSizeValue) : frameSizeValue;
-        const outputSize = frameSize < 0 ? defaultHeapSize : frameSize;
-        if (!Number.isSafeInteger(outputSize) || outputSize <= 0) {
-            throw new Error(`Invalid Zstd frame content size: ${frameSizeValue}`);
-        }
         if (
             maxOutputSize !== null &&
             (
@@ -985,25 +984,51 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
         ) {
             throw new RangeError(`Invalid Zstd output limit: ${String(maxOutputSize)}`);
         }
+        const frameSizeValue = /** @type {bigint|number} */ (module._ZSTD_getFrameContentSize(frameSource, frameLength));
+        if (frameSizeValue === -2n || frameSizeValue === -2) {
+            throw new Error(`Invalid Zstd frame content size: ${frameSizeValue}`);
+        }
+        const isUnknownSize = frameSizeValue === -1n || frameSizeValue === -1;
+        if (!isUnknownSize && (typeof frameSizeValue === 'bigint' ? frameSizeValue < 0n : frameSizeValue < 0)) {
+            if (maxOutputSize !== null) {
+                throw new RangeError(
+                    `Zstd frame output size exceeds configured output limit ${maxOutputSize}`,
+                );
+            }
+            throw new Error(`Invalid Zstd frame content size: ${frameSizeValue}`);
+        }
+        let outputSize;
+        if (isUnknownSize) {
+            if (!Number.isSafeInteger(defaultHeapSize) || defaultHeapSize <= 0) {
+                throw new Error(`Invalid Zstd frame content size: ${frameSizeValue}`);
+            }
+            outputSize = maxOutputSize !== null ? Math.min(defaultHeapSize, maxOutputSize) : defaultHeapSize;
+        } else {
+            outputSize = typeof frameSizeValue === 'bigint' ? Number(frameSizeValue) : frameSizeValue;
+            if (!Number.isSafeInteger(outputSize) || outputSize < 0) {
+                throw new Error(`Invalid Zstd frame content size: ${frameSizeValue}`);
+            }
+        }
         if (maxOutputSize !== null && outputSize > maxOutputSize) {
             throw new RangeError(
                 `Zstd frame output size ${outputSize} exceeds configured output limit ${maxOutputSize}`,
             );
         }
+        const allocSize = outputSize === 0 ? 1 : outputSize;
         let destination = 0;
         let ownsDestination = false;
-        if (buffers !== null && outputSize <= MAX_RETAINED_DECODE_BUFFER_BYTES) {
-            if (buffers.destinationCapacity < outputSize) {
+        if (buffers !== null && allocSize <= MAX_RETAINED_DECODE_BUFFER_BYTES) {
+            if (buffers.destinationCapacity < allocSize) {
                 if (buffers.destination !== 0) { module._free(buffers.destination); }
                 buffers.destination = 0;
                 buffers.destinationCapacity = 0;
-                buffers.destination = module._malloc(outputSize);
+                buffers.destination = module._malloc(allocSize);
                 if (buffers.destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
-                buffers.destinationCapacity = outputSize;
+                buffers.destinationCapacity = allocSize;
             }
             destination = buffers.destination;
         } else {
-            destination = module._malloc(outputSize);
+            destination = module._malloc(allocSize);
             if (destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
             ownsDestination = true;
         }

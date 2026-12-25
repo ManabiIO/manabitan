@@ -16,7 +16,7 @@
  */
 
 import {hashTermKeyByteRange} from './term-key-hash.js';
-import {decodeCompressedLookupKeys, V9_FLAG_ZSTD_BASE_COLUMNS, V9_FLAG_ZSTD_KEYS} from './term-lookup-index.js';
+import {decodeCompressedLookupKeys, V9_FLAG_SORTED_FC_KEYS, V9_FLAG_ZSTD_BASE_COLUMNS, V9_FLAG_ZSTD_KEYS} from './term-lookup-index.js';
 
 export const MIN_EXACT_LOOKUP_SOURCE_BYTES = 128 * 1024 * 1024;
 
@@ -75,7 +75,13 @@ export function buildTermLookupFilter(hashes) {
         words[1 + word] |= maskTable[hash >>> 20];
         const h2 = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b) >>> 0;
         const word2 = ((h2 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
-        words[1 + word2] |= (1 << ((h2 >>> 20) & 31)) | (1 << ((h2 >>> 25) & 31));
+        words[1 + word2] |= (1 << ((h2 >>> 20) & 15)) | (1 << (16 + ((h2 >>> 24) & 7))) | (1 << (24 + ((h2 >>> 27) & 7)));
+        const h3 = Math.imul(h2 ^ (h2 >>> 13), 0xc2b2ae35) >>> 0;
+        const word3 = ((h3 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
+        words[1 + word3] |= (1 << ((h3 >>> 20) & 15)) | (1 << (16 + ((h3 >>> 24) & 7))) | (1 << (24 + ((h3 >>> 27) & 7)));
+        const h4 = Math.imul(h3 ^ (h3 >>> 16), 0x27d4eb2d) >>> 0;
+        const word4 = ((h4 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
+        words[1 + word4] |= (1 << ((h4 >>> 20) & 31)) | (1 << ((h4 >>> 25) & 31));
     }
     return words;
 }
@@ -117,6 +123,7 @@ export function buildTermLookupFilterFromBase(base, prepared = null) {
         (useCompressedBaseColumns && lengthStart + 4 > base.byteLength)
     ) { return null; }
     if (prepared instanceof Uint32Array && prepared[0] === keyCount && prepared.length === 1 + filterWordCount(keyCount)) { return prepared; }
+    if ((v9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0) { return null; }
 
     let keyBytes;
     if (useCompressedKeys) {
@@ -171,6 +178,14 @@ export function termLookupFilterMayContain(words, hash) {
     if ((words[1 + word] & mask) !== mask) { return false; }
     const h2 = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b) >>> 0;
     const word2 = ((h2 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
-    const mask2 = (1 << ((h2 >>> 20) & 31)) | (1 << ((h2 >>> 25) & 31));
-    return (words[1 + word2] & mask2) === mask2;
+    const mask2 = (1 << ((h2 >>> 20) & 15)) | (1 << (16 + ((h2 >>> 24) & 7))) | (1 << (24 + ((h2 >>> 27) & 7)));
+    if ((words[1 + word2] & mask2) !== mask2) { return false; }
+    const h3 = Math.imul(h2 ^ (h2 >>> 13), 0xc2b2ae35) >>> 0;
+    const word3 = ((h3 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
+    const mask3 = (1 << ((h3 >>> 20) & 15)) | (1 << (16 + ((h3 >>> 24) & 7))) | (1 << (24 + ((h3 >>> 27) & 7)));
+    if ((words[1 + word3] & mask3) !== mask3) { return false; }
+    const h4 = Math.imul(h3 ^ (h3 >>> 16), 0x27d4eb2d) >>> 0;
+    const word4 = ((h4 & (HASH_BUCKET_COUNT - 1)) * factor) >>> 0;
+    const mask4 = (1 << ((h4 >>> 20) & 31)) | (1 << ((h4 >>> 25) & 31));
+    return (words[1 + word4] & mask4) === mask4;
 }

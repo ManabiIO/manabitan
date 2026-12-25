@@ -387,6 +387,34 @@ describe('compact dense ZIP catalog', () => {
         expect(okMap?.has('dir/')).toBe(false)
         expect(await readDenseZipFileMap(buildSmallArchive(0x7075), getData, () => {}, {allowSmallArchive: true})).toBeNull()
         await expect(readDenseZipFileMap(buildSmallArchive(0x5455, true), getData, () => {}, {allowSmallArchive: true})).rejects.toThrow("Duplicate archive filename: 'dir/'")
+
+        // Info-ZIP stores method=0 with bit-2 fast-compression hint (0x04) on incompressible media.
+        const buildStoredFlagArchive = (/** @type {number} */ flags) => {
+            const payloadSize = 1024 * 1024
+            const fileName = new TextEncoder().encode('images/sample.webp')
+            const cd = new Uint8Array(46 + fileName.length)
+            const cv = new DataView(cd.buffer)
+            cv.setUint32(0, 0x02014b50, true)
+            cv.setUint16(8, flags, true)
+            cv.setUint16(10, 0, true)
+            cv.setUint32(20, payloadSize, true)
+            cv.setUint32(24, payloadSize, true)
+            cv.setUint16(28, fileName.length, true)
+            cv.setUint32(42, 0, true)
+            cd.set(fileName, 46)
+            const dirOffset = 30 + fileName.length + payloadSize
+            const eocd = new Uint8Array(22)
+            const ev = new DataView(eocd.buffer)
+            ev.setUint32(0, 0x06054b50, true)
+            ev.setUint16(8, 1, true)
+            ev.setUint16(10, 1, true)
+            ev.setUint32(12, cd.length, true)
+            ev.setUint32(16, dirOffset, true)
+            return new Blob([new Uint8Array(dirOffset), cd, eocd])
+        }
+        const storedWithHint = await readDenseZipFileMap(buildStoredFlagArchive(0x04), getData, () => {}, {allowSmallArchive: true})
+        expect(storedWithHint?.has('images/sample.webp')).toBe(true)
+        expect(await readDenseZipFileMap(buildStoredFlagArchive(0x01), getData, () => {}, {allowSmallArchive: true})).toBeNull()
     })
 })
 /* eslint-enable @stylistic/semi */

@@ -68,8 +68,8 @@ export class DictionaryWorkerClient {
         this._worker = /** @type {Worker} */ (/** @type {unknown} */ (null));
         /** @type {Map<number, {action: string, deadline: number|null, interruptsOnTimeout: boolean, resolve: (value: unknown) => void, reject: (reason?: unknown) => void}>} */
         this._responseHandlers = new Map();
-        /** @type {Set<number>} */
-        this._oneWayRequestIds = new Set();
+        /** @type {Map<number, {action: string, onSettled: ((error?: Error) => void)|null}>} */
+        this._oneWayRequestIds = new Map();
         /** @type {Set<number>} */
         this._retiredResponseIds = new Set();
         /** @type {number} */
@@ -143,8 +143,11 @@ export class DictionaryWorkerClient {
         const deadline = timeoutMs === null ? null : globalThis.performance.now() + timeoutMs;
         for (let attempt = 0; attempt < attemptCount; ++attempt) {
             const attemptTimeoutMs = deadline === null ? null : Math.max(0, deadline - globalThis.performance.now());
-            if (attemptTimeoutMs === 0) {
-                throw new DictionaryWorkerTransportError(`Timed out waiting for ${this._context} response to ${action} after ${String(timeoutMs)}ms`);
+            if (attemptTimeoutMs !== null && attemptTimeoutMs < 1) {
+                throw new DictionaryWorkerTransportError(
+                    `Timed out waiting for ${this._context} response to ${action} after ${String(timeoutMs)}ms`,
+                    {retryable: false},
+                );
             }
             try {
                 return await this._invokeOnce(action, params, transferables, attemptTimeoutMs);
@@ -172,8 +175,9 @@ export class DictionaryWorkerClient {
      * @returns {Promise<TReturn>}
      */
     async _invokeOnce(action, params, transferables, timeoutMs) {
-        const observation = getDictionaryRuntimeActionPolicy(action).concurrency === 'observation';
-        if (observation && this._fatalError !== null) { throw this._fatalError; }
+        const policy = getDictionaryRuntimeActionPolicy(action);
+        const observation = policy.concurrency === 'observation';
+        if (policy.allowWorkerRestart === false && this._fatalError !== null) { throw this._fatalError; }
         const worker = this._getWorkerForRequest();
         const id = ++this._requestId;
         return await new Promise((resolve, reject) => {
@@ -231,6 +235,7 @@ export class DictionaryWorkerClient {
         if (typeof handler === 'undefined') { return; }
         const error = new DictionaryWorkerTransportError(
             `Timed out waiting for ${this._context} response to ${action} after ${String(timeoutMs)}ms`,
+            {retryable: false},
         );
         if (getDictionaryRuntimeActionPolicy(action).concurrency === 'observation') {
             this._responseHandlers.delete(id);
@@ -243,7 +248,7 @@ export class DictionaryWorkerClient {
             return;
         }
         const currentTimeout = timeoutByClass[getDictionaryRuntimeActionPolicy(action).timeoutClass];
-        const hasLongerOwner = [...this._responseHandlers].some(([otherId, other]) => {
+        const hasLongerResponseOwner = [...this._responseHandlers].some(([otherId, other]) => {
             if (otherId === id) { return false; }
             const otherTimeout = timeoutByClass[getDictionaryRuntimeActionPolicy(other.action).timeoutClass];
             const longerLivedAction = otherTimeout === null || (
@@ -254,6 +259,11 @@ export class DictionaryWorkerClient {
                 other.deadline > globalThis.performance.now()
             ));
         });
+        const hasLongerOneWayOwner = [...this._oneWayRequestIds.values()].some(({action: otherAction}) => {
+            const otherTimeout = timeoutByClass[getDictionaryRuntimeActionPolicy(otherAction).timeoutClass];
+            return otherTimeout === null || (currentTimeout !== null && otherTimeout > currentTimeout);
+        });
+        const hasLongerOwner = hasLongerResponseOwner || hasLongerOneWayOwner;
         if (!hasLongerOwner) {
             this._setFatalError(error, worker);
             return;
@@ -302,13 +312,14 @@ export class DictionaryWorkerClient {
      * @param {string} action
      * @param {import('core').SerializableObject} [params]
      * @param {Transferable[]} [transferables]
+     * @param {((error?: Error) => void)|null} [onSettled]
      * @returns {void}
      * @throws {DictionaryWorkerTransportError} If the request cannot be sent.
      */
-    post(action, params = {}, transferables = []) {
+    post(action, params = {}, transferables = [], onSettled = null) {
         const worker = this._getWorkerForRequest();
         const id = ++this._requestId;
-        this._oneWayRequestIds.add(id);
+        this._oneWayRequestIds.set(id, {action, onSettled});
         try {
             worker.postMessage({id, action, params}, transferables);
         } catch (error) {
@@ -372,7 +383,27 @@ export class DictionaryWorkerClient {
             this._setFatalError(new DictionaryWorkerTransportError(`${this._context} returned a response without a request id`), worker);
             return;
         }
-        if (this._oneWayRequestIds.delete(id)) { return; }
+        const oneWay = this._oneWayRequestIds.get(id);
+        if (typeof oneWay !== 'undefined') {
+            this._oneWayRequestIds.delete(id);
+            if (oneWay.onSettled !== null) {
+                /** @type {Error|undefined} */
+                let settledError;
+                if (typeof event.data?.error !== 'undefined') {
+                    try {
+                        settledError = ExtensionError.deserialize(event.data.error);
+                    } catch (error) {
+                        settledError = new DictionaryWorkerTransportError(`${this._context} returned an invalid error response`, {cause: error, retryable: false});
+                    }
+                }
+                try {
+                    oneWay.onSettled(settledError);
+                } catch (_) {
+                    // Ignore observer failures on one-way settlement.
+                }
+            }
+            return;
+        }
         const handler = this._responseHandlers.get(id);
         if (typeof handler === 'undefined') {
             if (id <= this._retiredResponseIdFloor || this._retiredResponseIds.delete(id)) {

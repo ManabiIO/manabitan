@@ -536,6 +536,65 @@ describe('bounded referenced-media prefetch', () => {
         expect(writeMedia).toHaveBeenCalledOnce();
     });
 
+    test('does not launch a third lookahead ZIP read after a synchronous writeMedia throw', async () => {
+        const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+        const source = new RawZipPayloadReader(new ArrayBuffer(64));
+        const readBatch = vi.spyOn(source, 'readBatch').mockResolvedValue(null);
+        vi.spyOn(importer, '_getImageMedia').mockImplementation(async (_context, path) => ({
+            dictionary: 'Media test', path, mediaType: 'image/png', width: 0, height: 0, content: new ArrayBuffer(0),
+        }));
+        /** @type {import('dictionary-importer').DeferredMediaImportRequirement[]} */
+        const requests = ['first.png', 'second.png', 'third.png'].map((path) => ({
+            type: 'image', source: {path}, dictionary: 'Media test', expression: 'term', reading: '',
+        }));
+        const files = /** @type {import('dictionary-importer').ArchiveFileMap} */ (/** @type {unknown} */ (
+            new Map(requests.map(({source: {path}}) => [path, {filename: path, uncompressedSize: 3 * 1024 * 1024, compressedSize: 10}]))
+        ));
+        const failure = new Error('sync media write failure');
+        const writeMedia = vi.fn(() => { throw failure; });
+        await expect(importer._importDeferredMediaRequirements(requests, [], files, writeMedia, source)).rejects.toBe(failure);
+        expect(writeMedia).toHaveBeenCalledOnce();
+        expect(readBatch.mock.calls.flatMap(([batch]) => batch.map(({filename}) => filename))).toEqual(['first.png', 'second.png']);
+    });
+
+    test('_tryImportExternalPackedSourceMedia falls back on out-of-bounds ranges or non-image requirements', async () => {
+        const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+        const appendMediaContentBlob = vi.fn(async () => ({offset: 0, length: 4}));
+        const bulkAddExternalMediaManifestRows = vi.fn(async () => {});
+        const flushMediaContentImportWrites = vi.fn(async () => {});
+        const db = /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ ({
+            appendMediaContentBlob,
+            bulkAddExternalMediaManifestRows,
+            flushMediaContentImportWrites,
+        }));
+        const blob = new Blob([Uint8Array.of(1, 2, 3, 4)]);
+        const imageReq = /** @type {import('dictionary-importer').DeferredMediaImportRequirement} */ ({
+            type: 'image', source: {path: 'a.png'}, dictionary: 'Media test', expression: 'term', reading: '',
+        });
+        const outOfBounds = /** @type {import('../ext/js/dictionary/source-zip-media-preparation.js').SpeculativeExternalSourceMedia} */ ({
+            kind: 'external',
+            blob,
+            filenames: ['a.png'],
+            packedOffsets: new Float64Array([2]),
+            packedLengths: new Uint32Array([4]),
+            uncompressedLengths: new Uint32Array([4]),
+            compressionMethods: new Uint8Array([0]),
+            metrics: {readMs: 0, validationMs: 0, rangeReadCount: 1, rangeReadBytes: 4, compressedBytes: 4, uncompressedBytes: 4},
+        });
+        expect(await importer._tryImportExternalPackedSourceMedia(db, 'Media test', outOfBounds, [imageReq])).toBeNull();
+
+        const negativeOffset = {...outOfBounds, packedOffsets: new Float64Array([-1]), packedLengths: new Uint32Array([2])};
+        expect(await importer._tryImportExternalPackedSourceMedia(db, 'Media test', negativeOffset, [imageReq])).toBeNull();
+
+        const validCandidate = {...outOfBounds, packedOffsets: new Float64Array([0]), packedLengths: new Uint32Array([4])};
+        const nonImageReq = /** @type {import('dictionary-importer').DeferredMediaImportRequirement} */ (/** @type {unknown} */ ({
+            type: 'audio', source: {path: 'a.png'}, dictionary: 'Media test', expression: 'term', reading: '',
+        }));
+        expect(await importer._tryImportExternalPackedSourceMedia(db, 'Media test', validCandidate, [nonImageReq])).toBeNull();
+        expect(appendMediaContentBlob).not.toHaveBeenCalled();
+        expect(bulkAddExternalMediaManifestRows).not.toHaveBeenCalled();
+    });
+
     test('advances progress after each persisted deferred-media batch', async () => {
         const db = database();
         state.sizeOverride = 9 * 1024 * 1024;
@@ -745,5 +804,27 @@ describe('bounded referenced-media prefetch', () => {
         expect(result.errors).toEqual([]);
         expect(result.result?.counts?.media.total).toBe(0);
         expect(state.events.some((event) => event.startsWith('read:'))).toBe(false);
+    });
+
+    test('_writeExternalMediaRows does not insert SQLite rows if import aborts while OPFS append is in flight', async () => {
+        let aborted = false;
+        const appendMediaContentBytes = vi.fn(async () => {
+            aborted = true;
+            return {offset: 64, length: 4};
+        });
+        const bulkAddExternalMediaRows = vi.fn(async () => {});
+        const importer = new DictionaryImporter(/** @type {import('../ext/js/dictionary/dictionary-importer-media-loader.js').DictionaryImporterMediaLoader} */ ({}));
+        const mockDb = /** @type {import('../ext/js/dictionary/dictionary-database.js').DictionaryDatabase} */ (/** @type {unknown} */ ({
+            appendMediaContentBytes,
+            bulkAddExternalMediaRows,
+        }));
+        const wrote = await importer._writeExternalMediaRows(
+            mockDb,
+            [{dictionary: 'Dict', path: 'img/a.png', mediaType: 'image/png', width: 0, height: 0, bytes: new Uint8Array([1, 2, 3, 4])}],
+            () => aborted,
+        );
+        expect(wrote).toBe(false);
+        expect(appendMediaContentBytes).toHaveBeenCalledOnce();
+        expect(bulkAddExternalMediaRows).not.toHaveBeenCalled();
     });
 });

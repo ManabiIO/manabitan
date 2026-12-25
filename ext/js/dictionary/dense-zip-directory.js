@@ -67,8 +67,9 @@ export async function readDenseZipFileMap(archive, getData, checkCancellation = 
  * @throws {Error} If an otherwise valid directory contains duplicate names.
  */
 async function readDenseZipDirectoryInternal(archive, checkCancellation, getData, allowSmallArchive = false) {
-    const useSmallArchive = allowSmallArchive && archive.size >= SMALL_ARCHIVE_MIN_BYTES && archive.size < MIN_ARCHIVE_BYTES;
-    if (!useSmallArchive && archive.size < MIN_ARCHIVE_BYTES) { return null; }
+    const allowRelaxedLayout = allowSmallArchive && archive.size >= SMALL_ARCHIVE_MIN_BYTES;
+    const useSmallArchive = allowRelaxedLayout && archive.size < MIN_ARCHIVE_BYTES;
+    if (!allowRelaxedLayout && archive.size < MIN_ARCHIVE_BYTES) { return null; }
     const searchBytes = useSmallArchive ? Math.min(archive.size, SMALL_ARCHIVE_TAIL_BYTES) : SEARCH_BYTES;
     const tailStart = archive.size - searchBytes;
     checkCancellation();
@@ -119,7 +120,7 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
         offset = Number(fullOffset);
         directoryEnd = tailStart + zip64;
     }
-    const minEntries = useSmallArchive ? 1 : MIN_ENTRIES;
+    const minEntries = allowRelaxedLayout ? 1 : MIN_ENTRIES;
     if (
         count < minEntries || count > MAX_ENTRIES ||
         length < count * (DIRECTORY_HEADER_BYTES + 1) ||
@@ -173,7 +174,9 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
         const recordEnd = filenameEnd + extraLength + commentLength;
         const localOffset = (bytes[position + 42] | (bytes[position + 43] << 8) | (bytes[position + 44] << 16) | (bytes[position + 45] << 24)) >>> 0;
         const isDirectory = (bytes[position + 38] & 0x10) !== 0 || (filenameLength > 0 && bytes[filenameEnd - 1] === 0x2f);
-        const flagsValid = compressionMethod === 8 ? ((flags & ~0x806) === 0) : (flags === 0 || flags === 0x800);
+        const flagsValid = (compressionMethod === 8 || allowRelaxedLayout) ?
+            ((flags & ~0x806) === 0) :
+            (flags === 0 || flags === 0x800);
         if (
             !flagsValid ||
             (compressionMethod !== 0 && compressionMethod !== 8) ||
@@ -183,7 +186,7 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
             (bytes[position + 34] | bytes[position + 35]) !== 0 ||
             localOffset + LOCAL_HEADER_BYTES + filenameLength + compressedSize > offset
         ) { return null; }
-        if (useSmallArchive) {
+        if (allowRelaxedLayout) {
             if (compressedSize === UINT32_MAX || localOffset === UINT32_MAX || localOffset < localEnd) { return null; }
             if (extraLength > 0) {
                 let extraCursor = filenameEnd;
@@ -252,9 +255,9 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
         filenamePosition += filenameLength
     }
     /* eslint-enable @stylistic/semi */
-    if (position !== length || (useSmallArchive ? localEnd > offset : localEnd !== offset)) { return null; }
+    if (position !== length || (allowRelaxedLayout ? localEnd > offset : localEnd !== offset)) { return null; }
     if (fileMap !== null) {
-        if (useSmallArchive) {
+        if (allowRelaxedLayout) {
             fileMap.trimDirectoryBeforeFinish(fileRow, filenamePosition);
         }
         duplicateFilename = fileMap.finishDirectory() ?? duplicateDirectory;

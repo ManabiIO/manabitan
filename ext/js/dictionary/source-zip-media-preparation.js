@@ -20,18 +20,24 @@ import {isGenerationMediaDescriptor} from './dictionary-generation-media-store.j
 const TIMEOUT_MS = 60_000;
 const CHECK_CANCEL_MS = 50;
 
-/** @typedef {{blob: Blob, plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex, metrics: Omit<NonNullable<Awaited<ReturnType<typeof import('./source-zip-media-pack.js').preparePackedSourceZipMedia>>>, 'blob'|'records'>}} SpeculativeSourceMedia */
+/** @typedef {Omit<NonNullable<Awaited<ReturnType<typeof import('./source-zip-media-pack.js').preparePackedSourceZipMedia>>>, 'blob'|'records'>} SpeculativeSourceMediaMetrics */
+/** @typedef {{kind?: 'generation', blob: Blob|null, plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex, metrics: SpeculativeSourceMediaMetrics}} SpeculativeGenerationSourceMedia */
+/** @typedef {{kind: 'external', blob: Blob, filenames: string[], packedOffsets: Float64Array, packedLengths: Uint32Array, uncompressedLengths: Uint32Array, compressionMethods: Uint8Array, metrics: SpeculativeSourceMediaMetrics}} SpeculativeExternalSourceMedia */
+/** @typedef {SpeculativeGenerationSourceMedia|SpeculativeExternalSourceMedia} SpeculativeSourceMedia */
 /** @typedef {{count: number, metadata: Uint32Array<ArrayBuffer>, filenames: Uint8Array<ArrayBuffer>}} CompactDenseZipDirectory */
 
 /**
  * The worker only reads the immutable ZIP. It cannot publish or write to OPFS.
  * @param {Blob} archive
  * @param {() => boolean} isCancelled
- * @param {(geometry: Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>, offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => void} [onPayloadRange]
+ * @param {(geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => void} [onPayloadRange]
  * @param {CompactDenseZipDirectory|null} [compactDirectory]
+ * @param {boolean} [allowExternalMedia=false]
+ * @param {boolean} [allowGenerationMedia=true]
+ * @param {boolean} [allowPathGenerationMedia]
  * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void}|null}
  */
-export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null) {
+export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null, allowExternalMedia = false, allowGenerationMedia = true, allowPathGenerationMedia = allowGenerationMedia && (compactDirectory !== null || allowExternalMedia)) {
     if (typeof Worker !== 'function') { return null; }
     /** @type {Worker} */
     let worker;
@@ -80,7 +86,7 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
             ) {
                 try {
                     onPayloadRange(
-                        /** @type {Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>} */ (message.geometry),
+                        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} */ (message.geometry),
                         message.offset,
                         payload,
                         expectedTotalBytes,
@@ -91,10 +97,50 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
             }
             return;
         }
-        const value = /** @type {SpeculativeSourceMedia|null} */ (message.type === 'result' ? message.value : data);
-        const valid = value !== null && value.blob instanceof Blob && value.plan?.index instanceof Uint8Array &&
+        if (message.type === 'external-result') {
+            if (!allowExternalMedia) {
+                finish(null);
+                return;
+            }
+            const raw = /** @type {SpeculativeExternalSourceMedia|null} */ (
+                message.value !== null && typeof message.value === 'object' ? message.value : null
+            );
+            const valid = (
+                raw !== null &&
+                raw.blob instanceof Blob &&
+                Array.isArray(raw.filenames) &&
+                raw.packedOffsets instanceof Float64Array &&
+                raw.packedLengths instanceof Uint32Array &&
+                raw.uncompressedLengths instanceof Uint32Array &&
+                raw.compressionMethods instanceof Uint8Array &&
+                raw.filenames.length === raw.packedOffsets.length &&
+                raw.filenames.length === raw.packedLengths.length &&
+                raw.filenames.length === raw.uncompressedLengths.length &&
+                raw.filenames.length === raw.compressionMethods.length &&
+                typeof raw.metrics === 'object' && raw.metrics !== null
+            );
+            finish(valid ?
+                {
+                    kind: 'external',
+                    blob: raw.blob,
+                    filenames: raw.filenames,
+                    packedOffsets: raw.packedOffsets,
+                    packedLengths: raw.packedLengths,
+                    uncompressedLengths: raw.uncompressedLengths,
+                    compressionMethods: raw.compressionMethods,
+                    metrics: raw.metrics,
+                } :
+                null);
+            return;
+        }
+        if (!allowGenerationMedia) {
+            finish(null);
+            return;
+        }
+        const value = /** @type {SpeculativeGenerationSourceMedia|null} */ (message.type === 'result' ? message.value : data);
+        const valid = value !== null && (value.blob === null || value.blob instanceof Blob) && value.plan?.index instanceof Uint8Array &&
         isGenerationMediaDescriptor(value.plan.descriptor) &&
-        value.plan.descriptor.dataBytes === value.blob.size &&
+        (value.blob === null || value.plan.descriptor.dataBytes === value.blob.size) &&
         typeof value.metrics === 'object' && value.metrics !== null;
         finish(valid ? value : null);
     };
@@ -104,11 +150,25 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
     };
     worker.onmessageerror = () => finish(null);
     try {
+        const usePathGenerationMedia = allowGenerationMedia && allowPathGenerationMedia;
         if (compactDirectory !== null) {
             worker.postMessage(
-                {archive, compactDirectory},
+                {
+                    archive,
+                    compactDirectory,
+                    ...(allowExternalMedia ? {allowExternalMedia: true} : {}),
+                    ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
+                    ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
+                },
                 [compactDirectory.metadata.buffer, compactDirectory.filenames.buffer],
             );
+        } else if (allowExternalMedia || !allowGenerationMedia || usePathGenerationMedia) {
+            worker.postMessage({
+                archive,
+                ...(allowExternalMedia ? {allowExternalMedia: true} : {}),
+                ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
+                ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
+            });
         } else {
             worker.postMessage(archive);
         }

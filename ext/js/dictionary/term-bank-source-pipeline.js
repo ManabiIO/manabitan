@@ -29,15 +29,29 @@ const SOURCE_READ_CANCELLATION_POLL_MS = 25;
 const ZIP_LOCAL_FILE_HEADER_LENGTH = 30;
 const ZIP_LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
 const RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES = 128 * 1024 * 1024;
+const CHUNKED_ARCHIVE_MIN_BYTES = 8 * 1024 * 1024;
+const CHUNKED_ARCHIVE_SLICE_BYTES = 4 * 1024 * 1024;
+const CHUNKED_ARCHIVE_HIGH_CAPABILITY_PREFETCH_CONCURRENCY = 6;
+const CHUNKED_ARCHIVE_LOW_CAPABILITY_PREFETCH_CONCURRENCY = 2;
 
 export const RAW_ZIP_BATCH_MAX_RANGE_BYTES = 16 * 1024 * 1024;
 
 const RAW_ZIP_BATCH_MAX_GAP_BYTES = 256 * 1024;
 const ORDERED_TERM_WINDOW_MAX_FILES = 96;
-// Four concurrent windows are capped at nine MiB each (36 MiB in flight).
+// Eight concurrent windows are capped at nine MiB each on high-core hosts (2 on low-capability hosts).
 const ORDERED_TERM_WINDOW_MAX_BYTES = 9 * 1024 * 1024;
 const ORDERED_TERM_WINDOW_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024;
-const ORDERED_TERM_WINDOW_MAX_IN_FLIGHT = 4;
+const ORDERED_TERM_WINDOW_HIGH_CAPABILITY_MAX_IN_FLIGHT = 8;
+const ORDERED_TERM_WINDOW_LOW_CAPABILITY_MAX_IN_FLIGHT = 2;
+
+/** @returns {boolean} */
+function isLowCapabilityHost() {
+    const nav = /** @type {{hardwareConcurrency?: unknown, deviceMemory?: unknown}|undefined} */ (globalThis.navigator);
+    return (
+        (typeof nav?.hardwareConcurrency === 'number' && nav.hardwareConcurrency <= 2) ||
+        (typeof nav?.deviceMemory === 'number' && nav.deviceMemory <= 4)
+    );
+}
 
 export {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 
@@ -64,6 +78,18 @@ export class RawZipPayloadReader {
         this._archiveContent = archiveContent;
         /** @type {Promise<Uint8Array>|null} */
         this._archiveBytesPromise = null;
+        /** @type {Array<Promise<Uint8Array>|null>|null} */
+        this._chunkedArchiveSlices = null;
+        /** @type {Array<Uint8Array|null>|null} */
+        this._chunkedArchiveResolved = null;
+        /** @type {number} */
+        this._chunkedArchiveNextPrefetch = 0;
+        /** @type {number} */
+        this._chunkedArchiveActivePrefetches = 0;
+        /** @type {number} */
+        this._chunkedArchiveMaxPrefetch = CHUNKED_ARCHIVE_HIGH_CAPABILITY_PREFETCH_CONCURRENCY;
+        /** @type {boolean} */
+        this._chunkedArchivePrefetchStopped = false;
         /** @type {Map<TermBankSourceFile, {offset: number, compressedSize: number, filenameBytes: number}>|null} */
         this._orderedTermZipWindows = null;
         /** @type {number} */
@@ -76,7 +102,7 @@ export class RawZipPayloadReader {
         this._coalescedLogicalRangeReads = 0;
         /** @type {number} */
         this._coalescedPhysicalRangeReads = 0;
-        /** @type {Array<{startOffset: number, length: number, remaining: number, promise: Promise<Uint8Array>|null, started: boolean}>|null} */
+        /** @type {Array<{startOffset: number, length: number, remaining: number, promise: Promise<Uint8Array>|null, started: boolean, physicalSettled: boolean, released: boolean, suppressPump: boolean}>|null} */
         this._contiguousTermWindows = null;
         /** @type {Map<TermBankSourceFile, {windowIndex: number, offset: number, compressedSize: number, filenameBytes: number, consumed: boolean}>|null} */
         this._contiguousTermWindowsByFile = null;
@@ -86,6 +112,8 @@ export class RawZipPayloadReader {
         this._contiguousTermWindowActiveCount = 0;
         /** @type {number} */
         this._contiguousTermWindowNextStart = 0;
+        /** @type {number} */
+        this._observedLocalExtraBytes = 0;
     }
 
     /**
@@ -114,7 +142,10 @@ export class RawZipPayloadReader {
      */
     supportsCachedBatchReads() {
         if (!(this._archiveContent instanceof Blob)) { return true; }
-        return this._archiveContent.size <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES && this._archiveBytesPromise !== null;
+        return this._archiveContent.size <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES && (
+            this._archiveBytesPromise !== null ||
+            this._chunkedArchiveSlices !== null
+        );
     }
 
     /**
@@ -125,8 +156,10 @@ export class RawZipPayloadReader {
     prewarmWholeArchiveBytes() {
         const archive = this._archiveContent;
         if (
+            this._chunkedArchivePrefetchStopped ||
             !(archive instanceof Blob) ||
             this._archiveBytesPromise !== null ||
+            this._chunkedArchiveSlices !== null ||
             this._orderedTermZipWindows !== null ||
             archive.size > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ||
             (Object.getPrototypeOf(archive) !== Blob.prototype &&
@@ -136,7 +169,150 @@ export class RawZipPayloadReader {
         ) {
             return;
         }
+        if (archive.size >= CHUNKED_ARCHIVE_MIN_BYTES && !Object.hasOwn(archive, 'slice')) {
+            const nav = /** @type {{hardwareConcurrency?: unknown, deviceMemory?: unknown}|undefined} */ (globalThis.navigator);
+            const lowCapability = (
+                (typeof nav?.hardwareConcurrency === 'number' && nav.hardwareConcurrency <= 2) ||
+                (typeof nav?.deviceMemory === 'number' && nav.deviceMemory <= 4)
+            );
+            const sliceCount = Math.ceil(archive.size / CHUNKED_ARCHIVE_SLICE_BYTES);
+            this._chunkedArchiveSlices = new Array(sliceCount).fill(null);
+            this._chunkedArchiveResolved = new Array(sliceCount).fill(null);
+            this._chunkedArchiveNextPrefetch = 0;
+            this._chunkedArchiveActivePrefetches = 0;
+            this._chunkedArchiveMaxPrefetch = lowCapability ?
+                CHUNKED_ARCHIVE_LOW_CAPABILITY_PREFETCH_CONCURRENCY :
+                CHUNKED_ARCHIVE_HIGH_CAPABILITY_PREFETCH_CONCURRENCY;
+            this._pumpChunkedArchivePrefetch();
+            return;
+        }
         void this._getArchiveBytes().catch(() => {});
+    }
+
+    /** Stops scheduling additional background archive prefetch slices. */
+    stopPrefetch() {
+        this._chunkedArchivePrefetchStopped = true;
+    }
+
+    /** Stops background prefetching and releases cached archive slice buffers. */
+    dispose() {
+        this._chunkedArchivePrefetchStopped = true;
+        this._chunkedArchiveSlices = null;
+        this._chunkedArchiveResolved = null;
+        this._archiveBytesPromise = null;
+        if (this._contiguousTermWindows !== null) {
+            for (const win of this._contiguousTermWindows) {
+                win.promise = null;
+            }
+        }
+        this._contiguousTermWindows = null;
+        this._contiguousTermWindowsByFile = null;
+        this._contiguousTermWindowActiveCount = 0;
+        this._contiguousTermWindowNextStart = 0;
+    }
+
+    /** Pumps bounded concurrent 4 MiB Blob slice reads across the archive. */
+    _pumpChunkedArchivePrefetch() {
+        const slices = this._chunkedArchiveSlices;
+        if (this._chunkedArchivePrefetchStopped || slices === null) { return; }
+        while (
+            !this._chunkedArchivePrefetchStopped &&
+            this._chunkedArchiveActivePrefetches < this._chunkedArchiveMaxPrefetch &&
+            this._chunkedArchiveNextPrefetch < slices.length
+        ) {
+            const sliceIndex = this._chunkedArchiveNextPrefetch++;
+            if (slices[sliceIndex] !== null) { continue; }
+            ++this._chunkedArchiveActivePrefetches;
+            const promise = this._ensureChunkedArchiveSlice(sliceIndex);
+            void promise.then(
+                () => {
+                    if (this._chunkedArchiveActivePrefetches > 0) { --this._chunkedArchiveActivePrefetches; }
+                    this._pumpChunkedArchivePrefetch();
+                },
+                () => {
+                    if (this._chunkedArchiveActivePrefetches > 0) { --this._chunkedArchiveActivePrefetches; }
+                    this._chunkedArchivePrefetchStopped = true;
+                },
+            );
+        }
+    }
+
+    /**
+     * @param {number} sliceIndex
+     * @returns {Promise<Uint8Array>}
+     */
+    _ensureChunkedArchiveSlice(sliceIndex) {
+        const slices = this._chunkedArchiveSlices;
+        const resolved = this._chunkedArchiveResolved;
+        if (slices === null || resolved === null) {
+            return Promise.reject(new DictionarySourceIntegrityError('Raw ZIP archive reader has been disposed'));
+        }
+        if (!Number.isInteger(sliceIndex) || sliceIndex < 0 || sliceIndex >= slices.length) {
+            return Promise.reject(new DictionarySourceIntegrityError('Raw ZIP archive slice index is out of bounds'));
+        }
+        const existingResolved = resolved[sliceIndex];
+        if (existingResolved !== null) { return Promise.resolve(existingResolved); }
+        const existingPromise = slices[sliceIndex];
+        if (existingPromise !== null) { return existingPromise; }
+        const archive = /** @type {Blob} */ (this._archiveContent);
+        const start = sliceIndex * CHUNKED_ARCHIVE_SLICE_BYTES;
+        const end = Math.min(archive.size, start + CHUNKED_ARCHIVE_SLICE_BYTES);
+        const expectedLength = end - start;
+        const promise = archive.slice(start, end).arrayBuffer().then((buffer) => {
+            if (buffer.byteLength !== expectedLength) {
+                throw new DictionarySourceIntegrityError('Raw ZIP archive slice read is incomplete');
+            }
+            const bytes = new Uint8Array(buffer);
+            resolved[sliceIndex] = bytes;
+            return bytes;
+        }, (error) => {
+            if (slices[sliceIndex] === promise) { slices[sliceIndex] = null; }
+            throw error;
+        });
+        slices[sliceIndex] = promise;
+        void promise.catch(() => {});
+        return promise;
+    }
+
+    /**
+     * @param {number} startOffset
+     * @param {number} length
+     * @returns {Promise<Uint8Array>}
+     */
+    async _readChunkedArchiveSpan(startOffset, length) {
+        const archive = /** @type {Blob} */ (this._archiveContent);
+        if (
+            !Number.isSafeInteger(startOffset) || startOffset < 0 ||
+            !Number.isSafeInteger(length) || length < 0 ||
+            startOffset > archive.size || length > archive.size - startOffset
+        ) {
+            throw new DictionarySourceIntegrityError('Raw ZIP archive span is out of bounds');
+        }
+        if (length === 0) { return new Uint8Array(0); }
+        const firstSlice = Math.floor(startOffset / CHUNKED_ARCHIVE_SLICE_BYTES);
+        const lastSlice = Math.floor((startOffset + length - 1) / CHUNKED_ARCHIVE_SLICE_BYTES);
+        if (firstSlice === lastSlice) {
+            const slice = this._chunkedArchiveResolved?.[firstSlice] ?? await this._ensureChunkedArchiveSlice(firstSlice);
+            const rel = startOffset - (firstSlice * CHUNKED_ARCHIVE_SLICE_BYTES);
+            return slice.subarray(rel, rel + length);
+        }
+        /** @type {Promise<Uint8Array>[]} */
+        const slicePromises = [];
+        for (let s = firstSlice; s <= lastSlice; ++s) {
+            slicePromises.push(this._ensureChunkedArchiveSlice(s));
+        }
+        const sliceBuffers = await Promise.all(slicePromises);
+        const out = new Uint8Array(length);
+        let dst = 0;
+        for (let i = 0; i < sliceBuffers.length; ++i) {
+            const sliceIndex = firstSlice + i;
+            const sliceStart = sliceIndex * CHUNKED_ARCHIVE_SLICE_BYTES;
+            const copyStart = Math.max(0, startOffset - sliceStart);
+            const copyLength = Math.min(sliceBuffers[i].byteLength - copyStart, length - dst);
+            out.set(sliceBuffers[i].subarray(copyStart, copyStart + copyLength), dst);
+            dst += copyLength;
+        }
+        return out;
     }
 
     /**
@@ -149,7 +325,7 @@ export class RawZipPayloadReader {
     admitOrderedTermZipWindows(files) {
         const archive = this._archiveContent;
         if (
-            !(archive instanceof Blob) || this._archiveBytesPromise !== null || this._orderedTermZipWindows !== null ||
+            !(archive instanceof Blob) || this._archiveBytesPromise !== null || this._chunkedArchiveSlices !== null || this._orderedTermZipWindows !== null ||
             archive.size < ORDERED_TERM_WINDOW_MIN_ARCHIVE_BYTES || archive.size > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ||
             // Bound central-catalog scanning and keep each owned read below nine MiB.
             files.length === 0 || files.length > ORDERED_TERM_WINDOW_MAX_FILES ||
@@ -200,8 +376,10 @@ export class RawZipPayloadReader {
     admitContiguousTermBankPrefetch(files) {
         const archive = this._archiveContent;
         if (
+            this._chunkedArchivePrefetchStopped ||
             !(archive instanceof Blob) ||
             this._archiveBytesPromise !== null ||
+            this._chunkedArchiveSlices !== null ||
             this._orderedTermZipWindows !== null ||
             this._contiguousTermWindows !== null ||
             archive.size <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ||
@@ -213,27 +391,48 @@ export class RawZipPayloadReader {
         ) {
             return false;
         }
-        const nav = /** @type {{hardwareConcurrency?: unknown, deviceMemory?: unknown}|undefined} */ (globalThis.navigator);
-        const lowCapability = (
-            (typeof nav?.hardwareConcurrency === 'number' && nav.hardwareConcurrency <= 2) ||
-            (typeof nav?.deviceMemory === 'number' && nav.deviceMemory <= 4)
-        );
-        const maxWindowTargetBytes = 4 * 1024 * 1024;
-        // Keep contiguous read windows at 4 MiB (2-deep = 8 MiB in flight) so
-        // Mojo Blob data pipes stay fluid alongside parallel media validation.
+        const lowCapability = isLowCapabilityHost();
+        const maxWindowTargetBytes = lowCapability ? 4 * 1024 * 1024 : 8 * 1024 * 1024;
+        // Start with a 2 MiB leading window for fast first-worker startup, then
+        // scale to 8 MiB (8-deep on high-capability hosts) to keep parallel
+        // parser workers fed alongside concurrent media validation.
         const getWindowTargetBytes = (/** @type {number} */ index) => (
             index === 0 ? 2 * 1024 * 1024 : maxWindowTargetBytes
         );
-        /** @type {Array<{startOffset: number, length: number, remaining: number, promise: Promise<Uint8Array>|null, started: boolean}>} */
+        /** @type {Array<{startOffset: number, length: number, remaining: number, promise: Promise<Uint8Array>|null, started: boolean, physicalSettled: boolean, released: boolean, suppressPump: boolean}>} */
         const windows = [];
         /** @type {Map<TermBankSourceFile, {windowIndex: number, offset: number, compressedSize: number, filenameBytes: number, consumed: boolean}>} */
         const byFile = new Map();
+        const maxLocalExtraGapBytes = 256;
         let prevEnd = 0;
         let currentStart = 0;
         let currentLength = 0;
         let currentCount = 0;
+        let sawExtraGap = false;
+        let isArchiveOrdered = true;
+        let prevInputOffset = -1;
         for (let i = 0; i < files.length; ++i) {
-            const file = files[i];
+            const ao = /** @type {unknown} */ (Reflect.get(files[i], 'offset'));
+            if (typeof ao === 'number' && Number.isFinite(ao)) {
+                if (ao < prevInputOffset) {
+                    isArchiveOrdered = false;
+                    break;
+                }
+                prevInputOffset = ao;
+            }
+        }
+        const orderedFiles = isArchiveOrdered ?
+            files :
+            [...files].sort((a, b) => {
+                const ao = /** @type {unknown} */ (Reflect.get(a, 'offset'));
+                const bo = /** @type {unknown} */ (Reflect.get(b, 'offset'));
+                const an = typeof ao === 'number' && Number.isFinite(ao) ? ao : 0;
+                const bn = typeof bo === 'number' && Number.isFinite(bo) ? bo : 0;
+                return an - bn;
+            });
+        let totalCompressedBytes = 0;
+        for (let i = 0; i < orderedFiles.length; ++i) {
+            const file = orderedFiles[i];
             const offset = /** @type {unknown} */ (Reflect.get(file, 'offset'));
             const compressedSize = /** @type {unknown} */ (Reflect.get(file, 'compressedSize'));
             const compressionMethod = /** @type {unknown} */ (Reflect.get(file, 'compressionMethod'));
@@ -248,7 +447,7 @@ export class RawZipPayloadReader {
                 hasDataDescriptor ||
                 !(rawFilename instanceof Uint8Array) ||
                 rawFilename.byteLength !== file.filename.length || rawFilename.byteLength === 0 || rawFilename.byteLength > 128 ||
-                (i > 0 && offset !== prevEnd) ||
+                (i > 0 && offset < prevEnd) ||
                 byFile.has(file)
             ) {
                 return false;
@@ -256,11 +455,22 @@ export class RawZipPayloadReader {
             for (let j = 0; j < rawFilename.length; ++j) {
                 if (rawFilename[j] > 0x7f || rawFilename[j] !== file.filename.charCodeAt(j)) { return false; }
             }
+            const gapFromPrev = i > 0 ? offset - prevEnd : 0;
+            const isGapBreak = i > 0 && gapFromPrev > maxLocalExtraGapBytes;
+            if (gapFromPrev > 0 && !isGapBreak) { sawExtraGap = true; }
             const entryLength = ZIP_LOCAL_FILE_HEADER_LENGTH + rawFilename.byteLength + compressedSize;
             const currentTargetBytes = getWindowTargetBytes(windows.length);
             if (entryLength > maxWindowTargetBytes || entryLength > archive.size - offset) { return false; }
-            if (currentCount > 0 && currentLength + entryLength > currentTargetBytes) {
-                windows.push({startOffset: currentStart, length: currentLength, remaining: currentCount, promise: null, started: false});
+            if (currentCount > 0 && isGapBreak) {
+                // Close the run without spanning an inter-run gap (e.g. embedded media).
+                const tailSlack = Math.min(maxLocalExtraGapBytes, archive.size - (currentStart + currentLength));
+                windows.push({startOffset: currentStart, length: currentLength + tailSlack, remaining: currentCount, promise: null, started: false, physicalSettled: false, released: false, suppressPump: false});
+                currentStart = offset;
+                currentLength = 0;
+                currentCount = 0;
+            } else if (currentCount > 0 && (offset - currentStart) + entryLength > currentTargetBytes) {
+                // Include any local extra field on the final entry of the closing window up to the next entry's offset.
+                windows.push({startOffset: currentStart, length: offset - currentStart, remaining: currentCount, promise: null, started: false, physicalSettled: false, released: false, suppressPump: false});
                 currentStart = offset;
                 currentLength = 0;
                 currentCount = 0;
@@ -269,45 +479,80 @@ export class RawZipPayloadReader {
             }
             const windowIndex = windows.length;
             byFile.set(file, {windowIndex, offset, compressedSize, filenameBytes: rawFilename.byteLength, consumed: false});
-            currentLength += entryLength;
+            currentLength = (offset - currentStart) + entryLength;
+            totalCompressedBytes += compressedSize;
             ++currentCount;
             prevEnd = offset + entryLength;
         }
         if (currentCount > 0) {
-            windows.push({startOffset: currentStart, length: currentLength, remaining: currentCount, promise: null, started: false});
+            const tailSlack = sawExtraGap ? Math.min(maxLocalExtraGapBytes, archive.size - (currentStart + currentLength)) : 0;
+            windows.push({startOffset: currentStart, length: currentLength + tailSlack, remaining: currentCount, promise: null, started: false, physicalSettled: false, released: false, suppressPump: false});
         }
-        if (windows.length === 0) { return false; }
+        const maxPrefetch = lowCapability ? 1 : 8;
+        const maxShuffledWindows = lowCapability ? 2 : maxPrefetch;
+        const maxShuffledCompressedBytes = lowCapability ? 8 * 1024 * 1024 : 96 * 1024 * 1024;
+        if (
+            windows.length === 0 ||
+            windows.length * 2 > orderedFiles.length ||
+            (!isArchiveOrdered && (totalCompressedBytes > maxShuffledCompressedBytes || windows.length > maxShuffledWindows))
+        ) {
+            return false;
+        }
         this._contiguousTermWindows = windows;
         this._contiguousTermWindowsByFile = byFile;
-        this._contiguousTermWindowMaxPrefetch = lowCapability ? 1 : 2;
+        this._contiguousTermWindowMaxPrefetch = maxPrefetch;
         this._contiguousTermWindowActiveCount = 0;
         this._contiguousTermWindowNextStart = 0;
         this._pumpContiguousTermWindows();
         return true;
     }
 
+    /**
+     * @param {{startOffset: number, length: number, remaining: number, promise: Promise<Uint8Array>|null, started: boolean, physicalSettled: boolean, released: boolean, suppressPump: boolean}} win
+     */
+    _startContiguousTermWindow(win) {
+        if (win.started || !(this._archiveContent instanceof Blob)) { return; }
+        win.started = true;
+        ++this._contiguousTermWindowActiveCount;
+        ++this._coalescedPhysicalRangeReads;
+        const len = win.length;
+        const promise = this._archiveContent.slice(win.startOffset, win.startOffset + len).arrayBuffer().then((buf) => {
+            if (buf.byteLength !== len) {
+                throw new DictionarySourceIntegrityError('Raw ZIP range read is incomplete');
+            }
+            return new Uint8Array(buf);
+        });
+        const onPhysicalSettled = () => {
+            win.physicalSettled = true;
+            if (win.remaining === 0 && !win.released) {
+                win.released = true;
+                if (this._contiguousTermWindowActiveCount > 0) {
+                    --this._contiguousTermWindowActiveCount;
+                }
+                if (!win.suppressPump && !this._chunkedArchivePrefetchStopped) {
+                    this._pumpContiguousTermWindows();
+                }
+            }
+        };
+        promise.then(onPhysicalSettled, () => {
+            this._chunkedArchivePrefetchStopped = true;
+            onPhysicalSettled();
+        });
+        win.promise = promise;
+    }
+
     /** Starts sequential prefetches up to the bounded in-flight window limit. */
     _pumpContiguousTermWindows() {
         const windows = this._contiguousTermWindows;
-        if (windows === null || !(this._archiveContent instanceof Blob)) { return; }
+        if (this._chunkedArchivePrefetchStopped || windows === null || !(this._archiveContent instanceof Blob)) { return; }
         while (
+            !this._chunkedArchivePrefetchStopped &&
             this._contiguousTermWindowActiveCount < this._contiguousTermWindowMaxPrefetch &&
             this._contiguousTermWindowNextStart < windows.length
         ) {
             const win = windows[this._contiguousTermWindowNextStart++];
             if (win.started || win.remaining <= 0) { continue; }
-            win.started = true;
-            ++this._contiguousTermWindowActiveCount;
-            ++this._coalescedPhysicalRangeReads;
-            const len = win.length;
-            const promise = this._archiveContent.slice(win.startOffset, win.startOffset + len).arrayBuffer().then((buf) => {
-                if (buf.byteLength !== len) {
-                    throw new DictionarySourceIntegrityError('Raw ZIP range read is incomplete');
-                }
-                return new Uint8Array(buf);
-            });
-            void promise.catch(() => {});
-            win.promise = promise;
+            this._startContiguousTermWindow(win);
         }
     }
 
@@ -324,47 +569,55 @@ export class RawZipPayloadReader {
             return await this._readBlobRange(offset, readLength, signal);
         }
         const win = windows[windowIndex];
+        let succeeded = false;
+        let decremented = false;
         try {
-            if (!win.started && this._archiveContent instanceof Blob) {
-                win.started = true;
-                ++this._contiguousTermWindowActiveCount;
-                ++this._coalescedPhysicalRangeReads;
-                const len = win.length;
-                const promise = this._archiveContent.slice(win.startOffset, win.startOffset + len).arrayBuffer().then((buf) => {
-                    if (buf.byteLength !== len) {
-                        throw new DictionarySourceIntegrityError('Raw ZIP range read is incomplete');
+            if (!win.started) {
+                if (this._chunkedArchivePrefetchStopped || !(this._archiveContent instanceof Blob)) {
+                    if (win.remaining > 0) {
+                        --win.remaining;
+                        decremented = true;
                     }
-                    return new Uint8Array(buf);
-                });
-                void promise.catch(() => {});
-                win.promise = promise;
+                    return await this._readBlobRange(offset, readLength, signal);
+                }
+                this._startContiguousTermWindow(win);
             }
             const winPromise = win.promise;
             if (winPromise === null) {
                 return await this._readBlobRange(offset, readLength, signal);
             }
             ++this._coalescedLogicalRangeReads;
-            const winBytes = /** @type {Uint8Array} */ (await new Promise((resolve, reject) => {
-                if (signal.aborted) {
-                    reject(signal.reason);
-                    return;
-                }
-                const onAbort = () => { reject(signal.reason); };
-                signal.addEventListener('abort', onAbort, {once: true});
-                winPromise.then(
-                    (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-                    (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
-                );
-            }));
+            // Blob.arrayBuffer cannot be interrupted; join its completion before
+            // throwing cancellation so callers observe full I/O shutdown.
+            let winBytes;
+            try {
+                winBytes = await winPromise;
+            } catch (error) {
+                if (signal.aborted) { signal.throwIfAborted(); }
+                throw error;
+            }
+            signal.throwIfAborted();
             const rel = offset - win.startOffset;
+            succeeded = true;
             return winBytes.subarray(rel, rel + Math.min(readLength, winBytes.byteLength - rel));
         } finally {
-            if (win.remaining > 0 && --win.remaining === 0) {
+            if (!succeeded || signal.aborted) {
+                win.suppressPump = true;
+            }
+            if (!decremented && win.remaining > 0) {
+                --win.remaining;
+            }
+            if (win.remaining === 0) {
                 win.promise = null;
-                if (win.started && this._contiguousTermWindowActiveCount > 0) {
-                    --this._contiguousTermWindowActiveCount;
+                if (win.physicalSettled && !win.released) {
+                    win.released = true;
+                    if (this._contiguousTermWindowActiveCount > 0) {
+                        --this._contiguousTermWindowActiveCount;
+                    }
+                    if (!win.suppressPump && !this._chunkedArchivePrefetchStopped) {
+                        this._pumpContiguousTermWindows();
+                    }
                 }
-                this._pumpContiguousTermWindows();
             }
         }
     }
@@ -421,21 +674,31 @@ export class RawZipPayloadReader {
             contiguousEntry.consumed = true;
         }
         const ranged = this._archiveContent instanceof Blob && (
-            (forceRanged && this._archiveBytesPromise === null) ||
+            (forceRanged && this._archiveBytesPromise === null && this._chunkedArchiveSlices === null) ||
             provedWindow ||
             useContiguousWindow ||
             archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES
         );
+        const useChunkedArchive = !ranged && this._chunkedArchiveSlices !== null;
         const prefetchedPayloadLength =
-            ranged && expectedFilenameLength > 0 && (provedWindow || useContiguousWindow || compressedSize <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES) ?
+            (ranged || useChunkedArchive) && expectedFilenameLength > 0 && (provedWindow || useContiguousWindow || useChunkedArchive || compressedSize <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES) ?
                 compressedSize :
                 0;
-        const extraSlack = forceRanged && archiveSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES && compressedSize <= 64 * 1024 ? 64 : 0;
+        let extraSlack = 0;
+        if (useContiguousWindow) {
+            extraSlack = 256;
+        } else if (ranged && !provedWindow && prefetchedPayloadLength > 0) {
+            extraSlack = this._observedLocalExtraBytes;
+        } else if (forceRanged && archiveSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES && compressedSize <= 64 * 1024) {
+            extraSlack = 64;
+        }
         const readLength = Math.min(archiveSize - offset, ZIP_LOCAL_FILE_HEADER_LENGTH + expectedFilenameLength + prefetchedPayloadLength + extraSlack);
         /** @type {Uint8Array} */
         let archiveBytes;
         if (useContiguousWindow) {
             archiveBytes = await this._readFromContiguousTermWindow(contiguousEntry.windowIndex, offset, readLength, signal);
+        } else if (useChunkedArchive) {
+            archiveBytes = await this._readChunkedArchiveSpan(offset, readLength);
         } else if (!ranged) {
             archiveBytes = await this._getArchiveBytes();
         } else if (coalesceRanges) {
@@ -444,7 +707,7 @@ export class RawZipPayloadReader {
             archiveBytes = await this._issueBlobRange(offset, readLength, signal, 0, provedWindow);
         }
         signal.throwIfAborted();
-        const headerOffset = ranged ? 0 : offset;
+        const headerOffset = (ranged || useChunkedArchive) ? 0 : offset;
         const view = new DataView(archiveBytes.buffer, archiveBytes.byteOffset, archiveBytes.byteLength);
         if (view.getUint32(headerOffset, true) !== ZIP_LOCAL_FILE_HEADER_SIGNATURE) {
             throw new DictionarySourceIntegrityError(`Raw ZIP local header is invalid for '${file.filename}'`);
@@ -456,6 +719,9 @@ export class RawZipPayloadReader {
         }
         const filenameLength = view.getUint16(headerOffset + 26, true);
         const extraFieldLength = view.getUint16(headerOffset + 28, true);
+        if (extraFieldLength > this._observedLocalExtraBytes && extraFieldLength <= 256) {
+            this._observedLocalExtraBytes = extraFieldLength;
+        }
         const dataOffset = offset + ZIP_LOCAL_FILE_HEADER_LENGTH + filenameLength + extraFieldLength;
         if (!Number.isSafeInteger(dataOffset) || dataOffset > archiveSize || compressedSize > archiveSize - dataOffset) {
             throw new DictionarySourceIntegrityError(`Raw ZIP payload is out of bounds for '${file.filename}'`);
@@ -470,6 +736,20 @@ export class RawZipPayloadReader {
                     throw new DictionarySourceIntegrityError(`Raw ZIP local filename disagrees with central metadata for '${file.filename}'`);
                 }
             }
+        }
+        if (useChunkedArchive) {
+            const relativeDataOffset = dataOffset - offset;
+            if (relativeDataOffset <= archiveBytes.byteLength - compressedSize) {
+                return archiveBytes.slice(relativeDataOffset, relativeDataOffset + compressedSize);
+            }
+            const payload = await this._readChunkedArchiveSpan(dataOffset, compressedSize);
+            signal.throwIfAborted();
+            if (compressedSize === 0) { return payload; }
+            const singleSlice = (
+                Math.floor(dataOffset / CHUNKED_ARCHIVE_SLICE_BYTES) ===
+                Math.floor((dataOffset + compressedSize - 1) / CHUNKED_ARCHIVE_SLICE_BYTES)
+            );
+            return singleSlice ? Uint8Array.from(payload) : payload;
         }
         if (ranged) {
             const relativeDataOffset = dataOffset - offset;
@@ -659,12 +939,14 @@ export class RawZipPayloadReader {
             if (window === null) {
                 if (useRangedBlob) {
                     bytes = await this._readBlobRange(firstOffset, initialLength, signal)
+                } else if (this._chunkedArchiveSlices !== null) {
+                    bytes = await this._readChunkedArchiveSpan(firstOffset, boundedEnd - firstOffset)
                 } else {
                     cachedArchiveBytes ??= await this._getArchiveBytes()
                     bytes = cachedArchiveBytes.subarray(firstOffset, boundedEnd)
                 }
                 ++rangeReadCount
-                rangeReadBytes += initialLength
+                rangeReadBytes += bytes.byteLength
             } else {
                 const offsetInWindow = firstOffset - window.offset
                 if (offsetInWindow < 0 || initialLength > window.bytes.byteLength - offsetInWindow) { return null }
@@ -765,7 +1047,10 @@ export class RawZipPayloadReader {
         if (length > ORDERED_TERM_WINDOW_MAX_BYTES) {
             throw new Error('Ordered term ZIP window exceeds its range limit');
         }
-        if (this._orderedTermZipPhysicalReads >= ORDERED_TERM_WINDOW_MAX_IN_FLIGHT) {
+        const maxInFlight = isLowCapabilityHost() ?
+            ORDERED_TERM_WINDOW_LOW_CAPABILITY_MAX_IN_FLIGHT :
+            ORDERED_TERM_WINDOW_HIGH_CAPABILITY_MAX_IN_FLIGHT;
+        if (this._orderedTermZipPhysicalReads >= maxInFlight) {
             await new Promise((resolve) => {
                 this._orderedTermZipPhysicalWaiters.push(() => { resolve(void 0); });
             });
@@ -899,9 +1184,50 @@ export class RawZipPayloadReader {
 
     /** @returns {Promise<Uint8Array>} */
     _getArchiveBytes() {
-        this._archiveBytesPromise ??= this._archiveContent instanceof Blob ?
-            this._archiveContent.arrayBuffer().then((buffer) => new Uint8Array(buffer)) :
-            Promise.resolve(new Uint8Array(this._archiveContent));
+        if (this._archiveBytesPromise === null && this._chunkedArchiveSlices !== null && this._archiveContent instanceof Blob) {
+            const archiveSize = this._archiveContent.size;
+            const sliceCount = this._chunkedArchiveSlices.length;
+            const promise = Promise.all(
+                Array.from({length: sliceCount}, (_, i) => this._ensureChunkedArchiveSlice(i)),
+            ).then((sliceBuffers) => {
+                const full = new Uint8Array(archiveSize);
+                let offset = 0;
+                for (const buf of sliceBuffers) {
+                    if (offset + buf.byteLength > archiveSize) {
+                        throw new DictionarySourceIntegrityError('Raw ZIP archive slice size exceeded archive length');
+                    }
+                    full.set(buf, offset);
+                    offset += buf.byteLength;
+                }
+                if (offset !== archiveSize) {
+                    throw new DictionarySourceIntegrityError('Raw ZIP archive slice assembly is incomplete');
+                }
+                return full;
+            }, (error) => {
+                if (this._archiveBytesPromise === promise) { this._archiveBytesPromise = null; }
+                throw error;
+            });
+            this._archiveBytesPromise = promise;
+            return promise;
+        }
+        if (this._archiveBytesPromise === null) {
+            if (this._archiveContent instanceof Blob) {
+                const expectedSize = this._archiveContent.size;
+                /** @type {Promise<Uint8Array>} */
+                const promise = this._archiveContent.arrayBuffer().then((buffer) => {
+                    if (buffer.byteLength !== expectedSize) {
+                        throw new DictionarySourceIntegrityError('Raw ZIP archive read is incomplete');
+                    }
+                    return new Uint8Array(buffer);
+                }, (error) => {
+                    if (this._archiveBytesPromise === promise) { this._archiveBytesPromise = null; }
+                    throw error;
+                });
+                this._archiveBytesPromise = promise;
+            } else {
+                this._archiveBytesPromise = Promise.resolve(new Uint8Array(this._archiveContent));
+            }
+        }
         return this._archiveBytesPromise;
     }
 }

@@ -23,18 +23,37 @@ import {fileURLToPath} from 'node:url';
 import {crc32, deflateRawSync, inflateRawSync} from 'node:zlib';
 import {afterAll, beforeAll, describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
+import {tryCollectStrictGlossaryImagePaths} from '../ext/js/dictionary/dictionary-image-references.js';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
 import {DictionarySourceIntegrityError} from '../ext/js/dictionary/dictionary-source-integrity-error.js';
 import {hashTermEntryContentBytesPair} from '../ext/js/dictionary/term-entry-content-hash.js';
 import {hashTermKeyBytes} from '../ext/js/dictionary/term-key-hash.js';
 import {prepareTermLookupIndexesFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index-preparation.js';
-import {encodePersistedTermLookupIndexFromPreinternedPlan, findExactRows, getNativeTermLookupEncoding, parsePersistedTermLookupIndex, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
+import {buildTermLookupFilterFromBase} from '../ext/js/dictionary/term-lookup-route.js';
+import {
+    encodePersistedTermLookupIndexFromPreinternedPlan,
+    findExactRows,
+    findPrefixRows,
+    findSequenceRows,
+    getNativeTermLookupEncoding,
+    getPersistedTermKeyBytes,
+    getPersistedTermSequence,
+    hashTermLookupKeyBytes,
+    parseChecksummedPersistedTermLookupIndex,
+    parsePersistedTermLookupIndex,
+    rebuildPersistedTermLookupIndexFromBase,
+    splitPersistedTermLookupIndex,
+    V9_FLAG_SORTED_FC_KEYS,
+} from '../ext/js/dictionary/term-lookup-index.js';
+import {compressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js';
+import {encodePrecompressedPackedRecordFields} from '../ext/js/dictionary/term-record-packed-fields.js';
 import {
     consumeLastTermBankWasmParseProfile,
     copyWasmBackedColumnChunk,
     copyWasmBackedColumnChunkForWorker,
     disposeParallelTermBankParser,
+    encodePrecompressedPackedRecordFieldsNative,
     getParallelTermBankParserWorkerCount,
     inflateCompressedZipMediaBatchWasm,
     inflateCompressedTermBankSourcesWasm,
@@ -2991,6 +3010,51 @@ describe('term-bank WASM parser', () => {
             ],
         }]);
 
+        // Pretty-printed multiline CRLF structured-content JSON minifies & tokenizes round-trip.
+        const prettyGlossary = [
+            {
+                type: 'structured-content',
+                content: [
+                    {
+                        tag: 'div',
+                        data: {content: 'sense'},
+                        content: [
+                            {tag: 'span', content: 'literal   spaces  and "quotes" and \u65e5\u672c'},
+                            {tag: 'div', content: [{tag: 'span', content: 'nested detail'}]},
+                        ],
+                    },
+                ],
+            },
+        ];
+        const prettyBank = JSON.stringify([['pretty', 'ぷりてぃ', '', '', 0, prettyGlossary, 1, '']], null, 4).replace(/\n/g, '\r\n');
+        const [prettyRow] = await parseRowsJson(prettyBank, true);
+        expect(JSON.parse(getContentString(prettyRow)).glossary).toEqual(prettyGlossary);
+        expect(prettyRow.glossaryMayContainMedia).toBe(false);
+
+        // Pretty-printed content-first structured-content (mode 2) must not alias SIMD128 stores.
+        const prettyContentFirst = [
+            {
+                content: [
+                    {tag: 'div', content: 'prefix-text-before-brace'},
+                    {tag: 'span', content: 'second-span-value-with-日本語'},
+                    {tag: 'div', content: [{tag: 'span', content: 'deeply nested item'}]},
+                ],
+                type: 'structured-content',
+            },
+        ];
+        const prettyCfBank = JSON.stringify([['pretty-cf', 'ぷりてぃ', '', '', 0, prettyContentFirst, 2, '']], null, 4).replace(/\n/g, '\r\n');
+        const [prettyCfRow] = await parseRowsJson(prettyCfBank, true);
+        expect(JSON.parse(getContentString(prettyCfRow)).glossary).toEqual(prettyContentFirst);
+
+        // Pretty-printed structured-content that does not shrink under tokenization keeps exact minified JSON.
+        const prettyNoShrink = [{
+            type: 'structured-content',
+            content: 'x'.repeat(80),
+        }];
+        const prettyNoShrinkBank = JSON.stringify([['pretty-ns', '', '', '', 0, prettyNoShrink, 3, '']], null, 4);
+        const [prettyNoShrinkRow] = await parseRowsJson(prettyNoShrinkBank, true);
+        expect(JSON.parse(getContentString(prettyNoShrinkRow)).glossary).toEqual(prettyNoShrink);
+
         const changedStyle = [{
             type: 'structured-content',
             content: [{
@@ -4745,15 +4809,19 @@ describe('term bank wide sequence parity', () => {
         expect(batchedChunks[0]?.projectedMedia?.paths).toStrictEqual(['img/c1.webp', 'img/c2.webp']);
         expect(batchedChunks[0]?.projectedMedia).toStrictEqual(baselineChunks[0]?.projectedMedia);
 
-        // Multi-image rows must fall back cleanly without dropping any path.
+        // Multi-image rows, validated zero-image rows, escaped keys, and escaped
+        // image paths batch-project cleanly without dropping any path or diagnostic key.
+        const gZero = JSON.stringify([{type: 'structured-content', content: [{tag: 'div', content: 'mentions img text without image tag'}]}]);
+        const gEscapedPath = '[{"type":"structured-content","content":[{"tag":"img","path":"img\\/c3.webp"}]}]';
         const multiSource = [
-            textEncoder.encode(`[["単","たん","name","",10,${g1},1,""]]`),
-            textEncoder.encode(`[["複","ふく","name","",10,${gMulti},2,""]]`),
+            textEncoder.encode(`[["単","たん","name","",10,${g1},1,""],["無","む","name","",10,${gZero},2,""]]`),
+            textEncoder.encode(`[["複\\"語","ふく\\u3054","name","",10,${gMulti},3,""],["逃","にげ","name","",10,${gEscapedPath},4,""]]`),
         ];
         /** @type {Array<ReturnType<typeof copyWasmBackedColumnChunkForWorker>>} */
         const multiChunks = [];
         await parseTermBankWithWasmColumnChunks(multiSource, 3, (chunk) => {
-            expect(chunk.batchProjectedMedia).toBeUndefined();
+            expect(chunk.batchProjectedMedia).toBeDefined();
+            expect(chunk.mediaRows).toHaveLength(0);
             multiChunks.push(copyWasmBackedColumnChunkForWorker(chunk, false, true, false, void 0, true, false, true, false));
         }, 16, {
             singleChunk: true,
@@ -4764,8 +4832,33 @@ describe('term bank wide sequence parity', () => {
             projectImagePaths: true,
             deduplicateProjectedMedia: true,
             batchProjectFusedMedia: true,
+            experimentalNativeEscapedKeys: true,
         });
-        expect(multiChunks[0]?.projectedMedia?.paths).toStrictEqual(['img/c1.webp', 'img/m1.webp', 'img/m2.webp']);
+        expect(multiChunks[0]?.projectedMedia?.paths).toStrictEqual(['img/c1.webp', 'img/m1.webp', 'img/m2.webp', 'img/c3.webp']);
+
+        // Unsupported image extensions and unhandled glossary item types still
+        // fall back to full JS media row projection.
+        const gUnsafe = JSON.stringify([{type: 'unknown-type', note: 'image'}]);
+        const gBadExt = JSON.stringify([{type: 'image', path: 'img/x.bin'}]);
+        for (const badGlossary of [gUnsafe, gBadExt]) {
+            const unsafeSource = [
+                textEncoder.encode(`[["単","たん","name","",10,${g1},1,""]]`),
+                textEncoder.encode(`[["危","き","name","",10,${badGlossary},2,""]]`),
+            ];
+            await parseTermBankWithWasmColumnChunks(unsafeSource, 3, (chunk) => {
+                expect(chunk.batchProjectedMedia).toBeUndefined();
+                expect(chunk.mediaRows.length).toBeGreaterThan(0);
+            }, 16, {
+                singleChunk: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                mediaHintFastScan: true,
+                projectImagePaths: true,
+                deduplicateProjectedMedia: true,
+                batchProjectFusedMedia: true,
+            });
+        }
     });
 
     maybeTest('handles nested compact li inside spaced li without stale cursor bypass or false rejection, and preserves media hints on lang and data keys', async () => {
@@ -4869,6 +4962,705 @@ describe('term bank wide sequence parity', () => {
             await disposeParallelTermBankParser();
             vi.stubGlobal('navigator', originalNavigator);
             vi.stubGlobal('Worker', void 0);
+        }
+    });
+
+    maybeTest('round-trips content-first structured-content glossaries with tokens near exact suffix boundaries', async () => {
+        const glossary = [{
+            content: {
+                content: 'entry with exact tail markers: ,"data":{"content":" and ,"style":{" and more text to exceed 64 bytes',
+                tag: 'span',
+            },
+            type: 'structured-content',
+        }];
+        const rows = await parseRows([
+            ['境界', 'きょうかい', 'n', '', 0, glossary, 1, ''],
+        ]);
+        expect(rows).toHaveLength(1);
+        expect(JSON.parse(getContentString(rows[0])).glossary).toEqual(glossary);
+    });
+
+    maybeTest('round-trips compact extended (0x05) Wiktionary structured-content tokens and compound fast paths', async () => {
+        const glossary = [{
+            type: 'structured-content',
+            content: [
+                {
+                    tag: 'div',
+                    data: {content: 'preamble'},
+                    content: [{
+                        tag: 'details',
+                        data: {content: 'details-entry-Grammar'},
+                        content: [
+                            {tag: 'summary', data: {content: 'summary-entry'}, content: 'Grammar'},
+                            {tag: 'div', data: {content: 'Grammar-content'}, content: 'countable'},
+                        ],
+                    }],
+                },
+                {
+                    tag: 'ol',
+                    data: {content: 'glosses'},
+                    lang: 'en',
+                    content: [{
+                        tag: 'li',
+                        content: [{
+                            tag: 'div',
+                            content: [
+                                {tag: 'div', data: {content: 'tags'}, content: [{tag: 'span', title: 'common', content: 'common'}]},
+                                'A reference work.',
+                                {
+                                    tag: 'details',
+                                    data: {content: 'details-entry-examples'},
+                                    content: [
+                                        {tag: 'summary', data: {content: 'summary-entry'}, content: '1 example'},
+                                        {
+                                            tag: 'div',
+                                            data: {content: 'extra-info'},
+                                            content: {
+                                                tag: 'div',
+                                                data: {content: 'example-sentence'},
+                                                content: [{
+                                                    tag: 'div',
+                                                    data: {content: 'example-sentence-a'},
+                                                    lang: 'en',
+                                                    content: ['Use a ', {tag: 'span', data: {content: 'bold-text'}, content: 'dictionary'}, '.'],
+                                                }],
+                                            },
+                                        },
+                                    ],
+                                },
+                            ],
+                        }],
+                    }],
+                },
+                {
+                    tag: 'div',
+                    data: {content: 'backlink'},
+                    content: [
+                        {tag: 'a', href: 'https://en.wiktionary.org/wiki/dictionary', content: 'Wiktionary'},
+                        ' | ',
+                        {tag: 'a', href: 'https://kaikki.org/dictionary/English/meaning/d/di/dictionary.html', content: 'Kaikki'},
+                    ],
+                },
+            ],
+        }];
+        const compactSource = textEncoder.encode(JSON.stringify([
+            ['dictionary', '', 'n', 'n', 0, glossary, 1, ''],
+            ['lexicon', '', 'n', 'n', 0, glossary, 2, ''],
+        ]));
+        /** @type {Uint8Array[]} */
+        const encodedRecords = [];
+        await parseTermBankWithWasmColumnChunks([compactSource, compactSource], 3, (chunk) => {
+            const slab = chunk.contentBytesBuffer;
+            const metas = chunk.contentMetaList;
+            expect(slab).toBeDefined();
+            expect(metas).toBeDefined();
+            if (typeof slab !== 'undefined' && typeof metas !== 'undefined') {
+                const off = (chunk.contentBytesBaseOffset ?? 0) + metas[0];
+                const len = metas[1];
+                encodedRecords.push(slab.slice(off, off + len));
+            }
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+        });
+        expect(encodedRecords).toHaveLength(1);
+        const decoded = decodeRawTermContentTokenBinary(encodedRecords[0], new TextDecoder());
+        expect(decoded).not.toBeNull();
+        expect(JSON.parse(decoded?.glossaryJson ?? 'null')).toStrictEqual(glossary);
+        // Verify compact-ext marker 0x05 was emitted and significantly compacted the glossary payload.
+        const markerIndex = encodedRecords[0].indexOf(0x05, 8);
+        expect(markerIndex).toBeGreaterThan(0);
+        expect(encodedRecords[0].byteLength).toBeLessThan(JSON.stringify(glossary).length * 0.5);
+    });
+
+    test('compact-ext 0x05 preserves escaped quotes in Wiktionary backlink slugs', async () => {
+        const glossary = [{
+            type: 'structured-content',
+            content: [{
+                tag: 'div',
+                data: {content: 'backlink'},
+                content: [
+                    {tag: 'a', href: 'https://en.wiktionary.org/wiki/say_"hi"#English', content: 'Wiktionary'},
+                    ' | ',
+                    {tag: 'a', href: 'https://kaikki.org/dictionary/English/meaning/s/sa/say.html', content: 'Kaikki'},
+                ],
+            }],
+        }];
+        const source = textEncoder.encode(JSON.stringify([
+            ['say', '', 'n', 'n', 0, glossary, 1, ''],
+            ['say2', '', 'n', 'n', 0, glossary, 2, ''],
+        ]));
+        /** @type {Uint8Array[]} */
+        const encodedRecords = [];
+        await parseTermBankWithWasmColumnChunks([source, source], 3, (chunk) => {
+            const slab = chunk.contentBytesBuffer;
+            const metas = chunk.contentMetaList;
+            if (typeof slab !== 'undefined' && typeof metas !== 'undefined') {
+                const off = (chunk.contentBytesBaseOffset ?? 0) + metas[0];
+                encodedRecords.push(slab.slice(off, off + metas[1]));
+            }
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+        });
+        expect(encodedRecords).toHaveLength(1);
+        const decoded = decodeRawTermContentTokenBinary(encodedRecords[0], new TextDecoder());
+        expect(decoded).not.toBeNull();
+        expect(JSON.parse(decoded?.glossaryJson ?? 'null')).toStrictEqual(glossary);
+    });
+
+    test('batchProjectFusedMedia deduplicates duplicate paths within a single media row and rejects malformed non-object glossary items', async () => {
+        const dupGlossary = [
+            {type: 'image', path: 'img/a.png'},
+            {type: 'image', path: 'img/a.png'},
+            {type: 'image', path: 'img/b.png'},
+        ];
+        const dupSource = textEncoder.encode(JSON.stringify([
+            ['alpha', '', 'n', 'n', 0, dupGlossary, 1, ''],
+        ]));
+        const plainSource = textEncoder.encode(JSON.stringify([
+            ['beta', '', 'n', 'n', 0, ['plain definition'], 2, ''],
+        ]));
+        /** @type {Array<{paths: string[], rowIndexes: Uint32Array}>} */
+        const batchResults = [];
+        const nativeDecode = TextDecoder.prototype.decode;
+        const decodeSpy = vi.spyOn(TextDecoder.prototype, 'decode').mockImplementation(
+            /**
+             * @this {TextDecoder}
+             * @param {AllowSharedBufferSource} [input]
+             * @param {TextDecodeOptions} [options]
+             * @returns {string}
+             */
+            function decodeNoShared(input, options) {
+                if (typeof SharedArrayBuffer === 'function' && ArrayBuffer.isView(input) && input.buffer instanceof SharedArrayBuffer) {
+                    throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided ArrayBufferView value must not be shared.");
+                }
+                return nativeDecode.call(this, input, options);
+            },
+        );
+        try {
+            await parseTermBankWithWasmColumnChunks([dupSource, plainSource], 3, (chunk) => {
+                if (typeof chunk.batchProjectedMedia !== 'undefined') {
+                    batchResults.push({
+                        paths: chunk.batchProjectedMedia.paths,
+                        rowIndexes: chunk.batchProjectedMedia.rowIndexes,
+                    });
+                }
+            }, 16, {
+                singleChunk: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                mediaHintFastScan: true,
+                projectImagePaths: true,
+                deduplicateProjectedMedia: true,
+                batchProjectFusedMedia: true,
+                prepareLookupIndexes: true,
+            });
+        } finally {
+            decodeSpy.mockRestore();
+        }
+        expect(batchResults).toHaveLength(1);
+        expect(batchResults[0].paths).toEqual(['img/a.png', 'img/b.png']);
+        expect([...batchResults[0].rowIndexes]).toEqual([0]);
+
+        // Verify project_glossary_image_paths_batch returns unsafe (0x20000000) for non-string/non-object glossary items like [123] or [null].
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const instance = await WebAssembly.instantiate(await WebAssembly.compile(wasmBytes), {});
+        const w = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+        const badSource = textEncoder.encode('[["bad1","",null,"",0,[123],1,""],["bad2","",null,"",0,[null],2,""],["bad3","",null,"",0,[[]],3,""]]');
+        w.wasm_reset_heap();
+        const jsonPtr = w.wasm_alloc(badSource.byteLength);
+        new Uint8Array(w.memory.buffer, jsonPtr, badSource.byteLength).set(badSource);
+        const metasPtr = w.wasm_alloc(16 * 16 * 4);
+        const rowCount = w.parse_term_bank(jsonPtr, badSource.byteLength, metasPtr, 16);
+        expect(rowCount).toBe(3);
+        const rowsPtr = /** @type {() => number} */ (w.get_media_batch_rows_ptr)();
+        const spansPtr = /** @type {() => number} */ (w.get_media_batch_spans_ptr)();
+        new Uint32Array(w.memory.buffer, rowsPtr, 3).set([0, 1, 2]);
+        const batchProject = /** @type {NonNullable<typeof w.project_glossary_image_paths_batch>} */ (w.project_glossary_image_paths_batch);
+        const ok = batchProject(jsonPtr, badSource.byteLength, metasPtr, rowCount, rowsPtr, 3, spansPtr);
+        expect(ok).toBe(1);
+        const spans = new Uint32Array(w.memory.buffer, spansPtr, 6);
+        expect(spans[1]).toBe(0x20000000);
+        expect(spans[3]).toBe(0x20000000);
+        expect(spans[5]).toBe(0x20000000);
+
+        // A multi-image row mixing a valid image with an unsupported extension must abort fast
+        // batch projection (falling back to general mediaRows) instead of silently dropping it.
+        const mixedSource = textEncoder.encode(JSON.stringify([
+            ['mixed', '', '', '', 0, [{type: 'structured-content', content: [{tag: 'img', path: 'img/a.png'}, {tag: 'img', path: 'img/bad.xyz'}]}], 1, ''],
+        ]));
+        let mixedBatchProjected = false;
+        let mixedMediaRows = 0;
+        await parseTermBankWithWasmColumnChunks([mixedSource], 3, (chunk) => {
+            if (typeof chunk.batchProjectedMedia !== 'undefined') { mixedBatchProjected = true; }
+            mixedMediaRows += chunk.mediaRows.length;
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            mediaHintFastScan: true,
+            projectImagePaths: true,
+            deduplicateProjectedMedia: true,
+            batchProjectFusedMedia: true,
+            prepareLookupIndexes: true,
+        });
+        expect(mixedBatchProjected).toBe(false);
+        expect(mixedMediaRows).toBe(1);
+
+        // Strict image path collection rejects non-string/non-object items and unknown object types.
+        expect(tryCollectStrictGlossaryImagePaths(JSON.stringify([{type: 'image', path: 'img/a.png'}, {type: 'text', text: 'ok'}, 'plain']))).toEqual(['img/a.png']);
+        expect(tryCollectStrictGlossaryImagePaths(JSON.stringify([{type: 'image', path: 'img/a.png'}, {type: 'unknown'}]))).toBeNull();
+        expect(tryCollectStrictGlossaryImagePaths(JSON.stringify([{type: 'image', path: 'img/a.png'}, 123]))).toBeNull();
+        expect(tryCollectStrictGlossaryImagePaths(JSON.stringify([{type: 'image', path: 'img/a.png'}, null]))).toBeNull();
+        expect(tryCollectStrictGlossaryImagePaths(JSON.stringify([{type: 'image', path: 'img/a.png'}, []]))).toBeNull();
+    });
+
+    test('pre-encodes bit-identical MRF5_FLAG_REF_RUNS in native WASM and JS for high-dedup chunks', async () => {
+        const testDir = path.dirname(fileURLToPath(import.meta.url));
+        const wasmBytes = await readFile(path.join(testDir, '..', 'ext', 'lib', 'term-bank-parser.wasm'));
+        const {instance} = await WebAssembly.instantiate(wasmBytes, {});
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+        const rowCount = 1024;
+        const uniqueCount = 128;
+        const uniqueIndexList = new Uint32Array(rowCount);
+        for (let i = 0; i < rowCount; ++i) {
+            // Mix repeat runs and stride-1 runs across 128 unique entries.
+            uniqueIndexList[i] = i < 256 ? (i >> 3) : (i % uniqueCount);
+        }
+        const uniqueLengths = new Uint32Array(uniqueCount);
+        let totalLen = 0;
+        for (let u = 0; u < uniqueCount; ++u) {
+            uniqueLengths[u] = 48 + (u % 19);
+            totalLen += uniqueLengths[u];
+        }
+        const blockStartIndexes = new Uint32Array([0, uniqueCount]);
+        const blockUncompressedLengths = new Uint32Array([totalLen]);
+        const scoreList = new Int32Array(rowCount);
+        for (let i = 0; i < rowCount; ++i) { scoreList[i] = (i & 3) * 10; }
+        const params = {rowCount, uniqueIndexList, uniqueLengths, blockStartIndexes, blockUncompressedLengths, scoreList};
+        const jsEncoded = encodePrecompressedPackedRecordFields(params);
+        const nativeMrf5 = encodePrecompressedPackedRecordFieldsNative(
+            {...wasm, encode_precompressed_packed_record_fields_lz4: void 0},
+            params,
+        );
+        const nativeLz4 = encodePrecompressedPackedRecordFieldsNative(wasm, params);
+        expect(jsEncoded).not.toBeNull();
+        expect(nativeMrf5).not.toBeNull();
+        expect(nativeLz4).not.toBeNull();
+        if (jsEncoded === null || nativeMrf5 === null || nativeLz4 === null) { return; }
+        expect(nativeMrf5.format).toBe(jsEncoded.format);
+        expect(nativeMrf5.hash).toBe(jsEncoded.hash);
+        expect([...nativeMrf5.bytes]).toEqual([...jsEncoded.bytes]);
+        // Flags word at header[4] must carry MRF5_FLAG_REF_RUNS (4).
+        expect((new Uint32Array(jsEncoded.bytes.buffer, jsEncoded.bytes.byteOffset, 7)[4] & 4)).toBe(4);
+        expect(nativeLz4.format).toBe(7);
+        expect(nativeLz4.bytes.byteLength).toBeLessThan(jsEncoded.bytes.byteLength);
+    });
+
+    test('pre-encodes bit-identical MRF5_FLAG_INLINE_BLOCK_RUNS in native WASM and JS for raw-block-v4', async () => {
+        const testDir = path.dirname(fileURLToPath(import.meta.url));
+        const wasmBytes = await readFile(path.join(testDir, '..', 'ext', 'lib', 'term-bank-parser.wasm'));
+        const {instance} = await WebAssembly.instantiate(wasmBytes, {});
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+        // > 256 consecutive entries in block 0 so the encoder exercises the 256-entry run cap,
+        // plus block 1 with a trailing empty entry and a repeat run.
+        const uniqueCount = 700;
+        const rowCount = 720;
+        const uniqueIndexList = new Uint32Array(rowCount);
+        for (let i = 0; i < uniqueCount; ++i) { uniqueIndexList[i] = i; }
+        for (let i = uniqueCount; i < rowCount; ++i) { uniqueIndexList[i] = 10; }
+        const uniqueLengths = new Uint32Array(uniqueCount);
+        let b0Len = 0;
+        let b1Len = 0;
+        for (let u = 0; u < 400; ++u) {
+            uniqueLengths[u] = 40 + (u % 17);
+            b0Len += uniqueLengths[u];
+        }
+        for (let u = 400; u < uniqueCount - 1; ++u) {
+            uniqueLengths[u] = 300 + (u % 23);
+            b1Len += uniqueLengths[u];
+        }
+        uniqueLengths[uniqueCount - 1] = 0; // trailing empty entry in block 1
+        const blockStartIndexes = new Uint32Array([0, 400, uniqueCount]);
+        const blockUncompressedLengths = new Uint32Array([b0Len, b1Len]);
+        const scoreList = new Int32Array(rowCount);
+        for (let i = 0; i < rowCount; ++i) { scoreList[i] = (i % 5) * 10; }
+        const params = {
+            rowCount,
+            uniqueIndexList,
+            uniqueLengths,
+            blockStartIndexes,
+            blockUncompressedLengths,
+            scoreList,
+            inlineBlockOffsets: true,
+        };
+        const jsEncoded = encodePrecompressedPackedRecordFields(params);
+        const nativeMrf5 = encodePrecompressedPackedRecordFieldsNative(
+            {...wasm, encode_precompressed_packed_record_fields_lz4: void 0},
+            params,
+        );
+        const nativeLz4 = encodePrecompressedPackedRecordFieldsNative(wasm, params);
+        expect(jsEncoded).not.toBeNull();
+        expect(nativeMrf5).not.toBeNull();
+        expect(nativeLz4).not.toBeNull();
+        if (jsEncoded === null || nativeMrf5 === null || nativeLz4 === null) { return; }
+        expect(jsEncoded.inlineBlockOffsets).toBe(true);
+        expect(nativeMrf5.inlineBlockOffsets).toBe(true);
+        expect(nativeLz4.inlineBlockOffsets).toBe(true);
+        expect(nativeMrf5.format).toBe(jsEncoded.format);
+        expect(nativeMrf5.hash).toBe(jsEncoded.hash);
+        expect([...nativeMrf5.bytes]).toEqual([...jsEncoded.bytes]);
+        // Flags word at header[4] must carry MRF5_FLAG_OFFSET_RUNS (8) | MRF5_FLAG_INLINE_BLOCK_RUNS (32).
+        const flags = new Uint32Array(jsEncoded.bytes.buffer, jsEncoded.bytes.byteOffset, 7)[4];
+        expect((flags & 40)).toBe(40);
+        expect(nativeLz4.format).toBe(7);
+    });
+
+    test('round-trips extended Daijirin4 compact and VNDB spaced structured-content tokens', async () => {
+        const daijirinGlossary = [
+            {
+                type: 'structured-content',
+                content: [
+                    {tag: 'span', data: {name: '見出部'}, content: {tag: 'span', style: {fontWeight: 'bold'}, data: {name: '見出仮名'}, content: 'あ'}},
+                    {tag: 'span', style: {fontSize: '0.6em'}, data: {name: '歴史仮名'}, content: 'あ'},
+                    {tag: 'span', style: {fontSize: '0.7em', verticalAlign: 'super', marginRight: 0.25, marginLeft: 0.25}, data: {name: 'アクセントG'}, content: {tag: 'span', data: {name: 'アクセント'}, content: {tag: 'span', data: {name: 'accent'}, content: '0'}}},
+                    {tag: 'span', data: {name: '表記G'}, content: [{tag: 'span', data: {name: '標準表記'}, content: '阿'}]},
+                    {tag: 'div', data: {name: '解説部'}, content: {tag: 'div', data: {name: '大語義'}, content: {tag: 'div', data: {name: '準大語義'}, content: {tag: 'div', data: {name: '中語義'}, content: [{tag: 'div', data: {name: '語義G'}, content: [{tag: 'span', data: {name: '語釈'}, content: '説明'}, {tag: 'span', style: {fontWeight: 'normal', fontSize: '0.6em', verticalAlign: 'super'}, data: {name: 'ルビG'}, content: '(るび)'}, {tag: 'div', data: {name: '用例'}, content: '例文'}]}]}}}},
+                ],
+            },
+        ];
+        const vndbGlossary = '[{"type": "structured-content", "content": [{"tag": "div", "style": {"fontWeight": "bold", "fontSize": "1.2em"}, "content": "フォーニ"}, {"tag": "div", "style": {"fontStyle": "italic", "color": "#666", "marginBottom": "8px"}, "content": "Phorni"}, {"tag": "img", "path": "img/cc1.webp", "width": 80, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}, {"tag": "span", "style": {"background": "#2196F3", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "Main"}, {"tag": "span", "style": {"background": "#FF9800", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "Side"}, {"tag": "span", "style": {"background": "#4CAF50", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "Appears"}]}]';
+        const daijirinJson = JSON.stringify(daijirinGlossary);
+        const bankBytes = new TextEncoder().encode(`[["阿","あ","","",0,${daijirinJson},1,""],["フォーニ","ふぉーに","name","",75,${vndbGlossary},2,""]]`);
+        const decoder = new TextDecoder('utf-8');
+        /** @type {string[]} */
+        const decodedGlossaries = [];
+        /** @type {number[]} */
+        const encodedLengths = [];
+        await parseTermBankWithWasmColumnChunks([bankBytes], 3, (chunk) => {
+            const slab = chunk.contentBytesBuffer;
+            const meta = chunk.contentMetaList;
+            expect(slab).toBeInstanceOf(Uint8Array);
+            expect(meta).toBeInstanceOf(Uint32Array);
+            if (!(slab instanceof Uint8Array) || !(meta instanceof Uint32Array)) { return; }
+            const baseOffset = chunk.contentBytesBaseOffset ?? 0;
+            for (let i = 0; i < chunk.rowCount; ++i) {
+                const offset = meta[i * 4];
+                const length = meta[i * 4 + 1];
+                encodedLengths.push(length);
+                const parsed = decodeRawTermContentTokenBinary(slab.subarray(baseOffset + offset, baseOffset + offset + length), decoder);
+                expect(parsed).not.toBeNull();
+                if (parsed !== null) { decodedGlossaries.push(parsed.glossaryJson); }
+            }
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+        });
+        expect(decodedGlossaries).toEqual([daijirinJson, vndbGlossary]);
+        expect(encodedLengths[0]).toBeLessThan(new TextEncoder().encode(daijirinJson).byteLength / 3);
+        expect(encodedLengths[1]).toBeLessThan(new TextEncoder().encode(vndbGlossary).byteLength / 4);
+    });
+
+    test('matches and round-trips all content-first structured-content comma tokens without OOB literal reads', async () => {
+        const contentFirstGlossary = JSON.stringify([{
+            content: [
+                {content: [{content: 'meaning', tag: 'li'}], data: {content: 'glossary'}, lang: 'en', style: {listStyleType: 'circle'}, tag: 'ul'},
+                {content: [{content: 'ref', tag: 'li'}], data: {content: 'references'}, lang: 'en', style: {listStyleType: "'➡️ '"}, tag: 'ul'},
+                {content: 'gloss', data: {content: 'refGlosses'}, style: {fontSize: '65%', verticalAlign: 'middle'}, tag: 'span'},
+                {content: [{content: 'note', tag: 'li'}], data: {content: 'notes'}, lang: 'en', style: {listStyleType: "'📝 '"}, tag: 'ul'},
+                {content: [{content: 'lang', tag: 'li'}], data: {content: 'sourceLanguages'}, lang: 'en', style: {listStyleType: "'🌐 '"}, tag: 'ul'},
+            ],
+            type: 'structured-content',
+        }]);
+        const bankBytes = new TextEncoder().encode(`[["語","ご","","",0,${contentFirstGlossary},1,""]]`);
+        const decoder = new TextDecoder('utf-8');
+        /** @type {Uint8Array|null} */
+        let encodedRow = null;
+        await parseTermBankWithWasmColumnChunks([bankBytes], 3, (chunk) => {
+            const slab = chunk.contentBytesBuffer;
+            const meta = chunk.contentMetaList;
+            if (!(slab instanceof Uint8Array) || !(meta instanceof Uint32Array)) { return; }
+            const baseOffset = chunk.contentBytesBaseOffset ?? 0;
+            encodedRow = slab.slice(baseOffset + meta[0], baseOffset + meta[0] + meta[1]);
+        }, 16, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+        });
+        expect(encodedRow).not.toBeNull();
+        if (encodedRow === null) { return; }
+        const parsed = decodeRawTermContentTokenBinary(encodedRow, decoder);
+        expect(parsed?.glossaryJson).toBe(contentFirstGlossary);
+        // Verify all five content-first comma token codes were emitted (mode 0x03).
+        for (const tokenCode of [0x06, 0x16, 0x17, 0x19, 0x1a]) {
+            expect(encodedRow).toContain(tokenCode);
+        }
+    });
+
+    maybeTest('round-trips V9_FLAG_SORTED_FC_KEYS across buckets, >=255-byte shared prefixes, tie-runs, and rejects corruption', async () => {
+        const zstdWasmBytes = await readFile(path.resolve(__dirname, '../ext/lib/zstd.wasm'));
+        const zstdModule = await WebAssembly.compile(zstdWasmBytes);
+        await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(0)}, {prewarmWorkers: false});
+
+        // Build >= 512 KiB of keys with avg key length >= 14 bytes so V9_FLAG_SORTED_FC_KEYS
+        // triggers naturally, including:
+        //  - keys sharing >= 255 bytes (exercising shared === 255 monotonicity + >96-byte prefix fallback)
+        //  - >32 keys sharing the exact same 12-byte prefix (exercising recursive 6-byte packed sort)
+        //  - short (<6 byte) keys & UTF-8 Japanese character names
+        //  - paired readings living in completely different sorted buckets
+        const longPrefix270 = 'L'.repeat(270);
+        const tiePrefix12 = 'TIE_PREFIX12';
+        /** @type {Array<[string, string, string, string, number, string[], number, string]>} */
+        const rows = [
+            [`${longPrefix270}_alpha`, 'short', '', '', 10, ['long-a'], 101, ''],
+            [`${longPrefix270}_beta`, `${longPrefix270}_beta_reading`, '', '', 20, ['long-b'], 102, ''],
+            [`${longPrefix270}_beta_longer`, 'z', '', '', 30, ['long-c'], 101, ''],
+            ['日本', 'にほん', '', '', 50, ['japan'], 200, ''],
+            ['a', 'b', '', '', 5, ['short-pair'], 201, ''],
+        ];
+        for (let i = 0; i < 40; ++i) {
+            rows.push([
+                `${tiePrefix12}_${String(39 - i).padStart(3, '0')}_entry`,
+                `read_tie_${String(i).padStart(3, '0')}`,
+                '',
+                '',
+                i,
+                ['tie'],
+                300 + (i % 7),
+                '',
+            ]);
+        }
+        // Add enough ~36-byte keys to exceed 512 KiB across multiple 96 KiB sorted buckets.
+        for (let i = 0; i < 10000; ++i) {
+            const rev = 9999 - i;
+            const bucketTag = String.fromCharCode(65 + (rev % 26));
+            const expr = `${bucketTag}_character_name_${String(rev).padStart(5, '0')}_padding_data_xyz`;
+            const read = i % 3 === 0 ? '' : `${String.fromCharCode(97 + (i % 26))}_reading_${String(i).padStart(5, '0')}_padding_read_xyz`;
+            rows.push([expr, read, '', '', i % 100, ['g'], 1000 + (i % 50), '']);
+        }
+        const sourceBytes = textEncoder.encode(JSON.stringify(rows));
+        /** @type {{bytes: Uint8Array|null, routeFilter: Uint32Array|null}} */
+        const captured = {bytes: null, routeFilter: null};
+        await parseTermBankWithWasmColumnChunks([sourceBytes], 3, (chunk) => {
+            const first = chunk.preparedLookupIndexes?.values().next().value;
+            if (first) {
+                captured.bytes = first.bytes;
+                captured.routeFilter = first.routeFilter ?? null;
+            }
+        }, 65534, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+            omitPreparedPlanStrings: true,
+            compressLookupKeys: (buf, _dict, level) => compressTermContentZstd(buf, null, level ?? 1),
+        });
+        expect(captured.bytes).toBeInstanceOf(Uint8Array);
+        const encoded = captured.bytes;
+        const routeFilter = captured.routeFilter;
+        if (encoded === null) { return; }
+        const {base, derived} = splitPersistedTermLookupIndex(encoded);
+        expect(derived.byteLength).toBe(0);
+        const baseHeader = new Uint32Array(base.buffer, base.byteOffset, 8);
+        const v9Flags = baseHeader[6];
+        expect((v9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0).toBe(true);
+        expect((v9Flags & (32 | 128 | 256)) === (32 | 128 | 256)).toBe(true);
+        // Stored key container should be strictly smaller than raw key bytes.
+        expect(baseHeader[7]).toBeLessThan(baseHeader[2]);
+
+        // 1) Full decode (decodeAllSortedFcBuckets) round-trips every row, prefix, and sequence.
+        const full = parsePersistedTermLookupIndex(encoded);
+        expect(full.expressionKeys.length).toBe(rows.length);
+        for (const rowIdx of [0, 1, 2, 3, 4, 5, 44, 100, 3500, rows.length - 1]) {
+            const row = rows[rowIdx];
+            const expr = row[0];
+            const read = row[1];
+            const seq = row[6];
+            expect(textDecoder.decode(/** @type {Uint8Array} */ (getPersistedTermKeyBytes(full, rowIdx, 'expression')))).toBe(expr);
+            const expectedRead = read.length === 0 || read === expr ? null : read;
+            const actualRead = getPersistedTermKeyBytes(full, rowIdx, 'reading');
+            expect(actualRead === null ? null : textDecoder.decode(actualRead)).toBe(expectedRead);
+            expect(getPersistedTermSequence(full, rowIdx)).toBe(seq);
+        }
+        expect(findPrefixRows(full, textEncoder.encode(`${longPrefix270}_beta`), 'expression').map((r) => r.row).sort((a, b) => a - b)).toEqual([1, 2]);
+        expect(findSequenceRows(full, 101).sort((a, b) => a - b)).toEqual([0, 2]);
+
+        // 2) Exact lazy bucket query (querySortedFcBaseExact) matches full decode for hits,
+        //    misses, paired cross-bucket readings, and >=255-byte prefix keys.
+        const queryTerms = [
+            `${longPrefix270}_alpha`,
+            `${longPrefix270}_beta_longer`,
+            '日本',
+            'にほん',
+            `${tiePrefix12}_015_entry`,
+            'read_tie_010',
+            'a',
+            'not-present-anywhere',
+            '\u0000', // lexicographically before all keys (bucket < 0 path)
+        ];
+        const exactQueries = queryTerms.map((t) => {
+            const b = textEncoder.encode(t);
+            return {bytes: b, hash: hashTermLookupKeyBytes(b)};
+        });
+        const baseHash = hashTermLookupKeyBytes(base);
+        const exact = parseChecksummedPersistedTermLookupIndex(encoded, null, null, exactQueries, {
+            compactMatchedRowsOnly: true,
+            expectedBaseHash: baseHash,
+            baseChecksumFn: hashTermLookupKeyBytes,
+        });
+        for (let i = 0; i < queryTerms.length; ++i) {
+            const q = exactQueries[i];
+            expect(findExactRows(exact, q.bytes, 'expression', q.hash).sort((a, b) => a - b))
+                .toEqual(findExactRows(full, q.bytes, 'expression', q.hash).sort((a, b) => a - b));
+            expect(findExactRows(exact, q.bytes, 'reading', q.hash).sort((a, b) => a - b))
+                .toEqual(findExactRows(full, q.bytes, 'reading', q.hash).sort((a, b) => a - b));
+        }
+        // Paired key bytes for matched rows must survive compact lazy lookup.
+        expect(textDecoder.decode(/** @type {Uint8Array} */ (getPersistedTermKeyBytes(exact, 0, 'reading')))).toBe('short');
+        expect(textDecoder.decode(/** @type {Uint8Array} */ (getPersistedTermKeyBytes(exact, 3, 'reading')))).toBe('にほん');
+        expect(getPersistedTermSequence(exact, 3)).toBe(200);
+
+        // 3) rebuildPersistedTermLookupIndexFromBase & buildTermLookupFilterFromBase work cleanly.
+        const rebuilt = rebuildPersistedTermLookupIndexFromBase(base);
+        const rebuiltParsed = parsePersistedTermLookupIndex(rebuilt);
+        expect(findExactRows(rebuiltParsed, textEncoder.encode('日本'), 'expression')).toEqual([3]);
+        expect(findExactRows(rebuiltParsed, textEncoder.encode(`${longPrefix270}_beta`), 'expression')).toEqual([1]);
+        expect(buildTermLookupFilterFromBase(base, routeFilter)).toBe(routeFilter);
+        expect(buildTermLookupFilterFromBase(base, null)).toBeNull();
+
+        // 4) Corruption & integrity rejections.
+        // 4a) Bad expectedBaseHash rejected.
+        expect(() => parseChecksummedPersistedTermLookupIndex(encoded, null, null, exactQueries, {
+            compactMatchedRowsOnly: true,
+            expectedBaseHash: (baseHash ^ 1) >>> 0,
+            baseChecksumFn: hashTermLookupKeyBytes,
+        })).toThrow('Lookup index authoritative base checksum failed');
+
+        // 4b) Corrupt bucketCount = 0 rejected.
+        const badBucketCount = new Uint8Array(encoded);
+        new DataView(badBucketCount.buffer, badBucketCount.byteOffset + 48, 8).setUint32(0, 0, true);
+        expect(() => parsePersistedTermLookupIndex(badBucketCount)).toThrow();
+        expect(() => parseChecksummedPersistedTermLookupIndex(badBucketCount, null, null, exactQueries)).toThrow();
+
+        // 4c) Corrupt firstKey byte in directory breaks sorted-order / first-key parity.
+        const badFirstKey = new Uint8Array(encoded);
+        const bucketCount = new DataView(encoded.buffer, encoded.byteOffset + 48, 8).getUint32(0, true);
+        const idsBytes = ((bucketCount + 1) * 2 + 3) & ~3;
+        const fkBytesStart = 48 + 8 + idsBytes + (bucketCount + 1) * 8 + bucketCount * 4;
+        badFirstKey[fkBytesStart] ^= 0xff;
+        expect(() => parsePersistedTermLookupIndex(badFirstKey)).toThrow();
+        expect(() => parseChecksummedPersistedTermLookupIndex(badFirstKey, null, null, exactQueries)).toThrow();
+
+        // 4d) Corrupt compressed bucket payload rejected.
+        const badBucketPayload = new Uint8Array(encoded);
+        const fkLen = new DataView(encoded.buffer, encoded.byteOffset + 48, 8).getUint32(4, true);
+        const compStart = fkBytesStart + ((fkLen + 3) & ~3);
+        badBucketPayload[compStart] ^= 0xff;
+        badBucketPayload[compStart + 1] ^= 0xff;
+        expect(() => parsePersistedTermLookupIndex(badBucketPayload)).toThrow();
+
+        // 4e) Corrupt compressed base columns rejected.
+        const badCols = new Uint8Array(encoded);
+        const storedKeyLen = baseHeader[7];
+        const colsStart = 48 + ((storedKeyLen + 3) & ~3) + 4;
+        badCols[colsStart] ^= 0xff;
+        badCols[colsStart + 1] ^= 0xff;
+        expect(() => parsePersistedTermLookupIndex(badCols)).toThrow();
+
+        // 4f) Invalid flag combination (V9_FLAG_SORTED_FC_KEYS without V9_FLAG_ZSTD_KEYS) rejected.
+        const badFlags = new Uint8Array(encoded);
+        new DataView(badFlags.buffer, badFlags.byteOffset + 16 + 24, 4).setUint32(0, v9Flags & ~128, true);
+        expect(() => parsePersistedTermLookupIndex(badFlags)).toThrow();
+    });
+
+    maybeTest('keeps native lookup index capacity sufficient for high-key-ratio sorted-FC and <512-row tail chunks', async () => {
+        // 1) Non-fused multi-chunk run with chunkSize=512 and 511-row tail chunk must encode native lookup index for both chunks.
+        const tailRows = Array.from({length: 1023}, (_, i) => [
+            `term_${i}`,
+            `read_${i}`,
+            'n',
+            '',
+            i,
+            [`def_${i}`],
+            i,
+            '',
+        ]);
+        /** @type {Array<{rowCount: number, preparedLookupIndexes: Map<string, unknown>|undefined}>} */
+        const chunks = [];
+        await parseTermBankWithWasmColumnChunks(
+            [textEncoder.encode(JSON.stringify(tailRows))],
+            3,
+            (chunk) => {
+                chunks.push({rowCount: chunk.rowCount, preparedLookupIndexes: chunk.preparedLookupIndexes});
+            },
+            512,
+            {
+                experimentalSkipFusedParse: true,
+                prepareLookupIndexes: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+            },
+        );
+        expect(chunks.map((c) => c.rowCount)).toEqual([512, 511]);
+        expect(chunks[0].preparedLookupIndexes?.size).toBe(1);
+        expect(chunks[1].preparedLookupIndexes?.size).toBe(1);
+
+        // 2) High key/row ratio (15000 rows, 30000 distinct 25-byte keys, distinct sequences) must succeed with v9 sorted FC.
+        const rowCount = 15000;
+        const denseRows = Array.from({length: rowCount}, (_, i) => {
+            const tag = String(i).padStart(6, '0');
+            const rev = [...String(i)].reverse()
+                .join('')
+                .padStart(6, '0');
+            return [
+                `e${rev}_${tag}_abcdefghij`,
+                `r${tag}_${rev}_klmnopqrst`,
+                '',
+                '',
+                1,
+                ['d'],
+                i + 1,
+                '',
+            ];
+        });
+        /** @type {Uint8Array|null} */
+        let preparedBytes = null;
+        await parseTermBankWithWasmColumnChunks(
+            [textEncoder.encode(JSON.stringify(denseRows))],
+            3,
+            (chunk) => {
+                const entry = chunk.preparedLookupIndexes?.get(`0:${rowCount}`);
+                if (entry?.bytes instanceof Uint8Array) {
+                    preparedBytes = Uint8Array.from(entry.bytes);
+                }
+            },
+            rowCount,
+            {
+                prepareLookupIndexes: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                singleChunk: true,
+                compressLookupKeys: (bytes) => compressTermContentZstd(bytes, null, 1),
+            },
+        );
+        expect(preparedBytes).not.toBeNull();
+        const verifiedBytes = /** @type {Uint8Array|null} */ (preparedBytes);
+        if (verifiedBytes !== null) {
+            const flags = new DataView(verifiedBytes.buffer, verifiedBytes.byteOffset + 16 + 24, 4).getUint32(0, true);
+            expect((flags & V9_FLAG_SORTED_FC_KEYS) !== 0).toBe(true);
         }
     });
 });

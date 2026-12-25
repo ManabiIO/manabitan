@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {describe, expect, test} from 'vitest';
 import {englishTransforms} from '../../ext/js/language/en/english-transforms.js';
 import {LanguageTransformer} from '../../ext/js/language/language-transformer.js';
 import {testLanguageTransformer} from '../fixtures/language-transformer-test.js';
@@ -178,3 +179,24 @@ const tests = [
 const languageTransformer = new LanguageTransformer();
 languageTransformer.addDescriptor(englishTransforms);
 testLanguageTransformer(languageTransformer, tests);
+
+describe('space-guarded phrasal verb fast path', () => {
+    test('skips lazy regex compilation for single-word lookups and preserves exact rule order for phrasal verbs', () => {
+        const transformer = new LanguageTransformer();
+        transformer.addDescriptor(englishTransforms);
+        const spaceGuarded = transformer._transforms.filter((t) => t.hasSpaceOnlyRules);
+        expect(spaceGuarded.length).toBeGreaterThan(0);
+        for (const t of spaceGuarded) {
+            expect(t.heuristic).toBeNull();
+        }
+        expect(transformer.transform('running').map(({text}) => text)).toContain('run');
+        expect(transformer.transform('walked').map(({text}) => text)).toContain('walk');
+        expect(transformer.transform('dictionary').map(({text}) => text)).toEqual(['dictionary', 'dictionar', 'dictionare']);
+        for (const t of spaceGuarded) {
+            expect(t.heuristic).toBeNull();
+        }
+        expect(transformer.transform('running away').map(({text}) => text)).toContain('run away');
+        expect(transformer.transform('picked the book up').map(({text}) => text)).toContain('pick up');
+        expect(spaceGuarded.some((t) => t.heuristic !== null)).toBe(true);
+    });
+});

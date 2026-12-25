@@ -27,6 +27,7 @@ import {getSqlite3} from '../dictionary/sqlite-wasm.js';
 import {WebExtension} from '../extension/web-extension.js';
 import {TermContentOptimizationControl} from './term-content-optimization-control.js';
 import {DictionaryWorkerClient} from './dictionary-worker-client.js';
+import {createImportResponsePortRelay} from './import-response-port-relay.js';
 
 const structuredLookupAcceptanceDelayMs = 250;
 
@@ -74,7 +75,7 @@ export class Offscreen {
             ['getTermFrequenciesOffscreen',    this._getTermFrequenciesHandler.bind(this)],
             ['clearDatabaseCachesOffscreen',   this._clearDatabaseCachesHandler.bind(this)],
             ['cancelDictionaryImportOffscreen', this._cancelDictionaryImportHandler.bind(this)],
-            ['createAndRegisterPortOffscreen', this._createAndRegisterPort.bind(this)],
+            ['createAndRegisterPortOffscreen', () => this._createAndRegisterPort(false)],
             ['sanitizeCSSOffscreen',           this._sanitizeCSSOffscreen.bind(this)],
         ]);
         /* eslint-enable @stylistic/no-multi-spaces */
@@ -82,6 +83,7 @@ export class Offscreen {
         /** @type {import('offscreen').McApiMap} */
         this._mcApiMap = createApiMap([
             ['connectToDatabaseWorker', this._connectToDatabaseWorkerHandler.bind(this)],
+            ['connectDirectLookupPort', this._connectDirectLookupPortHandler.bind(this)],
             ['importDictionaryOffscreen', this._importDictionaryOffscreenHandler.bind(this)],
             ['findTermsStructuredOffscreen', this._findTermsStructuredHandler.bind(this)],
         ]);
@@ -90,13 +92,26 @@ export class Offscreen {
         this._prepareDatabasePromise = null;
         /** @type {TermContentOptimizationControl} */
         this._termContentOptimizationControl = new TermContentOptimizationControl();
+        /** @type {?MessagePort} */
+        this._currentControlPort = null;
+        /** @type {?Promise<void>} */
+        this._registerPortPromise = null;
+        /** @type {boolean} */
+        this._registerPortPending = false;
         /** @type {DictionaryWorkerClient} */
         this._dictionaryWorkerClient = new DictionaryWorkerClient(
             // Persistence uses the SAH-pool VFS without SQLite's async OPFS proxy.
             '/js/background/offscreen-dictionary-worker.js?opfs-disable',
             {
                 context: 'Offscreen dictionary worker',
-                onFatalError: (error) => { log.error(error); },
+                onFatalError: (error) => {
+                    log.error(error);
+                    try {
+                        this._currentControlPort?.postMessage({directLookupClosed: true});
+                    } catch (_) {
+                        // Control port may already be closed.
+                    }
+                },
             },
         );
 
@@ -110,11 +125,11 @@ export class Offscreen {
     prepare() {
         chrome.runtime.onMessage.addListener(this._onMessage.bind(this));
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-            void this._createAndRegisterPort().catch((error) => {
+            void this._createAndRegisterPort(true).catch((error) => {
                 this._reportControlPortRegistrationFailure(error, 'controllerchange');
             });
         });
-        void this._createAndRegisterPort().catch((error) => {
+        void this._createAndRegisterPort(false).catch((error) => {
             this._reportControlPortRegistrationFailure(error, 'prepare');
         });
         void this._reportOpfsPreflight();
@@ -361,14 +376,50 @@ export class Offscreen {
     }
 
     /**
-     *
+     * Serializes port registration so concurrent startup/controllerchange/SW-recovery
+     * calls cannot register out-of-order ports or close a newly active channel.
+     * @param {boolean} [forceReregister] Whether a concurrent caller requires a fresh registration pass (e.g. controllerchange).
      */
-    async _createAndRegisterPort() {
+    async _createAndRegisterPort(forceReregister = false) {
+        if (this._registerPortPromise !== null) {
+            if (forceReregister === true) {
+                this._registerPortPending = true;
+            }
+            await this._registerPortPromise;
+            return;
+        }
+        const run = (async () => {
+            do {
+                this._registerPortPending = false;
+                try {
+                    await this._createAndRegisterPortOnce();
+                } catch (error) {
+                    if (!this._registerPortPending) {
+                        throw error;
+                    }
+                }
+            } while (this._registerPortPending);
+        })();
+        this._registerPortPromise = run;
+        try {
+            await run;
+        } finally {
+            if (this._registerPortPromise === run) {
+                this._registerPortPromise = null;
+                this._registerPortPending = false;
+            }
+        }
+    }
+
+    /** */
+    async _createAndRegisterPortOnce() {
         const mc = new MessageChannel();
         mc.port1.onmessage = this._onMcMessage.bind(this);
         mc.port1.onmessageerror = this._onMcMessageError.bind(this);
+        const lookupMc = new MessageChannel();
+        const portsToRegister = [mc.port2, lookupMc.port2];
         try {
-            await this._api.registerOffscreenPort([mc.port2]);
+            await this._api.registerOffscreenPort(portsToRegister);
         } catch (error) {
             try {
                 mc.port1.close();
@@ -380,8 +431,43 @@ export class Offscreen {
             } catch (_) {
                 // NOP
             }
+            try {
+                lookupMc.port1.close();
+            } catch (_) {
+                // NOP
+            }
+            try {
+                lookupMc.port2.close();
+            } catch (_) {
+                // NOP
+            }
             throw error;
         }
+        const previousControlPort = this._currentControlPort;
+        this._currentControlPort = mc.port1;
+        if (previousControlPort !== null && previousControlPort !== mc.port1) {
+            previousControlPort.onmessage = null;
+            previousControlPort.onmessageerror = null;
+            try {
+                previousControlPort.close();
+            } catch (_) {
+                // NOP
+            }
+        }
+        void this._invokeDictionaryWorker('connectDirectLookupPort', {}, [lookupMc.port1]).catch(() => {
+            try {
+                lookupMc.port1.close();
+            } catch (_) {
+                // NOP
+            }
+            if (this._currentControlPort === mc.port1) {
+                try {
+                    mc.port1.postMessage({directLookupClosed: true});
+                } catch (_) {
+                    // Control port may already be closed.
+                }
+            }
+        });
     }
 
     /** @type {import('offscreen').McApiHandler<'connectToDatabaseWorker'>} */
@@ -392,80 +478,28 @@ export class Offscreen {
         await this._invokeDictionaryWorker('connectToDatabaseWorker', {}, [ports[0]]);
     }
 
+    /** @type {import('offscreen').McApiHandler<'connectDirectLookupPort'>} */
+    async _connectDirectLookupPortHandler(_params, ports) {
+        if (ports.length === 0) {
+            return;
+        }
+        await this._invokeDictionaryWorker('connectDirectLookupPort', {}, [ports[0]]);
+    }
+
     /** @type {import('offscreen').McApiHandler<'importDictionaryOffscreen'>} */
     _importDictionaryOffscreenHandler({archiveContent, details, operationId}, ports) {
         if (ports.length === 0) {
             throw new Error('Offscreen import response port missing');
         }
-        const responsePort = ports[0];
-        const workerChannel = new MessageChannel();
-        let settled = false;
-        let workerInvocationSettled = false;
-        let responseDeliveryFailed = false;
-        const closePorts = () => {
-            try { workerChannel.port1.close(); } catch (_) { /* NOP */ }
-            try { workerChannel.port2.close(); } catch (_) { /* NOP */ }
-            try { responsePort.close(); } catch (_) { /* NOP */ }
-        };
-        /**
-         * @param {unknown} message
-         * @param {boolean} terminal
-         */
-        const postResponse = (message, terminal) => {
-            if (settled) { return; }
-            try {
-                responsePort.postMessage(message);
-            } catch (_) {
-                settled = true;
-                closePorts();
-                return;
-            }
-            if (terminal) {
-                settled = true;
-                closePorts();
-            }
-        };
-        workerChannel.port1.onmessage = (event) => {
-            /** @type {unknown} */
-            const message = event.data;
-            /** @type {unknown} */
-            let type = null;
-            if (
-                typeof message === 'object' &&
-                message !== null &&
-                !Array.isArray(message)
-            ) {
-                type = Reflect.get(message, 'type');
-            }
-            postResponse(message, type === 'complete' || type === 'error');
-        };
-        const postResponseChannelFailure = () => {
-            const error = new Error('Dictionary worker import response channel failed');
-            error.name = 'DictionaryImportTransportError';
-            postResponse({type: 'error', error: ExtensionError.serialize(error)}, true);
-        };
-        workerChannel.port1.onmessageerror = () => {
-            // A failed packet does not end mutation ownership. Keep observing
-            // later terminal messages; only report transport failure once the
-            // worker action has ended and its receipt can settle the outcome.
-            responseDeliveryFailed = true;
-            if (workerInvocationSettled) { postResponseChannelFailure(); }
-        };
+        const relay = createImportResponsePortRelay(ports[0]);
         void this._invokeDictionaryWorker(
             'importDictionaryOffscreen',
             {archiveContent, details, operationId},
-            [workerChannel.port2],
+            [relay.workerPort],
         ).then(() => {
-            workerInvocationSettled = true;
-            if (responseDeliveryFailed) { postResponseChannelFailure(); }
+            relay.onWorkerSettled();
         }).catch((error) => {
-            if (error instanceof Error && error.name === 'DictionaryWorkerTransportError') {
-                const transportError = new Error(error.message);
-                transportError.name = 'DictionaryImportTransportError';
-                postResponse({type: 'error', error: ExtensionError.serialize(transportError)}, true);
-            } else {
-                postResponse({type: 'error', error: ExtensionError.serialize(error)}, true);
-            }
+            relay.reportWorkerError(error);
         });
     }
 

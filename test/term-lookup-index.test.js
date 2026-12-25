@@ -7,10 +7,13 @@
  * (at your option) any later version.
  */
 
+import {readFile} from 'node:fs/promises';
 import {describe, expect, test} from 'vitest';
 import {buildTermLookupFilterFromBase, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js';
+import {compressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
+    V9_FLAG_DELTA_SEQUENCE_KEYS,
     appendExactRowMatches,
     encodePersistedTermLookupIndexFromPreinternedPlan,
     copyTermLookupWriterPayload,
@@ -26,6 +29,7 @@ import {
     hashTermLookupKeyBytes,
     parseChecksummedPersistedTermLookupIndex,
     parsePersistedTermLookupIndex,
+    queryDecodedExactLookupIndex,
     rememberNativeTermLookupEncoding,
     rebuildPersistedTermLookupIndexFromBase,
     splitPersistedTermLookupIndex,
@@ -1136,5 +1140,409 @@ describe('compact v9 persisted term lookup index', () => {
         corruptCols[colsTokenOffset] = 0xff;
         corruptCols[colsTokenOffset + 1] = 0xff;
         expect(() => parsePersistedTermLookupIndex(corruptCols)).toThrow();
+    });
+
+    test('lz4CompressLookupKeys handles >=65295-byte incompressible tails without RangeError', () => {
+        // Compressible prefix followed by >65,295 bytes of pseudo-random ASCII
+        // where exact /255 LZ4 extension-byte count exceeds >>> 8 by 1 byte.
+        let seed = 0x12345678;
+        const nextByte = () => {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return 0x21 + (seed % 94);
+        };
+        const rows = [{
+            expressionBytes: bytes('ABCD'.repeat(67)),
+            readingBytes: null,
+            sequence: 0,
+        }];
+        for (let i = 1; i <= 599; ++i) {
+            const key = new Uint8Array(110);
+            for (let j = 0; j < key.length; ++j) { key[j] = nextByte(); }
+            rows.push({expressionBytes: key, readingBytes: null, sequence: i});
+        }
+        const encoded = encodePersistedTermLookupIndex(rows);
+        const parsed = parsePersistedTermLookupIndex(encoded);
+        expect(getPersistedTermKeyBytes(parsed, 0, 'expression')).toStrictEqual(rows[0].expressionBytes);
+        expect(getPersistedTermKeyBytes(parsed, 599, 'expression')).toStrictEqual(rows[599].expressionBytes);
+    });
+
+    test('rejects unaligned baseLength and missing derived section with validation Error rather than RangeError', () => {
+        const valid = encodePersistedTermLookupIndex([{expressionBytes: bytes('alpha'), readingBytes: null, sequence: 1}]);
+        const truncatedDerived = new Uint8Array(valid.slice(0, 16 + new Uint32Array(valid.buffer, valid.byteOffset, 4)[2]));
+        const hdr = new Uint32Array(truncatedDerived.buffer, 0, 4);
+        hdr[1] = 7; // format v7 requires derived section
+        hdr[3] = 0; // derivedLength = 0
+        expect(() => parsePersistedTermLookupIndex(truncatedDerived)).toThrow('Invalid persisted term lookup index dimensions');
+
+        const unaligned = new Uint8Array(16 + 63);
+        const uHdr = new Uint32Array(unaligned.buffer, 0, 4);
+        uHdr[0] = new Uint32Array(valid.buffer, valid.byteOffset, 1)[0];
+        uHdr[1] = 9;
+        uHdr[2] = 63; // not 4-byte aligned
+        uHdr[3] = 0;
+        expect(() => parsePersistedTermLookupIndex(unaligned)).toThrow('Invalid persisted term lookup index container');
+    });
+
+    test('queryDecodedExactLookupIndex matches single, multi-query, long-key, and empty-query exact lookups', () => {
+        const longKey = 'very_long_english_phrase_exceeding_sixty_four_bytes_in_length_for_mask_test_0123456789';
+        const rows = [
+            {expression: 'dictionary', reading: 'dict'},
+            {expression: 'dictionaries', reading: 'dictionary'},
+            {expression: 'cat', reading: null},
+            {expression: longKey, reading: 'long_read'},
+            {expression: '日本', reading: 'にほん'},
+        ];
+        const decoded = createIndex(rows);
+        const makeQ = (/** @type {string} */ s) => {
+            const b = bytes(s);
+            return {bytes: b, hash: hashTermLookupKeyBytes(b)};
+        };
+
+        // Single query hit (matches row 0 expression and row 1 reading).
+        const qSingle = [makeQ('dictionary')];
+        const resSingle = queryDecodedExactLookupIndex(decoded, qSingle);
+        expect(findExactRows(resSingle, qSingle[0].bytes, 'expression', qSingle[0].hash)).toEqual([0]);
+        expect(findExactRows(resSingle, qSingle[0].bytes, 'reading', qSingle[0].hash)).toEqual([1]);
+
+        // Multi-query (> 2 queries) including empty query, miss, short, multi-byte UTF-8, and >64-byte key.
+        const multiTerms = ['', 'dictionary', 'cat', 'missing', longKey, 'にほん', 'long_read'];
+        const qMulti = multiTerms.map(makeQ);
+        const resMulti = queryDecodedExactLookupIndex(decoded, qMulti);
+        for (const q of qMulti) {
+            expect(findExactRows(resMulti, q.bytes, 'expression', q.hash)).toEqual(findExactRows(decoded, q.bytes, 'expression', q.hash));
+            expect(findExactRows(resMulti, q.bytes, 'reading', q.hash)).toEqual(findExactRows(decoded, q.bytes, 'reading', q.hash));
+        }
+    });
+
+    test('round-trips V9_FLAG_DELTA_SEQUENCE_KEYS encoded by WASM term-bank-parser', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasmBytes);
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+
+        const rowCount = 1200;
+        const planBuilder = createTermRecordPreinternedPlanBuilder(rowCount);
+        const exprIdx = new Uint32Array(rowCount);
+        const readIdx = new Uint32Array(rowCount);
+        const sequences = new Int32Array(rowCount);
+        const readingEquals = new Uint8Array(rowCount);
+        for (let i = 0; i < rowCount; ++i) {
+            const expr = `語${i}`;
+            const read = i % 2 === 0 ? `ご${i}` : expr;
+            const eBytes = bytes(expr);
+            const rBytes = bytes(read);
+            const eId = planBuilder.internStringBytes(eBytes);
+            exprIdx[i] = eId;
+            readIdx[i] = read === expr ? eId : planBuilder.internStringBytes(rBytes);
+            readingEquals[i] = read === expr ? 1 : 0;
+            // Monotonic step-10 sequence IDs with occasional negative jumps exercise
+            // LZ4 base-column compression with signed 32-bit delta sequence keys.
+            sequences[i] = i % 50 === 49 ? 500000 + i * 10 : 1000000 + Math.floor(i / 2) * 10;
+        }
+        const plan = planBuilder.buildPlan(exprIdx, readIdx);
+        const keyCount = plan.stringLengths.length;
+
+        wasm.wasm_reset_heap();
+        const alloc = (/** @type {number} */ n) => wasm.wasm_alloc(n);
+        const stringsPtr = alloc(plan.stringsBuffer.byteLength);
+        const lengthsPtr = alloc(keyCount * 4);
+        const offsetsPtr = alloc(keyCount * 4);
+        const hashesPtr = alloc(keyCount * 4);
+        const exprIdxPtr = alloc(rowCount * 4);
+        const readIdxPtr = alloc(rowCount * 4);
+        const readEqPtr = alloc(rowCount);
+        const seqPtr = alloc(rowCount * 4);
+        const seqKeysScratch = alloc(rowCount * 4);
+        const seqRowScratch = alloc(rowCount * 2);
+        const seqSlotsCount = 2048;
+        const seqSlotsScratch = alloc(seqSlotsCount * 2);
+        const outCap = 512 * 1024;
+        const outPtr = alloc(outCap);
+
+        const mem = wasm.memory.buffer;
+        new Uint8Array(mem, stringsPtr, plan.stringsBuffer.byteLength).set(plan.stringsBuffer);
+        new Uint16Array(mem, lengthsPtr, keyCount).set(plan.stringLengths);
+        new Uint32Array(mem, offsetsPtr, keyCount).set(/** @type {Uint32Array} */ (plan.stringOffsets));
+        new Uint32Array(mem, hashesPtr, keyCount).set(/** @type {Uint32Array} */ (plan.stringHashes));
+        new Uint32Array(mem, exprIdxPtr, rowCount).set(plan.expressionIndexes);
+        new Uint32Array(mem, readIdxPtr, rowCount).set(plan.readingIndexes);
+        new Uint8Array(mem, readEqPtr, rowCount).set(readingEquals);
+        new Int32Array(mem, seqPtr, rowCount).set(sequences);
+
+        const encodedRowCount = (rowCount | 0xc0000000) >>> 0;
+        const written = wasm.encode_term_lookup_index(
+            stringsPtr,
+            plan.stringsBuffer.byteLength,
+            lengthsPtr,
+            offsetsPtr,
+            hashesPtr,
+            keyCount,
+            exprIdxPtr,
+            readIdxPtr,
+            readEqPtr,
+            seqPtr,
+            encodedRowCount,
+            outPtr,
+            outCap,
+            seqKeysScratch,
+            seqRowScratch,
+            seqSlotsScratch,
+            seqSlotsCount,
+        );
+        expect(written).toBeGreaterThan(48);
+        const prepacked = new Uint8Array(new Uint8Array(wasm.memory.buffer, outPtr, written));
+        const preDv = new DataView(prepacked.buffer, prepacked.byteOffset, 48);
+        const baseFlags = preDv.getUint32(16 + 24, true);
+        expect((baseFlags & V9_FLAG_DELTA_SEQUENCE_KEYS) !== 0).toBe(true);
+
+        // Compress delta base columns with minimal valid LZ4 (matches offset 1/2/4) into a V9 container.
+        const rawDeltaCols = prepacked.subarray(48);
+        /** @type {number[]} */
+        const out = [];
+        let pos = 0;
+        let anchor = 0;
+        const rawLen = rawDeltaCols.byteLength;
+        const emitSeq = (/** @type {number} */ litStart, /** @type {number} */ litLen, /** @type {number} */ matchOffset, /** @type {number} */ matchLen) => {
+            const litTok = litLen >= 15 ? 15 : litLen;
+            const matTok = matchLen === 0 ? 0 : (matchLen - 4 >= 15 ? 15 : matchLen - 4);
+            out.push((litTok << 4) | matTok);
+            if (litLen >= 15) {
+                let rem = litLen - 15;
+                while (rem >= 255) {
+                    out.push(255);
+                    rem -= 255;
+                }
+                out.push(rem);
+            }
+            for (let k = 0; k < litLen; ++k) { out.push(rawDeltaCols[litStart + k]); }
+            if (matchLen > 0) {
+                out.push(matchOffset & 0xff, (matchOffset >>> 8) & 0xff);
+                if (matchLen - 4 >= 15) {
+                    let rem = matchLen - 19;
+                    while (rem >= 255) {
+                        out.push(255);
+                        rem -= 255;
+                    }
+                    out.push(rem);
+                }
+            }
+        };
+        while (pos + 12 < rawLen) {
+            let bestOff = 0;
+            let bestLen = 0;
+            for (const off of [1, 2, 4]) {
+                if (pos >= off && rawDeltaCols[pos] === rawDeltaCols[pos - off] && rawDeltaCols[pos + 1] === rawDeltaCols[pos + 1 - off] && rawDeltaCols[pos + 2] === rawDeltaCols[pos + 2 - off] && rawDeltaCols[pos + 3] === rawDeltaCols[pos + 3 - off]) {
+                    let m = 4;
+                    while (pos + m < rawLen - 5 && rawDeltaCols[pos + m] === rawDeltaCols[pos + m - off]) { ++m; }
+                    if (m > bestLen) {
+                        bestLen = m;
+                        bestOff = off;
+                    }
+                }
+            }
+            if (bestLen >= 4) {
+                emitSeq(anchor, pos - anchor, bestOff, bestLen);
+                pos += bestLen;
+                anchor = pos;
+            } else {
+                ++pos;
+            }
+        }
+        emitSeq(anchor, rawLen - anchor, 0, 0);
+        const lz4Cols = Uint8Array.from(out);
+        expect(lz4Cols.byteLength).toBeLessThan(rawLen);
+        const alignedKeys = (plan.stringsBuffer.byteLength + 3) & ~3;
+        const alignedCols = (lz4Cols.byteLength + 3) & ~3;
+        const newBaseLength = 32 + alignedKeys + 4 + alignedCols;
+        const container = new Uint8Array(16 + newBaseLength);
+        container.set(prepacked.subarray(0, 48), 0);
+        const outDv = new DataView(container.buffer, container.byteOffset, container.byteLength);
+        outDv.setUint32(8, newBaseLength, true);
+        outDv.setUint32(16 + 24, baseFlags | 64, true); // V9_FLAG_LZ4_BASE_COLUMNS
+        container.set(plan.stringsBuffer, 48);
+        const colsOff = 48 + alignedKeys;
+        outDv.setUint32(colsOff, lz4Cols.byteLength, true);
+        container.set(lz4Cols, colsOff + 4);
+
+        const decoded = parsePersistedTermLookupIndex(container);
+        for (const checkRow of [0, 1, 10, 49, 555, rowCount - 1]) {
+            expect(getPersistedTermSequence(decoded, checkRow)).toBe(sequences[checkRow]);
+            const targetBytes = bytes(`語${checkRow}`);
+            expect(findExactRows(decoded, targetBytes, 'expression', hashTermLookupKeyBytes(targetBytes))).toEqual([checkRow]);
+        }
+
+        // Reject V9_FLAG_DELTA_SEQUENCE_KEYS combined with V9_FLAG_UNIFORM_SEQUENCE or uncompressed base columns.
+        const badUniform = new Uint8Array(container);
+        new DataView(badUniform.buffer).setUint32(16 + 24, baseFlags | 64 | 2, true);
+        expect(() => parsePersistedTermLookupIndex(badUniform)).toThrow(/Invalid persisted term lookup/);
+
+        const badUncompressed = new Uint8Array(container);
+        new DataView(badUncompressed.buffer).setUint32(16 + 24, baseFlags & ~(64 | 256), true);
+        expect(() => parsePersistedTermLookupIndex(badUncompressed)).toThrow(/Invalid persisted term lookup/);
+    });
+
+    test('querySortedFcBaseExact rejects duplicate sequenceKeys, invalid sequenceRowKeys when sequenceKeyCount=0, and unsorted cross-bucket boundaries', async () => {
+        const zstdWasmBytes = await readFile(new URL('../ext/lib/zstd.wasm', import.meta.url));
+        const zstdModule = await WebAssembly.compile(zstdWasmBytes);
+        await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(0)}, {prewarmWorkers: false});
+        // Build minimal V9_FLAG_SORTED_FC_KEYS containers (2 buckets, 82 keys, 512 rows).
+        const encodeFcBucket = (/** @type {Uint8Array[]} */ keys) => {
+            /** @type {number[]} */
+            const out = [];
+            let prev = new Uint8Array(0);
+            for (let i = 0; i < keys.length; ++i) {
+                const k = keys[i];
+                let shared = 0;
+                const maxShared = Math.min(255, prev.byteLength, k.byteLength);
+                while (shared < maxShared && prev[shared] === k[shared]) { ++shared; }
+                const suffixLen = k.byteLength - shared;
+                out.push(shared);
+                if (suffixLen < 255) {
+                    out.push(suffixLen);
+                } else {
+                    out.push(255, suffixLen & 0xff, (suffixLen >>> 8) & 0xff);
+                }
+                for (let j = shared; j < k.byteLength; ++j) { out.push(k[j]); }
+                prev = k;
+            }
+            return Uint8Array.from(out);
+        };
+        const buildSortedFcContainer = (
+            /** @type {Uint8Array[][]} */ buckets,
+            /** @type {number[]} */ seqRowKeys,
+            /** @type {number[]} */ seqKeys,
+        ) => {
+            const keyCount = buckets.reduce((a, b) => a + b.length, 0);
+            const rawKeyBytesLen = buckets.reduce((a, b) => a + b.reduce((s, k) => s + k.byteLength, 0), 0);
+            const bucketCount = buckets.length;
+            const firstKeys = buckets.map((b) => b[0]);
+            const firstKeysBytesLen = firstKeys.reduce((a, k) => a + k.byteLength, 0);
+            const compBuckets = [];
+            const rawLens = [];
+            for (const b of buckets) {
+                const raw = encodeFcBucket(b);
+                rawLens.push(raw.byteLength);
+                compBuckets.push(compressTermContentZstd(raw, null, 1));
+            }
+            const firstIdsOff = 8;
+            const idsBytes = (((bucketCount + 1) * 2) + 3) & ~3;
+            const firstByteOffsOff = firstIdsOff + idsBytes;
+            const compOffsOff = firstByteOffsOff + ((bucketCount + 1) * 4);
+            const rawLensOff = compOffsOff + ((bucketCount + 1) * 4);
+            const firstKeysOff = rawLensOff + (bucketCount * 4);
+            const payloadOff = firstKeysOff + ((firstKeysBytesLen + 3) & ~3);
+            const totalComp = compBuckets.reduce((a, c) => a + c.byteLength, 0);
+            const storedKeys = new Uint8Array(payloadOff + totalComp);
+            const skDv = new DataView(storedKeys.buffer);
+            skDv.setUint32(0, bucketCount, true);
+            skDv.setUint32(4, firstKeysBytesLen, true);
+            let kId = 0;
+            let fkOff = 0;
+            let cOff = 0;
+            for (let b = 0; b < bucketCount; ++b) {
+                skDv.setUint16(firstIdsOff + (b * 2), kId, true);
+                skDv.setUint32(firstByteOffsOff + (b * 4), fkOff, true);
+                skDv.setUint32(compOffsOff + (b * 4), cOff, true);
+                skDv.setUint32(rawLensOff + (b * 4), rawLens[b], true);
+                storedKeys.set(firstKeys[b], firstKeysOff + fkOff);
+                storedKeys.set(compBuckets[b], payloadOff + cOff);
+                kId += buckets[b].length;
+                fkOff += firstKeys[b].byteLength;
+                cOff += compBuckets[b].byteLength;
+            }
+            skDv.setUint16(firstIdsOff + (bucketCount * 2), kId, true);
+            skDv.setUint32(firstByteOffsOff + (bucketCount * 4), fkOff, true);
+            skDv.setUint32(compOffsOff + (bucketCount * 4), cOff, true);
+
+            // Build raw delta base columns (noReadings=true, non-uniform sequence, rowCount=seqRowKeys.length).
+            const rowCount = seqRowKeys.length;
+            const u16Bytes = ((rowCount * 2 * 2) + 3) & ~3;
+            const rawCols = new Uint8Array(u16Bytes + (seqKeys.length * 4));
+            const rcDv = new DataView(rawCols.buffer);
+            // expressionKeys deltas: [0, 1, 1, ...] -> [0, 1, 2, ...]
+            let prevExpr = 0;
+            for (let r = 0; r < rowCount; ++r) {
+                const cur = r % keyCount;
+                rcDv.setUint16(r * 2, (cur - prevExpr) & 0xffff, true);
+                prevExpr = cur;
+            }
+            let prevSeq = 0;
+            for (let r = 0; r < rowCount; ++r) {
+                rcDv.setUint16((rowCount + r) * 2, (seqRowKeys[r] - prevSeq) & 0xffff, true);
+                prevSeq = seqRowKeys[r];
+            }
+            for (let s = 0; s < seqKeys.length; ++s) {
+                rcDv.setInt32(u16Bytes + (s * 4), seqKeys[s], true);
+            }
+            const compCols = compressTermContentZstd(rawCols, null, 1);
+            const alignedKeys = (storedKeys.byteLength + 3) & ~3;
+            const alignedCols = (compCols.byteLength + 3) & ~3;
+            const baseLen = 32 + alignedKeys + 4 + alignedCols;
+            const container = new Uint8Array(16 + baseLen);
+            const dv = new DataView(container.buffer);
+            dv.setUint32(0, 0x37494c4d, true);
+            dv.setUint32(4, 9, true);
+            dv.setUint32(8, baseLen, true);
+            dv.setUint32(12, 0, true);
+            dv.setUint32(16 + 0, rowCount, true);
+            dv.setUint32(16 + 4, keyCount, true);
+            dv.setUint32(16 + 8, rawKeyBytesLen, true);
+            dv.setUint32(16 + 12, 9, true); // formatVersion
+            dv.setUint32(16 + 16, seqKeys.length, true); // sequenceKeyCount
+            dv.setUint32(16 + 20, 0, true); // readingPostingCount
+            // NO_READINGS(4) | U8_KEY_LENGTHS(8) | OMIT_DERIVED(32) | ZSTD_KEYS(128) | ZSTD_BASE_COLUMNS(256) | SORTED_FC_KEYS(512)
+            dv.setUint32(16 + 24, 4 | 8 | 32 | 128 | 256 | 512, true);
+            dv.setUint32(16 + 28, storedKeys.byteLength, true);
+            container.set(storedKeys, 48);
+            const colsOff = 48 + alignedKeys;
+            dv.setUint32(colsOff, compCols.byteLength, true);
+            container.set(compCols, colsOff + 4);
+            return container;
+        };
+
+        const qBytes = bytes('aaa_long_padding_key_000000000000000000000000000000');
+        const qHash = hashTermLookupKeyBytes(qBytes);
+        const makeBigBucket = (/** @type {string} */ p0, /** @type {string} */ p1) => {
+            const arr = [bytes(`${p0}_long_padding_key_000000000000000000000000000000`)];
+            for (let i = 1; i <= 40; ++i) {
+                arr.push(bytes(`${p1}_long_padding_key_${String(i).padStart(30, '0')}`));
+            }
+            return arr;
+        };
+
+        // 1) Duplicate sequenceKeys [42, 42] must be rejected on exact lookup.
+        const dupSeqContainer = buildSortedFcContainer(
+            [makeBigBucket('aaa', 'aab'), makeBigBucket('ccc', 'ccd')],
+            Array.from({length: 512}, (_, i) => i % 2),
+            [42, 42],
+        );
+        expect(() => parseChecksummedPersistedTermLookupIndex(dupSeqContainer, null, null, [{bytes: qBytes, hash: qHash}])).toThrow(/sequence key/i);
+
+        // 2) sequenceKeyCount === 0 with non-U16_NULL sequenceRowKeys must be rejected.
+        const zeroSeqContainer = buildSortedFcContainer(
+            [makeBigBucket('aaa', 'aab'), makeBigBucket('ccc', 'ccd')],
+            Array.from({length: 512}, () => 0),
+            [],
+        );
+        expect(() => parseChecksummedPersistedTermLookupIndex(zeroSeqContainer, null, null, [{bytes: qBytes, hash: qHash}])).toThrow(/sequence row key/i);
+
+        // 3) Cross-bucket boundary corruption: bucket 0 ends with 'ddd...' >= bucket 1's firstKey 'ccc...'.
+        const badBoundaryContainer = buildSortedFcContainer(
+            [makeBigBucket('aaa', 'ddd'), makeBigBucket('ccc', 'ccd')],
+            Array.from({length: 512}, (_, i) => i % 2),
+            [10, 20],
+        );
+        expect(() => parseChecksummedPersistedTermLookupIndex(badBoundaryContainer, null, null, [{bytes: qBytes, hash: qHash}])).toThrow(/Unsorted boundary/);
+    });
+
+    test('rejects READING_EQUALS_EXPRESSION_U32 when readingEqualsExpression is false and mismatched validatedReadingPostingCount', () => {
+        const builder = createTermRecordPreinternedPlanBuilder(4);
+        const keyId = builder.internStringBytes(new TextEncoder().encode('語'));
+        const validPlan = builder.buildPlan([keyId], [keyId], 1);
+        const corruptedPlan = {...validPlan, readingIndexes: new Uint32Array([0xffffffff])};
+        expect(() => encodePersistedTermLookupIndexFromPreinternedPlan(corruptedPlan, [false], new Int32Array([-1]), 1))
+            .toThrow(/Invalid preinterned term-record key reference/);
+
+        expect(() => encodePersistedTermLookupIndexFromValidatedPreinternedPlan(validPlan, [false], new Int32Array([-1]), 1, 0))
+            .toThrow(/Invalid term lookup index reading posting count/);
     });
 });

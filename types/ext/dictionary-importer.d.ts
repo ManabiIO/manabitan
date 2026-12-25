@@ -120,7 +120,7 @@ export type DictionaryAutoUpdateInfo = {
 
 export type DictionaryStorageHealth = 'available' | 'repairPending' | 'repairing' | 'temporarilyUnavailable' | 'reimportRequired';
 
-export type GenerationMediaDescriptor = {
+export type GenerationMediaV2Descriptor = {
     version: 2;
     prefix: string;
     suffix: string;
@@ -129,6 +129,31 @@ export type GenerationMediaDescriptor = {
     count: number;
     dataBytes: number;
 };
+
+export type GenerationMediaV3Descriptor = {
+    version: 3;
+    slotCount: number;
+    count: number;
+    indexBytes: number;
+    dataBytes: number;
+};
+
+export type GenerationMediaV4Descriptor = {
+    version: 4;
+    prefix: string;
+    suffix: string;
+    firstId: number;
+    slotCount: number;
+    count: number;
+    dataBytes: number;
+};
+
+export type GenerationMediaDescriptor = GenerationMediaV2Descriptor | GenerationMediaV3Descriptor | GenerationMediaV4Descriptor;
+
+export type GenerationMediaGeometry =
+    | Omit<GenerationMediaV2Descriptor, 'dataBytes'>
+    | Omit<GenerationMediaV3Descriptor, 'dataBytes'>
+    | Omit<GenerationMediaV4Descriptor, 'dataBytes'>;
 
 export type Summary = {
     title: string;

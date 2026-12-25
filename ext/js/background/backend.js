@@ -404,6 +404,8 @@ export class Backend {
         this._setDictionaryImportModePromise = null;
         /** @type {Set<string>} */
         this._termContentOptimizationHolds = new Set();
+        /** @type {Set<string>} */
+        this._pendingOptimizationHoldReleases = new Set();
         /**
          *
          */
@@ -786,7 +788,7 @@ export class Backend {
     /** @type {import('api').PmApiHandler<'registerOffscreenPort'>} */
     async _onPmApiRegisterOffscreenPort(_params, ports) {
         if (ports !== null && ports.length > 0) {
-            await this._offscreen?.registerOffscreenPort(ports[0]);
+            await this._offscreen?.registerOffscreenPort(ports[0], ports[1] ?? null);
         }
     }
 
@@ -3027,7 +3029,9 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
             // This also prevents stale reconciliation snapshots from restoring
             // settings for a title deleted before this queued operation.
             return await this._modifySettingsQueued(targets, source, async () => {
-                await this._ensureDictionaryDatabaseReady();
+                if (!(this._dictionaryImportModeActive && this._dictionaryDatabase instanceof DictionaryDatabaseProxy)) {
+                    await this._ensureDictionaryDatabaseReady();
+                }
                 return await this._dictionaryDatabase.getDictionaryInfo();
             });
         }
@@ -3368,7 +3372,9 @@ null;
         void this._accessibilityController.update(this._getOptionsFull(false));
 
         this._clearTextParseCache();
-        void this._translator.clearDatabaseCaches();
+        if (!this._dictionaryImportModeActive) {
+            void this._translator.clearDatabaseCaches();
+        }
 
         this._sendMessageAllTabsIgnoreResponse({action: 'applicationOptionsUpdated', params: {source}});
     }
@@ -6448,7 +6454,23 @@ null;
         const transitionPromise = (async () => {
             this._dictionaryImportOwners ??= new Set();
             this._ownedDictionaryImports ??= new Map();
+            this._pendingOptimizationHoldReleases ??= new Set();
             const maintenanceHoldId = ownerId ?? 'anonymous-import-mode';
+            const releaseCompletedOptimizationHolds = () => {
+                if (!frontendPending) {
+                    this._pendingOptimizationHoldReleases.delete(maintenanceHoldId);
+                    this._setTermContentOptimizationHold(maintenanceHoldId, false);
+                }
+                if (this._pendingOptimizationHoldReleases.size > 0) {
+                    const pendingReleases = [...this._pendingOptimizationHoldReleases];
+                    this._pendingOptimizationHoldReleases.clear();
+                    for (const holdId of pendingReleases) {
+                        if (!this._dictionaryImportOwners.has(holdId)) {
+                            this._setTermContentOptimizationHold(holdId, false);
+                        }
+                    }
+                }
+            };
             if (typeof ownerId !== 'undefined') {
                 if (!/^[a-zA-Z0-9:_-]{1,128}$/.test(ownerId)) { throw new Error('Invalid dictionary import session owner'); }
                 if (active) {
@@ -6504,6 +6526,7 @@ null;
             if (active) {
                 // Remember desired ownership even if transport applied the hold
                 // but lost its ACK. Ordinary requests replay this same snapshot.
+                this._pendingOptimizationHoldReleases.delete(maintenanceHoldId);
                 this._setTermContentOptimizationHold(maintenanceHoldId, true);
             }
             const hasDeferredRefresh = (
@@ -6511,7 +6534,7 @@ null;
                 this._pendingDatabaseUpdatedNotifications.length > 0
             );
             if (this._dictionaryImportModeActive === active && !(active === false && hasDeferredRefresh)) {
-                if (!active && !frontendPending) { this._setTermContentOptimizationHold(maintenanceHoldId, false); }
+                if (!active) { releaseCompletedOptimizationHolds(); }
                 return;
             }
             this._clearTextParseCache();
@@ -6532,28 +6555,50 @@ null;
             this._dictionaryImportModeActive = false;
             const hadDeferredRefresh = this._deferredDictionaryRefreshDuringImport || this._pendingDatabaseUpdatedNotifications.length > 0;
             let notificationGeneration = 0;
+            const queuedNotifications = this._pendingDatabaseUpdatedNotifications;
+            const canReuseActiveImportConnection = (
+                queuedNotifications.length > 0 &&
+                queuedNotifications.every(({type, cause}) => type === 'dictionary' && cause === 'import')
+            );
+            const adoptCurrentConnectionMethod = (
+                this._dictionaryDatabase && typeof this._dictionaryDatabase === 'object' ?
+                /** @type {unknown} */ (Reflect.get(this._dictionaryDatabase, 'adoptCurrentConnectionAfterImport')) :
+                void 0
+            );
+            const canAdoptOnImportModeExit = (
+                canReuseActiveImportConnection &&
+                this._dictionaryDatabase instanceof DictionaryDatabaseProxy &&
+                this._dictionaryDatabase.isPrepared() &&
+                typeof adoptCurrentConnectionMethod === 'function'
+            );
             try {
                 // Reopening is part of refresh recovery too. A transient open
                 // failure must retain and retry the publication notification.
-                await this._ensureDictionaryDatabaseReady();
+                // When exiting import mode with import-only notifications and a
+                // database handle that can adopt the live import connection,
+                // skip the redundant pre-adoption prepare IPC round-trips.
+                if (!canAdoptOnImportModeExit) {
+                    await this._ensureDictionaryDatabaseReady();
+                }
                 reportDiagnostics('dictionary-import-mode-changed', {active: false});
                 this._deferredDictionaryRefreshDuringImport = false;
                 reportDiagnostics('dictionary-refresh-on-import-mode-exit', {hadDeferredRefresh});
-                const pendingNotifications = this._pendingDatabaseUpdatedNotifications;
-                const canReuseActiveImportConnection = (
-                    pendingNotifications.length > 0 &&
-                    pendingNotifications.every(({type, cause}) => type === 'dictionary' && cause === 'import')
-                );
                 notificationGeneration = this._databaseUpdatedNotificationGeneration ?? 0;
                 if ((this._dictionaryCacheInvalidationGeneration ?? 0) > (this._dictionaryCacheInvalidationCompletedGeneration ?? 0)) {
                     await this._flushDictionaryCacheInvalidation();
                 }
+                const canReuseActiveImportConnectionForRefresh = (
+                    (this._databaseUpdatedNotificationGeneration ?? 0) === notificationGeneration &&
+                    this._pendingDatabaseUpdatedNotifications.length > 0 &&
+                    this._pendingDatabaseUpdatedNotifications.every(({type, cause}) => type === 'dictionary' && cause === 'import')
+                );
                 await this._refreshDictionaryDatabaseAfterUpdate({
-                    reuseActiveImportConnection: canReuseActiveImportConnection,
+                    reuseActiveImportConnection: canReuseActiveImportConnectionForRefresh,
                 });
             } catch (error) {
                 // Keep the hold through recovery; optional transport cannot make
                 // an otherwise completed import fail or release it prematurely.
+                if (!frontendPending) { this._pendingOptimizationHoldReleases.add(maintenanceHoldId); }
                 this._deferredDictionaryRefreshDuringImport = true;
                 reportDiagnostics('dictionary-refresh-on-import-mode-exit-failed', {
                     hadDeferredRefresh,
@@ -6567,6 +6612,7 @@ null;
                 // This refresh started before a newer update failed to refresh.
                 // Keep its notification and retry; an older success cannot clear
                 // a newer generation's recovery obligation.
+                if (!frontendPending) { this._pendingOptimizationHoldReleases.add(maintenanceHoldId); }
                 this._deferredDictionaryRefreshDuringImport = true;
                 this._scheduleDictionaryRefreshRetry('database-update-arrived-during-refresh');
                 return;
@@ -6576,7 +6622,7 @@ null;
                 this._sendApplicationDatabaseUpdated(type, cause);
             }
             this._clearDictionaryRefreshRetry();
-            if (!frontendPending) { this._setTermContentOptimizationHold(maintenanceHoldId, false); }
+            releaseCompletedOptimizationHolds();
         })();
         this._setDictionaryImportModePromise = transitionPromise;
         try {

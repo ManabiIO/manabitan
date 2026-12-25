@@ -27,19 +27,25 @@ const RAW_TERM_CONTENT_TOKEN_MAGIC = new Uint8Array([0x4d, 0x42, 0x52, 0x36]);
 const RAW_TERM_CONTENT_TOKEN_HEADER_BYTES = 4;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER = 0x01;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_MARKER = 0x02;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_MARKER = 0x03;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_EXT_MARKER = 0x04;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_EXT_MARKER = 0x05;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_EXT_MARKER = 0x06;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_ESCAPE = 0x1f;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_BASE = 0x20;
 const U32_RANGE = 0x100000000;
 const JSON_TOKEN_INLINE_SCAN_MAX_BYTES = 64;
 
 /**
  * Builds dense 32-entry lookup tables for RFC-8259 control-byte JSON tokens.
  * @param {Array<[number, string]>} entries
- * @returns {{bytes: Array<Uint8Array|null>, lengths: Uint8Array}}
+ * @returns {{bytes: Array<Uint8Array|null>, lengths: Uint16Array}}
  */
 function buildGlossaryTokenTable(entries) {
     const encoder = new TextEncoder();
     /** @type {Array<Uint8Array|null>} */
     const bytes = new Array(32).fill(null);
-    const lengths = new Uint8Array(32);
+    const lengths = new Uint16Array(32);
     for (const [code, text] of entries) {
         const encoded = encoder.encode(text);
         bytes[code] = encoded;
@@ -110,6 +116,256 @@ const SPACED_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
     [0x1f, '{"tag": "img", "path": "'],
 ]);
 
+const CONTENT_FIRST_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
+    [0x01, '[{"content":{'],
+    [0x02, '[{"content":['],
+    [0x03, '{"content":"'],
+    [0x04, '{"content":{'],
+    [0x05, '{"content":['],
+    [0x06, ',"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}'],
+    [0x07, ',"type":"structured-content"}]'],
+    [0x08, ',"tag":"li"}'],
+    [0x0b, ',"tag":"ul"}'],
+    [0x0c, ',"tag":"span"}'],
+    [0x0e, ',"tag":"td"}'],
+    [0x0f, ',"tag":"th"}'],
+    [0x10, ',"tag":"tr"}'],
+    [0x11, ',"lang":"ja","tag":"a"}'],
+    [0x12, ',"href":"?query='],
+    [0x13, ',"style":{"textAlign":"center"},"tag":"th"}'],
+    [0x14, ',"style":{"textAlign":"center"},"tag":"td"}'],
+    [0x15, ',"style":{"textAlign":"left"},"tag":"td"}'],
+    [0x16, ',"data":{"content":"references"},"lang":"en","style":{"listStyleType":"\'➡️ \'"},"tag":"ul"}'],
+    [0x17, ',"data":{"content":"refGlosses"},"style":{"fontSize":"65%","verticalAlign":"middle"},"tag":"span"}'],
+    [0x18, ',"data":{"content":"formsTable"},"tag":"table"}'],
+    [0x19, ',"data":{"content":"notes"},"lang":"en","style":{"listStyleType":"\'📝 \'"},"tag":"ul"}'],
+    [0x1a, ',"data":{"content":"sourceLanguages"},"lang":"en","style":{"listStyleType":"\'🌐 \'"},"tag":"ul"}'],
+    [0x1b, ',"data":{"content":"'],
+    [0x1c, ',"lang":"en","style":{"listStyleType":"'],
+    [0x1d, ',"style":{"fontSize":"130%"}'],
+    [0x1e, ',"style":{"'],
+    [0x1f, ',"tag":"a"}'],
+]);
+
+const CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
+    [0x01, '[{"content":{"content":[{"content":"'],
+    [0x02, '[{"content":{"content":{"content":"'],
+    [0x03, '{"content":"'],
+    [0x04, '{"content":{'],
+    [0x05, '{"content":['],
+    [0x06, ',"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"}'],
+    [0x07, ',"type":"structured-content"}]'],
+    [0x08, ',"tag":"li"}'],
+    [0x0b, ',"tag":"li"},{"content":"'],
+    [0x0c, ',"tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]'],
+    [0x0e, ',"tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]'],
+    [0x0f, '[{"content":{'],
+    [0x10, '[{"content":['],
+    [0x11, ',"lang":"ja","tag":"a"}'],
+    [0x12, ',"href":"?query='],
+    [0x13, ',"style":{"textAlign":"center"},"tag":"th"}'],
+    [0x14, ',"style":{"textAlign":"center"},"tag":"td"}'],
+    [0x15, ',"style":{"textAlign":"left"},"tag":"td"}'],
+    [0x16, ',"data":{"content":"references"},"lang":"en","style":{"listStyleType":"\'➡️ \'"},"tag":"ul"}'],
+    [0x17, ',"data":{"content":"refGlosses"},"style":{"fontSize":"65%","verticalAlign":"middle"},"tag":"span"}'],
+    [0x18, ',"data":{"content":"formsTable"},"tag":"table"}'],
+    [0x19, ',"data":{"content":"notes"},"lang":"en","style":{"listStyleType":"\'📝 \'"},"tag":"ul"}'],
+    [0x1a, ',"data":{"content":"sourceLanguages"},"lang":"en","style":{"listStyleType":"\'🌐 \'"},"tag":"ul"}'],
+    [0x1b, ',"data":{"content":"'],
+    [0x1c, ',"lang":"en","style":{"listStyleType":"'],
+    [0x1d, ',"tag":"ul"}'],
+    [0x1e, ',"style":{"'],
+]);
+
+const CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
+    /* 0x20 */ ',"tag":"span"}',
+    /* 0x21 */ ',"tag":"td"}',
+    /* 0x22 */ ',"tag":"th"}',
+    /* 0x23 */ ',"tag":"tr"}',
+    /* 0x24 */ ',"tag":"a"}',
+    /* 0x25 */ ',"style":{"fontSize":"130%"}',
+    /* 0x26 */ '&wildcards=off"',
+]);
+
+const SPACED_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
+    [0x01, '[{"type": "structured-content", "content": ['],
+    [0x02, '[{"type": "structured-content", "content": '],
+    [0x03, '{"tag": "ruby", "content": ['],
+    [0x04, '{"tag": "li", "content": "'],
+    [0x05, '{"tag": "rt", "content": "'],
+    [0x06, '{"tag": "div", "data": {"content": "sense-group"}, "content": ['],
+    [0x07, '{"tag": "div", "data": {"content": "attribution"}, "content": '],
+    [0x08, '{"tag": "div", "data": {"content": "sense"}, "content": '],
+    [0x0b, '{"tag": "ul", "data": {"content": "glossary"}, "content": '],
+    [0x0c, '{"tag": "div", "data": {"content": "extra-info"}, "content": '],
+    [0x0e, '{"tag": "div", "data": {"content": "forms"}, "content": ['],
+    [0x0f, '{"tag": "div", "data": {"content": "example-sentence-a"}, "content": {'],
+    [0x10, '{"tag": "div", "data": {"content": "example-sentence-b"}, "content": '],
+    [0x11, '{"tag": "span", "data": {"content": "example-keyword"}, "content": '],
+    [0x12, '{"tag": "a", "href": "https://www.edrdg.org/jmwsgi/entr.py?svc=jmdict&q='],
+    [0x13, '{"tag": "a", "href": "https://tatoeba.org/en/sentences/show/'],
+    [0x14, '{"tag": "a", "href": "?query='],
+    [0x15, '{"tag": "th", "content": "'],
+    [0x16, '{"tag": "span", "title": "'],
+    [0x17, '{"tag": "div", "data": {"content": "'],
+    [0x18, '{"tag": "span", "data": {"content": "'],
+    [0x19, '}, "content": "'],
+    [0x1a, '}, "content": ['],
+    [0x1b, '}, "content": '],
+    [0x1c, '{"tag": "ul", "content": ['],
+    [0x1d, '{"tag": "ol", "content": ['],
+    [0x1e, '{"tag": "'],
+]);
+
+/**
+ * Builds dense lookup tables for 2-byte escaped (`0x1f` + `0x20..0x5e`) glossary tokens.
+ * @param {string[]} entries
+ * @returns {{bytes: Uint8Array[], lengths: Uint16Array}}
+ */
+function buildGlossaryExtTokenTable(entries) {
+    const encoder = new TextEncoder();
+    const bytes = entries.map((text) => encoder.encode(text));
+    const lengths = new Uint16Array(entries.length);
+    for (let i = 0; i < bytes.length; ++i) {
+        lengths[i] = bytes[i].byteLength;
+    }
+    return {bytes, lengths};
+}
+
+const SPACED_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
+    /* 0x20 */ '{"tag": "span", "title": "noun (common) (futsuumeishi)", "data": {"class": "tag", "code": "n", "content": "part-of-speech-info"}, "content": "noun"}',
+    /* 0x21 */ '{"tag": "td", "data": {"class": "form-valid"}, "content": {"tag": "span", "title": "valid form/reading combination"}}',
+    /* 0x22 */ '{"tag": "span", "title": "spelling and reading variants", "data": {"class": "tag", "content": "forms-label"}, "content": "forms"}',
+    /* 0x23 */ '{"tag": "td", "data": {"class": "form-rare"}, "content": {"tag": "span", "title": "rarely used form"}}',
+    /* 0x24 */ '{"tag": "div", "data": {"content": "xref-glossary"}, "content": "',
+    /* 0x25 */ '{"tag": "div", "data": {"content": "xref-content"}, "content": [',
+    /* 0x26 */ '{"tag": "div", "data": {"class": "extra-box", "content": "xref"}, "content": [',
+    /* 0x27 */ '{"tag": "div", "data": {"class": "extra-box", "content": "',
+    /* 0x28 */ '{"tag": "div", "data": {"class": "',
+    /* 0x29 */ '{"tag": "div", "content": [',
+    /* 0x2a */ '{"tag": "div", "content": {',
+    /* 0x2b */ '{"tag": "div", "style": {',
+    /* 0x2c */ '{"tag": "div", "lang": "',
+    /* 0x2d */ '{"tag": "li", "content": [',
+    /* 0x2e */ '{"tag": "li", "data": {"content": "sense-group"}, "content": [',
+    /* 0x2f */ '{"tag": "li", "data": {"content": "forms"}, "content": [',
+    /* 0x30 */ '{"tag": "li", "style": {"listStyleType": "',
+    /* 0x31 */ '{"tag": "span", "data": {"content": "attribution-footnote"}, "content": "',
+    /* 0x32 */ '{"tag": "span", "lang": "en", ',
+    /* 0x33 */ '{"tag": "span", "lang": "',
+    /* 0x34 */ '{"tag": "span", "content": ',
+    /* 0x35 */ '{"tag": "span", "style": {',
+    /* 0x36 */ '{"tag": "a", "href": "',
+    /* 0x37 */ '{"tag": "a", "lang": "ja", "href": "?query=',
+    /* 0x38 */ '{"tag": "td", "data": {"class": "',
+    /* 0x39 */ '{"tag": "tr", "data": {"content": "forms-header-row"}, "content": [{"tag": "th"}, ',
+    /* 0x3a */ '{"tag": "tr", "content": [',
+    /* 0x3b */ '{"tag": "table", "content": [',
+    /* 0x3c */ '{"tag": "div", "style": {"fontWeight": "bold", "fontSize": "1.2em"}, "content": "',
+    /* 0x3d */ '{"tag": "div", "style": {"fontStyle": "italic", "color": "#666", "marginBottom": "8px"}, "content": "',
+    /* 0x3e */ '{"tag": "img", "path": "',
+    /* 0x3f */ '{"tag": "span", "style": {"background": "#2196F3", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "',
+    /* 0x40 */ '{"tag": "span", "style": {"background": "#FF9800", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "',
+    /* 0x41 */ '{"tag": "span", "style": {"background": "#4CAF50", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "',
+    /* 0x42 */ '", "width": 80, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}',
+]);
+
+const COMPACT_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
+    [0x01, '[{"type":"structured-content","content":['],
+    [0x02, '[{"type":"structured-content","content":'],
+    [0x03, '{"tag":"div","data":{"content":"extra-info"},"content":{"tag":"div","data":{"content":"example-sentence"},"content":[{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":['],
+    [0x04, '{"tag":"div","data":{"content":"preamble"},"content":[{"tag":"details","data":{"content":"details-entry-Grammar"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"Grammar"},{"tag":"div","data":{"content":"Grammar-content"},"content":"'],
+    [0x05, '{"tag":"details","data":{"content":"details-entry-Etymology"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"Etymology"},{"tag":"div","data":{"content":"Etymology-content"},"content":"'],
+    [0x06, '{"tag":"details","data":{"content":"details-entry-examples"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"1 example"},{"tag":"div","data":{"content":"extra-info"},"content":{"tag":"div","data":{"content":"example-sentence"},"content":[{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":['],
+    [0x07, '{"tag":"li","content":[{"tag":"div","content":['],
+    [0x08, '{"tag":"div","content":[{"tag":"div","data":{"content":"tags"},"content":['],
+    [0x0b, '{"tag":"ol","data":{"content":"glosses"},"lang":"en","content":['],
+    [0x0c, '{"tag":"div","data":{"content":"backlink"},"content":[{"tag":"a","href":"https://en.wiktionary.org/wiki/'],
+    [0x0e, '{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":['],
+    [0x0f, '{"tag":"span","data":{"content":"bold-text"},"content":"'],
+    [0x10, '{"tag":"span","title":"'],
+    [0x11, '{"tag":"div","content":['],
+    [0x12, '{"tag":"li","content":['],
+    [0x13, '{"tag":"li","content":"'],
+    [0x14, '{"tag":"div","data":{"content":"'],
+    [0x15, '{"tag":"span","data":{"content":"'],
+    [0x16, '{"tag":"a","href":"https://kaikki.org/dictionary/English/meaning/'],
+    [0x17, '{"tag":"a","href":"'],
+    [0x18, '}," | ",{"tag":"a","href":"https://kaikki.org/dictionary/English/meaning/'],
+    [0x19, '},"content":"'],
+    [0x1a, '},"content":['],
+    [0x1b, '},"content":{'],
+    [0x1c, '},"content":'],
+    [0x1d, '{"tag":"div","style":{'],
+    [0x1e, '{"tag":"'],
+]);
+
+const COMPACT_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
+    /* 0x20 */ '{"tag":"details","data":{"content":"details-entry-examples"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"2 examples"},{"tag":"div","data":{"content":"extra-info"},"content":{"tag":"div","data":{"content":"example-sentence"},"content":[{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":[',
+    /* 0x21 */ '{"tag":"details","data":{"content":"details-entry-examples"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"3 examples"},{"tag":"div","data":{"content":"extra-info"},"content":{"tag":"div","data":{"content":"example-sentence"},"content":[{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":[',
+    /* 0x22 */ '{"tag":"details","data":{"content":"details-entry-Grammar"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"Grammar"},{"tag":"div","data":{"content":"Grammar-content"},"content":"',
+    /* 0x23 */ '{"tag":"details","data":{"content":"details-entry-examples"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"',
+    /* 0x24 */ '{"tag":"details","data":{"content":"details-entry-',
+    /* 0x25 */ '{"tag":"summary","data":{"content":"summary-entry"},"content":"',
+    /* 0x26 */ '{"tag":"div","data":{"content":"extra-info"},"content":{"tag":"div","data":{"content":"example-sentence"},"content":[',
+    /* 0x27 */ '{"tag":"div","data":{"content":"example-sentence-c"},"lang":"en","content":"',
+    /* 0x28 */ '{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":"',
+    /* 0x29 */ '{"tag":"div","data":{"content":"preamble"},"content":[',
+    /* 0x2a */ '{"tag":"div","data":{"content":"tags"},"content":[',
+    /* 0x2b */ '{"tag":"div","data":{"content":"related-words"},"lang":"en","content":[',
+    /* 0x2c */ '{"tag":"div","data":{"content":"synonyms"},"content":{"tag":"ul","data":{"content":"synonyms-list"},"content":[',
+    /* 0x2d */ '{"tag":"div","data":{"content":"antonyms"},"content":{"tag":"ul","data":{"content":"antonyms-list"},"content":[',
+    /* 0x2e */ '{"tag":"li","data":{"content":"synonym-item"},"content":"',
+    /* 0x2f */ '{"tag":"li","data":{"content":"antonym-item"},"content":"',
+    /* 0x30 */ '{"tag":"a","href":"https://en.wiktionary.org/wiki/',
+    /* 0x31 */ '{"tag":"ul","content":[',
+    /* 0x32 */ '{"tag":"ul","data":{"content":"',
+    /* 0x33 */ '{"tag":"ruby","content":[',
+    /* 0x34 */ '{"tag":"rt","content":"',
+    /* 0x35 */ '{"tag":"span","style":{',
+    /* 0x36 */ '{"tag":"span","lang":"',
+    /* 0x37 */ '{"tag":"span","content":',
+    /* 0x38 */ '{"tag":"div","style":{"fontWeight":"bold","fontSize":"1.2em"},"content":"',
+    /* 0x39 */ '{"tag":"div","style":{"fontStyle":"italic","color":"#666","marginBottom":"8px"},"content":"',
+    /* 0x3a */ '{"tag":"img","path":"',
+    /* 0x3b */ '{"tag":"th","content":"',
+    /* 0x3c */ '{"tag":"td","data":{"class":"',
+    /* 0x3d */ '{"tag":"div","data":{"class":"',
+    /* 0x3e */ '{"tag":"div","lang":"',
+    /* 0x3f */ '","data":{"content":"tag","category":"topic"},"content":"',
+    /* 0x40 */ '","data":{"content":"tag","category":"partOfSpeech"},"content":"',
+    /* 0x41 */ '","data":{"content":"tag","category":"grammar"},"content":"',
+    /* 0x42 */ '","data":{"content":"tag","category":"register"},"content":"',
+    /* 0x43 */ '","data":{"content":"tag","category":"archaism"},"content":"',
+    /* 0x44 */ '","data":{"content":"tag","category":"variety"},"content":"',
+    /* 0x45 */ '","data":{"content":"tag","category":"usage"},"content":"',
+    /* 0x46 */ '","data":{"content":"tag","category":"morphology"},"content":"',
+    /* 0x47 */ '","data":{"content":"tag","category":"',
+    /* 0x48 */ '#English","content":"Wiktionary"}," | ",{"tag":"a","href":"https://kaikki.org/dictionary/English/meaning/',
+    /* 0x49 */ '.html","content":"Kaikki"}]}',
+    /* 0x4a */ '{"tag":"span","style":{"background":"#2196F3","color":"white","padding":"2px 6px","borderRadius":"3px","fontSize":"0.85em","marginTop":"4px"},"content":"',
+    /* 0x4b */ '{"tag":"span","style":{"background":"#FF9800","color":"white","padding":"2px 6px","borderRadius":"3px","fontSize":"0.85em","marginTop":"4px"},"content":"',
+    /* 0x4c */ '{"tag":"span","style":{"background":"#4CAF50","color":"white","padding":"2px 6px","borderRadius":"3px","fontSize":"0.85em","marginTop":"4px"},"content":"',
+    /* 0x4d */ '{"tag":"div","data":{"name":"解説部"},"content":{"tag":"div","data":{"name":"大語義"},"content":{"tag":"div","data":{"name":"準大語義"},"content":{"tag":"div","data":{"name":"中語義"},"content":',
+    /* 0x4e */ '{"tag":"div","data":{"name":"語義G"},"content":',
+    /* 0x4f */ '{"tag":"div","data":{"name":"準大語義"},"content":',
+    /* 0x50 */ '{"tag":"div","data":{"name":"中語義"},"content":',
+    /* 0x51 */ '{"tag":"div","data":{"name":"大語義"},"content":',
+    /* 0x52 */ '{"tag":"div","data":{"name":"解説部"},"content":',
+    /* 0x53 */ '{"tag":"div","data":{"name":"用例"},"content":',
+    /* 0x54 */ '{"tag":"div","data":{"name":"',
+    /* 0x55 */ '{"tag":"span","data":{"name":"アクセント"},"content":{"tag":"span","data":{"name":"accent"},"content":"',
+    /* 0x56 */ '{"tag":"span","data":{"name":"見出部"},"content":',
+    /* 0x57 */ '{"tag":"span","data":{"name":"語釈"},"content":"',
+    /* 0x58 */ '{"tag":"span","data":{"name":"表記G"},"content":',
+    /* 0x59 */ '{"tag":"span","data":{"name":"標準表記"},"content":',
+    /* 0x5a */ '{"tag":"span","data":{"name":"',
+    /* 0x5b */ '{"tag":"span","style":{"fontSize":"0.7em","verticalAlign":"super","marginRight":0.25,"marginLeft":0.25},"data":{"name":"アクセントG"},"content":',
+    /* 0x5c */ '{"tag":"span","style":{"fontWeight":"bold"},"data":{"name":"見出仮名"},"content":',
+    /* 0x5d */ '{"tag":"span","style":{"fontSize":"0.6em"},"data":{"name":"歴史仮名"},"content":"',
+    /* 0x5e */ '{"tag":"span","style":{"fontWeight":"normal","fontSize":"0.6em","verticalAlign":"super"},"data":{"name":"ルビG"},"content":"',
+]);
+
 export const RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES = 28;
 
 export const RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES = 20;
@@ -121,6 +377,12 @@ export const RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES = 16;
 export const RAW_TERM_CONTENT_PACKED_BLOCK_MAX_GROUP_ENTRIES = 4096;
 
 export const RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET = 0xfffff;
+
+export const RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE = 0x100000;
+
+export const RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS = 4095;
+
+export const RAW_TERM_CONTENT_INLINE_BLOCK_MAX_HEADER_SLOT = Math.floor(Number.MAX_SAFE_INTEGER / RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
 
 export const RAW_TERM_CONTENT_DICT_NAME = 'raw-v2';
 
@@ -135,6 +397,10 @@ export const RAW_TERM_CONTENT_BLOCK_DICT_NAME_PREFIX = 'raw-block-v1';
 export const RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX = 'raw-block-v2';
 
 export const RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX = 'raw-block-v3';
+
+export const RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX = 'raw-block-v4';
+
+export const RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX = 'raw-block-v5';
 
 /**
  * @param {Uint8Array} bytes
@@ -172,6 +438,12 @@ export function getRawTermContentBlockCompressionDictName(contentDictName) {
     if (contentDictName === RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX) { return null; }
     const packedPrefix = `${RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX}:`;
     if (contentDictName.startsWith(packedPrefix)) { return contentDictName.substring(packedPrefix.length); }
+    if (contentDictName === RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX) { return null; }
+    const inlinePrefix = `${RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX}:`;
+    if (contentDictName.startsWith(inlinePrefix)) { return contentDictName.substring(inlinePrefix.length); }
+    if (contentDictName === RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX) { return null; }
+    const columnarPrefix = `${RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX}:`;
+    if (contentDictName.startsWith(columnarPrefix)) { return contentDictName.substring(columnarPrefix.length); }
     return void 0;
 }
 
@@ -183,6 +455,29 @@ export function isRawTermContentPackedBlockDictName(contentDictName) {
     return (
         contentDictName === RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX ||
         contentDictName.startsWith(`${RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX}:`)
+    );
+}
+
+/**
+ * @param {string} contentDictName
+ * @returns {boolean}
+ */
+export function isRawTermContentColumnarBlockDictName(contentDictName) {
+    return (
+        contentDictName === RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX ||
+        contentDictName.startsWith(`${RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX}:`)
+    );
+}
+
+/**
+ * @param {string} contentDictName
+ * @returns {boolean}
+ */
+export function isRawTermContentInlineBlockDictName(contentDictName) {
+    return (
+        contentDictName === RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX ||
+        contentDictName.startsWith(`${RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX}:`) ||
+        isRawTermContentColumnarBlockDictName(contentDictName)
     );
 }
 
@@ -226,6 +521,37 @@ export function createRawTermContentCompactBlockDictName(compressionDictName) {
  */
 export function createRawTermContentPackedBlockDictName(compressionDictName) {
     return compressionDictName === null ? RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX : `${RAW_TERM_CONTENT_PACKED_BLOCK_DICT_NAME_PREFIX}:${compressionDictName}`;
+}
+
+/**
+ * @param {string|null} compressionDictName
+ * @returns {string}
+ */
+export function createRawTermContentInlineBlockDictName(compressionDictName) {
+    return compressionDictName === null ? RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX : `${RAW_TERM_CONTENT_INLINE_BLOCK_DICT_NAME_PREFIX}:${compressionDictName}`;
+}
+
+/**
+ * @param {string|null} compressionDictName
+ * @returns {string}
+ */
+export function createRawTermContentColumnarBlockDictName(compressionDictName) {
+    return compressionDictName === null ? RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX : `${RAW_TERM_CONTENT_COLUMNAR_BLOCK_DICT_NAME_PREFIX}:${compressionDictName}`;
+}
+
+/**
+ * Decodes a `raw-block-v4` or `raw-block-v5` inline block content offset into its 16-byte aligned
+ * physical header offset and 20-bit in-block entry offset without OPFS I/O.
+ * @param {number} contentOffset
+ * @returns {{headerOffset: number, entryOffset: number}|null}
+ */
+export function decodeRawTermContentInlineBlockOffset(contentOffset) {
+    if (!Number.isSafeInteger(contentOffset) || contentOffset < 0) { return null; }
+    const headerSlot = Math.floor(contentOffset / RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+    const entryOffset = contentOffset - (headerSlot * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+    const headerOffset = headerSlot * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+    if (!Number.isSafeInteger(headerOffset) || headerOffset < 0) { return null; }
+    return {headerOffset, entryOffset};
 }
 
 /**
@@ -785,10 +1111,14 @@ export function decodeRawTermContentTokenHeader(bytes, textDecoder) {
     return {rules, definitionTags, termTags, glossaryJsonOffset, glossaryJsonLength};
 }
 
+const MAX_REUSABLE_TOKEN_GLOSSARY_SCRATCH_BYTES = 512 * 1024;
+/** @type {Uint8Array|null} */
+let tokenGlossaryDecodeScratch = null;
+
 /**
  * Decodes the glossary JSON payload of a raw-v6 token binary record, expanding
- * RFC-8259 structured-content control-byte tokens when a 0x01 or 0x02 marker
- * is present.
+ * RFC-8259 structured-content control-byte tokens (including 2-byte `0x1f`
+ * extended escapes) when a `0x01`–`0x06` marker is present.
  * @param {Uint8Array} bytes
  * @param {number} offset
  * @param {number} length
@@ -802,17 +1132,50 @@ export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, tex
     const marker = bytes[offset];
     if (
         marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER &&
-        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_MARKER
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_MARKER &&
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_MARKER &&
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_EXT_MARKER &&
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_EXT_MARKER &&
+        marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_EXT_MARKER
     ) {
         return decodeRawTermBytes(bytes.subarray(offset, offset + length), textDecoder);
     }
     if (length < 2) {
         return null;
     }
-    const table = marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER ?
-        COMPACT_GLOSSARY_TOKEN_TABLE :
-        SPACED_GLOSSARY_TOKEN_TABLE;
+    const isSpacedExt = marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_EXT_MARKER;
+    const isCompactExt = marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_EXT_MARKER;
+    const isContentFirstExt = marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_EXT_MARKER;
+    const hasExtTable = isSpacedExt || isCompactExt || isContentFirstExt;
+    let table = SPACED_EXT_GLOSSARY_TOKEN_TABLE;
+    switch (marker) {
+        case RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER:
+            table = COMPACT_GLOSSARY_TOKEN_TABLE;
+            break;
+        case RAW_TERM_CONTENT_TOKEN_GLOSSARY_SPACED_MARKER:
+            table = SPACED_GLOSSARY_TOKEN_TABLE;
+            break;
+        case RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_MARKER:
+            table = CONTENT_FIRST_GLOSSARY_TOKEN_TABLE;
+            break;
+        case RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_EXT_MARKER:
+            table = COMPACT_EXT_GLOSSARY_TOKEN_TABLE;
+            break;
+        case RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_EXT_MARKER:
+            table = CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE;
+            break;
+    }
     const {bytes: tokenBytes, lengths: tokenLengths} = table;
+    let extTable = null;
+    if (isSpacedExt) {
+        extTable = SPACED_EXT_GLOSSARY_TOKEN_TABLE_2;
+    } else if (isCompactExt) {
+        extTable = COMPACT_EXT_GLOSSARY_TOKEN_TABLE_2;
+    } else if (isContentFirstExt) {
+        extTable = CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE_2;
+    }
+    const extBytes = extTable !== null ? extTable.bytes : null;
+    const extLengths = extTable !== null ? extTable.lengths : null;
     const start = offset + 1;
     const end = offset + length;
     let expandedLength = 0;
@@ -821,6 +1184,13 @@ export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, tex
         if (b < 0x20) {
             if (b === 0x09 || b === 0x0a || b === 0x0d) {
                 ++expandedLength;
+            } else if (hasExtTable && b === RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_ESCAPE) {
+                if (i + 1 >= end) { return null; }
+                const extIdx = bytes[++i] - RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_BASE;
+                if (extIdx < 0 || extLengths === null || extIdx >= extLengths.length) { return null; }
+                const extLen = extLengths[extIdx];
+                if (extLen === 0) { return null; }
+                expandedLength += extLen;
             } else {
                 const tokenLen = tokenLengths[b];
                 if (tokenLen === 0) { return null; }
@@ -830,24 +1200,56 @@ export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, tex
             ++expandedLength;
         }
     }
-    const expanded = new Uint8Array(expandedLength);
+    let expanded;
+    if (expandedLength <= MAX_REUSABLE_TOKEN_GLOSSARY_SCRATCH_BYTES) {
+        if (tokenGlossaryDecodeScratch === null || tokenGlossaryDecodeScratch.byteLength < expandedLength) {
+            let cap = tokenGlossaryDecodeScratch === null ? 8192 : tokenGlossaryDecodeScratch.byteLength;
+            while (cap < expandedLength) { cap *= 2; }
+            tokenGlossaryDecodeScratch = new Uint8Array(Math.min(MAX_REUSABLE_TOKEN_GLOSSARY_SCRATCH_BYTES, cap));
+        }
+        expanded = tokenGlossaryDecodeScratch.subarray(0, expandedLength);
+    } else {
+        expanded = new Uint8Array(expandedLength);
+    }
     let outPos = 0;
     let runStart = start;
     for (let i = start; i < end; ++i) {
         const b = bytes[i];
         if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
             if (i > runStart) {
-                expanded.set(bytes.subarray(runStart, i), outPos);
-                outPos += i - runStart;
+                const runLen = i - runStart;
+                if (runLen <= 32) {
+                    for (let k = runStart; k < i; ++k) {
+                        expanded[outPos++] = bytes[k];
+                    }
+                } else {
+                    expanded.set(bytes.subarray(runStart, i), outPos);
+                    outPos += runLen;
+                }
             }
-            const token = /** @type {Uint8Array} */ (tokenBytes[b]);
-            expanded.set(token, outPos);
-            outPos += token.byteLength;
-            runStart = i + 1;
+            if (hasExtTable && b === RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_ESCAPE) {
+                const extIdx = bytes[++i] - RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_BASE;
+                const token = /** @type {Uint8Array} */ (/** @type {Uint8Array[]} */ (extBytes)[extIdx]);
+                expanded.set(token, outPos);
+                outPos += token.byteLength;
+                runStart = i + 1;
+            } else {
+                const token = /** @type {Uint8Array} */ (tokenBytes[b]);
+                expanded.set(token, outPos);
+                outPos += token.byteLength;
+                runStart = i + 1;
+            }
         }
     }
     if (end > runStart) {
-        expanded.set(bytes.subarray(runStart, end), outPos);
+        const runLen = end - runStart;
+        if (runLen <= 32) {
+            for (let k = runStart; k < end; ++k) {
+                expanded[outPos++] = bytes[k];
+            }
+        } else {
+            expanded.set(bytes.subarray(runStart, end), outPos);
+        }
     }
     return textDecoder.decode(expanded);
 }

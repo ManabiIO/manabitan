@@ -220,4 +220,37 @@ describe('import index worker client boundary', () => {
         await expect(writer.close()).rejects.toBe(failure)
         expect(port.terminations).toBe(1)
     })
+
+    test('finalizeWithHeader copies without detaching; finalizeWithOwnedHeader transfers and guards resizable/detached buffers', async () => {
+        const {port, writer} = await openedWriter()
+        const copiedHeader = Uint8Array.of(1, 2, 3, 4)
+        const finalizeCopy = writer.finalizeWithHeader(copiedHeader)
+        expect(copiedHeader.byteLength).toBe(4)
+        expect(port.requests.at(-1)?.action).toBe('finalizeWithHeader')
+        port.reply(port.requests[1])
+        await finalizeCopy
+
+        const {port: ownedPort, writer: ownedWriter} = await openedWriter()
+        const subview = new Uint8Array(new ArrayBuffer(8)).subarray(1, 5)
+        await expect(ownedWriter.finalizeWithOwnedHeader(subview)).rejects.toBeInstanceOf(TypeError)
+        expect(ownedPort.terminations).toBe(0)
+        if (typeof ArrayBuffer.prototype === 'object' && 'resizable' in ArrayBuffer.prototype) {
+            const ArrayBufferCtor = /** @type {new (length: number, options: {maxByteLength: number}) => ArrayBuffer} */ (/** @type {unknown} */ (ArrayBuffer))
+            const resizable = new Uint8Array(new ArrayBufferCtor(4, {maxByteLength: 8}))
+            await expect(ownedWriter.writeOwnedChunks([resizable])).rejects.toBeInstanceOf(TypeError)
+            await expect(ownedWriter.finalizeWithOwnedHeader(resizable)).rejects.toBeInstanceOf(TypeError)
+            expect(ownedPort.terminations).toBe(0)
+        }
+        const detached = Uint8Array.of(9, 8, 7, 6)
+        structuredClone(detached, {transfer: [detached.buffer]})
+        await expect(ownedWriter.writeOwnedChunks([detached])).rejects.toBeInstanceOf(TypeError)
+        await expect(ownedWriter.finalizeWithOwnedHeader(detached)).rejects.toBeInstanceOf(TypeError)
+        expect(ownedPort.terminations).toBe(0)
+
+        const ownedHeader = Uint8Array.of(5, 6, 7, 8)
+        const finalizeOwned = ownedWriter.finalizeWithOwnedHeader(ownedHeader)
+        expect(ownedHeader.byteLength).toBe(0)
+        ownedPort.reply(ownedPort.requests[1])
+        await finalizeOwned
+    })
 })

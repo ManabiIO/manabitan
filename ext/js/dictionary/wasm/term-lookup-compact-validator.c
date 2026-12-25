@@ -347,9 +347,27 @@ uint32_t lz4Decompress(const uint8_t* src, uint32_t src_len, uint8_t* dst, uint3
                 if (lit_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
             } while (s == 255u);
         }
-        if (lit_len > (uint32_t)(iend - ip) || lit_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
+        const uint32_t ip_rem = (uint32_t)(iend - ip);
+        const uint32_t op_rem = (uint32_t)(oend - op);
+        if (lit_len > ip_rem || lit_len > op_rem) { return 0xffffffffu; }
         if (lit_len > 0u) {
-            __builtin_memcpy(op, ip, lit_len);
+            if (lit_len <= 8u && ip_rem >= 8u && op_rem >= 8u) {
+                uint64_t v;
+                __builtin_memcpy(&v, ip, 8u);
+                __builtin_memcpy(op, &v, 8u);
+            } else if (lit_len <= 16u && ip_rem >= 16u && op_rem >= 16u) {
+#ifdef __wasm_simd128__
+                wasm_v128_store(op, wasm_v128_load(ip));
+#else
+                uint64_t v0, v1;
+                __builtin_memcpy(&v0, ip, 8u);
+                __builtin_memcpy(&v1, ip + 8u, 8u);
+                __builtin_memcpy(op, &v0, 8u);
+                __builtin_memcpy(op + 8u, &v1, 8u);
+#endif
+            } else {
+                __builtin_memcpy(op, ip, lit_len);
+            }
             ip += lit_len;
             op += lit_len;
         }
@@ -368,15 +386,81 @@ uint32_t lz4Decompress(const uint8_t* src, uint32_t src_len, uint8_t* dst, uint3
                 if (match_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
             } while (s == 255u);
         }
-        if (match_len > (uint32_t)(oend - op)) { return 0xffffffffu; }
+        const uint32_t out_avail = (uint32_t)(oend - op);
+        if (match_len > out_avail) { return 0xffffffffu; }
         const uint8_t* match = op - offset;
-        if (offset >= 8u && (uint32_t)(oend - op) >= match_len + 8u) {
+#ifdef __wasm_simd128__
+        if (offset >= 16u && out_avail - match_len >= 16u) {
             uint8_t* const end = op + match_len;
-            while (op < end) {
-                __builtin_memcpy(op, match, 8u);
+            do {
+                wasm_v128_store(op, wasm_v128_load(match));
+                op += 16u;
+                match += 16u;
+            } while (op < end);
+            op = end;
+        } else
+#endif
+        if (offset >= 8u && out_avail - match_len >= 8u) {
+            uint8_t* const end = op + match_len;
+            do {
+                uint64_t v;
+                __builtin_memcpy(&v, match, 8u);
+                __builtin_memcpy(op, &v, 8u);
                 op += 8u;
                 match += 8u;
-            }
+            } while (op < end);
+            op = end;
+        } else if (offset == 1u && out_avail - match_len >= 16u) {
+            uint8_t* const end = op + match_len;
+#ifdef __wasm_simd128__
+            const v128_t fill = wasm_i8x16_splat((int8_t)match[0]);
+            do {
+                wasm_v128_store(op, fill);
+                op += 16u;
+            } while (op < end);
+#else
+            const uint64_t fill = (uint64_t)match[0] * UINT64_C(0x0101010101010101);
+            do {
+                __builtin_memcpy(op, &fill, 8u);
+                op += 8u;
+            } while (op < end);
+#endif
+            op = end;
+        } else if (offset == 2u && out_avail - match_len >= 16u) {
+            uint8_t* const end = op + match_len;
+            uint16_t p;
+            __builtin_memcpy(&p, match, 2u);
+#ifdef __wasm_simd128__
+            const v128_t fill = wasm_i16x8_splat((int16_t)p);
+            do {
+                wasm_v128_store(op, fill);
+                op += 16u;
+            } while (op < end);
+#else
+            const uint64_t fill = (uint64_t)p | ((uint64_t)p << 16u) | ((uint64_t)p << 32u) | ((uint64_t)p << 48u);
+            do {
+                __builtin_memcpy(op, &fill, 8u);
+                op += 8u;
+            } while (op < end);
+#endif
+            op = end;
+        } else if (offset == 4u && out_avail - match_len >= 16u) {
+            uint8_t* const end = op + match_len;
+            uint32_t p;
+            __builtin_memcpy(&p, match, 4u);
+#ifdef __wasm_simd128__
+            const v128_t fill = wasm_i32x4_splat((int32_t)p);
+            do {
+                wasm_v128_store(op, fill);
+                op += 16u;
+            } while (op < end);
+#else
+            const uint64_t fill = (uint64_t)p | ((uint64_t)p << 32u);
+            do {
+                __builtin_memcpy(op, &fill, 8u);
+                op += 8u;
+            } while (op < end);
+#endif
             op = end;
         } else if (offset >= match_len) {
             __builtin_memcpy(op, match, match_len);
@@ -514,7 +598,7 @@ int32_t buildDerivedFromBase(const BuildDerivedRequest* req) {
     key_offsets[key_count] = byte_off;
 
     const int no_readings = req->no_readings != 0u;
-    const int uniform_sequence = req->uniform_sequence != 0u;
+    const int uniform_sequence = (req->uniform_sequence & 1u) != 0u;
     const uint32_t sequence_count = req->sequence_count;
     const int32_t* const sequence_keys = (const int32_t*)(uintptr_t)req->sequence_keys;
     uint16_t* const expression_offsets = (uint16_t*)(uintptr_t)req->expression_offsets;
@@ -658,9 +742,16 @@ typedef struct {
     uint32_t out_read_rows;
     uint32_t out_counts;
     uint32_t seq_scratch;
+    uint32_t comp_cols_src;
+    uint32_t comp_cols_len;
+    uint32_t decoded_cols_out;
+    uint32_t decoded_cols_len;
+    uint32_t key_lengths_bytes;
 } QueryBaseExactRequest;
 
-_Static_assert(sizeof(QueryBaseExactRequest) == 28 * sizeof(uint32_t), "QueryBaseExactRequest ABI");
+_Static_assert(sizeof(QueryBaseExactRequest) == 33 * sizeof(uint32_t), "QueryBaseExactRequest ABI");
+
+static inline void prefix_sum_u16(uint16_t* data, uint32_t count);
 
 static inline int bytes_eq(const uint8_t* a, const uint8_t* b, uint32_t len) {
     uint32_t i = 0u;
@@ -673,6 +764,146 @@ static inline int bytes_eq(const uint8_t* a, const uint8_t* b, uint32_t len) {
         ++i;
     }
     return 1;
+}
+
+static inline int bytes_present_in_haystack(
+    const uint8_t* const haystack,
+    const uint32_t haystack_len,
+    const uint8_t* const needle,
+    const uint32_t needle_len
+) {
+    if (needle_len == 0u || needle_len > haystack_len) { return 0; }
+    const uint8_t first = needle[0];
+    const uint32_t last_off = needle_len - 1u;
+    const uint8_t last = needle[last_off];
+    const uint32_t limit = haystack_len - needle_len + 1u;
+    uint32_t pos = 0u;
+#ifdef __wasm_simd128__
+    const v128_t vfirst = wasm_i8x16_splat((int8_t)first);
+    if (needle_len == 1u) {
+        for (; pos + 16u <= limit; pos += 16u) {
+            if (wasm_i8x16_bitmask(wasm_i8x16_eq(wasm_v128_load(haystack + pos), vfirst)) != 0) {
+                return 1;
+            }
+        }
+        for (; pos < limit; ++pos) {
+            if (haystack[pos] == first) { return 1; }
+        }
+        return 0;
+    }
+    const v128_t vlast = wasm_i8x16_splat((int8_t)last);
+    for (; pos + 16u <= limit; pos += 16u) {
+        const v128_t eq0 = wasm_i8x16_eq(wasm_v128_load(haystack + pos), vfirst);
+        const v128_t eq1 = wasm_i8x16_eq(wasm_v128_load(haystack + pos + last_off), vlast);
+        uint32_t mask = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(eq0, eq1));
+        while (mask != 0u) {
+            const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+            if (needle_len <= 2u || bytes_eq(haystack + pos + bit + 1u, needle + 1u, needle_len - 2u)) {
+                return 1;
+            }
+            mask &= mask - 1u;
+        }
+    }
+#endif
+    for (; pos < limit; ++pos) {
+        if (haystack[pos] == first && haystack[pos + last_off] == last &&
+            (needle_len <= 2u || bytes_eq(haystack + pos + 1u, needle + 1u, needle_len - 2u))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+enum {
+    BASE_SEQ_FLAG_UNIFORM = 1u,
+    BASE_SEQ_FLAG_DELTA_KEYS = 2u,
+};
+
+static inline int decode_base_column_deltas(
+    uint8_t* const dst,
+    const uint32_t dst_len,
+    const uint32_t key_lengths_bytes,
+    const uint32_t row_count,
+    const int no_readings,
+    const uint32_t uniform_sequence_flags
+) {
+    const int uniform_sequence = (uniform_sequence_flags & BASE_SEQ_FLAG_UNIFORM) != 0u;
+    const int delta_sequence_keys = (uniform_sequence_flags & BASE_SEQ_FLAG_DELTA_KEYS) != 0u;
+    uint32_t cur = key_lengths_bytes;
+    uint16_t* const expr = (uint16_t*)(dst + cur);
+    prefix_sum_u16(expr, row_count);
+    cur += row_count * 2u;
+    if (!no_readings) {
+        uint16_t* const read = (uint16_t*)(dst + cur);
+        uint16_t prev = 0u;
+        for (uint32_t i = 0u; i < row_count; ++i) {
+            const uint32_t v = read[i];
+            if (v != MISSING) {
+                uint32_t next = (uint32_t)prev + v;
+                if (next >= 65535u) { next -= 65535u; }
+                prev = (uint16_t)next;
+                read[i] = prev;
+            }
+        }
+        cur += row_count * 2u;
+    }
+    if (!uniform_sequence) {
+        uint16_t* const seq = (uint16_t*)(dst + cur);
+        prefix_sum_u16(seq, row_count);
+        cur += row_count * 2u;
+        if (delta_sequence_keys) {
+            const uint32_t pad = (4u - (cur & 3u)) & 3u;
+            if (cur > dst_len || pad > dst_len - cur) { return 0; }
+            const uint32_t aligned_cur = cur + pad;
+            if (aligned_cur < dst_len) {
+                if (((dst_len - aligned_cur) & 3u) != 0u) { return 0; }
+                int32_t* const seq_keys = (int32_t*)(dst + aligned_cur);
+                const uint32_t seq_count = (dst_len - aligned_cur) >> 2u;
+                int32_t acc = 0;
+                for (uint32_t k = 0u; k < seq_count; ++k) {
+                    acc = (int32_t)((uint32_t)acc + (uint32_t)seq_keys[k]);
+                    seq_keys[k] = acc;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static inline uint32_t query_bucket_hash(uint8_t first, uint8_t last, uint32_t len) {
+    return (((uint32_t)first * 31u) ^ ((uint32_t)last * 17u) ^ len) & 127u;
+}
+
+static inline int32_t find_multi_query_match(
+    const uint8_t* const key_ptr,
+    const uint32_t len,
+    const uint8_t first,
+    const uint8_t* const query_bytes,
+    const uint32_t* const query_offsets,
+    const uint32_t query_count,
+    const int use_buckets,
+    const int16_t* const bucket_head,
+    const int16_t* const q_next
+) {
+    if (use_buckets) {
+        const uint32_t h = query_bucket_hash(first, key_ptr[len - 1u], len);
+        for (int32_t q = bucket_head[h]; q >= 0; q = q_next[q]) {
+            const uint32_t qs = query_offsets[(uint32_t)q];
+            const uint32_t qlen = query_offsets[(uint32_t)q + 1u] - qs;
+            if (qlen == len && query_bytes[qs] == first && bytes_eq(key_ptr, query_bytes + qs, len)) {
+                return q;
+            }
+        }
+        return -1;
+    }
+    for (uint32_t q = 0u; q < query_count; ++q) {
+        const uint32_t qs = query_offsets[q];
+        const uint32_t qlen = query_offsets[q + 1u] - qs;
+        if (qlen == len && query_bytes[qs] == first && bytes_eq(key_ptr, query_bytes + qs, len)) {
+            return (int32_t)q;
+        }
+    }
+    return -1;
 }
 
 int32_t queryBaseExact(const QueryBaseExactRequest* req) {
@@ -695,6 +926,67 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
     const uint32_t query_count = req->query_count;
     const uint8_t* const query_bytes = (const uint8_t*)(uintptr_t)req->query_bytes;
     const uint32_t* const query_offsets = (const uint32_t*)(uintptr_t)req->query_offsets;
+    const uint32_t row_count = req->row_count;
+    const int no_readings = req->no_readings != 0u;
+    const uint32_t uniform_sequence_flags = req->uniform_sequence;
+    const int uniform_sequence = (uniform_sequence_flags & BASE_SEQ_FLAG_UNIFORM) != 0u;
+    const int skip_validation = req->skip_row_validation != 0u;
+    const int lazy_base_cols = req->comp_cols_src != 0u;
+    uint32_t* const out_counts = (uint32_t*)(uintptr_t)req->out_counts;
+
+    if (lazy_base_cols) {
+        const uint32_t col_count = 1u + (no_readings ? 0u : 1u) + (uniform_sequence ? 0u : 1u);
+        if ((req->key_lengths_bytes & 1u) != 0u || req->key_lengths_bytes > req->decoded_cols_len ||
+            row_count > (req->decoded_cols_len - req->key_lengths_bytes) / (2u * col_count)) {
+            return 0;
+        }
+        const uint32_t used_cols_bytes = req->key_lengths_bytes + (row_count * (2u * col_count));
+        const uint32_t seq_pad = (4u - (used_cols_bytes & 3u)) & 3u;
+        if (seq_pad > req->decoded_cols_len - used_cols_bytes) {
+            return 0;
+        }
+        const uint32_t seq_off = used_cols_bytes + seq_pad;
+        const uint32_t seq_tail = req->decoded_cols_len - seq_off;
+        if (req->sequence_count > (seq_tail >> 2u)) {
+            return 0;
+        }
+        if ((uniform_sequence_flags & BASE_SEQ_FLAG_DELTA_KEYS) != 0u && !uniform_sequence &&
+            ((seq_tail & 3u) != 0u || (seq_tail >> 2u) != req->sequence_count)) {
+            return 0;
+        }
+        // When native writer proof is present, reject Bloom false-positive chunks before
+        // LZ4-decompressing base columns or scanning key lengths if no query byte sequence
+        // appears anywhere inside the contiguous key byte buffer.
+        if (skip_validation && query_count > 0u && query_count <= 8u) {
+            int any_present = 0;
+            for (uint32_t q = 0u; q < query_count; ++q) {
+                const uint32_t qs = query_offsets[q];
+                const uint32_t qlen = query_offsets[q + 1u] - qs;
+                if (bytes_present_in_haystack(key_bytes, key_bytes_len, query_bytes + qs, qlen)) {
+                    any_present = 1;
+                    break;
+                }
+            }
+            if (!any_present) {
+                out_counts[0] = 0u;
+                out_counts[1] = 0u;
+                out_counts[2] = 0u;
+                return 1;
+            }
+        }
+        if (req->comp_cols_len != 0u) {
+            const uint32_t written = lz4Decompress(
+                (const uint8_t*)(uintptr_t)req->comp_cols_src,
+                req->comp_cols_len,
+                (uint8_t*)(uintptr_t)req->decoded_cols_out,
+                req->decoded_cols_len
+            );
+            if (written != req->decoded_cols_len) { return 0; }
+        } else if (req->comp_cols_src != req->decoded_cols_out) {
+            return 0;
+        }
+    }
+
     uint64_t len_mask = 0u;
     uint32_t has_long = 0u;
     for (uint32_t q = 0u; q < query_count; ++q) {
@@ -750,7 +1042,79 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
                 byte_off += len;
             }
         }
-    } else if (query_count > 1u) {
+    } else if (query_count == 2u) {
+        const uint32_t q0_start = query_offsets[0];
+        const uint32_t q0_len = query_offsets[1] - q0_start;
+        const uint8_t* const q0_ptr = query_bytes + q0_start;
+        const uint8_t q0_first = q0_len > 0u ? q0_ptr[0] : 0u;
+        const uint32_t q1_start = query_offsets[1];
+        const uint32_t q1_len = query_offsets[2] - q1_start;
+        const uint8_t* const q1_ptr = query_bytes + q1_start;
+        const uint8_t q1_first = q1_len > 0u ? q1_ptr[0] : 0u;
+        if (req->use_u8_key_lengths) {
+            const uint8_t* const lengths = (const uint8_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                key_offsets[k] = byte_off;
+                if (len == q0_len && key_bytes[byte_off] == q0_first &&
+                    bytes_eq(key_bytes + byte_off, q0_ptr, len)) {
+                    if (matched_count >= 64u) { return -2; }
+                    matched_keys[matched_count] = (uint16_t)k;
+                    matched_qidx[matched_count] = 0u;
+                    ++matched_count;
+                } else if (len == q1_len && key_bytes[byte_off] == q1_first &&
+                    bytes_eq(key_bytes + byte_off, q1_ptr, len)) {
+                    if (matched_count >= 64u) { return -2; }
+                    matched_keys[matched_count] = (uint16_t)k;
+                    matched_qidx[matched_count] = 1u;
+                    ++matched_count;
+                }
+                byte_off += len;
+            }
+        } else {
+            const uint16_t* const lengths = (const uint16_t*)(uintptr_t)req->key_lengths;
+            for (uint32_t k = 0u; k < key_count; ++k) {
+                const uint32_t len = lengths[k];
+                if (len == 0u || len > key_bytes_len - byte_off) { return 0; }
+                key_offsets[k] = byte_off;
+                if (len == q0_len && key_bytes[byte_off] == q0_first &&
+                    bytes_eq(key_bytes + byte_off, q0_ptr, len)) {
+                    if (matched_count >= 64u) { return -2; }
+                    matched_keys[matched_count] = (uint16_t)k;
+                    matched_qidx[matched_count] = 0u;
+                    ++matched_count;
+                } else if (len == q1_len && key_bytes[byte_off] == q1_first &&
+                    bytes_eq(key_bytes + byte_off, q1_ptr, len)) {
+                    if (matched_count >= 64u) { return -2; }
+                    matched_keys[matched_count] = (uint16_t)k;
+                    matched_qidx[matched_count] = 1u;
+                    ++matched_count;
+                }
+                byte_off += len;
+            }
+        }
+    } else if (query_count > 2u) {
+        uint64_t first_mask[4] = {0u, 0u, 0u, 0u};
+        int16_t bucket_head[128];
+        int16_t q_next[256];
+        const int use_buckets = query_count <= 256u;
+        if (use_buckets) {
+            for (uint32_t b = 0u; b < 128u; ++b) { bucket_head[b] = -1; }
+        }
+        for (uint32_t q = query_count; q > 0u; --q) {
+            const uint32_t qi = q - 1u;
+            const uint32_t qs = query_offsets[qi];
+            const uint32_t qlen = query_offsets[qi + 1u] - qs;
+            if (qlen == 0u) { continue; }
+            const uint8_t fb = query_bytes[qs];
+            first_mask[fb >> 6u] |= UINT64_C(1) << (fb & 63u);
+            if (use_buckets) {
+                const uint32_t h = query_bucket_hash(fb, query_bytes[qs + qlen - 1u], qlen);
+                q_next[qi] = bucket_head[h];
+                bucket_head[h] = (int16_t)qi;
+            }
+        }
         if (req->use_u8_key_lengths) {
             const uint8_t* const lengths = (const uint8_t*)(uintptr_t)req->key_lengths;
             for (uint32_t k = 0u; k < key_count; ++k) {
@@ -759,16 +1123,16 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
                 key_offsets[k] = byte_off;
                 if ((len < 64u ? ((len_mask >> len) & 1u) : has_long) != 0u) {
                     const uint8_t first = key_bytes[byte_off];
-                    for (uint32_t q = 0u; q < query_count; ++q) {
-                        const uint32_t qs = query_offsets[q];
-                        const uint32_t qlen = query_offsets[q + 1u] - qs;
-                        if (qlen == len && query_bytes[qs] == first &&
-                            bytes_eq(key_bytes + byte_off, query_bytes + qs, len)) {
+                    if (((first_mask[first >> 6u] >> (first & 63u)) & 1u) != 0u) {
+                        const int32_t q = find_multi_query_match(
+                            key_bytes + byte_off, len, first, query_bytes, query_offsets,
+                            query_count, use_buckets, bucket_head, q_next
+                        );
+                        if (q >= 0) {
                             if (matched_count >= 64u) { return -2; }
                             matched_keys[matched_count] = (uint16_t)k;
                             matched_qidx[matched_count] = (uint16_t)q;
                             ++matched_count;
-                            break;
                         }
                     }
                 }
@@ -782,16 +1146,16 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
                 key_offsets[k] = byte_off;
                 if ((len < 64u ? ((len_mask >> len) & 1u) : has_long) != 0u) {
                     const uint8_t first = key_bytes[byte_off];
-                    for (uint32_t q = 0u; q < query_count; ++q) {
-                        const uint32_t qs = query_offsets[q];
-                        const uint32_t qlen = query_offsets[q + 1u] - qs;
-                        if (qlen == len && query_bytes[qs] == first &&
-                            bytes_eq(key_bytes + byte_off, query_bytes + qs, len)) {
+                    if (((first_mask[first >> 6u] >> (first & 63u)) & 1u) != 0u) {
+                        const int32_t q = find_multi_query_match(
+                            key_bytes + byte_off, len, first, query_bytes, query_offsets,
+                            query_count, use_buckets, bucket_head, q_next
+                        );
+                        if (q >= 0) {
                             if (matched_count >= 64u) { return -2; }
                             matched_keys[matched_count] = (uint16_t)k;
                             matched_qidx[matched_count] = (uint16_t)q;
                             ++matched_count;
-                            break;
                         }
                     }
                 }
@@ -818,10 +1182,26 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
     if (byte_off != key_bytes_len) { return 0; }
     key_offsets[key_count] = byte_off;
 
-    const uint32_t row_count = req->row_count;
-    const int no_readings = req->no_readings != 0u;
-    const int uniform_sequence = req->uniform_sequence != 0u;
-    const int skip_validation = req->skip_row_validation != 0u;
+    if (matched_count == 0u && skip_validation) {
+        out_counts[0] = 0u;
+        out_counts[1] = 0u;
+        out_counts[2] = 0u;
+        return 1;
+    }
+
+    if (lazy_base_cols) {
+        if (!decode_base_column_deltas(
+            (uint8_t*)(uintptr_t)req->decoded_cols_out,
+            req->decoded_cols_len,
+            req->key_lengths_bytes,
+            row_count,
+            no_readings,
+            uniform_sequence_flags
+        )) {
+            return 0;
+        }
+    }
+
     const uint32_t sequence_count = req->sequence_count;
     const int32_t* const sequence_keys = (const int32_t*)(uintptr_t)req->sequence_keys;
     uint8_t* const seq_used = (!uniform_sequence && !skip_validation && sequence_count > 0u) ?
@@ -853,7 +1233,6 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
         }
     }
 
-    uint32_t* const out_counts = (uint32_t*)(uintptr_t)req->out_counts;
     const uint16_t* const expression_keys = (const uint16_t*)(uintptr_t)req->expression_keys;
     const uint16_t* const reading_keys = no_readings ? (const uint16_t*)0 : (const uint16_t*)(uintptr_t)req->reading_keys;
     const uint16_t* const sequence_row_keys = uniform_sequence ? (const uint16_t*)0 : (const uint16_t*)(uintptr_t)req->sequence_row_keys;
@@ -940,6 +1319,61 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
             for (; row < row_count; ++row) {
                 if (reading_keys[row] == target) {
                     out_read_rows[read_matches++] = qtag | row;
+                }
+            }
+        }
+    } else if (matched_count == 2u && skip_validation) {
+        const uint16_t t0 = matched_keys[0];
+        const uint16_t t1 = matched_keys[1];
+        const uint32_t qtag0 = ((uint32_t)matched_qidx[0]) << 16u;
+        const uint32_t qtag1 = ((uint32_t)matched_qidx[1]) << 16u;
+        uint32_t row = 0u;
+#ifdef __wasm_simd128__
+        const v128_t tvec0 = wasm_u16x8_splat(t0);
+        const v128_t tvec1 = wasm_u16x8_splat(t1);
+        for (; row + 8u <= row_count; row += 8u) {
+            const v128_t v = wasm_v128_load(expression_keys + row);
+            const uint32_t m0 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec0));
+            const uint32_t m1 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec1));
+            uint32_t m = m0 | m1;
+            while (m != 0u) {
+                const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                const uint32_t bit_mask = 1u << bit;
+                out_expr_rows[expr_matches++] = ((m0 & bit_mask) != 0u ? qtag0 : qtag1) | (row + bit);
+                m &= m - 1u;
+            }
+        }
+#endif
+        for (; row < row_count; ++row) {
+            const uint16_t ek = expression_keys[row];
+            if (ek == t0) {
+                out_expr_rows[expr_matches++] = qtag0 | row;
+            } else if (ek == t1) {
+                out_expr_rows[expr_matches++] = qtag1 | row;
+            }
+        }
+        if (!no_readings) {
+            row = 0u;
+#ifdef __wasm_simd128__
+            for (; row + 8u <= row_count; row += 8u) {
+                const v128_t v = wasm_v128_load(reading_keys + row);
+                const uint32_t m0 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec0));
+                const uint32_t m1 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec1));
+                uint32_t m = m0 | m1;
+                while (m != 0u) {
+                    const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                    const uint32_t bit_mask = 1u << bit;
+                    out_read_rows[read_matches++] = ((m0 & bit_mask) != 0u ? qtag0 : qtag1) | (row + bit);
+                    m &= m - 1u;
+                }
+            }
+#endif
+            for (; row < row_count; ++row) {
+                const uint16_t rk = reading_keys[row];
+                if (rk == t0) {
+                    out_read_rows[read_matches++] = qtag0 | row;
+                } else if (rk == t1) {
+                    out_read_rows[read_matches++] = qtag1 | row;
                 }
             }
         }
@@ -1032,6 +1466,30 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
     return 1;
 }
 
+static inline void prefix_sum_u16(uint16_t* data, uint32_t count) {
+    if (count <= 1u) { return; }
+    uint32_t i = 0u;
+#ifdef __wasm_simd128__
+    const v128_t zero = wasm_i16x8_splat(0);
+    v128_t carry = zero;
+    for (; i + 8u <= count; i += 8u) {
+        v128_t v = wasm_v128_load(data + i);
+        v = wasm_i16x8_add(v, wasm_i8x16_shuffle(zero, v, 0, 1, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29));
+        v = wasm_i16x8_add(v, wasm_i8x16_shuffle(zero, v, 0, 1, 2, 3, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27));
+        v = wasm_i16x8_add(v, wasm_i8x16_shuffle(zero, v, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23));
+        v = wasm_i16x8_add(v, carry);
+        wasm_v128_store(data + i, v);
+        carry = wasm_i16x8_shuffle(v, v, 7, 7, 7, 7, 7, 7, 7, 7);
+    }
+    if (i == 0u) { i = 1u; }
+#else
+    i = 1u;
+#endif
+    for (; i < count; ++i) {
+        data[i] = (uint16_t)(data[i] + data[i - 1u]);
+    }
+}
+
 int32_t decodeBaseColumns(
     const uint8_t* src,
     uint32_t src_len,
@@ -1042,7 +1500,8 @@ int32_t decodeBaseColumns(
     uint32_t no_readings,
     uint32_t uniform_sequence
 ) {
-    const uint32_t col_count = 1u + (no_readings == 0u ? 1u : 0u) + (uniform_sequence == 0u ? 1u : 0u);
+    const uint32_t is_uniform = uniform_sequence & BASE_SEQ_FLAG_UNIFORM;
+    const uint32_t col_count = 1u + (no_readings == 0u ? 1u : 0u) + (is_uniform == 0u ? 1u : 0u);
     if ((key_lengths_bytes & 1u) != 0u || key_lengths_bytes > dst_len ||
         row_count > (dst_len - key_lengths_bytes) / (2u * col_count)) {
         return 0;
@@ -1051,31 +1510,8 @@ int32_t decodeBaseColumns(
         const uint32_t written = lz4Decompress(src, src_len, dst, dst_len);
         if (written != dst_len) { return 0; }
     }
-    uint32_t cur = key_lengths_bytes;
-    uint16_t* const expr = (uint16_t*)(dst + cur);
-    for (uint32_t i = 1u; i < row_count; ++i) {
-        expr[i] = (uint16_t)(expr[i] + expr[i - 1u]);
-    }
-    cur += row_count * 2u;
-    if (!no_readings) {
-        uint16_t* const read = (uint16_t*)(dst + cur);
-        uint16_t prev = 0u;
-        for (uint32_t i = 0u; i < row_count; ++i) {
-            const uint32_t v = read[i];
-            if (v != MISSING) {
-                uint32_t next = (uint32_t)prev + v;
-                if (next >= 65535u) { next -= 65535u; }
-                prev = (uint16_t)next;
-                read[i] = prev;
-            }
-        }
-        cur += row_count * 2u;
-    }
-    if (!uniform_sequence) {
-        uint16_t* const seq = (uint16_t*)(dst + cur);
-        for (uint32_t i = 1u; i < row_count; ++i) {
-            seq[i] = (uint16_t)(seq[i] + seq[i - 1u]);
-        }
+    if (!decode_base_column_deltas(dst, dst_len, key_lengths_bytes, row_count, no_readings != 0u, uniform_sequence)) {
+        return 0;
     }
     return 1;
 }
@@ -1106,7 +1542,10 @@ enum {
     MRF5_FLAG_REF_RUNS_C = 4u,
     MRF5_FLAG_OFFSET_RUNS_C = 8u,
     MRF5_FLAG_U8_LENGTHS_C = 16u,
-    MRF5_VALID_FLAGS_C = 31u,
+    MRF5_FLAG_INLINE_BLOCK_RUNS_C = 32u,
+    MRF5_VALID_FLAGS_C = 63u,
+    MRF5_INLINE_BLOCK_RUN_MAX_LEN_C = 256u,
+    MRF5_INLINE_BLOCK_OFFSET_MASK_C = 0xfffffu,
     MRF5_U32_NULL = 0xffffffffu,
     MRF5_MAX_OFFSET_DELTA = 0xfffffffeu,
     MRF5_SCORE_HASH_SIZE = 4096u,
@@ -1121,6 +1560,10 @@ static int32_t mrf5_scores_buf[MRF5_SCORE_HASH_MAX_LOAD + 1u];
 
 static inline uint32_t mrf5_align4(uint32_t n) {
     return (n + 3u) & ~3u;
+}
+
+static inline uint64_t mrf5_align4_u64(uint64_t n) {
+    return (n + 3ull) & ~3ull;
 }
 
 static int mrf5_zero_padded(const uint8_t* bytes, uint32_t start, uint32_t end) {
@@ -1223,7 +1666,7 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
         }
     }
 
-    const uint32_t compact_byte_length = 16u + score_count * 4u + count * 6u;
+    const uint32_t compact_byte_length = 16u + score_count * 4u + count * 8u;
     if (compact_byte_length >= count * 12u) { return 0; }
     for (uint32_t i = 0u; i < count; ++i) {
         if (unique_index_list[i] >= ref_count) { return -1; }
@@ -1255,11 +1698,10 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
                 while (j < count && delta_offsets[unique_index_list[j]] == start_delta) { ++j; }
             } else if (start_delta != MRF5_U32_NULL && d1 == start_delta + 4u && start_delta <= MRF5_MAX_OFFSET_DELTA - 4u) {
                 mode = 1u;
-                uint32_t expected = start_delta + 8u;
+                uint64_t expected = (uint64_t)start_delta + 8ull;
                 ++j;
-                while (j < count && expected <= MRF5_MAX_OFFSET_DELTA && delta_offsets[unique_index_list[j]] == expected) {
-                    if (expected > MRF5_MAX_OFFSET_DELTA - 4u) { ++j; break; }
-                    expected += 4u;
+                while (j < count && expected <= (uint64_t)MRF5_MAX_OFFSET_DELTA && (uint64_t)delta_offsets[unique_index_list[j]] == expected) {
+                    expected += 4ull;
                     ++j;
                 }
             }
@@ -1327,7 +1769,8 @@ int32_t validatePackedRecordFields(
     const uint8_t* bytes,
     uint32_t byte_len,
     uint32_t count,
-    uint32_t* run_ends_out
+    uint32_t* run_ends_out,
+    uint32_t run_ends_cap
 ) {
     if (byte_len < MRF5_HEADER_BYTES || count == 0u) { return 0; }
     const uint32_t* const header = (const uint32_t*)bytes;
@@ -1348,21 +1791,24 @@ int32_t validatePackedRecordFields(
     const uint32_t ref_runs = (flags & MRF5_FLAG_REF_RUNS_C) != 0u;
     const uint32_t offset_runs = (flags & MRF5_FLAG_OFFSET_RUNS_C) != 0u;
     const uint32_t u8_lengths = (flags & MRF5_FLAG_U8_LENGTHS_C) != 0u;
+    const uint32_t inline_block_runs = (flags & MRF5_FLAG_INLINE_BLOCK_RUNS_C) != 0u;
     if (
         (uniform_score && u8_scores) ||
         (uniform_score && score_count != 1u) ||
         (u8_scores && score_count > 256u) ||
         ref_runs == offset_runs ||
         (u8_lengths && !offset_runs) ||
+        (inline_block_runs && !offset_runs) ||
         (ref_runs && (table_count == 0u || table_count >= 0xffffu)) ||
         (!ref_runs && table_count != 0u) ||
-        run_count == 0u || run_count > count
+        run_count == 0u || run_count > count || run_count > run_ends_cap
     ) { return 0; }
 
+    const uint64_t count_u64 = (uint64_t)count;
     const uint64_t body_bytes = ref_runs ?
-        ((uint64_t)table_count * 4ull + (uint64_t)mrf5_align4(table_count * 2u) + (uint64_t)run_count * 4ull) :
-        ((uint64_t)run_count * 8ull + (uint64_t)mrf5_align4(u8_lengths ? count : count * 2u));
-    const uint64_t score_key_bytes = uniform_score ? 0ull : (uint64_t)mrf5_align4(u8_scores ? count : count * 2u);
+        ((uint64_t)table_count * 4ull + mrf5_align4_u64((uint64_t)table_count * 2ull) + (uint64_t)run_count * 4ull) :
+        ((uint64_t)run_count * 8ull + mrf5_align4_u64(u8_lengths ? count_u64 : count_u64 * 2ull));
+    const uint64_t score_key_bytes = uniform_score ? 0ull : mrf5_align4_u64(u8_scores ? count_u64 : count_u64 * 2ull);
     const uint64_t expected_len = (uint64_t)MRF5_HEADER_BYTES + (uint64_t)score_count * 4ull + body_bytes + score_key_bytes;
     if (expected_len != (uint64_t)byte_len) { return 0; }
 
@@ -1381,20 +1827,39 @@ int32_t validatePackedRecordFields(
             const uint32_t mode = (packed >> 16u) & 1u;
             const uint32_t run_len = (packed >> 17u) + 1u;
             if (start_ref >= table_count || (mode != 0u && start_ref + run_len - 1u >= table_count)) { return 0; }
+            if (run_len > count - row_cursor) { return 0; }
             row_cursor += run_len;
-            if (row_cursor > count) { return 0; }
             run_ends_out[r] = row_cursor;
         }
     } else {
         const uint32_t* const runs = (const uint32_t*)(bytes + cursor);
         cursor += run_count * 8u;
+        const uint8_t* const len_u8 = u8_lengths ? (bytes + cursor) : (const uint8_t*)0;
+        const uint16_t* const len_u16 = u8_lengths ? (const uint16_t*)0 : (const uint16_t*)(bytes + cursor);
         for (uint32_t r = 0u; r < run_count; ++r) {
             const uint32_t start_delta = runs[r * 2u];
             const uint32_t meta = runs[r * 2u + 1u];
             const uint32_t mode = (meta >> 31u) & 1u;
             const uint32_t run_len = (meta & 0x7fffffffu) + 1u;
-            if (mode != 0u && (start_delta == MRF5_U32_NULL || run_len - 1u > (MRF5_MAX_OFFSET_DELTA - start_delta) / 4u)) { return 0; }
             if (run_len > count - row_cursor) { return 0; }
+            if (mode != 0u) {
+                if (inline_block_runs != 0u) {
+                    if (start_delta == MRF5_U32_NULL || run_len > MRF5_INLINE_BLOCK_RUN_MAX_LEN_C) { return 0; }
+                    uint64_t sum = 0ull;
+                    const uint32_t last_idx = row_cursor + run_len - 1u;
+                    if (u8_lengths != 0u) {
+                        for (uint32_t k = row_cursor; k < last_idx; ++k) { sum += (uint64_t)len_u8[k]; }
+                    } else {
+                        for (uint32_t k = row_cursor; k < last_idx; ++k) { sum += (uint64_t)len_u16[k]; }
+                    }
+                    if (
+                        (uint64_t)(start_delta & MRF5_INLINE_BLOCK_OFFSET_MASK_C) + sum > (uint64_t)MRF5_INLINE_BLOCK_OFFSET_MASK_C ||
+                        (uint64_t)start_delta + sum > (uint64_t)MRF5_MAX_OFFSET_DELTA
+                    ) { return 0; }
+                } else if (start_delta == MRF5_U32_NULL || run_len - 1u > (MRF5_MAX_OFFSET_DELTA - start_delta) / 4u) {
+                    return 0;
+                }
+            }
             row_cursor += run_len;
             run_ends_out[r] = row_cursor;
         }
@@ -1425,4 +1890,49 @@ int32_t validatePackedRecordFields(
         }
     }
     return 1;
+}
+
+/* Fused XXH32 checksum + SIMD128 LZ4 decompress + MRF5 validation for MRF7
+ * packed record fields. Returns run_count (>= 1) on success, 0 on format
+ * invalid, or -1 on checksum mismatch. */
+int32_t validatePackedLz4RecordFields(
+    const uint8_t* src,
+    uint32_t src_len,
+    uint32_t expected_hash,
+    uint32_t fuse_hash,
+    uint32_t count,
+    uint8_t* out_mrf5,
+    uint32_t out_mrf5_cap,
+    uint32_t* out_run_ends,
+    uint32_t out_run_ends_cap
+) {
+    enum {
+        MRF7_MAGIC_C = 0x3746524du,
+        MRF7_HEADER_C = 20u,
+        MRF7_FORMAT_C = 7u,
+    };
+    if (src_len < MRF7_HEADER_C || count == 0u) { return 0; }
+    if (fuse_hash != 0u) {
+        if (hash_term_key_bytes(src, src_len) != expected_hash) { return -1; }
+    }
+    const uint32_t* const hdr = (const uint32_t*)src;
+    const uint32_t magic = hdr[0];
+    const uint32_t h_count = hdr[1];
+    const uint32_t raw_len = hdr[2];
+    const uint32_t format = hdr[3];
+    const uint32_t comp_len = hdr[4];
+    if (
+        magic != MRF7_MAGIC_C || h_count != count || format != MRF7_FORMAT_C ||
+        raw_len <= MRF5_HEADER_BYTES || raw_len > out_mrf5_cap ||
+        (uint64_t)raw_len >= (uint64_t)count * 12ull ||
+        comp_len == 0u || comp_len >= raw_len ||
+        (uint64_t)MRF7_HEADER_C + mrf5_align4_u64((uint64_t)comp_len) != (uint64_t)src_len
+    ) {
+        return 0;
+    }
+    if (!mrf5_zero_padded(src, MRF7_HEADER_C + comp_len, src_len)) { return 0; }
+    const uint32_t written = lz4Decompress(src + MRF7_HEADER_C, comp_len, out_mrf5, raw_len);
+    if (written != raw_len) { return 0; }
+    if (validatePackedRecordFields(out_mrf5, raw_len, count, out_run_ends, out_run_ends_cap) != 1) { return 0; }
+    return (int32_t)((const uint32_t*)out_mrf5)[6];
 }

@@ -25,6 +25,7 @@
  *   requiresDatabase: boolean,
  *   rejectDuringImport?: boolean,
  *   preemptsMaintenance?: boolean,
+ *   allowWorkerRestart?: boolean,
  * }} DictionaryRuntimeActionPolicy
  */
 
@@ -89,7 +90,7 @@ export const dictionaryRuntimeActionPolicies = Object.freeze({
     getDictionaryInfoOffscreen: Object.freeze({...concurrentStandardReadPolicy, preemptsMaintenance: false}),
     // Status probes never enter the foreground or mutation queues.
     getDictionaryMaintenanceStatusOffscreen: Object.freeze({
-        concurrency: 'observation', timeoutClass: 'standard', retryable: false, requiresDatabase: false, preemptsMaintenance: false,
+        concurrency: 'observation', timeoutClass: 'standard', retryable: false, requiresDatabase: false, preemptsMaintenance: false, allowWorkerRestart: false,
     }),
     deleteDictionaryOffscreen: maintenancePolicy,
     replaceDictionaryTitleOffscreen: maintenancePolicy,
@@ -126,6 +127,12 @@ export const dictionaryRuntimeActionPolicies = Object.freeze({
         concurrency: 'streamed-import', timeoutClass: 'streamed-import', retryable: false, requiresDatabase: true,
     }),
     connectToDatabaseWorker: standardReadPolicy,
+    // Binds only the worker's direct lookup MessagePort listener; each message
+    // arriving on that port is still dispatched through _onMessage with full
+    // lookup, import, exclusive, and suspension policies.
+    connectDirectLookupPort: Object.freeze({
+        concurrency: 'observation', timeoutClass: 'standard', retryable: false, requiresDatabase: false, preemptsMaintenance: false,
+    }),
 });
 
 export const dictionaryRuntimeActionNames = Object.freeze(Object.keys(dictionaryRuntimeActionPolicies));

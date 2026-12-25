@@ -173,7 +173,7 @@ async function instrumentPackageForTestObserver(observerUrl) {
     const originalHash = createHash('sha256').update(source).digest('hex');
     // This counter follows the awaited payload write on both writer paths.
     const target = 'this._lookupIndexWriteMetrics.writeBytes += byteLength;';
-    const replacement = `${target}\n                let sessionId = null;\n                for (let attempt = 0; attempt < 8 && sessionId === null; ++attempt) {\n                    try {\n                        const opfsRoot = await navigator.storage.getDirectory();\n                        const journalHandle = await opfsRoot.getFileHandle('manabitan-dictionary-import-journal.json', {create: false});\n                        const journal = JSON.parse(await (await journalHandle.getFile()).text());\n                        sessionId = typeof journal.sessionId === 'string' ? journal.sessionId : null;\n                    } catch {}\n                    if (sessionId === null) { await new Promise((resolve) => setTimeout(resolve, 10)); }\n                }\n                if (sessionId === null) { throw new Error('Test-only authoritative term container observer could not read the active persisted import journal session ID'); }\n                const descriptorFileName = state.fileName;\n                const fileName = state.fileName + LOOKUP_INDEX_FILE_SUFFIX;\n                const dictionaryName = this._decodeShardInfoFromShardFileName(state.fileName)?.dictionaryName ?? null;\n                const observerResponse = await fetch('${observerUrl}', {method: 'POST', mode: 'cors', body: JSON.stringify({fileName, descriptorFileName, dictionaryName, sessionId, bytes: byteLength, recordCount})});\n                if (!observerResponse.ok) { throw new Error('Test-only authoritative term container observer rejected the completed write'); }`;
+    const replacement = `${target}\n                let sessionId = null;\n                for (let attempt = 0; attempt < 8 && sessionId === null; ++attempt) {\n                    try {\n                        const opfsRoot = await navigator.storage.getDirectory();\n                        const journalHandle = await opfsRoot.getFileHandle('manabitan-dictionary-import-journal.json', {create: false});\n                        const bytes = new Uint8Array(await (await journalHandle.getFile()).arrayBuffer());\n                        let jsonBytes = bytes;\n                        if (bytes.byteLength >= 4 && bytes[0] === 0x4d && bytes[1] === 0x42 && bytes[2] === 0x4a && bytes[3] === 0x31) {\n                            if (bytes.byteLength < 16) { jsonBytes = null; }\n                            else {\n                                const headerView = new DataView(bytes.buffer, bytes.byteOffset, 16);\n                                const commitState = headerView.getUint32(4, true);\n                                const payloadLength = headerView.getUint32(8, true);\n                                jsonBytes = (commitState === 1 && bytes.byteLength === 16 + payloadLength) ? bytes.subarray(16, 16 + payloadLength) : null;\n                            }\n                        }\n                        if (jsonBytes !== null) {\n                            const journal = JSON.parse(new TextDecoder().decode(jsonBytes));\n                            sessionId = typeof journal.sessionId === 'string' ? journal.sessionId : null;\n                        }\n                    } catch {}\n                    if (sessionId === null) { await new Promise((resolve) => setTimeout(resolve, 10)); }\n                }\n                if (sessionId === null) { throw new Error('Test-only authoritative term container observer could not read the active persisted import journal session ID'); }\n                const descriptorFileName = state.fileName;\n                const fileName = state.fileName + LOOKUP_INDEX_FILE_SUFFIX;\n                const dictionaryName = this._decodeShardInfoFromShardFileName(state.fileName)?.dictionaryName ?? null;\n                const observerResponse = await fetch('${observerUrl}', {method: 'POST', mode: 'cors', body: JSON.stringify({fileName, descriptorFileName, dictionaryName, sessionId, bytes: byteLength, recordCount})});\n                if (!observerResponse.ok) { throw new Error('Test-only authoritative term container observer rejected the completed write'); }`;
     const occurrences = source.split(target).length - 1;
     assert.equal(occurrences, 1, `test observer instrumentation expected one authoritative term-container write, found ${occurrences}`);
     const instrumented = source.replace(target, replacement);
@@ -327,7 +327,19 @@ async function opfsState(page) {
         const journal = await (async () => {
             try {
                 const handle = await root.getFileHandle('manabitan-dictionary-import-journal.json');
-                return await (await handle.getFile()).text();
+                const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+                if (bytes.byteLength >= 4 && bytes[0] === 0x4d && bytes[1] === 0x42 && bytes[2] === 0x4a && bytes[3] === 0x31) {
+                    if (bytes.byteLength < 16) { return null; }
+                    const headerView = new DataView(bytes.buffer, bytes.byteOffset, 16);
+                    const commitState = headerView.getUint32(4, true);
+                    if (commitState === 0) { return null; }
+                    const payloadLength = headerView.getUint32(8, true);
+                    if (commitState === 1 && bytes.byteLength === 16 + payloadLength) {
+                        return new TextDecoder().decode(bytes.subarray(16, 16 + payloadLength));
+                    }
+                    return null;
+                }
+                return new TextDecoder().decode(bytes);
             } catch (error) {
                 if (error?.name === 'NotFoundError') { return null; }
                 throw error;
@@ -356,7 +368,19 @@ async function readImportJournal(page) {
         const root = await navigator.storage.getDirectory();
         try {
             const handle = await root.getFileHandle('manabitan-dictionary-import-journal.json');
-            return await (await handle.getFile()).text();
+            const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+            if (bytes.byteLength >= 4 && bytes[0] === 0x4d && bytes[1] === 0x42 && bytes[2] === 0x4a && bytes[3] === 0x31) {
+                if (bytes.byteLength < 16) { return null; }
+                const headerView = new DataView(bytes.buffer, bytes.byteOffset, 16);
+                const commitState = headerView.getUint32(4, true);
+                if (commitState === 0) { return null; }
+                const payloadLength = headerView.getUint32(8, true);
+                if (commitState === 1 && bytes.byteLength === 16 + payloadLength) {
+                    return new TextDecoder().decode(bytes.subarray(16, 16 + payloadLength));
+                }
+                return null;
+            }
+            return new TextDecoder().decode(bytes);
         } catch (error) {
             if (error?.name === 'NotFoundError') { return null; }
             throw error;

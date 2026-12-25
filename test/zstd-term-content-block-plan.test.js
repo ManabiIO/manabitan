@@ -145,4 +145,22 @@ describe('shared span block-plan validation', () => {
             expect([...lengths]).toEqual([13, 67, 101, 203]);
         } finally { pool.close(); }
     });
+
+    test('rejects disabled generic span compression before acquiring pool', async () => {
+        const source = new Uint8Array(new SharedArrayBuffer(512 * 1024));
+        const offsets = new Uint32Array([0, 256 * 1024]);
+        const lengths = new Uint32Array([256 * 1024, 256 * 1024]);
+        const starts = new Uint32Array([0, 1, 2]);
+        const blockLengths = new Uint32Array([256 * 1024, 256 * 1024]);
+        const op = beginCompressWrappedTermContentZstdSpansBatch(
+            source,
+            offsets,
+            lengths,
+            starts,
+            blockLengths,
+            null,
+            {experimentalGenericSpanCompression: false},
+        );
+        await expect(op.completion).rejects.toThrow('Term content zstd dictionary is unavailable');
+    });
 });
