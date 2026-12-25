@@ -257,10 +257,57 @@ describe('zstd wasm wrapper', () => {
         finishPreparedBatchSpanCompression(p3);
         expect(module._ZSTD_compressCCtx).toHaveBeenCalledTimes(2);
     });
+
+    test('distinguishes ZSTD_CONTENTSIZE_ERROR, unknown size, >=2^63, and 0-byte frames', async () => {
+        /**
+         * @param {import('core').SafeAny} module
+         * @returns {Promise<typeof import('../dev/lib/zstd-wasm.js').decompress>}
+         */
+        const loadDecompress = async (module) => {
+            vi.resetModules();
+            mockState.createModule.mockResolvedValue(module);
+            const mod = await import('../dev/lib/zstd-wasm.js');
+            await mod.init();
+            return mod.decompress;
+        };
+
+        // -2n (ZSTD_CONTENTSIZE_ERROR) must report invalid frame content size even with maxOutputSize set.
+        const errModule = createMockModule({frameContentSize: -2n});
+        const decompressErr = await loadDecompress(errModule);
+        expect(() => decompressErr(new Uint8Array([1, 2]), {maxOutputSize: 1024}))
+            .toThrow('Invalid Zstd frame content size: -2');
+        expect(errModule._ZSTD_decompress).not.toHaveBeenCalled();
+
+        // >= 2^63 (negative i64 other than -1n/-2n) must be rejected before destination allocation.
+        const hugeModule = createMockModule({frameContentSize: -9223372036854775808n});
+        const decompressHuge = await loadDecompress(hugeModule);
+        expect(() => decompressHuge(new Uint8Array([1, 2]), {defaultHeapSize: 1024, maxOutputSize: 1024}))
+            .toThrow('exceeds configured output limit 1024');
+        expect(hugeModule._malloc).toHaveBeenCalledTimes(1);
+        expect(hugeModule._ZSTD_decompress).not.toHaveBeenCalled();
+
+        // -1n (ZSTD_CONTENTSIZE_UNKNOWN) clamps defaultHeapSize to maxOutputSize instead of throwing.
+        const unknownModule = createMockModule({frameContentSize: -1n});
+        unknownModule._ZSTD_decompress = vi.fn((destination) => {
+            unknownModule.HEAPU8.set([7, 8], destination);
+            return 2;
+        });
+        const decompressUnknown = await loadDecompress(unknownModule);
+        expect([...decompressUnknown(new Uint8Array([1, 2]), {maxOutputSize: 1024})]).toEqual([7, 8]);
+        expect(unknownModule._ZSTD_decompress).toHaveBeenCalledWith(expect.any(Number), 1024, expect.any(Number), 2);
+
+        // 0n (valid empty frame) allocates a 1-byte sentinel buffer, passes dstCapacity=0, and returns empty Uint8Array.
+        const emptyModule = createMockModule({frameContentSize: 0n});
+        const decompressEmpty = await loadDecompress(emptyModule);
+        const empty = decompressEmpty(new Uint8Array([1, 2]), {maxOutputSize: 1024});
+        expect(empty).toBeInstanceOf(Uint8Array);
+        expect(empty.byteLength).toBe(0);
+        expect(emptyModule._ZSTD_decompress).toHaveBeenCalledWith(expect.any(Number), 0, expect.any(Number), 2);
+    });
 });
 
 /**
- * @param {{allocations?: number[], frameContentSize?: number}} [options]
+ * @param {{allocations?: number[], frameContentSize?: number|bigint}} [options]
  * @returns {import('core').SafeAny}
  */
 function createMockModule({allocations = [], frameContentSize = 3} = {}) {

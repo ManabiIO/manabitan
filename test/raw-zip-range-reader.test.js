@@ -1158,4 +1158,344 @@ describe('bounded large ZIP entry reads', () => {
         expect(first).toEqual(payload);
         expect(await new RawZipPayloadReader(blob).read(file, signal())).toEqual(payload);
     });
+    test('chunked prewarm reads native >= 8 MiB Blobs including entries crossing a 4 MiB boundary', async () => {
+        const first = entry(8);
+        const second = entry(8, 24);
+        const boundary = 4 * 1024 * 1024;
+        const firstOffset = 0;
+        const pad1Length = boundary - (first.header.length + first.payload.length) - 12;
+        const secondOffset = first.header.length + first.payload.length + pad1Length;
+        const tailLength = (8 * 1024 * 1024) - (secondOffset + second.header.length + second.payload.length) + 1024;
+        first.file.offset = firstOffset;
+        second.file.offset = secondOffset;
+        const blob = new Blob([
+            first.header,
+            first.payload,
+            new Uint8Array(pad1Length),
+            second.header,
+            second.payload,
+            new Uint8Array(tailLength),
+        ]);
+        const reader = new RawZipPayloadReader(blob);
+        reader.prewarmWholeArchiveBytes();
+        expect(reader.supportsCachedBatchReads()).toBe(true);
+        const [firstBytes, secondBytes] = await Promise.all([
+            reader.read(first.file, signal()),
+            reader.read(second.file, signal()),
+        ]);
+        expect(firstBytes).toEqual(first.payload);
+        expect(secondBytes).toEqual(second.payload);
+        const batch = await reader.readBatch([first.file, second.file], signal(), () => false, 'cached-media');
+        expect(batch?.sources.map(({bytes}) => bytes)).toEqual([first.payload, second.payload]);
+    });
+    test('chunked archive span reader rejects out-of-bounds spans with DictionarySourceIntegrityError and honors abort after second read', async () => {
+        const first = entry(8, 32);
+        const archive = new Blob([first.header, first.payload, new Uint8Array(8 * 1024 * 1024)]);
+        const reader = new RawZipPayloadReader(archive);
+        reader.prewarmWholeArchiveBytes();
+
+        // Directly calling _readChunkedArchiveSpan or _ensureChunkedArchiveSlice out of bounds must fail cleanly.
+        const readSpan = /** @type {(offset: number, len: number) => Promise<Uint8Array>} */ (
+            Reflect.get(reader, '_readChunkedArchiveSpan').bind(reader)
+        );
+        const ensureSlice = /** @type {(index: number) => Promise<Uint8Array>} */ (
+            Reflect.get(reader, '_ensureChunkedArchiveSlice').bind(reader)
+        );
+        await expect(readSpan(archive.size - 4, 16)).rejects.toThrow('out of bounds');
+        await expect(readSpan(-1, 4)).rejects.toThrow('out of bounds');
+        await expect(ensureSlice(999)).rejects.toThrow('out of bounds');
+        await expect(ensureSlice(-1)).rejects.toThrow('out of bounds');
+
+        // Abort before the second chunked span read settles must throw AbortError.
+        const controller = new AbortController();
+        let readCalls = 0;
+        const origReadSpan = Reflect.get(reader, '_readChunkedArchiveSpan');
+        Reflect.set(reader, '_readChunkedArchiveSpan', async (/** @type {number} */ off, /** @type {number} */ len) => {
+            ++readCalls;
+            const res = await origReadSpan.call(reader, off, len);
+            if (readCalls === 2) { controller.abort(); }
+            return res;
+        });
+        await expect(reader.read(first.file, controller.signal)).rejects.toMatchObject({name: 'AbortError'});
+        expect(readCalls).toBe(2);
+    });
+    test('stopPrefetch and dispose halt chunked archive prefetch and release slice buffers', async () => {
+        const archive = new Blob([new Uint8Array(40 * 1024 * 1024)]);
+        const reader = new RawZipPayloadReader(archive);
+        const origSlice = Blob.prototype.slice;
+        let sliceReads = 0;
+        const sliceSpy = vi.spyOn(Blob.prototype, 'slice').mockImplementation((start, end, type) => {
+            ++sliceReads;
+            return origSlice.call(archive, start, end, type);
+        });
+        try {
+            reader.prewarmWholeArchiveBytes();
+            expect(reader.supportsCachedBatchReads()).toBe(true);
+            const initialReads = sliceReads;
+            expect(initialReads).toBeGreaterThan(0);
+            expect(initialReads).toBeLessThan(10);
+            reader.dispose();
+            await new Promise((resolve) => { setTimeout(resolve, 20); });
+            expect(sliceReads).toBe(initialReads);
+            expect(reader.supportsCachedBatchReads()).toBe(false);
+        } finally {
+            sliceSpy.mockRestore();
+        }
+    });
+    test('chunked prefetch stops pumping after a slice read error', async () => {
+        const archive = new Blob([new Uint8Array(40 * 1024 * 1024)]);
+        const reader = new RawZipPayloadReader(archive);
+        let sliceReads = 0;
+        const sliceSpy = vi.spyOn(Blob.prototype, 'slice').mockImplementation(() => {
+            ++sliceReads;
+            return /** @type {Blob} */ (/** @type {unknown} */ ({
+                arrayBuffer: async () => { throw new Error('disk read failure'); },
+            }));
+        });
+        try {
+            reader.prewarmWholeArchiveBytes();
+            const initialReads = sliceReads;
+            expect(initialReads).toBeGreaterThan(0);
+            expect(initialReads).toBeLessThan(10);
+            await new Promise((resolve) => { setTimeout(resolve, 20); });
+            expect(sliceReads).toBe(initialReads);
+        } finally {
+            sliceSpy.mockRestore();
+        }
+    });
+    test('learns observed local extra field length on large ranged reads to avoid second reads on subsequent entries', async () => {
+        const first = entry(8, 28);
+        const second = entry(8, 28);
+        const third = entry(8, 28);
+        const gap = 1024;
+        first.file.offset = 0;
+        second.file.offset = first.header.length + first.payload.length + gap;
+        third.file.offset = second.file.offset + second.header.length + second.payload.length + gap;
+        const archive = new TrackedBlob([
+            first.header,
+            first.payload,
+            new Uint8Array(gap),
+            second.header,
+            second.payload,
+            new Uint8Array(gap),
+            third.header,
+            third.payload,
+        ]);
+        Object.defineProperty(archive, 'size', {value: 129 * 1024 * 1024});
+        const reader = new RawZipPayloadReader(archive);
+        expect(await reader.read(first.file, signal())).toEqual(first.payload);
+        // First entry had 28-byte extra field so it needed 2 reads (header+payload, then exact payload).
+        const readsAfterFirst = archive.ranges.length;
+        expect(readsAfterFirst).toBe(2);
+        // Subsequent entries use the learned 28-byte extra slack and complete in 1 read each.
+        expect(await reader.read(second.file, signal())).toEqual(second.payload);
+        expect(archive.ranges.length).toBe(readsAfterFirst + 1);
+        expect(await reader.read(third.file, signal())).toEqual(third.payload);
+        expect(archive.ranges.length).toBe(readsAfterFirst + 2);
+    });
+    test('admitContiguousTermBankPrefetch coalesces shuffled multi-run term banks without reading inter-run gaps', async () => {
+        const extraLen = 28;
+        const makeEntry = (/** @type {number} */ idx) => {
+            const filename = `term_bank_${idx + 1}.json`;
+            const rawFilename = encoder.encode(filename);
+            const payload = new Uint8Array(256).fill(idx & 0xff);
+            const header = new Uint8Array(30 + rawFilename.length + extraLen);
+            const view = new DataView(header.buffer);
+            view.setUint32(0, 0x04034b50, true);
+            view.setUint16(8, 0, true);
+            view.setUint16(18, payload.length, true);
+            view.setUint16(22, payload.length, true);
+            view.setUint16(26, rawFilename.length, true);
+            view.setUint16(28, extraLen, true);
+            header.set(rawFilename, 30);
+            return {
+                header,
+                payload,
+                file: {
+                    filename,
+                    rawFilename,
+                    compressionMethod: 0,
+                    compressedSize: payload.length,
+                    uncompressedSize: payload.length,
+                    signature: crc32(payload),
+                    offset: 0,
+                    encrypted: false,
+                },
+            };
+        };
+        const gap = new Uint8Array(512 * 1024);
+        const run1 = Array.from({length: 4}, (_, i) => makeEntry(i));
+        const run2 = Array.from({length: 4}, (_, i) => makeEntry(i + 4));
+        /** @type {BlobPart[]} */
+        const parts = [];
+        let cursor = 0;
+        for (const item of run1) {
+            item.file.offset = cursor;
+            parts.push(item.header, item.payload);
+            cursor += item.header.length + item.payload.length;
+        }
+        const run1End = cursor;
+        parts.push(gap);
+        cursor += gap.byteLength;
+        const run2Start = cursor;
+        for (const item of run2) {
+            item.file.offset = cursor;
+            parts.push(item.header, item.payload);
+            cursor += item.header.length + item.payload.length;
+        }
+        parts.push(padding);
+        const archive = new Blob(parts);
+        /** @type {Array<[number, number]>} */
+        const ranges = [];
+        const origSlice = Blob.prototype.slice;
+        /**
+         * @this {Blob}
+         * @param {number} [start]
+         * @param {number} [end]
+         * @param {string} [type]
+         * @returns {Blob}
+         */
+        const sliceOverride = function sliceOverrideImpl(start = 0, end = void 0, type = '') {
+            const actualEnd = end ?? this.size;
+            if (this === archive) { ranges.push([start, actualEnd]); }
+            return origSlice.call(this, start, actualEnd, type);
+        };
+        const sliceSpy = vi.spyOn(Blob.prototype, 'slice').mockImplementation(sliceOverride);
+        try {
+            const reader = new RawZipPayloadReader(archive);
+            const shuffled = [run2[3].file, run1[1].file, run2[0].file, run1[3].file, run2[2].file, run1[0].file, run2[1].file, run1[2].file];
+            expect(reader.admitContiguousTermBankPrefetch(shuffled)).toBe(true);
+            // Expect coalesced windows (one per contiguous run) that do not span the 512 KiB gap.
+            // On low-capability hosts maxPrefetch is 1 so the second window starts on demand.
+            expect(ranges.length).toBeGreaterThanOrEqual(1);
+            expect(ranges.length).toBeLessThanOrEqual(2);
+            expect(ranges[0][0]).toBe(0);
+            expect(ranges[0][1]).toBeLessThanOrEqual(run1End + 256);
+            if (ranges.length === 2) {
+                expect(ranges[1][0]).toBe(run2Start);
+            }
+            for (const item of [...run1, ...run2]) {
+                expect(await reader.read(item.file, signal())).toEqual(item.payload);
+            }
+            expect(ranges).toHaveLength(2);
+            expect(ranges[1][0]).toBe(run2Start);
+        } finally {
+            sliceSpy.mockRestore();
+        }
+    });
+
+    test('contiguous term window joins in-flight reads on abort and stops prefetch on error or stopPrefetch', async () => {
+        const makeEntry = (/** @type {number} */ idx) => {
+            const filename = `term_bank_${idx + 1}.json`;
+            const rawFilename = encoder.encode(filename);
+            const payload = new Uint8Array(256).fill(idx & 0xff);
+            const header = new Uint8Array(30 + rawFilename.length);
+            const view = new DataView(header.buffer);
+            view.setUint32(0, 0x04034b50, true);
+            view.setUint16(8, 0, true);
+            view.setUint16(18, payload.length, true);
+            view.setUint16(22, payload.length, true);
+            view.setUint16(26, rawFilename.length, true);
+            header.set(rawFilename, 30);
+            return {
+                header,
+                payload,
+                file: {
+                    filename,
+                    rawFilename,
+                    compressionMethod: 0,
+                    compressedSize: payload.length,
+                    uncompressedSize: payload.length,
+                    signature: crc32(payload),
+                    offset: 0,
+                    encrypted: false,
+                },
+            };
+        };
+        const gap = new Uint8Array(512 * 1024);
+        const run1 = Array.from({length: 4}, (_, i) => makeEntry(i));
+        const run2 = Array.from({length: 4}, (_, i) => makeEntry(i + 4));
+        /** @type {BlobPart[]} */
+        const parts = [];
+        let cursor = 0;
+        for (const item of run1) {
+            item.file.offset = cursor;
+            parts.push(item.header, item.payload);
+            cursor += item.header.length + item.payload.length;
+        }
+        parts.push(gap);
+        cursor += gap.byteLength;
+        for (const item of run2) {
+            item.file.offset = cursor;
+            parts.push(item.header, item.payload);
+            cursor += item.header.length + item.payload.length;
+        }
+        parts.push(padding);
+        const archive = new Blob(parts);
+        /** @type {Array<{start: number, end: number}>} */
+        const ranges = [];
+        /** @type {() => void} */
+        let releaseFirst = () => {};
+        const origSlice = Blob.prototype.slice;
+        /**
+         * @this {Blob}
+         * @param {number} [start]
+         * @param {number} [end]
+         * @param {string} [type]
+         * @returns {Blob}
+         */
+        const sliceOverride = function sliceImpl(start = 0, end = void 0, type = '') {
+            const actualEnd = end ?? this.size;
+            const sliced = origSlice.call(this, start, actualEnd, type);
+            if (this === archive) {
+                const idx = ranges.length;
+                ranges.push({start, end: actualEnd});
+                if (idx === 0) {
+                    const origAb = sliced.arrayBuffer.bind(sliced);
+                    sliced.arrayBuffer = () => new Promise((resolve) => {
+                        releaseFirst = () => { void origAb().then(resolve); };
+                    });
+                }
+            }
+            return sliced;
+        };
+        const sliceSpy = vi.spyOn(Blob.prototype, 'slice').mockImplementation(sliceOverride);
+        const origNav = globalThis.navigator;
+        try {
+            Object.defineProperty(globalThis, 'navigator', {
+                value: {hardwareConcurrency: 2, deviceMemory: 4},
+                configurable: true,
+            });
+            const reader = new RawZipPayloadReader(archive);
+            expect(reader.admitContiguousTermBankPrefetch([...run1, ...run2].map((e) => e.file))).toBe(true);
+            const controller = new AbortController();
+            const pendingReads = run1.map((item) => reader.read(item.file, controller.signal));
+            controller.abort(new DOMException('Cancelled', 'AbortError'));
+            let settled = false;
+            const joined = Promise.allSettled(pendingReads).then((res) => {
+                settled = true;
+                return res;
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(settled).toBe(false);
+            const rangesBeforeRelease = ranges.length;
+            releaseFirst();
+            const results = await joined;
+            expect(results.every((r) => r.status === 'rejected')).toBe(true);
+            expect(ranges.length).toBe(rangesBeforeRelease);
+            // Calling stopPrefetch forces unstarted window 2 to fall back to single-entry Blob reads.
+            reader.stopPrefetch();
+            const beforeFallback = ranges.length;
+            expect(await reader.read(run2[0].file, signal())).toEqual(run2[0].payload);
+            expect(ranges.length).toBeGreaterThan(beforeFallback);
+            expect(ranges[ranges.length - 1].end - ranges[ranges.length - 1].start).toBeLessThan(run2[0].header.length + run2[0].payload.length + 512);
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', {
+                value: origNav,
+                configurable: true,
+            });
+            sliceSpy.mockRestore();
+        }
+    });
 });

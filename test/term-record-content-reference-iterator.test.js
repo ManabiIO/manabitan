@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Manabitan authors. GPL-3.0-or-later. */
 import {describe, expect, test, vi} from 'vitest';
 import {hashTermLookupKeyBytes} from '../ext/js/dictionary/term-lookup-index.js';
+import {encodePrecompressedPackedRecordFields} from '../ext/js/dictionary/term-record-packed-fields.js';
 import {ContentReferenceIterationError, TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
 import {RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME, RAW_TERM_CONTENT_DICT_NAME,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME, RAW_TERM_CONTENT_TOKEN_DICT_NAME} from '../ext/js/dictionary/raw-term-content.js';
@@ -85,41 +86,117 @@ async function fixture(specs = [{}]) {
             sequence: null}));
         const encoded = await store._encodeRecords(records);
         let fields;
-        if (format === 4) {
-            // Encode a valid on-disk reference table independently of the
-            // writer's size-based admission. Large unused tables exercise the
-            // reader's page bound without a large expression/payload fixture.
-            const offsetsStart = 24; // Twenty-byte header and one int32 score.
-            const lengthsStart = offsetsStart + referenceCount * 4;
-            const keysStart = lengthsStart + Math.ceil(referenceCount / 2) * 4;
-            fields = new Uint8Array(keysStart + count * 4);
-            const view = new DataView(fields.buffer);
-            view.setUint32(0, 0x3446524d, true);
-            view.setUint32(4, count, true);
-            view.setUint32(8, 1, true);
-            view.setUint32(12, 4, true);
-            view.setUint32(16, referenceCount, true);
-            for (let key = 0; key < referenceCount; ++key) {
-                view.setUint32(offsetsStart + key * 4, key === 1 ? U32_NULL : key * 11, true);
-                view.setUint16(lengthsStart + key * 2, key === 2 ? 65535 : key % 1000 + 3, true);
+        switch (format) {
+            case 4: {
+                // Encode a valid on-disk reference table independently of the
+                // writer's size-based admission. Large unused tables exercise the
+                // reader's page bound without a large expression/payload fixture.
+                const offsetsStart = 24; // Twenty-byte header and one int32 score.
+                const lengthsStart = offsetsStart + referenceCount * 4;
+                const keysStart = lengthsStart + Math.ceil(referenceCount / 2) * 4;
+                fields = new Uint8Array(keysStart + count * 4);
+                const view = new DataView(fields.buffer);
+                view.setUint32(0, 0x3446524d, true);
+                view.setUint32(4, count, true);
+                view.setUint32(8, 1, true);
+                view.setUint32(12, 4, true);
+                view.setUint32(16, referenceCount, true);
+                for (let key = 0; key < referenceCount; ++key) {
+                    view.setUint32(offsetsStart + key * 4, key === 1 ? U32_NULL : key * 11, true);
+                    view.setUint16(lengthsStart + key * 2, key === 2 ? 65535 : key % 1000 + 3, true);
+                }
+                for (let row = 0; row < count; ++row) { view.setUint16(keysStart + row * 2, referenceKeys[row], true); }
+                break;
             }
-            for (let row = 0; row < count; ++row) { view.setUint16(keysStart + row * 2, referenceKeys[row], true); }
-        } else if (format === 2) {
-            fields = store._encodeArtifactRecordFields(
-                {rowCount: count, scoreList: new Int32Array(count)},
-                Float64Array.from(records, (row) => row.entryContentOffset),
-                Array.from(records, (row) => row.entryContentLength),
-                base,
-            );
-            expect(new DataView(fields.buffer).getUint32(0, true)).toBe(0x3246524d);
-        } else {
-            const stride = format === 3 ? 16 : 12;
-            fields = new Uint8Array(count * stride);
-            const view = new DataView(fields.buffer);
-            for (let i = 0; i < count; ++i) {
-                view.setUint32(i * stride, records[i].entryContentOffset < 0 ? U32_NULL : records[i].entryContentOffset - base, true);
-                view.setUint32(i * stride + 4, records[i].entryContentLength < 0 ? U32_NULL : records[i].entryContentLength, true);
-                if (format === 3) { view.setFloat64(i * stride + 8, 0.5, true); }
+            case 7: {
+                const uniqueIndexList = new Uint32Array(count);
+                const uniqueLengths = new Uint32Array(count);
+                const blockStartIndexes = new Uint32Array([0, count]);
+                let totalBytes = 0;
+                for (let i = 0; i < count; ++i) {
+                    uniqueIndexList[i] = i;
+                    uniqueLengths[i] = 16;
+                    totalBytes += 16;
+                }
+                const mrf5 = encodePrecompressedPackedRecordFields({
+                    rowCount: count,
+                    uniqueIndexList,
+                    uniqueLengths,
+                    blockStartIndexes,
+                    blockUncompressedLengths: new Uint32Array([totalBytes]),
+                    scoreList: new Int32Array(count),
+                });
+                if (mrf5 === null) { throw new Error('Expected MRF5 packed record fields for format 7 fixture'); }
+                // Build a valid LZ4 block (literal-only run) whose compressed length is strictly smaller
+                // only when redundant, or emit a match run over the repeating trailing padding/lengths.
+                // A 2-token LZ4 block: first 16 literal bytes, then match copies for the repeating bytes,
+                // or simpler: use real WASM MRF7 via encodePrecompressedPackedRecordFieldsNative — here
+                // we emit a valid LZ4 sequence over the uniform-length MRF5 payload (100% repeating 0x10 bytes).
+                const raw = mrf5.bytes;
+                // All 600 rows have identical u8 length=20 (0x14), so raw[raw.byteLength - 600 .. raw.byteLength - 1]
+                // is a uniform run of 0x14 bytes. Emit a strict LZ4 block: prefix literals, 500-byte RLE match
+                // (offset=1), then final 8 literal bytes (satisfying LZ4's >=5 trailing literals invariant).
+                const tailLiterals = 8;
+                const matchLen = 500;
+                const litLen = raw.byteLength - matchLen - tailLiterals;
+                const compressedParts = [];
+                const firstLiteral = litLen >= 15 ? 15 : litLen;
+                const firstMatch = (matchLen - 4) >= 15 ? 15 : (matchLen - 4);
+                compressedParts.push((firstLiteral << 4) | firstMatch);
+                let remLit = litLen - 15;
+                while (remLit >= 255) {
+                    compressedParts.push(255);
+                    remLit -= 255;
+                }
+                if (litLen >= 15) { compressedParts.push(remLit); }
+                for (let i = 0; i < litLen; ++i) { compressedParts.push(raw[i]); }
+                compressedParts.push(1, 0); // offset = 1 (LE u16)
+                let remMatch = (matchLen - 4) - 15;
+                while (remMatch >= 255) {
+                    compressedParts.push(255);
+                    remMatch -= 255;
+                }
+                if ((matchLen - 4) >= 15) { compressedParts.push(remMatch); }
+                compressedParts.push(tailLiterals << 4);
+                for (let i = raw.byteLength - tailLiterals; i < raw.byteLength; ++i) {
+                    compressedParts.push(raw[i]);
+                }
+                const compressed = Uint8Array.from(compressedParts);
+                const paddedCompLen = (compressed.byteLength + 3) & ~3;
+                fields = new Uint8Array(20 + paddedCompLen);
+                const view = new DataView(fields.buffer);
+                view.setUint32(0, 0x3746524d, true);
+                view.setUint32(4, count, true);
+                view.setUint32(8, raw.byteLength, true);
+                view.setUint32(12, 7, true);
+                view.setUint32(16, compressed.byteLength, true);
+                fields.set(compressed, 20);
+                for (let i = 0; i < count; ++i) {
+                    records[i].entryContentOffset = base + i * 4;
+                    records[i].entryContentLength = 16;
+                }
+                break;
+            }
+            case 2: {
+                fields = store._encodeArtifactRecordFields(
+                    {rowCount: count, scoreList: new Int32Array(count)},
+                    Float64Array.from(records, (row) => row.entryContentOffset),
+                    Array.from(records, (row) => row.entryContentLength),
+                    base,
+                );
+                expect(new DataView(fields.buffer).getUint32(0, true)).toBe(0x3246524d);
+                break;
+            }
+            default: {
+                const stride = format === 3 ? 16 : 12;
+                fields = new Uint8Array(count * stride);
+                const view = new DataView(fields.buffer);
+                for (let i = 0; i < count; ++i) {
+                    view.setUint32(i * stride, records[i].entryContentOffset < 0 ? U32_NULL : records[i].entryContentOffset - base, true);
+                    view.setUint32(i * stride + 4, records[i].entryContentLength < 0 ? U32_NULL : records[i].entryContentLength, true);
+                    if (format === 3) { view.setFloat64(i * stride + 8, 0.5, true); }
+                }
+                break;
             }
         }
         const chunk = store._createLookupIndexChunk(nextId, count, base, encoded.lookupIndexBytes, fields, format);
@@ -237,6 +314,25 @@ describe('private bounded authoritative content-reference metadata iterator', ()
         expect(result.emptyPages).toBeGreaterThan(1);
         for (const read of f.reads) { expect(read.end - read.start).toBeLessThanOrEqual(1024); }
         expectNoForegroundState(f.store);
+    });
+
+    test('format 7 (MRF7 LZ4 packed record fields): decodes exact references across JSON resume', async () => {
+        const f = await fixture([{format: 7, count: 600}]);
+        vi.spyOn(f.store, '_tryLoadPersistentDictionaryIndex').mockImplementation(async () => { throw new Error('Foreground index load forbidden'); });
+        vi.spyOn(f.store, '_rebuildLookupIndexForShard').mockImplementation(async () => { throw new Error('Whole-file repair forbidden'); });
+        const result = await collect(f.store, true, 250, 16384);
+        expect(result.rows).toEqual(f.expected);
+        expectNoForegroundState(f.store);
+    });
+
+    test('format 7 (MRF7 LZ4 packed record fields): rejects unsafe offsetBase + delta before yielding', async () => {
+        const f = await fixture([{format: 7, count: 600}]);
+        const name = f.layout[0].fileName + '.mbti';
+        const bytes = f.files.get(name);
+        if (typeof bytes === 'undefined') { throw new Error('Missing container'); }
+        // Set chunk header offsetBase (bytes 40 + 8..15) to MAX_SAFE_INTEGER - 3 so delta >= 4 overflows.
+        new DataView(bytes.buffer, bytes.byteOffset).setFloat64(48, Number.MAX_SAFE_INTEGER - 3, true);
+        await expect(collect(f.store, true, 64, 16384)).rejects.toThrow(ContentReferenceIterationError);
     });
 
 

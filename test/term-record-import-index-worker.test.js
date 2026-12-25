@@ -370,6 +370,19 @@ describe('production import index worker', () => {
         client.dispose();
     });
 
+    test('rejects invalid finalizeWithHeader input without dropping open writer lock', async () => {
+        const file = fixture();
+        const {client, writer} = await openWorker(file);
+        const writerId = /** @type {number} */ (Reflect.get(writer, '_writerId'));
+        await expect(client.request(writerId, 'finalizeWithHeader', {header: 'not-a-uint8array'}))
+            .rejects.toBeInstanceOf(TypeError);
+        // Writer must still be registered and cleanly closeable.
+        await writer.write(new Uint8Array([1, 2, 3, 4]));
+        await writer.close();
+        expect(readFileSync(file.filePath)).toEqual(Buffer.from([1, 2, 3, 4]));
+        client.dispose();
+    });
+
     test('keeps queue bytes charged and rollback pending while worker disk flush is blocked', async () => {
         const file = fixture({blockFlushAt: 1});
         const bytes = patternedBytes(18 * 1024 * 1024);

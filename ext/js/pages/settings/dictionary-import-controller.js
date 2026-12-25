@@ -498,6 +498,8 @@ export class DictionaryImportController {
         this._recommendedDictionaryQueue = [];
         /** @type {boolean} */
         this._recommendedDictionaryActiveImport = false;
+        /** @type {number} */
+        this._recommendedImportLoopGeneration = 0;
         /** @type {string|null} */
         this._recommendedDictionaryCurrentUrl = null;
         /** @type {boolean} */
@@ -774,12 +776,15 @@ export class DictionaryImportController {
 
         if (this._recommendedDictionaryActiveImport) { return; }
 
+        const loopGeneration = (this._recommendedImportLoopGeneration ?? 0) + 1;
+        this._recommendedImportLoopGeneration = loopGeneration;
         this._recommendedDictionaryActiveImport = true;
         this._updateRecommendedImportDebugState({
             activeImport: true,
         });
         try {
             while (this._recommendedDictionaryQueue.length > 0) {
+                if (this._recommendedImportLoopGeneration !== loopGeneration) { return; }
                 const url = this._recommendedDictionaryQueue[0];
                 if (!url) {
                     void this._recommendedDictionaryQueue.shift();
@@ -818,10 +823,12 @@ export class DictionaryImportController {
                         `Recommended dictionary import (${summarizeUrlForDiagnostics(url)})`,
                         importProgressTracker,
                     );
+                    if (this._recommendedImportLoopGeneration !== loopGeneration) { return; }
                     if (!importSucceeded) {
                         throw new Error(importErrors.map((error) => this._errorToString(error)).join('\n') || 'Dictionary import failed.');
                     }
                 } catch (error) {
+                    if (this._recommendedImportLoopGeneration !== loopGeneration) { return; }
                     const e2 = toError(error);
                     log.error(e2);
                     this._showErrors([e2]);
@@ -835,29 +842,33 @@ export class DictionaryImportController {
                     });
                     this._setRecommendedImportButtonDisabled(url, false);
                 } finally {
-                    void this._recommendedDictionaryQueue.shift();
-                    this._recommendedDictionaryCurrentUrl = null;
-                    this._updateRecommendedImportDebugState({
-                        queueLength: this._recommendedDictionaryQueue.length,
-                        currentUrl: this._recommendedDictionaryQueue[0] ? summarizeUrlForDiagnostics(this._recommendedDictionaryQueue[0]) : null,
-                    });
-                    reportDiagnostics('recommended-dictionaries-import-queue-item-finished', {
-                        importUrl: summarizeUrlForDiagnostics(url),
-                        queueLength: this._recommendedDictionaryQueue.length,
-                    });
+                    if (this._recommendedImportLoopGeneration === loopGeneration) {
+                        void this._recommendedDictionaryQueue.shift();
+                        this._recommendedDictionaryCurrentUrl = null;
+                        this._updateRecommendedImportDebugState({
+                            queueLength: this._recommendedDictionaryQueue.length,
+                            currentUrl: this._recommendedDictionaryQueue[0] ? summarizeUrlForDiagnostics(this._recommendedDictionaryQueue[0]) : null,
+                        });
+                        reportDiagnostics('recommended-dictionaries-import-queue-item-finished', {
+                            importUrl: summarizeUrlForDiagnostics(url),
+                            queueLength: this._recommendedDictionaryQueue.length,
+                        });
+                    }
                 }
             }
         } finally {
-            this._recommendedDictionaryActiveImport = false;
-            this._recommendedDictionaryCurrentUrl = null;
-            this._updateRecommendedImportDebugState({
-                activeImport: false,
-                currentUrl: null,
-                queueLength: this._recommendedDictionaryQueue.length,
-            });
-            reportDiagnostics('recommended-dictionaries-import-queue-idle', {
-                queueLength: this._recommendedDictionaryQueue.length,
-            });
+            if (this._recommendedImportLoopGeneration === loopGeneration) {
+                this._recommendedDictionaryActiveImport = false;
+                this._recommendedDictionaryCurrentUrl = null;
+                this._updateRecommendedImportDebugState({
+                    activeImport: false,
+                    currentUrl: null,
+                    queueLength: this._recommendedDictionaryQueue.length,
+                });
+                reportDiagnostics('recommended-dictionaries-import-queue-idle', {
+                    queueLength: this._recommendedDictionaryQueue.length,
+                });
+            }
         }
     }
 
@@ -1769,6 +1780,7 @@ export class DictionaryImportController {
         log.error(error);
         this._setRecommendedError(this._errorToString(error));
         this._showErrors([error]);
+        this._recommendedImportLoopGeneration = (this._recommendedImportLoopGeneration ?? 0) + 1;
         this._recommendedDictionaryQueue = [];
         this._recommendedDictionaryActiveImport = false;
         this._recommendedDictionaryCurrentUrl = null;
@@ -2437,6 +2449,23 @@ export class DictionaryImportController {
             importRunGeneration,
         });
         let importModeEnabled = false;
+        /** @type {Promise<void>|null} */
+        let earlyImportModeExitPromise = null;
+        const startEarlyImportModeExit = () => {
+            if (!importModeEnabled || earlyImportModeExitPromise !== null) { return; }
+            // Overlap backend import-mode exit with options read-back and
+            // UI completion once database-updated notification has settled.
+            earlyImportModeExitPromise = Promise.resolve()
+                .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true));
+            earlyImportModeExitPromise.catch(() => {
+                // Handled when awaited below in the import-mode exit block.
+            });
+        };
+        const singleDictionaryEarlyImportModeExit = (
+            deferredFinalizations === null && importProgressTracker.dictionaryCount === 1
+        ) ?
+            startEarlyImportModeExit :
+            null;
         const importStartTime = safePerformance.now();
         try {
             this._setModifying(true);
@@ -2556,6 +2585,7 @@ export class DictionaryImportController {
                         importRunGeneration,
                         onProgress,
                         deferredFinalizations,
+                        singleDictionaryEarlyImportModeExit,
                     );
                 } else if (importSource?.type === 'mdx') {
                     importItemResult = await this._importDictionaryFromMdx(
@@ -2567,6 +2597,7 @@ export class DictionaryImportController {
                         importRunGeneration,
                         onProgress,
                         deferredFinalizations,
+                        singleDictionaryEarlyImportModeExit,
                     );
                 } else if (importSource?.type === 'zip') {
                     importItemResult = await this._importDictionaryFromZip(
@@ -2578,6 +2609,7 @@ export class DictionaryImportController {
                         importRunGeneration,
                         onProgress,
                         deferredFinalizations,
+                        singleDictionaryEarlyImportModeExit,
                     );
                 } else {
                     errors.push(new Error(`Unsupported dictionary import source at item ${i + 1}.`));
@@ -2615,18 +2647,6 @@ export class DictionaryImportController {
                     importRunGeneration,
                 });
             }
-            /** @type {Promise<void>|null} */
-            let earlyImportModeExitPromise = null;
-            const startEarlyImportModeExit = () => {
-                if (!importModeEnabled || earlyImportModeExitPromise !== null) { return; }
-                // Overlap backend import-mode exit with options read-back and
-                // UI completion once database-updated notification has settled.
-                earlyImportModeExitPromise = Promise.resolve()
-                    .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true));
-                earlyImportModeExitPromise.catch(() => {
-                    // Handled when awaited below in the import-mode exit block.
-                });
-            };
             if (
                 deferredFinalizations !== null &&
                 deferredFinalizations.length > 0 &&
@@ -2981,9 +3001,10 @@ export class DictionaryImportController {
      * @param {number} importRunGeneration
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {DeferredDictionaryFinalization[]|null} [deferredFinalizations]
+     * @param {(() => void)|null} [onDatabaseUpdatedTriggered]
      * @returns {Promise<{errors: Error[], importedTitle: string|null}>}
      */
-    async _importDictionaryFromMdx(source, profilesDictionarySettings, importDetails, useImportSession, finalizeImportSession, importRunGeneration, onProgress, deferredFinalizations = null) {
+    async _importDictionaryFromMdx(source, profilesDictionarySettings, importDetails, useImportSession, finalizeImportSession, importRunGeneration, onProgress, deferredFinalizations = null, onDatabaseUpdatedTriggered = null) {
         if (typeof importRunGeneration === 'function' && typeof onProgress === 'undefined') {
             onProgress = importRunGeneration;
             importRunGeneration = this._activeImportRunGeneration;
@@ -3072,6 +3093,7 @@ export class DictionaryImportController {
             profilesDictionarySettings,
             localPhaseTimings,
             deferredFinalizations,
+            onDatabaseUpdatedTriggered,
         });
     }
 
@@ -3084,9 +3106,10 @@ export class DictionaryImportController {
      * @param {number} importRunGeneration
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {DeferredDictionaryFinalization[]|null} [deferredFinalizations]
+     * @param {(() => void)|null} [onDatabaseUpdatedTriggered]
      * @returns {Promise<{errors: Error[], importedTitle: string|null}>}
      */
-    async _importDictionaryFromZip(file, profilesDictionarySettings, importDetails, useImportSession, finalizeImportSession, importRunGeneration, onProgress, deferredFinalizations = null) {
+    async _importDictionaryFromZip(file, profilesDictionarySettings, importDetails, useImportSession, finalizeImportSession, importRunGeneration, onProgress, deferredFinalizations = null, onDatabaseUpdatedTriggered = null) {
         if (typeof importRunGeneration === 'function' && typeof onProgress === 'undefined') {
             onProgress = importRunGeneration;
             importRunGeneration = this._activeImportRunGeneration;
@@ -3141,6 +3164,7 @@ export class DictionaryImportController {
             profilesDictionarySettings,
             localPhaseTimings,
             deferredFinalizations,
+            onDatabaseUpdatedTriggered,
         });
     }
 
@@ -3153,9 +3177,10 @@ export class DictionaryImportController {
      * @param {number} importRunGeneration
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
      * @param {DeferredDictionaryFinalization[]|null} [deferredFinalizations]
+     * @param {(() => void)|null} [onDatabaseUpdatedTriggered]
      * @returns {Promise<{errors: Error[], importedTitle: string|null}>}
      */
-    async _importDictionaryFromUrl(downloadUrl, profilesDictionarySettings, importDetails, useImportSession, finalizeImportSession, importRunGeneration, onProgress, deferredFinalizations = null) {
+    async _importDictionaryFromUrl(downloadUrl, profilesDictionarySettings, importDetails, useImportSession, finalizeImportSession, importRunGeneration, onProgress, deferredFinalizations = null, onDatabaseUpdatedTriggered = null) {
         if (typeof importRunGeneration === 'function' && typeof onProgress === 'undefined') {
             onProgress = importRunGeneration;
             importRunGeneration = this._activeImportRunGeneration;
@@ -3196,6 +3221,7 @@ export class DictionaryImportController {
             profilesDictionarySettings,
             localPhaseTimings,
             deferredFinalizations,
+            onDatabaseUpdatedTriggered,
         });
     }
 
@@ -3216,6 +3242,7 @@ export class DictionaryImportController {
      *   workerResultAlreadyRecorded?: boolean,
      *   notifyDatabaseUpdated?: boolean|null,
      *   showErrors?: boolean,
+     *   onDatabaseUpdatedTriggered?: (() => void)|null,
      * }} context
      * @returns {Promise<{errors: Error[], importedTitle: string|null}>}
      */
@@ -3235,6 +3262,7 @@ export class DictionaryImportController {
         workerResultAlreadyRecorded = false,
         notifyDatabaseUpdated = null,
         showErrors = true,
+        onDatabaseUpdatedTriggered = null,
     }) {
         const recordLocalPhase = this._recordImportLocalPhase.bind(this, dictionaryTitle, localPhaseTimings);
         /**
@@ -3433,7 +3461,10 @@ export class DictionaryImportController {
             // independent after settings persistence completes; overlap their IPCs.
             const triggerPromise = Promise.resolve()
                 .then(() => this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import'))
-                .then(() => { triggerDatabaseUpdatedEndTime = safePerformance.now(); });
+                .then(() => {
+                    onDatabaseUpdatedTriggered?.();
+                    triggerDatabaseUpdatedEndTime = safePerformance.now();
+                });
             const verifyPromise = Promise.resolve()
                 .then(() => this._verifyImportedDictionaryVisible(visibleTitle, requireEnabledForActiveProfile))
                 .then(() => { verifyImportedDictionaryVisibleEndTime = safePerformance.now(); });

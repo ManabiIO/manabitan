@@ -248,7 +248,22 @@ export class ImportIndexWorkerClient {
     }
 }
 
-/** Ordered proxy; only writeOwnedChunks consumes its input buffers. */
+/**
+ * @param {unknown} view
+ * @returns {view is Uint8Array}
+ */
+function isTransferableOwnedBuffer(view) {
+    if (!(view instanceof Uint8Array) || !(view.buffer instanceof ArrayBuffer)) { return false; }
+    const buffer = /** @type {ArrayBuffer & {resizable?: boolean, detached?: boolean}} */ (view.buffer);
+    return (
+        buffer.resizable !== true &&
+        buffer.detached !== true &&
+        view.byteOffset === 0 &&
+        view.byteLength === buffer.byteLength
+    );
+}
+
+/** Ordered proxy; only writeOwnedChunks and finalizeWithOwnedHeader consume input buffers. */
 export class WorkerImportIndexWriter {
     /**
      * @param {ImportIndexWorkerClient} client
@@ -304,26 +319,85 @@ export class WorkerImportIndexWriter {
      * private encoder. Parser views and ordinary caller buffers never enter
      * this method. Its promise settles after the worker stops using the bytes.
      * @param {Uint8Array[]} chunks
+     * @param {boolean} [allowYield=true]
      */
-    async writeOwnedChunks(chunks) {
+    async writeOwnedChunks(chunks, allowYield = true) {
         if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
         const owned = [...chunks];
         /** @type {Set<ArrayBuffer>} */
         const buffers = new Set();
         let length = 0;
         for (const chunk of owned) {
-            if (
-                !(chunk instanceof Uint8Array) || !(chunk.buffer instanceof ArrayBuffer) ||
-                chunk.byteOffset !== 0 || chunk.byteLength !== chunk.buffer.byteLength ||
-                buffers.has(chunk.buffer)
-            ) {
+            if (!isTransferableOwnedBuffer(chunk) || buffers.has(chunk.buffer)) {
                 throw new TypeError('Import index transfer requires independently owned complete buffers');
             }
             buffers.add(chunk.buffer);
             length += chunk.byteLength;
             if (!Number.isSafeInteger(length)) { throw new RangeError('Import index chunk length overflow'); }
         }
-        await this._enqueue('writeChunks', {chunks: owned}, [...buffers]);
+        await this._enqueue('writeChunks', {chunks: owned, allowYield}, [...buffers]);
+    }
+
+    /**
+     * Writes the finalized header at offset 0, flushes, and closes the remote
+     * worker handle in a single RPC round-trip without detaching `header`.
+     * @param {Uint8Array} header
+     * @returns {Promise<void>}
+     */
+    async finalizeWithHeader(header) {
+        if (!(header instanceof Uint8Array)) { throw new TypeError('Import index header requires Uint8Array'); }
+        const buffer = /** @type {ArrayBufferLike & {detached?: boolean}} */ (header.buffer);
+        if (buffer.detached === true) { throw new TypeError('Import index header buffer is detached'); }
+        await this._finalizeWithPreparedHeader(Uint8Array.from(header));
+    }
+
+    /**
+     * Transfers ownership of a freshly allocated header buffer, writes it at
+     * offset 0, flushes, and closes the remote worker handle in a single RPC.
+     * @param {Uint8Array} header
+     * @returns {Promise<void>}
+     */
+    async finalizeWithOwnedHeader(header) {
+        if (!isTransferableOwnedBuffer(header)) {
+            throw new TypeError('Import index header transfer requires an independently owned complete buffer');
+        }
+        await this._finalizeWithPreparedHeader(header);
+    }
+
+    /**
+     * @param {Uint8Array} ownedHeader
+     * @returns {Promise<void>}
+     */
+    async _finalizeWithPreparedHeader(ownedHeader) {
+        if (this._closePromise !== null) {
+            await this._closePromise;
+            if (this._aborted) {
+                const error = new Error('Import index writer was aborted');
+                error.name = 'AbortError';
+                throw error;
+            }
+            throw new Error('Import index writer is closed');
+        }
+        this._closing = true;
+        this._aborted = false;
+        const finalizing = this._client.request(this._writerId, 'finalizeWithHeader', {header: ownedHeader}, [ownedHeader.buffer]);
+        void finalizing.catch(() => {});
+        this._closePromise = (async () => {
+            await this._queue;
+            try {
+                await finalizing;
+                if (this._failure !== null) { throw this._failure; }
+            } catch (error) {
+                const failure = toError(error);
+                const previous = this._failure;
+                const additionalFailure = previous !== null && previous !== failure && !(failure instanceof AggregateError && failure.errors.includes(previous));
+                this._failure = additionalFailure ?
+                    new AggregateError([previous, failure], 'Failed to finalize import index writer') :
+                    failure;
+                throw this._failure;
+            }
+        })();
+        await this._closePromise;
     }
 
     /** @returns {Promise<void>} */

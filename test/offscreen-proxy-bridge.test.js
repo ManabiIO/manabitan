@@ -17,7 +17,7 @@
 
 import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 
-const {OffscreenProxy} = await import('../ext/js/background/offscreen-proxy.js');
+const {DictionaryRuntimeWorkerProxy, OffscreenProxy} = await import('../ext/js/background/offscreen-proxy.js');
 
 /**
  * @param {(message: Record<string, unknown>, transfers: Transferable[]) => void} [onPostMessage]
@@ -300,5 +300,283 @@ describe('OffscreenProxy bridge reliability', () => {
         await expectation;
         expect(firstPort.close).toHaveBeenCalledOnce();
         expect(Reflect.get(proxy, '_offscreenControlResponseHandlers').size).toBe(0);
+    });
+
+    test('routes structured term lookups over direct lookup port and falls back to control port on disconnect', async () => {
+        const controlPort = createPort();
+        const directPort = createPort();
+        const webExtension = {sendMessagePromise: vi.fn(async () => ({result: null}))};
+        const proxy = new OffscreenProxy(/** @type {import('../ext/js/extension/web-extension.js').WebExtension} */ (/** @type {unknown} */ (webExtension)));
+        await proxy.registerOffscreenPort(controlPort, directPort);
+
+        const directResult = {dictionaryEntries: [{id: 1}], originalTextLength: 2};
+        const directLookup = proxy.sendMessageViaPort({
+            action: 'findTermsStructuredOffscreen',
+            params: {mode: 'group', text: '日本', options: createPartialFindTermsOptions()},
+        }, []);
+        await vi.waitFor(() => expect(directPort.postMessage).toHaveBeenCalledOnce());
+        expect(controlPort.postMessage).not.toHaveBeenCalled();
+        respond(directPort, {id: 1, accepted: true});
+        respond(directPort, {id: 1, result: directResult});
+        await expect(directLookup).resolves.toBe(directResult);
+
+        // If the direct lookup port errors mid-flight, the proxy clears only the
+        // direct port and transparently retries on the healthy control port.
+        const fallbackResult = {dictionaryEntries: [{id: 2}], originalTextLength: 2};
+        const fallbackLookup = proxy.sendMessageViaPort({
+            action: 'findTermsStructuredOffscreen',
+            params: {mode: 'group', text: '日本', options: createPartialFindTermsOptions()},
+        }, []);
+        await vi.waitFor(() => expect(directPort.postMessage).toHaveBeenCalledTimes(2));
+        directPort.onmessageerror?.(new MessageEvent('messageerror'));
+        await vi.waitFor(() => expect(controlPort.postMessage).toHaveBeenCalledOnce());
+        expect(directPort.close).toHaveBeenCalledOnce();
+        expect(controlPort.close).not.toHaveBeenCalled();
+        respond(controlPort, {id: 3, accepted: true});
+        respond(controlPort, {id: 3, result: fallbackResult});
+        await expect(fallbackLookup).resolves.toBe(fallbackResult);
+        expect(Reflect.get(proxy, '_offscreenControlResponseHandlers').size).toBe(0);
+    });
+
+    test('recovers control port when both direct lookup port and control port are stale', async () => {
+        const staleControlPort = createPort();
+        const staleDirectPort = createPort();
+        const freshControlPort = createPort();
+        const webExtension = {
+            sendMessagePromise: vi.fn(async () => {
+                queueMicrotask(() => {
+                    void proxy.registerOffscreenPort(freshControlPort);
+                });
+                return {result: null};
+            }),
+        };
+        const proxy = new OffscreenProxy(/** @type {import('../ext/js/extension/web-extension.js').WebExtension} */ (/** @type {unknown} */ (webExtension)));
+        vi.spyOn(proxy, '_ensureOffscreenDocument').mockResolvedValue();
+        await proxy.registerOffscreenPort(staleControlPort, staleDirectPort);
+
+        const expected = {dictionaryEntries: [{id: 9}], originalTextLength: 2};
+        const lookup = proxy.sendMessageViaPort({
+            action: 'findTermsStructuredOffscreen',
+            params: {mode: 'group', text: '日本', options: createPartialFindTermsOptions()},
+        }, []);
+
+        // Attempt 0 fails on dead direct lookup port.
+        await vi.waitFor(() => expect(staleDirectPort.postMessage).toHaveBeenCalledOnce());
+        staleDirectPort.onmessageerror?.(new MessageEvent('messageerror'));
+
+        // Attempt 1 fails on dead control port.
+        await vi.waitFor(() => expect(staleControlPort.postMessage).toHaveBeenCalledOnce());
+        staleControlPort.onmessageerror?.(new MessageEvent('messageerror'));
+
+        // Attempt 2 recovers a fresh control port and completes.
+        await vi.waitFor(() => expect(freshControlPort.postMessage).toHaveBeenCalledOnce());
+        respond(freshControlPort, {id: 3, accepted: true});
+        respond(freshControlPort, {id: 3, result: expected});
+        await expect(lookup).resolves.toBe(expected);
+        expect(staleDirectPort.close).toHaveBeenCalledOnce();
+        expect(staleControlPort.close).toHaveBeenCalledOnce();
+        expect(Reflect.get(proxy, '_offscreenControlResponseHandlers').size).toBe(0);
+    });
+
+    test('clears direct lookup port immediately on directLookupClosed control signal', async () => {
+        const controlPort = createPort();
+        const directPort = createPort();
+        const webExtension = {sendMessagePromise: vi.fn(async () => ({result: null}))};
+        const proxy = new OffscreenProxy(/** @type {import('../ext/js/extension/web-extension.js').WebExtension} */ (/** @type {unknown} */ (webExtension)));
+        await proxy.registerOffscreenPort(controlPort, directPort);
+
+        // Worker fatal error signals directLookupClosed on the control port.
+        controlPort.onmessage?.(new MessageEvent('message', {data: {directLookupClosed: true}}));
+        expect(directPort.close).toHaveBeenCalledOnce();
+        expect(controlPort.close).not.toHaveBeenCalled();
+
+        const expected = {dictionaryEntries: [{id: 4}], originalTextLength: 2};
+        const lookup = proxy.sendMessageViaPort({
+            action: 'findTermsStructuredOffscreen',
+            params: {mode: 'group', text: '日本', options: createPartialFindTermsOptions()},
+        }, []);
+        await vi.waitFor(() => expect(controlPort.postMessage).toHaveBeenCalledOnce());
+        expect(directPort.postMessage).not.toHaveBeenCalled();
+        respond(controlPort, {id: 1, accepted: true});
+        respond(controlPort, {id: 1, result: expected});
+        await expect(lookup).resolves.toBe(expected);
+    });
+
+    test('DictionaryRuntimeWorkerProxy relays fatal worker crash as DictionaryImportTransportError on response port', async () => {
+        /** @type {Array<{listeners: Map<string, Set<(event: unknown) => void>>, postMessage: ReturnType<typeof vi.fn>, terminate: ReturnType<typeof vi.fn>}>} */
+        const workers = [];
+        class FakeRuntimeWorker {
+            constructor() {
+                /** @type {Map<string, Set<(event: unknown) => void>>} */
+                this.listeners = new Map();
+                this.postMessage = vi.fn();
+                this.terminate = vi.fn();
+                workers.push(this);
+            }
+
+            /**
+             * @param {string} type
+             * @param {(event: unknown) => void} listener
+             */
+            addEventListener(type, listener) {
+                let set = this.listeners.get(type);
+                if (typeof set === 'undefined') {
+                    set = new Set();
+                    this.listeners.set(type, set);
+                }
+                set.add(listener);
+            }
+        }
+        vi.stubGlobal('Worker', FakeRuntimeWorker);
+        try {
+            const proxy = new DictionaryRuntimeWorkerProxy('/dictionary-worker.js');
+            const channel = new MessageChannel();
+            /** @type {Array<{type?: string, error?: {name?: string}}>} */
+            const received = [];
+            channel.port1.onmessage = (event) => {
+                received.push(/** @type {{type?: string, error?: {name?: string}}} */ (event.data));
+            };
+            await proxy.sendMessageViaPort({
+                action: 'importDictionaryOffscreen',
+                params: {archiveContent: new Blob([]), details: /** @type {any} */ ({}), operationId: 'op-1'},
+            }, [channel.port2]);
+
+            // Trigger fatal error on the runtime worker mid-import.
+            const worker = workers[0];
+            for (const listener of worker.listeners.get('error') ?? []) {
+                listener({message: 'worker crashed'});
+            }
+
+            await vi.waitFor(() => expect(received).toHaveLength(1));
+            expect(received[0].type).toBe('error');
+            expect(received[0].error?.name).toBe('DictionaryImportTransportError');
+            channel.port1.close();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    test('DictionaryRuntimeWorkerProxy throws DictionaryImportNotAdmittedError without posting TransportError on synchronous post failure', async () => {
+        class ThrowingRuntimeWorker {
+            constructor() {
+                this.postMessage = vi.fn(() => { throw new Error('post failed'); });
+                this.terminate = vi.fn();
+            }
+
+            /** */
+            addEventListener() {}
+        }
+        vi.stubGlobal('Worker', ThrowingRuntimeWorker);
+        try {
+            const proxy = new DictionaryRuntimeWorkerProxy('/dictionary-worker.js');
+            const channel = new MessageChannel();
+            /** @type {unknown[]} */
+            const received = [];
+            channel.port1.onmessage = (event) => { received.push(event.data); };
+            await expect(proxy.sendMessageViaPort({
+                action: 'importDictionaryOffscreen',
+                params: {archiveContent: new Blob([]), details: /** @type {any} */ ({}), operationId: 'op-2'},
+            }, [channel.port2])).rejects.toMatchObject({name: 'DictionaryImportNotAdmittedError'});
+            await new Promise((resolve) => { setTimeout(resolve, 10); });
+            expect(received).toEqual([]);
+            channel.port1.close();
+            channel.port2.close();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    test('OffscreenProxy._ensureOffscreenPort waits for an in-flight registration even when a port is already set', async () => {
+        const proxy = new OffscreenProxy(/** @type {any} */ ({sendMessagePromise: vi.fn()}));
+        const oldChannel = new MessageChannel();
+        const newChannel = new MessageChannel();
+        try {
+            /** @type {() => void} */
+            let finishRegistration = () => {};
+            let registrationResolved = false;
+            Reflect.set(proxy, '_currentOffscreenPort', oldChannel.port2);
+            Reflect.set(proxy, '_registeringOffscreenPort', new Promise((resolve) => {
+                finishRegistration = () => {
+                    registrationResolved = true;
+                    Reflect.set(proxy, '_currentOffscreenPort', newChannel.port2);
+                    resolve(void 0);
+                };
+            }));
+
+            let ensureDone = false;
+            const ensurePromise = Reflect.get(proxy, '_ensureOffscreenPort').call(proxy).then(() => {
+                ensureDone = true;
+            });
+            await Promise.resolve();
+            expect(ensureDone).toBe(false);
+            expect(registrationResolved).toBe(false);
+            finishRegistration();
+            await ensurePromise;
+            expect(ensureDone).toBe(true);
+            expect(Reflect.get(proxy, '_currentOffscreenPort')).toBe(newChannel.port2);
+        } finally {
+            oldChannel.port1.close();
+            oldChannel.port2.close();
+            newChannel.port1.close();
+            newChannel.port2.close();
+        }
+    });
+
+    test('OffscreenProxy._ensureOffscreenPort serializes multiple waiters after a prior registration settles without a port', async () => {
+        const ch = new MessageChannel();
+        let sendMessageCalls = 0;
+        const sendMessagePromise = vi.fn(async () => {
+            ++sendMessageCalls;
+            await new Promise((resolve) => { setTimeout(resolve, 10); });
+            await proxy.registerOffscreenPort(ch.port2);
+            return {result: void 0};
+        });
+        const proxy = new OffscreenProxy(/** @type {any} */ ({sendMessagePromise}));
+        Reflect.set(proxy, '_ensureOffscreenDocument', vi.fn(async () => {}));
+        try {
+            /** @type {() => void} */
+            let finishInitial = () => {};
+            Reflect.set(proxy, '_registeringOffscreenPort', new Promise((resolve) => {
+                finishInitial = () => {
+                    Reflect.set(proxy, '_registeringOffscreenPort', null);
+                    resolve(void 0);
+                };
+            }));
+            const waiterA = Reflect.get(proxy, '_ensureOffscreenPort').call(proxy);
+            const waiterB = Reflect.get(proxy, '_ensureOffscreenPort').call(proxy);
+            finishInitial();
+            await Promise.all([waiterA, waiterB]);
+            expect(sendMessageCalls).toBe(1);
+            expect(Reflect.get(proxy, '_currentOffscreenPort')).toBe(ch.port2);
+        } finally {
+            ch.port1.close();
+            ch.port2.close();
+        }
+    });
+
+    test('OffscreenProxy clears directLookupPort immediately when directLookupClosed arrives on the direct port', async () => {
+        const proxy = new OffscreenProxy(/** @type {any} */ ({sendMessagePromise: vi.fn()}));
+        const control = new MessageChannel();
+        const direct = new MessageChannel();
+        try {
+            await proxy.registerOffscreenPort(control.port2, direct.port2);
+            expect(Reflect.get(proxy, '_directLookupPort')).toBe(direct.port2);
+            direct.port1.postMessage({directLookupClosed: true});
+            await vi.waitFor(() => expect(Reflect.get(proxy, '_directLookupPort')).toBeNull());
+            expect(Reflect.get(proxy, '_currentOffscreenPort')).toBe(control.port2);
+        } finally {
+            control.port1.close();
+            control.port2.close();
+            direct.port1.close();
+            direct.port2.close();
+        }
+    });
+
+    test('OffscreenProxy forwards maintenance timeout to WebExtension.sendMessagePromise', async () => {
+        const sendMessagePromise = vi.fn(async () => ({result: true}));
+        const proxy = new OffscreenProxy(/** @type {any} */ ({sendMessagePromise}));
+        vi.spyOn(/** @type {any} */ (proxy), '_ensureOffscreenDocument').mockResolvedValue(void 0);
+        await proxy.sendMessagePromise({action: 'databasePurgeOffscreen'});
+        expect(sendMessagePromise).toHaveBeenCalledWith({action: 'databasePurgeOffscreen'}, 305_000);
     });
 });

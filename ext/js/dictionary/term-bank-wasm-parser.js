@@ -16,23 +16,35 @@
  */
 
 import {buildTermLookupFilter} from './term-lookup-route.js';
+import {canUsePackedBlockReferences} from './term-record-packed-fields.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
 import {verifyTermBankSourceCrc} from './term-bank-source-crc.js';
 import {parseJson} from '../core/json.js';
-import {tryCollectGlossaryImagePaths} from './dictionary-image-references.js';
+import {tryCollectStrictGlossaryImagePaths} from './dictionary-image-references.js';
 import {copyMediaDiagnosticKeys} from './dictionary-media-diagnostics.js';
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {RetryablePromiseCache} from '../core/retryable-promise-cache.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {createTermRecordPreinternedPlanBuilder} from './term-record-preinterned-plan.js';
 import {createRetiredLookupScratchAllocator} from './term-lookup-scratch.js';
-import {getNativeTermLookupEncoding, recompressTermLookupIndexKeysWithZstd, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from './term-lookup-index.js';
+import {
+    V9_FLAG_LZ4_BASE_COLUMNS,
+    V9_FLAG_LZ4_KEYS,
+    V9_FLAG_OMIT_DERIVED,
+    V9_FLAG_ZSTD_BASE_COLUMNS,
+    V9_FLAG_ZSTD_KEYS,
+    getNativeTermLookupEncoding,
+    recompressTermLookupIndexKeysWithZstd,
+    rememberNativeTermLookupEncoding,
+    splitPersistedTermLookupIndex,
+} from './term-lookup-index.js';
+import {RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS} from './raw-term-content.js';
 import {MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS} from './term-lookup-index-preparation.js';
 import {getTermBankExperimentMask, snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 import {registerOwnedTermContent} from './term-content-ownership.js';
 import {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
-import {getCompiledTermContentZstdAssets} from './zstd-term-content.js';
+import {compressTermContentZstd, getCompiledTermContentZstdAssets, isTermContentZstdInitialized} from './zstd-term-content.js';
 
 const META_U32_FIELDS = 17;
 const U8_BACKSLASH = 0x5c;
@@ -64,12 +76,16 @@ const MID_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 3;
 const LOW_MEMORY_DEVICE_GIB = 4;
 const PLAIN_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 4;
 const MEDIA_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 3;
-const MIN_GROUPS_FOR_BATCHED_COMPRESSED_ACTIVATION = 64;
+const MIN_GROUPS_FOR_BATCHED_COMPRESSED_ACTIVATION = 128;
 const INCREMENTAL_SOURCE_ACTIVATION_BATCH_GROUPS = 8;
+const FULL_SINK_LEAD_MAX_SOURCE_BYTES = 1536 * 1024 * 1024;
+const FULL_SINK_LEAD_MAX_UNCOMPRESSED_QUEUED_BYTES = 128 * 1024 * 1024;
 const TWO_CPU_PLAIN_SOURCE_MIN_GROUP_COUNT = 12;
 const LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES = 24 * 1024 * 1024;
 const LARGE_PRECOMPRESSED_MIN_SOURCE_BYTES = 1024 * 1024 * 1024;
 const LARGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 12 * 1024 * 1024;
+const HUGE_PRECOMPRESSED_MIN_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
+const HUGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 18 * 1024 * 1024;
 const PARALLEL_WORKER_READY_TIMEOUT_MS = 60_000;
 const PARALLEL_WORKER_PARSE_TIMEOUT_MS = 300_000;
 const PARALLEL_WORKER_CANCELLATION_POLL_MS = 25;
@@ -103,9 +119,9 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {Uint8Array|CompressedTermBankSource} ParallelTermBankSourceValue */
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
-/** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
+/** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, getReadyWorkers?: () => Worker[]|null, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -127,9 +143,11 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * prepareLookupIndexes?: boolean,
  * prepareLookupRoute?: boolean,
  * omitPreparedPlanStrings?: boolean,
- * compressLookupKeys?: (content: Uint8Array, dictName: string|null) => Uint8Array,
+ * compressLookupKeys?: (content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array,
  * precompressTermContentBlocks?: boolean,
+ * compactStorageTarget?: boolean,
  * termContentBlockTargetBytes?: number,
+ * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
  * onPipelineStarted?: () => Promise<void>|void,
  * forbidBorrowedMemory?: boolean,
@@ -222,6 +240,13 @@ export async function compileTermBankWasmModule() {
         if (!response.ok) {
             throw new Error(`Failed to load term-bank parser WASM: ${response.status}`);
         }
+        if (typeof WebAssembly.compileStreaming === 'function') {
+            try {
+                return await WebAssembly.compileStreaming(response.clone());
+            } catch {
+                // Fall back to arrayBuffer compilation when MIME or mock responses disallow streaming.
+            }
+        }
         return await WebAssembly.compile(await response.arrayBuffer());
     });
 }
@@ -270,11 +295,15 @@ async function getWasm() {
             memory: exports.memory,
             wasm_reset_heap: exports.wasm_reset_heap,
             wasm_alloc: exports.wasm_alloc,
+            wasm_get_heap_ptr: typeof exports.wasm_get_heap_ptr === 'function' ? exports.wasm_get_heap_ptr : void 0,
+            wasm_set_heap_ptr: typeof exports.wasm_set_heap_ptr === 'function' ? exports.wasm_set_heap_ptr : void 0,
+            wasm_alloc_no_grow: typeof exports.wasm_alloc_no_grow === 'function' ? exports.wasm_alloc_no_grow : void 0,
             wasm_get_last_parse_capacity: exports.wasm_get_last_parse_capacity,
             wasm_get_last_content_capacity: exports.wasm_get_last_content_capacity,
             inflate_and_join_term_banks: exports.inflate_and_join_term_banks,
             verify_term_bank_source_crcs: typeof exports.verify_term_bank_source_crcs === 'function' ? exports.verify_term_bank_source_crcs : void 0,
             inflate_zip_media_batch: exports.inflate_zip_media_batch,
+            pack_zip_media_batch: typeof exports.pack_zip_media_batch === 'function' ? exports.pack_zip_media_batch : void 0,
             project_single_glossary_image_path: typeof exports.project_single_glossary_image_path === 'function' ? exports.project_single_glossary_image_path : void 0,
             get_media_batch_rows_ptr: typeof exports.get_media_batch_rows_ptr === 'function' ? exports.get_media_batch_rows_ptr : void 0,
             get_media_batch_spans_ptr: typeof exports.get_media_batch_spans_ptr === 'function' ? exports.get_media_batch_spans_ptr : void 0,
@@ -284,8 +313,14 @@ async function getWasm() {
             parse_and_encode_term_bank_token_binary_dedup: exports.parse_and_encode_term_bank_token_binary_dedup,
             build_term_string_plan: exports.build_term_string_plan,
             encode_term_lookup_index: exports.encode_term_lookup_index,
+            prepare_sorted_fc_term_lookup_keys: typeof exports.prepare_sorted_fc_term_lookup_keys === 'function' ? exports.prepare_sorted_fc_term_lookup_keys : void 0,
             hash_term_lookup_index_section: typeof exports.hash_term_lookup_index_section === 'function' ? exports.hash_term_lookup_index_section : void 0,
             compact_term_lookup_keys: typeof exports.compact_term_lookup_keys === 'function' ? exports.compact_term_lookup_keys : void 0,
+            build_term_lookup_filter: typeof exports.build_term_lookup_filter === 'function' ? exports.build_term_lookup_filter : void 0,
+            encode_precompressed_packed_record_fields: typeof exports.encode_precompressed_packed_record_fields === 'function' ? exports.encode_precompressed_packed_record_fields : void 0,
+            encode_precompressed_packed_record_fields_lz4: typeof exports.encode_precompressed_packed_record_fields_lz4 === 'function' ? exports.encode_precompressed_packed_record_fields_lz4 : void 0,
+            pack_precompressed_content_spans: typeof exports.pack_precompressed_content_spans === 'function' ? exports.pack_precompressed_content_spans : void 0,
+            pack_columnar_content_blocks: typeof exports.pack_columnar_content_blocks === 'function' ? exports.pack_columnar_content_blocks : void 0,
             encode_term_content: exports.encode_term_content,
             encode_term_content_no_hash: exports.encode_term_content_no_hash,
             encode_term_content_token_binary: exports.encode_term_content_token_binary,
@@ -470,6 +505,143 @@ export async function validateCompressedZipMediaBatchWasm(sources) {
 }
 
 /**
+ * Throws a structured error for negative validation codes returned by the WASM
+ * compressed ZIP media inflate/pack batch kernels.
+ * @param {number} outputLength
+ * @throws {Error}
+ */
+function throwCompressedZipMediaValidationError(outputLength) {
+    const messages = new Map([
+        [-1, 'metadata or output bounds are invalid'],
+        [-2, 'raw DEFLATE decoding failed'],
+        [-3, 'inflated size does not match ZIP metadata'],
+        [-4, 'inflated bytes do not match the ZIP CRC32'],
+        [-6, 'raw DEFLATE payload has trailing bytes'],
+    ]);
+    const ErrorClass = [-2, -3, -4, -6].includes(outputLength) ? DictionarySourceIntegrityError : Error;
+    throw new ErrorClass(`Compressed ZIP media source failed validation: ${messages.get(outputLength) ?? `code ${outputLength}`}`);
+}
+
+/**
+ * Validates every entry's DEFLATE stream and CRC32 while packing only the
+ * tighter of (compressed, uncompressed) contiguous payload bytes into one
+ * owned ArrayBuffer-backed Uint8Array or directly into a caller-supplied
+ * staging buffer (eliminating ZIP local headers and negative-compression bloat).
+ * @param {CompressedTermBankSource[]} sources
+ * @param {Uint8Array|null} [targetBuffer=null]
+ * @param {number} [targetOffset=0]
+ * @returns {Promise<{bytes: Uint8Array, inflateMs: number, compactBytes: number, uncompressedBytes: number}>}
+ * @throws {Error}
+ */
+export async function validateAndPackCompressedZipMediaBatchWasm(sources, targetBuffer = null, targetOffset = 0) {
+    if (!Array.isArray(sources) || sources.length === 0) {
+        throw new TypeError('Compressed ZIP media sources are empty');
+    }
+    if (sources.length > RAW_ZIP_BATCH_MAX_FILES) {
+        throw new TermBankWasmResourceError('Compressed ZIP media batch exceeds its source count budget');
+    }
+    let compressedBytes = 0;
+    let uncompressedBytes = 0;
+    let compactBytes = 0;
+    let maxScratchBytes = 0;
+    for (const [index, source] of sources.entries()) {
+        if (!isCompressedTermBankSource(source)) {
+            throw new TypeError(`Compressed ZIP media source ${index + 1} metadata is invalid`);
+        }
+        compressedBytes += source.compressedSize;
+        uncompressedBytes += source.uncompressedSize;
+        const storedLen = source.compressionMethod === 8 ?
+            Math.min(source.compressedSize, source.uncompressedSize) :
+            source.uncompressedSize;
+        compactBytes += storedLen;
+        if (source.compressionMethod === 8 && source.compressedSize < source.uncompressedSize) {
+            maxScratchBytes = Math.max(maxScratchBytes, source.uncompressedSize);
+        }
+    }
+    if (
+        !Number.isSafeInteger(compressedBytes) || compressedBytes > MAX_WASM_MEDIA_BATCH_BYTES ||
+        !Number.isSafeInteger(uncompressedBytes) || uncompressedBytes > MAX_WASM_MEDIA_BATCH_BYTES ||
+        !Number.isSafeInteger(compactBytes) || compactBytes > MAX_WASM_MEDIA_BATCH_BYTES
+    ) {
+        throw new TermBankWasmResourceError('Compressed ZIP media batch exceeds its memory budget');
+    }
+    const wasm = await getWasm();
+    if (typeof wasm.pack_zip_media_batch !== 'function') {
+        throw new Error('WASM compact ZIP media packer is unavailable');
+    }
+    wasm.wasm_reset_heap();
+    const sharedInput = getSharedMediaInputRange(sources, compressedBytes, wasm.memory.buffer);
+    const inputLength = sharedInput === null ? compressedBytes : sharedInput.byteLength;
+    const inputPtr = allocateWasmBuffer(wasm, inputLength, 'ZIP media input');
+    const inputOffsetsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media input offset');
+    const compressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media compressed length');
+    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media uncompressed length');
+    const compressionMethodsPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media compression method');
+    const signaturesPtr = allocateWasmBuffer(wasm, sources.length * 4, 'ZIP media CRC');
+    const outputPtr = allocateWasmBuffer(wasm, Math.max(1, compactBytes), 'ZIP media compact output');
+    const scratchPtr = maxScratchBytes > 0 ? allocateWasmBuffer(wasm, maxScratchBytes, 'ZIP media scratch') : 0;
+    const input = new Uint8Array(wasm.memory.buffer);
+    const inputOffsets = new Uint32Array(wasm.memory.buffer, inputOffsetsPtr, sources.length);
+    const compressedLengths = new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, sources.length);
+    const uncompressedLengths = new Uint32Array(wasm.memory.buffer, uncompressedLengthsPtr, sources.length);
+    const compressionMethods = new Uint32Array(wasm.memory.buffer, compressionMethodsPtr, sources.length);
+    const signatures = new Uint32Array(wasm.memory.buffer, signaturesPtr, sources.length);
+    if (sharedInput !== null) { input.set(sharedInput, inputPtr); }
+    let inputOffset = 0;
+    for (let i = 0; i < sources.length; ++i) {
+        const source = sources[i];
+        if (sharedInput === null) {
+            input.set(source.bytes, inputPtr + inputOffset);
+            inputOffsets[i] = inputOffset;
+        } else {
+            inputOffsets[i] = source.bytes.byteOffset - sharedInput.byteOffset;
+        }
+        compressedLengths[i] = source.compressedSize;
+        uncompressedLengths[i] = source.uncompressedSize;
+        compressionMethods[i] = source.compressionMethod;
+        signatures[i] = source.signature >>> 0;
+        inputOffset += source.compressedSize;
+    }
+    const startedAt = safePerformance.now();
+    const outputLength = wasm.pack_zip_media_batch(
+        inputPtr,
+        inputLength,
+        inputOffsetsPtr,
+        compressedLengthsPtr,
+        uncompressedLengthsPtr,
+        compressionMethodsPtr,
+        signaturesPtr,
+        sources.length,
+        outputPtr,
+        compactBytes,
+        scratchPtr,
+        maxScratchBytes,
+    );
+    const inflateMs = Math.max(0, safePerformance.now() - startedAt);
+    if (outputLength < 0) {
+        throwCompressedZipMediaValidationError(outputLength);
+    }
+    if (outputLength !== compactBytes) {
+        throw new Error('Compact ZIP media batch returned an invalid byte length');
+    }
+    const wasmSlice = new Uint8Array(wasm.memory.buffer, outputPtr, outputLength);
+    /** @type {Uint8Array} */
+    let bytes;
+    if (
+        targetBuffer instanceof Uint8Array &&
+        targetOffset >= 0 &&
+        targetOffset + outputLength <= targetBuffer.byteLength
+    ) {
+        targetBuffer.set(wasmSlice, targetOffset);
+        bytes = targetBuffer.subarray(targetOffset, targetOffset + outputLength);
+    } else {
+        bytes = new Uint8Array(new ArrayBuffer(outputLength));
+        bytes.set(wasmSlice);
+    }
+    return {bytes, inflateMs, compactBytes, uncompressedBytes};
+}
+
+/**
  * @param {CompressedTermBankSource[]} sources
  * @param {boolean} retainDecodedSources
  * @returns {Promise<{sources: Uint8Array[], inflateMs: number, compressedBytes: number, uncompressedBytes: number}>}
@@ -555,15 +727,7 @@ async function processCompressedZipMediaBatchWasm(sources, retainDecodedSources)
     );
     const inflateMs = Math.max(0, safePerformance.now() - startedAt);
     if (outputLength < 0) {
-        const messages = new Map([
-            [-1, 'metadata or output bounds are invalid'],
-            [-2, 'raw DEFLATE decoding failed'],
-            [-3, 'inflated size does not match ZIP metadata'],
-            [-4, 'inflated bytes do not match the ZIP CRC32'],
-            [-6, 'raw DEFLATE payload has trailing bytes'],
-        ]);
-        const ErrorClass = [-2, -3, -4, -6].includes(outputLength) ? DictionarySourceIntegrityError : Error;
-        throw new ErrorClass(`Compressed ZIP media source failed validation: ${messages.get(outputLength) ?? `code ${outputLength}`}`);
+        throwCompressedZipMediaValidationError(outputLength);
     }
     if (outputLength !== uncompressedBytes) {
         throw new Error('Compressed ZIP media batch returned an invalid byte length');
@@ -1745,19 +1909,40 @@ function getSequenceInternSlotCount(count) {
  * @param {number} rowCount
  * @param {number} keyCount
  * @param {number} keyBytesLength
+ * @param {boolean} [omitDerived]
  * @returns {number}
  */
-function getNativeLookupIndexCapacity(rowCount, keyCount, keyBytesLength) {
+function getNativeLookupIndexCapacity(rowCount, keyCount, keyBytesLength, omitDerived = rowCount >= 512) {
     const keySlotCount = getLookupHashSlotCount(keyCount);
     const sequenceSlotCount = getLookupHashSlotCount(rowCount);
     const baseU16Bytes = align4((keyCount + (rowCount * 3)) * 2);
+    const baseAndHeaderBytes = 16 + 32 + align4(keyBytesLength) + baseU16Bytes + (rowCount * 4) + 32;
+    if (omitDerived) {
+        // Reserve a second base-columns slab for raw delta staging while
+        // omitting the unused v7 derived section for v9 OMIT_DERIVED chunks.
+        let capacity = baseAndHeaderBytes + baseU16Bytes + (rowCount * 4) + 32;
+        if (keyBytesLength >= 256 * 1024 && keyCount >= 64) {
+            const sortedFcMaxKeys = Math.min(keyCount, Math.floor(keyBytesLength / 14));
+            if (sortedFcMaxKeys >= 64) {
+                const maxSortedFcBuckets = Math.min(sortedFcMaxKeys, 4096, (2 * Math.floor(keyBytesLength / 65536)) + 8);
+                const sortedFcTempBytes = (sortedFcMaxKeys * 8) + align4(sortedFcMaxKeys * 2) + 12;
+                const sortedFcBucketTablesBytes = align4((maxSortedFcBuckets + 1) * 2) + ((maxSortedFcBuckets + 1) * 8);
+                const sortedFcPayloadBytes = align4(keyBytesLength + (sortedFcMaxKeys * 4));
+                const sortedFcFirstKeysHeadroom = align4(Math.min(keyBytesLength, maxSortedFcBuckets * 1024));
+                const sortedFcDeltaColsBytes = align4(rowCount * 6) + (rowCount * 4);
+                const sortedFcCapacity = 64 + sortedFcBucketTablesBytes + sortedFcPayloadBytes + sortedFcFirstKeysHeadroom + sortedFcDeltaColsBytes + sortedFcTempBytes;
+                if (sortedFcCapacity > capacity) { capacity = sortedFcCapacity; }
+            }
+        }
+        return capacity;
+    }
     const derivedU16Count =
         keySlotCount + keyCount +
         (keyCount + 1) + rowCount +
         (keyCount + 1) + rowCount +
         sequenceSlotCount + rowCount +
         (rowCount + 1) + rowCount;
-    return 16 + 32 + align4(keyBytesLength) + baseU16Bytes + (rowCount * 4) + 32 + align4(derivedU16Count * 2);
+    return baseAndHeaderBytes + align4(derivedU16Count * 2);
 }
 
 /**
@@ -1801,17 +1986,18 @@ function getNativeSegmentKeyBytesCapacity(plan, rowCount) {
  * @param {number} keyCapacity
  * @param {number} keyBytesCapacity
  * @param {((size: number, label: string) => number)|null} [allocator=null]
+ * @param {{skipReadingEquals?: boolean, skipSequenceValues?: boolean, omitDerived?: boolean}|null} [options=null]
  * @returns {{outputPtr: number, outputCapacity: number, readingEqualsPtr: number, sequenceValuesPtr: number, sequenceKeysPtr: number, sequenceKeyByRowPtr: number, sequenceSlotsPtr: number, sequenceSlotsCount: number}}
  */
-function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytesCapacity, allocator = null) {
+function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytesCapacity, allocator = null, options = null) {
     const alloc = allocator ?? ((/** @type {number} */ size, /** @type {string} */ label) => allocateWasmBuffer(wasm, size, label));
     const sequenceSlotsCount = getSequenceInternSlotCount(rowCapacity);
-    const outputCapacity = getNativeLookupIndexCapacity(rowCapacity, keyCapacity, keyBytesCapacity);
+    const outputCapacity = getNativeLookupIndexCapacity(rowCapacity, keyCapacity, keyBytesCapacity, options?.omitDerived);
     return {
         outputPtr: alloc(outputCapacity, 'term lookup index output'),
         outputCapacity,
-        readingEqualsPtr: alloc(rowCapacity, 'term lookup reading equality'),
-        sequenceValuesPtr: alloc(rowCapacity * 4, 'term lookup sequence values'),
+        readingEqualsPtr: options?.skipReadingEquals === true ? 0 : alloc(rowCapacity, 'term lookup reading equality'),
+        sequenceValuesPtr: options?.skipSequenceValues === true ? 0 : alloc(rowCapacity * 4, 'term lookup sequence values'),
         sequenceKeysPtr: alloc(rowCapacity * 4, 'term lookup sequence keys'),
         sequenceKeyByRowPtr: alloc(rowCapacity * 2, 'term lookup sequence row keys'),
         sequenceSlotsPtr: alloc(sequenceSlotsCount * 2, 'term lookup sequence slots'),
@@ -1826,7 +2012,7 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {Int32Array|Float64Array} sequenceList
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
- * @param {((content: Uint8Array, dictName: string|null) => Uint8Array)|null} [compressLookupKeys=null]
+ * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @returns {Uint8Array|null}
  */
 function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null) {
@@ -1848,6 +2034,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     }
     let readingEqualsPtr = readingEqualsExpressionList.byteOffset;
     if (readingEqualsExpressionList.buffer !== memory) {
+        if (scratch.readingEqualsPtr === 0) { return null; }
         new Uint8Array(memory, scratch.readingEqualsPtr, rowCount).set(
             readingEqualsExpressionList.subarray(0, rowCount),
         );
@@ -1855,13 +2042,199 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     }
     let sequenceValuesPtr = sequenceList.byteOffset;
     if (sequenceList.buffer !== memory) {
+        if (scratch.sequenceValuesPtr === 0) { return null; }
         new Int32Array(memory, scratch.sequenceValuesPtr, rowCount).set(sequenceList.subarray(0, rowCount));
         sequenceValuesPtr = scratch.sequenceValuesPtr;
     }
     const useZstdKeys = typeof compressLookupKeys === 'function' && plan.stringsBuffer.byteLength >= 4096;
     const useZstdBaseColumns = typeof compressLookupKeys === 'function' && rowCount >= 512;
+    const hashSection = wasm.hash_term_lookup_index_section;
+    if (
+        useZstdKeys &&
+        useZstdBaseColumns &&
+        typeof wasm.prepare_sorted_fc_term_lookup_keys === 'function' &&
+        plan.stringLengths.length >= 64 &&
+        plan.stringsBuffer.byteLength >= 256 * 1024 &&
+        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 14
+    ) {
+        let isUniformSequence = true;
+        const firstSeq = sequenceList[0];
+        for (let r = 1; r < rowCount; ++r) {
+            if (sequenceList[r] !== firstSeq) {
+                isUniformSequence = false;
+                break;
+            }
+        }
+        if (
+            isUniformSequence ||
+            (plan.stringsBuffer.byteLength >= 512 * 1024 && plan.stringsBuffer.byteLength >= plan.stringLengths.length * 24)
+        ) {
+            const keyCount = plan.stringLengths.length;
+            const keyBytesLength = plan.stringsBuffer.byteLength;
+            const bucketTargetBytes = 114688;
+            const sortedFcZstdLevel = 1;
+            const prepStatus = wasm.prepare_sorted_fc_term_lookup_keys(
+                plan.stringsBuffer.byteOffset,
+                keyBytesLength,
+                plan.stringLengths.byteOffset,
+                plan.stringOffsets.byteOffset,
+                keyCount,
+                plan.expressionIndexes.byteOffset,
+                plan.readingIndexes.byteOffset,
+                readingEqualsPtr,
+                sequenceValuesPtr,
+                rowCount,
+                bucketTargetBytes,
+                scratch.outputPtr,
+                scratch.outputCapacity,
+                scratch.sequenceKeysPtr,
+                scratch.sequenceKeyByRowPtr,
+                scratch.sequenceSlotsPtr,
+                scratch.sequenceSlotsCount,
+            );
+            if (prepStatus === 1) {
+                const compressFn = /** @type {(content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array} */ (compressLookupKeys);
+                const mem = wasm.memory.buffer;
+                const info = new Uint32Array(mem, scratch.outputPtr, 16);
+                const v9Flags = info[0];
+                const sequenceKeyCount = info[1];
+                const readingPostingCount = info[2];
+                const bucketCount = info[3];
+                const bucketFirstKeyIdsOff = info[4];
+                const bucketFirstKeyByteOffsetsOff = info[5];
+                const bucketRawOffsetsOff = info[6];
+                const firstKeysBytesOff = info[7];
+                const firstKeysBytesLen = info[8];
+                const fcBytesOff = info[9];
+                const deltaColsOff = info[11];
+                const deltaColsLen = info[12];
+                /** @type {Uint8Array[]|null} */
+                let compBuckets = new Array(bucketCount);
+                /** @type {Uint8Array|null} */
+                let zstdColsBytes = null;
+                let totalCompBucketBytes = 0;
+                try {
+                    const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
+                    for (let b = 0; b < bucketCount; ++b) {
+                        const rStart = rawOffsets[b];
+                        const rEnd = rawOffsets[b + 1];
+                        const comp = compressFn(new Uint8Array(mem, scratch.outputPtr + fcBytesOff + rStart, rEnd - rStart), null, sortedFcZstdLevel);
+                        if (comp.byteLength === 0) {
+                            compBuckets = null;
+                            break;
+                        }
+                        compBuckets[b] = comp;
+                        totalCompBucketBytes += comp.byteLength;
+                    }
+                    if (compBuckets !== null) {
+                        const deltaColsView = new Uint8Array(mem, scratch.outputPtr + deltaColsOff, deltaColsLen);
+                        const compressedCols = compressFn(deltaColsView, null, sortedFcZstdLevel);
+                        if (
+                            compressedCols.byteLength > 0 &&
+                            compressedCols.byteLength + 68 < deltaColsLen &&
+                            (compressedCols.byteLength + 4) * 10 <= deltaColsLen * 9
+                        ) {
+                            zstdColsBytes = compressedCols;
+                        }
+                    }
+                } catch (_) {
+                    compBuckets = null;
+                    zstdColsBytes = null;
+                }
+                if (compBuckets !== null && zstdColsBytes !== null) {
+                    const idsBytes = ((bucketCount + 1) * 2 + 3) & ~3;
+                    const fkOffBytes = (bucketCount + 1) * 4;
+                    const compOffBytes = (bucketCount + 1) * 4;
+                    const rawLenBytes = bucketCount * 4;
+                    const alignedFirstKeysBytes = (firstKeysBytesLen + 3) & ~3;
+                    const storedKeyBytesLen = 8 + idsBytes + fkOffBytes + compOffBytes + rawLenBytes + alignedFirstKeysBytes + totalCompBucketBytes;
+                    const alignedStoredKeyBytes = (storedKeyBytesLen + 3) & ~3;
+                    const alignedZstdCols = (zstdColsBytes.byteLength + 3) & ~3;
+                    const newBaseLength = 32 + alignedStoredKeyBytes + 4 + alignedZstdCols;
+                    const totalLength = 16 + newBaseLength;
+                    if (storedKeyBytesLen < keyBytesLength && totalLength <= scratch.outputCapacity) {
+                    // Snapshot small directory tables before assembling the final container in scratch.outputPtr.
+                        const firstKeyIdsCopy = new Uint16Array(new Uint16Array(mem, scratch.outputPtr + bucketFirstKeyIdsOff, bucketCount + 1));
+                        const fkByteOffsetsCopy = new Uint32Array(new Uint32Array(mem, scratch.outputPtr + bucketFirstKeyByteOffsetsOff, bucketCount + 1));
+                        const rawOffsetsView = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
+                        const rawLengthsCopy = new Uint32Array(bucketCount);
+                        for (let b = 0; b < bucketCount; ++b) {
+                            rawLengthsCopy[b] = rawOffsetsView[b + 1] - rawOffsetsView[b];
+                        }
+                        const firstKeysCopy = new Uint8Array(new Uint8Array(mem, scratch.outputPtr + firstKeysBytesOff, firstKeysBytesLen));
+
+                        const outView = new Uint8Array(mem, scratch.outputPtr, totalLength);
+                        const outDv = new DataView(mem, scratch.outputPtr, totalLength);
+                        outDv.setUint32(0, 0x37494c4d, true);
+                        outDv.setUint32(4, 9, true);
+                        outDv.setUint32(8, newBaseLength, true);
+                        outDv.setUint32(12, 0, true);
+                        outDv.setUint32(16 + 0, rowCount, true);
+                        outDv.setUint32(16 + 4, keyCount, true);
+                        outDv.setUint32(16 + 8, keyBytesLength, true);
+                        outDv.setUint32(16 + 12, 9, true);
+                        outDv.setUint32(16 + 16, sequenceKeyCount, true);
+                        outDv.setUint32(16 + 20, readingPostingCount, true);
+                        outDv.setUint32(16 + 24, v9Flags | 128 | 256 | 512, true);
+                        outDv.setUint32(16 + 28, storedKeyBytesLen, true);
+
+                        let pos = 48;
+                        outDv.setUint32(pos, bucketCount, true);
+                        outDv.setUint32(pos + 4, firstKeysBytesLen, true);
+                        pos += 8;
+                        new Uint16Array(mem, scratch.outputPtr + pos, bucketCount + 1).set(firstKeyIdsCopy);
+                        if (idsBytes > (bucketCount + 1) * 2) {
+                            outView.fill(0, pos + (bucketCount + 1) * 2, pos + idsBytes);
+                        }
+                        pos += idsBytes;
+                        new Uint32Array(mem, scratch.outputPtr + pos, bucketCount + 1).set(fkByteOffsetsCopy);
+                        pos += fkOffBytes;
+                        const compOffsView = new Uint32Array(mem, scratch.outputPtr + pos, bucketCount + 1);
+                        let compCursor = 0;
+                        for (let b = 0; b < bucketCount; ++b) {
+                            compOffsView[b] = compCursor;
+                            compCursor += compBuckets[b].byteLength;
+                        }
+                        compOffsView[bucketCount] = compCursor;
+                        pos += compOffBytes;
+                        new Uint32Array(mem, scratch.outputPtr + pos, bucketCount).set(rawLengthsCopy);
+                        pos += rawLenBytes;
+                        outView.set(firstKeysCopy, pos);
+                        if (alignedFirstKeysBytes > firstKeysBytesLen) {
+                            outView.fill(0, pos + firstKeysBytesLen, pos + alignedFirstKeysBytes);
+                        }
+                        pos += alignedFirstKeysBytes;
+                        for (let b = 0; b < bucketCount; ++b) {
+                            outView.set(compBuckets[b], pos);
+                            pos += compBuckets[b].byteLength;
+                        }
+                        if (48 + alignedStoredKeyBytes > pos) {
+                            outView.fill(0, pos, 48 + alignedStoredKeyBytes);
+                        }
+                        const colsOff = 48 + alignedStoredKeyBytes;
+                        outDv.setUint32(colsOff, zstdColsBytes.byteLength, true);
+                        outView.set(zstdColsBytes, colsOff + 4);
+                        if (alignedZstdCols > zstdColsBytes.byteLength) {
+                            outView.fill(0, colsOff + 4 + zstdColsBytes.byteLength, colsOff + 4 + alignedZstdCols);
+                        }
+                        const zstdBytes = new Uint8Array(outView);
+                        if (typeof hashSection === 'function') {
+                            const baseHash = hashSection(scratch.outputPtr + 16, newBaseLength) >>> 0;
+                            rememberNativeTermLookupEncoding(zstdBytes, {
+                                baseLength: newBaseLength,
+                                derivedLength: 0,
+                                baseHash,
+                                derivedHash: 0,
+                            });
+                        }
+                        return zstdBytes;
+                    }
+                }
+            }
+        }
+    }
     const encodedRowCount = (rowCount | (useZstdKeys ? 0x80000000 : 0) | (useZstdBaseColumns ? 0x40000000 : 0)) >>> 0;
-    const length = wasm.encode_term_lookup_index(
+    let length = wasm.encode_term_lookup_index(
         plan.stringsBuffer.byteOffset,
         plan.stringsBuffer.byteLength,
         plan.stringLengths.byteOffset,
@@ -1881,40 +2254,170 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         scratch.sequenceSlotsCount,
     );
     if (length <= 0) { return null; }
-    const emitted = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length);
-    const hashSection = wasm.hash_term_lookup_index_section;
+    let emitted = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length);
     if (useZstdKeys || useZstdBaseColumns) {
-        /** @type {Uint8Array|null} */
-        let rawDeltaBaseColumns = null;
-        if (useZstdBaseColumns && length >= 48) {
-            const view = new DataView(emitted.buffer, emitted.byteOffset, 48);
-            const formatVersion = view.getUint32(4, true);
-            const baseLength = view.getUint32(8, true);
-            const derivedLength = view.getUint32(12, true);
-            const v9Flags = view.getUint32(16 + 24, true);
+        const headerView = length >= 48 ? new DataView(emitted.buffer, emitted.byteOffset, 48) : null;
+        const formatVersion = headerView !== null ? headerView.getUint32(4, true) : 0;
+        const declaredBaseLength = headerView !== null ? headerView.getUint32(8, true) : 0;
+        const derivedLength = headerView !== null ? headerView.getUint32(12, true) : 0;
+        const keyBytesLength = headerView !== null ? headerView.getUint32(16 + 8, true) : 0;
+        const v9Flags = headerView !== null ? headerView.getUint32(16 + 24, true) : 0;
+        const alignedRawKeyBytes = (keyBytesLength + 3) & ~3;
+        const expectedCompactColsLen = declaredBaseLength - (32 + alignedRawKeyBytes);
+        const isCompactZstdPrepack = (
+            useZstdKeys &&
+            useZstdBaseColumns &&
+            headerView !== null &&
+            formatVersion === 9 &&
+            derivedLength === 0 &&
+            (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0 &&
+            (v9Flags & (V9_FLAG_LZ4_KEYS | V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS)) === 0 &&
+            keyBytesLength === plan.stringsBuffer.byteLength &&
+            expectedCompactColsLen >= 4096 &&
+            length === 48 + expectedCompactColsLen &&
+            16 + declaredBaseLength > length
+        );
+        if (isCompactZstdPrepack) {
+            const compressFn = /** @type {(content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array} */ (compressLookupKeys);
+            /** @type {Uint8Array|null} */
+            let zstdKeyBytes = null;
+            /** @type {Uint8Array|null} */
+            let zstdColsBytes = null;
+            try {
+                const keyLevel = keyBytesLength <= 768 * 1024 ? 5 : 3;
+                const compressedKeys = compressFn(plan.stringsBuffer, null, keyLevel);
+                if (
+                    compressedKeys.byteLength > 0 &&
+                    compressedKeys.byteLength < keyBytesLength &&
+                    ((compressedKeys.byteLength + 3) & ~3) < alignedRawKeyBytes
+                ) {
+                    zstdKeyBytes = compressedKeys;
+                }
+                const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
+                const colsLevel = expectedCompactColsLen <= 768 * 1024 ? 5 : 3;
+                const compressedCols = compressFn(deltaColsView, null, colsLevel);
+                if (
+                    compressedCols.byteLength > 0 &&
+                    compressedCols.byteLength + 68 < expectedCompactColsLen &&
+                    (compressedCols.byteLength + 4) * 10 <= expectedCompactColsLen * 9
+                ) {
+                    zstdColsBytes = compressedCols;
+                }
+            } catch (_) {
+                zstdKeyBytes = null;
+                zstdColsBytes = null;
+            }
+            if (zstdKeyBytes !== null && zstdColsBytes !== null) {
+                const alignedZstdKeys = (zstdKeyBytes.byteLength + 3) & ~3;
+                const alignedZstdCols = (zstdColsBytes.byteLength + 3) & ~3;
+                const newBaseLength = 32 + alignedZstdKeys + 4 + alignedZstdCols;
+                const totalLength = 16 + newBaseLength;
+                if (totalLength <= scratch.outputCapacity) {
+                    const outView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, totalLength);
+                    const outDv = new DataView(wasm.memory.buffer, scratch.outputPtr, totalLength);
+                    outDv.setUint32(8, newBaseLength, true);
+                    outDv.setUint32(16 + 24, v9Flags | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS, true);
+                    outDv.setUint32(16 + 28, zstdKeyBytes.byteLength, true);
+                    outView.set(zstdKeyBytes, 48);
+                    if (alignedZstdKeys > zstdKeyBytes.byteLength) {
+                        outView.fill(0, 48 + zstdKeyBytes.byteLength, 48 + alignedZstdKeys);
+                    }
+                    const colsOff = 48 + alignedZstdKeys;
+                    outDv.setUint32(colsOff, zstdColsBytes.byteLength, true);
+                    outView.set(zstdColsBytes, colsOff + 4);
+                    if (alignedZstdCols > zstdColsBytes.byteLength) {
+                        outView.fill(0, colsOff + 4 + zstdColsBytes.byteLength, colsOff + 4 + alignedZstdCols);
+                    }
+                    const zstdBytes = new Uint8Array(outView);
+                    if (typeof hashSection === 'function') {
+                        const baseHash = hashSection(scratch.outputPtr + 16, newBaseLength) >>> 0;
+                        rememberNativeTermLookupEncoding(zstdBytes, {
+                            baseLength: newBaseLength,
+                            derivedLength: 0,
+                            baseHash,
+                            derivedHash: 0,
+                        });
+                    }
+                    return zstdBytes;
+                }
+            }
+            // Rare fallback when either Zstd section does not shrink: re-encode with native LZ4.
+            length = wasm.encode_term_lookup_index(
+                plan.stringsBuffer.byteOffset,
+                plan.stringsBuffer.byteLength,
+                plan.stringLengths.byteOffset,
+                plan.stringOffsets.byteOffset,
+                /** @type {Uint32Array} */ (plan.stringHashes).byteOffset,
+                plan.stringLengths.length,
+                plan.expressionIndexes.byteOffset,
+                plan.readingIndexes.byteOffset,
+                readingEqualsPtr,
+                sequenceValuesPtr,
+                rowCount,
+                scratch.outputPtr,
+                scratch.outputCapacity,
+                scratch.sequenceKeysPtr,
+                scratch.sequenceKeyByRowPtr,
+                scratch.sequenceSlotsPtr,
+                scratch.sequenceSlotsCount,
+            );
+            if (length <= 0) { return null; }
+            emitted = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length);
+        } else {
+            /** @type {Uint8Array|null} */
+            let rawDeltaBaseColumns = null;
             if (
+                useZstdBaseColumns &&
+                headerView !== null &&
                 formatVersion === 9 &&
                 derivedLength === 0 &&
-                (v9Flags & 32) !== 0 &&
-                (v9Flags & (64 | 256)) === 0
+                (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0 &&
+                (v9Flags & (V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_BASE_COLUMNS)) === 0
             ) {
-                const storedKeyBytesLength = (v9Flags & (16 | 128)) !== 0 ? view.getUint32(16 + 28, true) : view.getUint32(16 + 8, true);
+                const storedKeyBytesLength = (v9Flags & (V9_FLAG_LZ4_KEYS | V9_FLAG_ZSTD_KEYS)) !== 0 ? headerView.getUint32(16 + 28, true) : keyBytesLength;
                 const alignedKeyBytesLength = (storedKeyBytesLength + 3) & ~3;
-                const rawColsLen = baseLength - (32 + alignedKeyBytesLength);
+                const rawColsLen = declaredBaseLength - (32 + alignedKeyBytesLength);
                 if (rawColsLen >= 4096 && scratch.outputCapacity - length >= rawColsLen) {
                     rawDeltaBaseColumns = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + length, rawColsLen);
                 }
             }
-        }
-        const zstdBytes = recompressTermLookupIndexKeysWithZstd(
-            emitted,
-            plan.stringsBuffer,
-            /** @type {(content: Uint8Array, dictName: string|null) => Uint8Array} */ (compressLookupKeys),
-            typeof hashSection === 'function',
-            rawDeltaBaseColumns,
-        );
-        if (zstdBytes !== null) {
-            return zstdBytes;
+            const zstdBytes = recompressTermLookupIndexKeysWithZstd(
+                emitted,
+                plan.stringsBuffer,
+                /** @type {(content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array} */ (compressLookupKeys),
+                false,
+                rawDeltaBaseColumns,
+            );
+            if (zstdBytes !== null) {
+                if (typeof hashSection === 'function') {
+                    const {base, derived} = splitPersistedTermLookupIndex(zstdBytes);
+                    if (base.byteLength <= scratch.outputCapacity && derived.byteLength <= scratch.outputCapacity) {
+                        new Uint8Array(wasm.memory.buffer, scratch.outputPtr, base.byteLength).set(base);
+                        const baseHash = hashSection(scratch.outputPtr, base.byteLength) >>> 0;
+                        let derivedHash = 0;
+                        if (derived.byteLength > 0) {
+                            new Uint8Array(wasm.memory.buffer, scratch.outputPtr, derived.byteLength).set(derived);
+                            derivedHash = hashSection(scratch.outputPtr, derived.byteLength) >>> 0;
+                        }
+                        rememberNativeTermLookupEncoding(zstdBytes, {
+                            baseLength: base.byteLength,
+                            derivedLength: derived.byteLength,
+                            baseHash,
+                            derivedHash,
+                        });
+                    } else {
+                        const fallback = recompressTermLookupIndexKeysWithZstd(
+                            emitted,
+                            plan.stringsBuffer,
+                            /** @type {(content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array} */ (compressLookupKeys),
+                            true,
+                            rawDeltaBaseColumns,
+                        );
+                        if (fallback !== null) { return fallback; }
+                    }
+                }
+                return zstdBytes;
+            }
         }
     }
     const bytes = new Uint8Array(emitted);
@@ -1967,7 +2470,7 @@ allocator(n, 'segmented lookup compaction'));
  * @param {ReturnType<typeof createNativeLookupCompactionScratch>} scratch
  * @param {boolean} [omitPlanStrings=false]
  * @param {boolean} [prepareLookupRoute=false]
- * @param {((content: Uint8Array, dictName: string|null) => Uint8Array)|null} [compressLookupKeys=null]
+ * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @returns {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|null}
  */
 function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, indexScratch, scratch, omitPlanStrings = false, prepareLookupRoute = false, compressLookupKeys = null) {
@@ -2028,7 +2531,7 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             const omitDerived = bytes.byteLength >= 16 &&
             new DataView(bytes.buffer, bytes.byteOffset + 12, 4).getUint32(0, true) === 0
             const routeFilter = (prepareLookupRoute || omitDerived) ?
-                buildTermLookupFilter(runPlan.stringHashes) :
+                (buildTermLookupFilterNative(wasm, runPlan.stringHashes, indexScratch.outputPtr, indexScratch.outputCapacity) ?? buildTermLookupFilter(runPlan.stringHashes)) :
                 null
             indexes.set(`${start}:${rows}`, {
                 bytes,
@@ -2555,12 +3058,18 @@ null :
             if (segmentedLookup && retiredScratch === null) {
                 throw new TermBankWasmResourceError('Retired parser workspace is unavailable');
             }
+            const tailChunkRows = !segmentedLookup && rowCount > normalizedChunkSize ? (rowCount % normalizedChunkSize) : 0;
             nativeLookupIndexScratch = createNativeLookupIndexScratch(
                 parsed.wasm,
                 nativeLookupRowCapacity,
                 nativeLookupKeyCapacity,
                 maxNativeChunkStringBytes,
                 allocator,
+                {
+                    skipReadingEquals: fusedPlanLayout !== null,
+                    skipSequenceValues: fusedPlanLayout !== null,
+                    omitDerived: nativeLookupRowCapacity >= 512 && (tailChunkRows === 0 || tailChunkRows >= 512),
+                },
             );
             if (segmentedLookup && fusedPlanLayout !== null) {
                 nativeCompactionScratch = createNativeLookupCompactionScratch(
@@ -2751,7 +3260,37 @@ null :
                 );
                 let batchProjectionComplete = false;
                 if (canBatchProject && parsed.wasm !== null) {
-                    const mCount = fusedMedia.rows.length;
+                    /** @type {number[]|Uint32Array} */
+                    let mediaRowsToProject = fusedMedia.rows;
+                    let dedupFailed = false;
+                    if (
+                        contentUniqueIndexes.length >= rowCount &&
+                        parsed.contentUniqueCount > 0 &&
+                        parsed.contentUniqueCount <= rowCount
+                    ) {
+                        const seenUniqueMedia = new Uint8Array(parsed.contentUniqueCount);
+                        const dedupRows = new Uint32Array(fusedMedia.rows.length);
+                        let dedupCount = 0;
+                        for (let mi = 0; mi < fusedMedia.rows.length; ++mi) {
+                            const rIdx = fusedMedia.rows[mi];
+                            const uIdx = contentUniqueIndexes[rIdx];
+                            if (uIdx < parsed.contentUniqueCount) {
+                                if (seenUniqueMedia[uIdx] === 1) {
+                                    if (contentMetas[rIdx * CONTENT_META_U32_FIELDS + 1] === 0) {
+                                        dedupFailed = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                seenUniqueMedia[uIdx] = 1;
+                            }
+                            dedupRows[dedupCount++] = rIdx;
+                        }
+                        if (!dedupFailed && dedupCount < fusedMedia.rows.length) {
+                            mediaRowsToProject = dedupRows.subarray(0, dedupCount);
+                        }
+                    }
+                    const mCount = mediaRowsToProject.length;
                     const rowsPtr = /** @type {() => number} */ (parsed.wasm.get_media_batch_rows_ptr)();
                     const spansPtr = /** @type {() => number} */ (parsed.wasm.get_media_batch_spans_ptr)();
                     const batchProject = /** @type {NonNullable<TermBankWasmExports['project_glossary_image_paths_batch']>} */ (parsed.wasm.project_glossary_image_paths_batch);
@@ -2761,92 +3300,140 @@ null :
                     const projectedPathEnds = new Uint32Array(mCount);
                     /** @type {string[]} */
                     const projectedPaths = [];
-                    /** @type {Set<string>|null} */
-                    const seenPaths = mCount > 1 ? new Set() : null;
+                    /** @type {Set<string>} */
+                    const seenPaths = new Set();
                     let projectedCount = 0;
                     let diagByteLen = 0;
-                    let failed = false;
+                    let failed = dedupFailed;
                     for (let base = 0; base < mCount && !failed; base += 4096) {
                         const batchLen = Math.min(4096, mCount - base);
                         for (let bi = 0; bi < batchLen; ++bi) {
-                            batchRowsView[bi] = fusedMedia.rows[base + bi];
+                            batchRowsView[bi] = mediaRowsToProject[base + bi];
                         }
                         if (batchProject(parsed.jsonPtr, parsed.jsonLength, parsed.metasPtr, rowCount, rowsPtr, batchLen, spansPtr) !== 1) {
                             failed = true;
                             break;
                         }
                         let totalPathBytes = 0;
+                        let unescapedCount = 0;
                         for (let bi = 0; bi < batchLen; ++bi) {
                             const spanLenFlags = batchSpansView[bi * 2 + 1];
-                            if ((spanLenFlags & 0x80000000) === 0) {
+                            if (spanLenFlags === 0x40000000) { continue; }
+                            if (spanLenFlags === 0x20000000) {
                                 failed = true;
                                 break;
                             }
-                            const rawLen = spanLenFlags & 0x7fffffff;
-                            if (rawLen < 3) {
-                                failed = true;
-                                break;
-                            }
-                            totalPathBytes += (rawLen - 2) + 1;
-                        }
-                        if (failed) { break; }
-                        const packedPaths = new Uint8Array(totalPathBytes);
-                        let packedCursor = 0;
-                        for (let bi = 0; bi < batchLen; ++bi) {
-                            const spanStart = batchSpansView[bi * 2];
-                            const innerLen = (batchSpansView[bi * 2 + 1] & 0x7fffffff) - 2;
-                            const innerStart = spanStart + 1;
-                            for (let k = 0; k < innerLen; ++k) {
-                                const b = source[innerStart + k];
-                                if (b === 0) {
+                            if ((spanLenFlags & 0x80000000) !== 0) {
+                                const rawLen = spanLenFlags & 0x7fffffff;
+                                if (rawLen < 3) {
                                     failed = true;
                                     break;
                                 }
-                                packedPaths[packedCursor++] = b;
+                                totalPathBytes += (rawLen - 2) + 1;
+                                ++unescapedCount;
                             }
-                            if (failed) { break; }
-                            packedPaths[packedCursor++] = 0;
                         }
                         if (failed) { break; }
-                        const decodedPaths = glossaryJsonDecoder.decode(packedPaths.subarray(0, packedCursor > 0 ? packedCursor - 1 : 0)).split('\0');
-                        if (decodedPaths.length !== batchLen) {
-                            failed = true;
-                            break;
+                        /** @type {string[]|null} */
+                        let decodedPaths = null;
+                        if (unescapedCount > 0) {
+                            const packedPaths = new Uint8Array(totalPathBytes);
+                            let packedCursor = 0;
+                            for (let bi = 0; bi < batchLen; ++bi) {
+                                const spanLenFlags = batchSpansView[bi * 2 + 1];
+                                if ((spanLenFlags & 0x80000000) === 0) { continue; }
+                                const spanStart = batchSpansView[bi * 2];
+                                const innerLen = (spanLenFlags & 0x7fffffff) - 2;
+                                const innerStart = spanStart + 1;
+                                if (innerLen <= 64) {
+                                    for (let k = 0; k < innerLen; ++k) {
+                                        const b = source[innerStart + k];
+                                        if (b === 0) {
+                                            failed = true;
+                                            break;
+                                        }
+                                        packedPaths[packedCursor++] = b;
+                                    }
+                                    if (failed) { break; }
+                                } else {
+                                    const sub = source.subarray(innerStart, innerStart + innerLen);
+                                    if (sub.includes(0)) {
+                                        failed = true;
+                                        break;
+                                    }
+                                    packedPaths.set(sub, packedCursor);
+                                    packedCursor += innerLen;
+                                }
+                                packedPaths[packedCursor++] = 0;
+                            }
+                            if (failed) { break; }
+                            decodedPaths = textDecoder.decode(packedPaths.subarray(0, packedCursor > 0 ? packedCursor - 1 : 0)).split('\0');
+                            if (decodedPaths.length !== unescapedCount) {
+                                failed = true;
+                                break;
+                            }
                         }
+                        let unescapedIdx = 0;
                         for (let bi = 0; bi < batchLen; ++bi) {
-                            const rowIndex = fusedMedia.rows[base + bi];
+                            const spanLenFlags = batchSpansView[bi * 2 + 1];
+                            if (spanLenFlags === 0x40000000) { continue; }
+                            const rowIndex = mediaRowsToProject[base + bi];
                             const c = rowIndex * CONTENT_META_U32_FIELDS;
                             if (contentMetas[c + 1] === 0) {
                                 failed = true;
                                 break;
                             }
-                            const o = rowIndex * META_U32_FIELDS;
                             const eKey = fExprIdx[rowIndex];
                             const eLen = fLengths[eKey];
                             const rEq = fReadEq[rowIndex] === 1;
                             const rKey = rEq ? eKey : fReadIdx[rowIndex];
                             const rLen = rEq ? eLen : fLengths[rKey];
-                            if (metas[o + 1] !== eLen + 2 || (!rEq && metas[o + 3] !== rLen + 2)) {
-                                failed = true;
-                                break;
-                            }
-                            const path = decodedPaths[bi];
-                            if (getImageMediaTypeFromFileName(path) === null) {
-                                failed = true;
-                                break;
-                            }
-                            if (seenPaths !== null) {
+                            if ((spanLenFlags & 0x80000000) !== 0 || (spanLenFlags >= 3 && spanLenFlags < 0x20000000)) {
+                                const path = (spanLenFlags & 0x80000000) !== 0 ?
+                                    /** @type {string[]} */ (decodedPaths)[unescapedIdx++] :
+                                    decodeJsonStringToken(source, batchSpansView[bi * 2], spanLenFlags);
+                                if (getImageMediaTypeFromFileName(path) === null) {
+                                    failed = true;
+                                    break;
+                                }
                                 if (seenPaths.has(path)) { continue; }
                                 seenPaths.add(path);
+                                projectedRowIndexes[projectedCount] = rowIndex;
+                                projectedPaths.push(path);
+                                projectedPathEnds[projectedCount] = projectedPaths.length;
+                                diagByteLen += eLen + (rEq ? 0 : rLen);
+                                ++projectedCount;
+                            } else {
+                                const o = rowIndex * META_U32_FIELDS;
+                                const gStart = metas[o + 9];
+                                const gLen = metas[o + 10];
+                                const glossarySlice = source.subarray(gStart, gStart + gLen);
+                                const rowPaths = tryCollectStrictGlossaryImagePaths(glossaryJsonDecoder.decode(
+                                    glossarySlice.buffer instanceof ArrayBuffer ? glossarySlice : new Uint8Array(glossarySlice),
+                                ));
+                                if (rowPaths === null || rowPaths.length === 0) {
+                                    failed = true;
+                                    break;
+                                }
+                                let addedAny = false;
+                                for (const p of rowPaths) {
+                                    if (seenPaths.has(p)) { continue; }
+                                    seenPaths.add(p);
+                                    projectedPaths.push(p);
+                                    addedAny = true;
+                                }
+                                if (addedAny) {
+                                    projectedRowIndexes[projectedCount] = rowIndex;
+                                    projectedPathEnds[projectedCount] = projectedPaths.length;
+                                    diagByteLen += eLen + (rEq ? 0 : rLen);
+                                    ++projectedCount;
+                                }
                             }
-                            projectedRowIndexes[projectedCount] = rowIndex;
-                            projectedPaths.push(path);
-                            projectedPathEnds[projectedCount] = projectedPaths.length;
-                            diagByteLen += eLen + (rEq ? 0 : rLen);
-                            ++projectedCount;
                         }
                     }
-                    if (!failed && projectedCount > 0 && Number.isSafeInteger(diagByteLen) && diagByteLen <= 0xffffffff) {
+                    if (!failed && projectedCount === 0) {
+                        batchProjectionComplete = true;
+                    } else if (!failed && projectedCount > 0 && Number.isSafeInteger(diagByteLen) && diagByteLen <= 0xffffffff) {
                         const diagBytes = new Uint8Array(diagByteLen);
                         const diagSpans = new Uint32Array(projectedCount * 4);
                         let diagOffset = 0;
@@ -2856,7 +3443,11 @@ null :
                             const eOff = fOffsets[eKey];
                             const eLen = fLengths[eKey];
                             const exprOutOff = diagOffset;
-                            for (let k = 0; k < eLen; ++k) { diagBytes[diagOffset + k] = fStrings[eOff + k]; }
+                            if (eLen <= 64) {
+                                for (let k = 0; k < eLen; ++k) { diagBytes[diagOffset + k] = fStrings[eOff + k]; }
+                            } else {
+                                diagBytes.set(fStrings.subarray(eOff, eOff + eLen), diagOffset);
+                            }
                             diagOffset += eLen;
                             const rEq = fReadEq[rowIndex] === 1;
                             let readOutOff = exprOutOff;
@@ -2866,7 +3457,11 @@ null :
                                 const rOff = fOffsets[rKey];
                                 rLen = fLengths[rKey];
                                 readOutOff = diagOffset;
-                                for (let k = 0; k < rLen; ++k) { diagBytes[diagOffset + k] = fStrings[rOff + k]; }
+                                if (rLen <= 64) {
+                                    for (let k = 0; k < rLen; ++k) { diagBytes[diagOffset + k] = fStrings[rOff + k]; }
+                                } else {
+                                    diagBytes.set(fStrings.subarray(rOff, rOff + rLen), diagOffset);
+                                }
                                 diagOffset += rLen;
                             }
                             const si = pi * 4;
@@ -3147,8 +3742,13 @@ null :
                     chunk.preparedLookupIndexEncodeMs = elapsedMs;
                     nativeSegmentedLookupSegments += segments.size;
                 } else if (bytes !== null) {
+                    const omitDerived = bytes.byteLength >= 16 &&
+                    new DataView(bytes.buffer, bytes.byteOffset + 12, 4).getUint32(0, true) === 0;
+                    const routeFilter = (options.prepareLookupRoute === true || omitDerived) ?
+                        (buildTermLookupFilterNative(parsed.wasm, nativeStringPlan.stringHashes) ?? buildTermLookupFilter(nativeStringPlan.stringHashes)) :
+                        null;
                     chunk.preparedLookupIndexes = new Map([
-                        [`0:${count}`, {bytes, preinternedPlan: termRecordPreinternedPlan}],
+                        [`0:${count}`, {bytes, preinternedPlan: termRecordPreinternedPlan, ...(routeFilter !== null ? {routeFilter} : {})}],
                     ]);
                     chunk.preparedLookupIndexEncodeMs = elapsedMs;
                 } else if (nativeCompactionScratch !== null) {
@@ -3246,6 +3846,8 @@ class ParallelTermBankParserPool {
     constructor() {
         /** @type {Promise<{workers: Worker[]}>|null} */
         this._workersPromise = null;
+        /** @type {Worker[]|null} */
+        this._resolvedWorkers = null;
         /** @type {AbortController|null} */
         this._workerCreationAbortController = null;
         /** @type {number} */
@@ -3279,10 +3881,11 @@ class ParallelTermBankParserPool {
                 await this._disposeIdleWorkers();
             }
             if (disposalGeneration !== this._disposalGeneration) { return false; }
+            if (this._activeRun !== null && this._workerCount !== workerCount) { return false; }
             await this._getWorkers(workerCount, disposalGeneration);
             return disposalGeneration === this._disposalGeneration;
         } catch (_) {
-            if (disposalGeneration === this._disposalGeneration) {
+            if (disposalGeneration === this._disposalGeneration && this._activeRun === null) {
                 await this._disposeIdleWorkers();
             }
             return false;
@@ -3314,6 +3917,17 @@ class ParallelTermBankParserPool {
                 const result = await this._getWorkers(workerCount);
                 runWorkers = result.workers;
                 return result;
+            },
+            getReadyWorkers: () => {
+                if (
+                    released || owner.retired || this._activeRun !== owner ||
+                    this._disposalPromise !== null || this._disposalRequested ||
+                    this._workerCount !== workerCount || this._resolvedWorkers === null
+                ) {
+                    return null;
+                }
+                runWorkers = this._resolvedWorkers;
+                return runWorkers;
             },
             retire: (worker) => {
                 if (
@@ -3368,22 +3982,36 @@ class ParallelTermBankParserPool {
         ) {
             throw createParallelParserCancellationError();
         }
+        if (this._workersPromise !== null && this._workerCount !== workerCount) {
+            if (expectedDisposalGeneration !== null && this._activeRun !== null) {
+                throw createParallelParserCancellationError();
+            }
+            await this._terminateCurrentWorkers();
+            if (
+                expectedDisposalGeneration !== null &&
+                expectedDisposalGeneration !== this._disposalGeneration
+            ) {
+                throw createParallelParserCancellationError();
+            }
+        }
         if (this._workersPromise === null) {
             const abortController = new AbortController();
             this._workerCreationAbortController = abortController;
             this._workerCount = workerCount;
             this._workersPromise = createParallelParserWorkers(abortController, workerCount);
-        } else if (this._workerCount !== workerCount) {
-            throw new Error('Parallel term-bank parser worker capability changed while its pool was warm');
         }
         const promise = this._workersPromise;
         const abortController = this._workerCreationAbortController;
         let workers;
         try {
             workers = await promise;
+            if (this._workersPromise === promise) {
+                this._resolvedWorkers = workers.workers;
+            }
         } catch (error) {
             if (this._workersPromise === promise) {
                 this._workersPromise = null;
+                this._resolvedWorkers = null;
                 this._workerCount = 0;
                 if (this._workerCreationAbortController === abortController) {
                     this._workerCreationAbortController = null;
@@ -3406,6 +4034,11 @@ class ParallelTermBankParserPool {
             this._disposalRequested = true;
             await this._activeRun.done;
         }
+        await this._terminateCurrentWorkers();
+    }
+
+    /** @returns {Promise<void>} */
+    async _terminateCurrentWorkers() {
         if (this._disposalPromise !== null) {
             await this._disposalPromise;
             return;
@@ -3414,6 +4047,7 @@ class ParallelTermBankParserPool {
         const abortController = this._workerCreationAbortController;
         const retiredWorkers = this._retiredWorkers;
         this._workersPromise = null;
+        this._resolvedWorkers = null;
         this._workerCount = 0;
         this._workerCreationAbortController = null;
         this._retiredWorkers = new Set();
@@ -3490,6 +4124,7 @@ class ParallelTermBankPipelineRun {
             ownContentBytes: largeProjectedImport,
             experimentalNativeEscapedKeys: cloneableOptions.experimentalNativeEscapedKeys === true || largeProjectedImport,
             experimentalFusedSingleBank: allowFusedSingleBank,
+            compactStorageTarget: cloneableOptions.compactStorageTarget ?? (totalBytes <= 256 * 1024 * 1024),
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
         /** @type {Record<string, unknown>} */
@@ -3508,7 +4143,7 @@ class ParallelTermBankPipelineRun {
         this._overlapFirstCompressedGroup = overlapFirstCompressedGroup;
         /** @type {number} */
         this._pipelineGroupsPerWorker = pipelineGroupsPerWorker;
-        /** @type {Array<{promise: Promise<{chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}>, resolve: (value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}) => void}>} */
+        /** @type {Array<{promise: Promise<{chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, uncompressedOwnedContentBytes?: number, consume: (() => void)|null}>, resolve: (value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, uncompressedOwnedContentBytes?: number, consume: (() => void)|null}) => void}>} */
         this._resultSlots = [];
         /** @type {Set<() => void>} */
         this._pendingResultConsumers = new Set();
@@ -3531,9 +4166,13 @@ class ParallelTermBankPipelineRun {
         /** @type {number} */
         this._maxLeadGroups = 1;
         /** @type {number} */
+        this._fullLeadGroups = 1;
+        /** @type {number} */
         this._ownedContentBytes = 0;
         /** @type {number} */
         this._queuedOwnedContentBytes = 0;
+        /** @type {number} */
+        this._queuedUncompressedOwnedContentBytes = 0;
         /** @type {number} */
         this._peakQueuedOwnedContentBytes = 0;
         /** @type {Set<() => void>} */
@@ -3554,6 +4193,40 @@ class ParallelTermBankPipelineRun {
     startBackground() {
         if (this._backgroundPromise !== null) { return; }
         this._createSlots();
+        const launchWorkers = (/** @type {Worker[]} */ workers) => {
+            this._throwIfStopped();
+            // The compressed source path is admitted and its workers are ready.
+            // Overlap the best-effort scanner load with the first parse group.
+            if (this._overlapFirstCompressedGroup && this._options.precompressTermContentBlocks !== true && this._shouldPrecompressTermContent?.() !== true) {
+                void compileCanonicalScanModule().catch(() => {});
+            }
+            const fullLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
+            this._fullLeadGroups = fullLeadGroups;
+            const allowFullSinkLead = (
+                this._options.precompressTermContentBlocks === true &&
+                this._totalBytes <= FULL_SINK_LEAD_MAX_SOURCE_BYTES &&
+                this._shouldPrecompressTermContent?.() !== false
+            );
+            const prestartLeadGroups = Math.max(1, workers.length * (this._pipelineDoubleBuffer ? 2 : 1));
+            this._maxLeadGroups = this._onChunk === null ?
+                Math.min(fullLeadGroups, prestartLeadGroups) :
+                (allowFullSinkLead ? Math.max(fullLeadGroups, this._groups.length) : fullLeadGroups);
+            this._activateLeadSources();
+            this._initialDispatchCount = 0;
+            this._initialDispatchTarget = Math.min(workers.length, this._groups.length);
+            this._workerLoops = workers.map((worker) => this._runWorkerLoop(worker));
+            return workers;
+        };
+        const readyWorkers = this._poolLease.getReadyWorkers?.() ?? null;
+        if (readyWorkers !== null) {
+            try {
+                this._backgroundPromise = Promise.resolve(launchWorkers(readyWorkers));
+            } catch (error) {
+                this._backgroundPromise = Promise.reject(error);
+            }
+            void this._backgroundPromise.catch(() => {});
+            return;
+        }
         this._backgroundPromise = (async () => {
             // Begin just the first byte-balanced group before worker startup.
             // This overlaps bounded ZIP reads with module compilation and
@@ -3567,24 +4240,27 @@ class ParallelTermBankPipelineRun {
                 [this._poolLease.getWorkers()],
                 () => this._pipelineShouldCancel(),
             );
-            this._throwIfStopped();
-            // The compressed source path is admitted and its workers are ready.
-            // Overlap the best-effort scanner load with the first parse group.
-            if (this._overlapFirstCompressedGroup && this._options.precompressTermContentBlocks !== true && this._shouldPrecompressTermContent?.() !== true) {
-                void compileCanonicalScanModule().catch(() => {});
-            }
-            const prestartLeadGroups = Math.max(1, workers.length * (this._pipelineDoubleBuffer ? 2 : 1));
-            const fullLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
-            this._maxLeadGroups = this._onChunk === null ?
-                Math.min(fullLeadGroups, prestartLeadGroups) :
-                fullLeadGroups;
-            this._activateLeadSources();
-            this._initialDispatchCount = 0;
-            this._initialDispatchTarget = Math.min(workers.length, this._groups.length);
-            this._workerLoops = workers.map((worker) => this._runWorkerLoop(worker));
-            return workers;
+            return launchWorkers(workers);
         })();
         void this._backgroundPromise.catch(() => {});
+    }
+
+    /**
+     * Drains bounded microtasks so already-resolved Wave-1 sources post to warm
+     * parser workers before synchronous DB setup blocks the coordinator thread.
+     * Never blocks waiting on pending async I/O or cold worker startup.
+     * @returns {Promise<void>}
+     */
+    async flushInitialDispatch() {
+        for (let i = 0; i < 12; ++i) {
+            if (
+                this._failed ||
+                (this._initialDispatchTarget > 0 && this._initialDispatchCount >= this._initialDispatchTarget)
+            ) {
+                return;
+            }
+            await Promise.resolve();
+        }
     }
 
     /**
@@ -3608,8 +4284,17 @@ class ParallelTermBankPipelineRun {
             const workers = await /** @type {Promise<Worker[]>} */ (this._backgroundPromise);
             this._throwIfStopped();
             const fullLeadGroups = Math.max(1, workers.length * this._pipelineGroupsPerWorker);
-            if (this._maxLeadGroups < fullLeadGroups) {
-                this._maxLeadGroups = fullLeadGroups;
+            this._fullLeadGroups = fullLeadGroups;
+            const allowFullSinkLead = (
+                this._options.precompressTermContentBlocks === true &&
+                this._totalBytes <= FULL_SINK_LEAD_MAX_SOURCE_BYTES &&
+                this._shouldPrecompressTermContent?.() !== false
+            );
+            const targetSinkLeadGroups = allowFullSinkLead ?
+                Math.max(fullLeadGroups, this._groups.length) :
+                fullLeadGroups;
+            if (this._maxLeadGroups < targetSinkLeadGroups) {
+                this._maxLeadGroups = targetSinkLeadGroups;
                 this._activateLeadSources();
                 this._wakeLeadWaiters();
             }
@@ -3723,6 +4408,7 @@ class ParallelTermBankPipelineRun {
                         consume?.();
                         delete chunk.releaseBorrowedContent;
                         this._queuedOwnedContentBytes -= result.ownedContentBytes ?? 0;
+                        this._queuedUncompressedOwnedContentBytes -= result.uncompressedOwnedContentBytes ?? 0;
                     }
                 }
                 this._throwIfStopped();
@@ -3762,7 +4448,7 @@ class ParallelTermBankPipelineRun {
     /** Creates one ordered result slot per byte-balanced source group. */
     _createSlots() {
         this._resultSlots = this._groups.map(() => {
-            /** @type {(value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, consume: (() => void)|null}) => void} */
+            /** @type {(value: {chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, sourceBytes: number, ownedContentBytes?: number, uncompressedOwnedContentBytes?: number, consume: (() => void)|null}) => void} */
             let resolve = () => {};
             const promise = new Promise((value) => { resolve = value; });
             return {promise, resolve};
@@ -3785,7 +4471,7 @@ class ParallelTermBankPipelineRun {
                 // Stop prefetching a second queued job per worker once only one
                 // wave of groups remains so faster peers steal the tail instead
                 // of idling behind a preempted worker.
-                const tailReserve = Math.max(2, this._workerLoops.length);
+                const tailReserve = Math.min(this._workerLoops.length, Math.max(2, Math.floor(this._groups.length / 4)));
                 if (inFlight.length > 0 && this._groups.length - this._nextWorkerGroupIndex <= tailReserve) {
                     const oldest = inFlight.shift();
                     if (typeof oldest !== 'undefined') { await oldest.done; }
@@ -3822,6 +4508,9 @@ class ParallelTermBankPipelineRun {
                 ) ?
                     this._optionsWithoutPrecompress :
                     this._options;
+                if (jobOptions === this._optionsWithoutPrecompress && this._maxLeadGroups > this._fullLeadGroups) {
+                    this._maxLeadGroups = this._fullLeadGroups;
+                }
                 const jobPromise = runParallelParserJob(
                     worker,
                     groupIndex + 1,
@@ -3877,10 +4566,24 @@ class ParallelTermBankPipelineRun {
                     const ownedContentBytes = result.borrowsWorkerMemory ?
                         0 :
                         (result.chunk?.precompressedTermContent?.compressedBytes ?? result.chunk?.contentBytesBuffer?.buffer.byteLength ?? 0);
+                    const uncompressedOwnedContentBytes = (
+                        !result.borrowsWorkerMemory &&
+                        result.chunk !== null &&
+                        typeof result.chunk.precompressedTermContent !== 'object'
+                    ) ?
+                        ownedContentBytes :
+                        0;
                     this._ownedContentBytes += ownedContentBytes;
                     this._queuedOwnedContentBytes += ownedContentBytes;
+                    this._queuedUncompressedOwnedContentBytes += uncompressedOwnedContentBytes;
+                    if (
+                        this._queuedUncompressedOwnedContentBytes > FULL_SINK_LEAD_MAX_UNCOMPRESSED_QUEUED_BYTES &&
+                        this._maxLeadGroups > this._fullLeadGroups
+                    ) {
+                        this._maxLeadGroups = this._fullLeadGroups;
+                    }
                     this._peakQueuedOwnedContentBytes = Math.max(this._peakQueuedOwnedContentBytes, this._queuedOwnedContentBytes);
-                    this._resultSlots[groupIndex].resolve({...result, sourceBytes, ownedContentBytes, consume});
+                    this._resultSlots[groupIndex].resolve({...result, sourceBytes, ownedContentBytes, uncompressedOwnedContentBytes, consume});
                     return consumed;
                 };
                 if (pipelineDepth === 1) {
@@ -4127,6 +4830,19 @@ export function prestartParallelTermBankCompressedLazy(sourceLoaders, estimatedB
 }
 
 /**
+ * Flushes microtasks for an already-prestarted run so warm workers receive
+ * already-loaded Wave-1 source buffers before synchronous SQLite setup runs.
+ * @param {Array<() => Promise<CompressedTermBankSource>>|null|undefined} sourceLoaders
+ * @returns {Promise<void>}
+ */
+export async function flushPrestartedParallelTermBankDispatch(sourceLoaders) {
+    if (!Array.isArray(sourceLoaders)) { return; }
+    const entry = prestartedParallelRuns.get(sourceLoaders);
+    if (typeof entry === 'undefined') { return; }
+    await entry.run.flushInitialDispatch();
+}
+
+/**
  * Cancels an unadopted prestarted parallel term-bank run and releases its pool lease.
  * @param {Array<() => Promise<CompressedTermBankSource>>|null|undefined} sourceLoaders
  * @returns {Promise<void>}
@@ -4246,7 +4962,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         options.precompressTermContentBlocks === true &&
         workerCount >= 4 &&
         totalBytes < 256 * 1024 * 1024 &&
-        sources.length >= workerCount * 3
+        sources.length >= workerCount * 2
     );
     let precompressedTargetGroups = requestedGroupCount;
     if (
@@ -4254,12 +4970,14 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         options.precompressTermContentBlocks === true &&
         workerCount >= 4
     ) {
-        if (totalBytes >= LARGE_PRECOMPRESSED_MIN_SOURCE_BYTES) {
+        if (totalBytes >= HUGE_PRECOMPRESSED_MIN_SOURCE_BYTES) {
+            precompressedTargetGroups = Math.ceil(totalBytes / HUGE_PRECOMPRESSED_TARGET_GROUP_BYTES);
+        } else if (totalBytes >= LARGE_PRECOMPRESSED_MIN_SOURCE_BYTES) {
             precompressedTargetGroups = Math.ceil(totalBytes / LARGE_PRECOMPRESSED_TARGET_GROUP_BYTES);
         } else if (totalBytes >= 256 * 1024 * 1024) {
             precompressedTargetGroups = workerCount * 5;
         } else if (useCompactPrecompressedWaves) {
-            precompressedTargetGroups = workerCount * 4;
+            precompressedTargetGroups = workerCount * 2;
         }
     }
     let targetGroupCount = Math.max(requestedGroupCount, precompressedTargetGroups);
@@ -4277,7 +4995,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         Math.min(4, Math.floor(workerCount / 2)) :
         0;
     const groups = useCompactPrecompressedWaves ?
-        partitionSourceBanksFrontLoaded(sources, workerCount * 4) :
+        partitionSourceBanksFrontLoaded(sources, precompressedTargetGroups) :
         partitionSourceBanks(
             sources,
             totalBytes,
@@ -5318,20 +6036,20 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
                 if (seenProjectedPaths !== null && cached.length > 0) { continue; }
                 imagePaths = cached;
             } else {
-                imagePaths = tryProjectNativeGlossaryImagePath(row, preloadedSource) ?? tryCollectGlossaryImagePaths(row.glossaryJson.length > 0 || !(row.glossaryJsonBytes instanceof Uint8Array) ?
+                imagePaths = tryProjectNativeGlossaryImagePath(row, preloadedSource) ?? (tryCollectStrictGlossaryImagePaths(row.glossaryJson.length > 0 || !(row.glossaryJsonBytes instanceof Uint8Array) ?
                     row.glossaryJson :
                     glossaryJsonDecoder.decode(row.glossaryJsonBytes.buffer instanceof ArrayBuffer ?
                         row.glossaryJsonBytes :
-                        new Uint8Array(row.glossaryJsonBytes)));
+                        new Uint8Array(row.glossaryJsonBytes))) ?? []);
                 cachedImagePathsByUnique[uniqueIdx] = imagePaths;
             }
         } else {
             imagePaths = projectImagePaths && row.termEntryContentBytes.length > 0 ?
-                (tryProjectNativeGlossaryImagePath(row, preloadedSource) ?? tryCollectGlossaryImagePaths(row.glossaryJson.length > 0 || !(row.glossaryJsonBytes instanceof Uint8Array) ?
+                (tryProjectNativeGlossaryImagePath(row, preloadedSource) ?? (tryCollectStrictGlossaryImagePaths(row.glossaryJson.length > 0 || !(row.glossaryJsonBytes instanceof Uint8Array) ?
                     row.glossaryJson :
                     glossaryJsonDecoder.decode(row.glossaryJsonBytes.buffer instanceof ArrayBuffer ?
                         row.glossaryJsonBytes :
-                        new Uint8Array(row.glossaryJsonBytes)))) :
+                        new Uint8Array(row.glossaryJsonBytes))) ?? [])) :
                 [];
         }
         const useProjectedPaths = imagePaths.length > 0;
@@ -5647,4 +6365,579 @@ export async function parseTermBankWithWasm(contentBytes, version) {
         {copyContentBytes: true},
     );
     return rows;
+}
+
+/**
+ * Builds the exact-lookup route Bloom filter inside parser WASM memory,
+ * bit-identical to `buildTermLookupFilter`, avoiding cold JS worker loops.
+ * Never grows linear memory so live views and `.buffer` identities stay stable.
+ * @param {TermBankWasmExports} wasm
+ * @param {Uint32Array|undefined} hashes
+ * @param {number} [scratchPtr=0]
+ * @param {number} [scratchBytes=0]
+ * @returns {Uint32Array|null}
+ */
+function buildTermLookupFilterNative(wasm, hashes, scratchPtr = 0, scratchBytes = 0) {
+    if (
+        typeof wasm.build_term_lookup_filter !== 'function' ||
+        !(hashes instanceof Uint32Array) ||
+        hashes.length === 0 ||
+        hashes.length >= 0xffff
+    ) {
+        return null;
+    }
+    const keyCount = hashes.length;
+    const wordCount = (keyCount * 20 + 31) >>> 5;
+    const totalWords = 1 + wordCount;
+    const outBytes = totalWords * 4;
+    const canReuseScratch = scratchPtr > 0 && scratchBytes >= outBytes && hashes.buffer === wasm.memory.buffer;
+    if (canReuseScratch) {
+        const written = wasm.build_term_lookup_filter(hashes.byteOffset, keyCount, scratchPtr, totalWords);
+        if (written !== totalWords) { return null; }
+        const result = new Uint32Array(totalWords);
+        result.set(new Uint32Array(wasm.memory.buffer, scratchPtr, totalWords));
+        return result;
+    }
+    if (
+        typeof wasm.wasm_get_heap_ptr !== 'function' ||
+        typeof wasm.wasm_set_heap_ptr !== 'function' ||
+        typeof wasm.wasm_alloc_no_grow !== 'function'
+    ) {
+        return null;
+    }
+    const savedHeap = wasm.wasm_get_heap_ptr();
+    try {
+        const outPtr = wasm.wasm_alloc_no_grow(outBytes) >>> 0;
+        if (outPtr === 0) { return null; }
+        let hashesPtr;
+        if (hashes.buffer === wasm.memory.buffer) {
+            hashesPtr = hashes.byteOffset;
+        } else {
+            hashesPtr = wasm.wasm_alloc_no_grow(keyCount * 4) >>> 0;
+            if (hashesPtr === 0) { return null; }
+            new Uint32Array(wasm.memory.buffer, hashesPtr, keyCount).set(hashes);
+        }
+        const written = wasm.build_term_lookup_filter(hashesPtr, keyCount, outPtr, totalWords);
+        if (written !== totalWords) { return null; }
+        const result = new Uint32Array(totalWords);
+        result.set(new Uint32Array(wasm.memory.buffer, outPtr, totalWords));
+        return result;
+    } finally {
+        wasm.wasm_set_heap_ptr(savedHeap);
+    }
+}
+
+const NATIVE_PACKED_RECORD_FIELDS_MIN_ROWS = 512;
+const NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES = 192 * 1024;
+const NATIVE_PACKED_ZSTD_RECORD_FIELDS_MAGIC = 0x3646524d;
+const NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES = 20;
+const NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES = 1024;
+const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED = 5;
+const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD = 6;
+const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 = 7;
+
+/**
+ * Encodes bit-identical MRF5/MRF6 packed offset-run record fields and their
+ * XXH32 checksum inside the live parser worker WASM instance.
+ * @param {TermBankWasmExports|null|undefined} wasm
+ * @param {{
+ *   rowCount: number,
+ *   uniqueIndexList: Uint32Array,
+ *   uniqueLengths: Uint32Array,
+ *   blockStartIndexes: Uint32Array,
+ *   blockUncompressedLengths: Uint32Array,
+ *   scoreList: Int32Array|Float64Array,
+ *   inlineBlockOffsets?: boolean,
+ * }} params
+ * @returns {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null}
+ */
+export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
+    if (
+        typeof wasm !== 'object' || wasm === null ||
+        typeof wasm.encode_precompressed_packed_record_fields !== 'function' ||
+        typeof wasm.hash_term_lookup_index_section !== 'function' ||
+        typeof wasm.wasm_get_heap_ptr !== 'function' ||
+        typeof wasm.wasm_set_heap_ptr !== 'function' ||
+        typeof wasm.wasm_alloc_no_grow !== 'function'
+    ) {
+        return null;
+    }
+    const {
+        rowCount,
+        uniqueIndexList,
+        uniqueLengths,
+        blockStartIndexes,
+        blockUncompressedLengths,
+        scoreList,
+        inlineBlockOffsets = false,
+    } = params;
+    const uniqueCount = uniqueLengths.length;
+    const blockCount = blockUncompressedLengths.length;
+    if (
+        rowCount < NATIVE_PACKED_RECORD_FIELDS_MIN_ROWS ||
+        rowCount >= NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES ||
+        uniqueCount === 0 ||
+        blockCount === 0 ||
+        (inlineBlockOffsets && blockCount > RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS) ||
+        uniqueIndexList.length < rowCount ||
+        !(scoreList instanceof Int32Array) ||
+        scoreList.length < rowCount ||
+        !canUsePackedBlockReferences(blockStartIndexes, blockUncompressedLengths, uniqueLengths)
+    ) {
+        return null;
+    }
+    const encodedBlockCount = (blockCount | (inlineBlockOffsets ? 0x80000000 : 0)) >>> 0;
+    const scratchBytes = (uniqueCount * 4) + (((rowCount * 2) + 3) & ~3) + 32776;
+    const initialMem = wasm.memory.buffer;
+    const isShared = typeof SharedArrayBuffer === 'function' && initialMem instanceof SharedArrayBuffer;
+    const alloc = (/** @type {number} */ size) => ((isShared ? wasm.wasm_alloc : /** @type {(s: number) => number} */ (wasm.wasm_alloc_no_grow))(size) >>> 0);
+    const uniqueIndexInWasm = uniqueIndexList.buffer === initialMem;
+    const scoreListInWasm = scoreList.buffer === initialMem;
+    const savedHeap = wasm.wasm_get_heap_ptr();
+    try {
+        const outPtr = alloc(NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES);
+        const scratchPtr = alloc(scratchBytes);
+        const uniqueLengthsPtr = alloc(uniqueCount * 4);
+        const blockStartsPtr = alloc((blockCount + 1) * 4);
+        if (outPtr === 0 || scratchPtr === 0 || uniqueLengthsPtr === 0 || blockStartsPtr === 0) {
+            return null;
+        }
+        let uniqueIndexPtr;
+        if (uniqueIndexInWasm) {
+            uniqueIndexPtr = uniqueIndexList.byteOffset;
+        } else {
+            uniqueIndexPtr = alloc(rowCount * 4);
+            if (uniqueIndexPtr === 0) { return null; }
+            new Uint32Array(wasm.memory.buffer, uniqueIndexPtr, rowCount).set(uniqueIndexList.subarray(0, rowCount));
+        }
+        let scoreListPtr;
+        if (scoreListInWasm) {
+            scoreListPtr = scoreList.byteOffset;
+        } else {
+            scoreListPtr = alloc(rowCount * 4);
+            if (scoreListPtr === 0) { return null; }
+            new Int32Array(wasm.memory.buffer, scoreListPtr, rowCount).set(scoreList.subarray(0, rowCount));
+        }
+        new Uint32Array(wasm.memory.buffer, uniqueLengthsPtr, uniqueCount).set(uniqueLengths);
+        new Uint32Array(wasm.memory.buffer, blockStartsPtr, blockCount + 1).set(blockStartIndexes);
+
+        if (!isTermContentZstdInitialized() && typeof wasm.encode_precompressed_packed_record_fields_lz4 === 'function') {
+            const lz4OutCapacity = NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES + 24;
+            const lz4OutPtr = alloc(lz4OutCapacity);
+            const summaryPtr = alloc(12);
+            if (lz4OutPtr !== 0 && summaryPtr !== 0) {
+                const ok = wasm.encode_precompressed_packed_record_fields_lz4(
+                    rowCount,
+                    uniqueCount,
+                    encodedBlockCount,
+                    uniqueIndexPtr,
+                    uniqueLengthsPtr,
+                    blockStartsPtr,
+                    scoreListPtr,
+                    outPtr,
+                    NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES,
+                    scratchPtr,
+                    lz4OutPtr,
+                    lz4OutCapacity,
+                    summaryPtr,
+                );
+                if (ok === 1) {
+                    const summary = new Uint32Array(wasm.memory.buffer, summaryPtr, 3);
+                    const totalBytes = summary[0];
+                    const format = summary[1] === NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 ?
+                        NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 :
+                        NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
+                    const hash = summary[2] >>> 0;
+                    const bytes = new Uint8Array(totalBytes);
+                    bytes.set(new Uint8Array(wasm.memory.buffer, lz4OutPtr, totalBytes));
+                    return {bytes, format, hash, rowCount, uniqueCount, ...(inlineBlockOffsets ? {inlineBlockOffsets: true} : {})};
+                }
+                return null;
+            }
+        }
+
+        const mrf5ByteLength = wasm.encode_precompressed_packed_record_fields(
+            rowCount,
+            uniqueCount,
+            encodedBlockCount,
+            uniqueIndexPtr,
+            uniqueLengthsPtr,
+            blockStartsPtr,
+            scoreListPtr,
+            outPtr,
+            NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES,
+            scratchPtr,
+        );
+        if (mrf5ByteLength <= 0 || mrf5ByteLength > NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES) {
+            return null;
+        }
+        const mrf5View = new Uint8Array(wasm.memory.buffer, outPtr, mrf5ByteLength);
+        /** @type {Uint8Array|null} */
+        let output = null;
+        let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
+        if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
+            try {
+                const compressed = compressTermContentZstd(mrf5View, null, 3);
+                const compressedByteLength = compressed.byteLength;
+                const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
+                if (
+                    compressedByteLength > 0 &&
+                    compressedByteLength < mrf5ByteLength &&
+                    totalLength + 64 < mrf5ByteLength
+                ) {
+                    const mrf6 = new Uint8Array(totalLength);
+                    const zstdHeader = new Uint32Array(mrf6.buffer, 0, NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
+                    zstdHeader[0] = NATIVE_PACKED_ZSTD_RECORD_FIELDS_MAGIC;
+                    zstdHeader[1] = rowCount;
+                    zstdHeader[2] = mrf5ByteLength;
+                    zstdHeader[3] = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
+                    zstdHeader[4] = compressedByteLength;
+                    mrf6.set(compressed, NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES);
+                    output = mrf6;
+                    format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
+                }
+            } catch (_) {
+                // Keep uncompressed MRF5 output on Zstd fallback.
+            }
+        }
+        /** @type {number} */
+        let hash;
+        if (output === null) {
+            hash = wasm.hash_term_lookup_index_section(outPtr, mrf5ByteLength) >>> 0;
+            output = new Uint8Array(mrf5ByteLength);
+            output.set(mrf5View);
+        } else if (output.byteLength <= NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES) {
+            new Uint8Array(wasm.memory.buffer, outPtr, output.byteLength).set(output);
+            hash = wasm.hash_term_lookup_index_section(outPtr, output.byteLength) >>> 0;
+        } else {
+            return null;
+        }
+        return {
+            bytes: output,
+            format,
+            hash,
+            rowCount,
+            uniqueCount,
+            ...(inlineBlockOffsets ? {inlineBlockOffsets: true} : {}),
+        };
+    } finally {
+        wasm.wasm_set_heap_ptr(savedHeap);
+    }
+}
+
+/**
+ * Validates unique content spans, partitions them into target-sized blocks, and
+ * coalesces contiguous source runs inside parser WASM memory.
+ * @param {TermBankWasmExports|null|undefined} wasm
+ * @param {{
+ *   contentMeta: Uint32Array,
+ *   uniqueRowIndexes: Uint32Array,
+ *   uniqueCount: number,
+ *   useUniqueMeta: boolean,
+ *   sourceByteLength: number,
+ *   targetBytes: number,
+ *   runCapacity: number,
+ * }} params
+ * @returns {{
+ *   uniqueLengths: Uint32Array,
+ *   uniqueHash1s: Uint32Array,
+ *   uniqueHash2s: Uint32Array,
+ *   blockUncompressedLengths: Uint32Array,
+ *   blockStartIndexes: Uint32Array,
+ *   spanOffsets: Uint32Array,
+ *   spanLengths: Uint32Array,
+ *   spanBlockStarts: Uint32Array,
+ *   uncompressedBytes: number,
+ * }|null}
+ */
+export function packPrecompressedContentSpansNative(wasm, params) {
+    if (
+        typeof wasm !== 'object' || wasm === null ||
+        typeof wasm.pack_precompressed_content_spans !== 'function' ||
+        typeof wasm.wasm_get_heap_ptr !== 'function' ||
+        typeof wasm.wasm_set_heap_ptr !== 'function' ||
+        typeof wasm.wasm_alloc_no_grow !== 'function'
+    ) {
+        return null;
+    }
+    const {
+        contentMeta,
+        uniqueRowIndexes,
+        uniqueCount,
+        useUniqueMeta,
+        sourceByteLength,
+        targetBytes,
+        runCapacity,
+    } = params;
+    if (
+        uniqueCount <= 0 ||
+        targetBytes <= 0 ||
+        sourceByteLength <= 0 ||
+        runCapacity < 0 ||
+        (!useUniqueMeta && uniqueRowIndexes.length < uniqueCount)
+    ) {
+        return null;
+    }
+    const initialMem = wasm.memory.buffer;
+    const isShared = typeof SharedArrayBuffer === 'function' && initialMem instanceof SharedArrayBuffer;
+    const alloc = (/** @type {number} */ size) => ((isShared ? wasm.wasm_alloc : /** @type {(s: number) => number} */ (wasm.wasm_alloc_no_grow))(size) >>> 0);
+    const contentMetaInWasm = contentMeta.buffer === initialMem;
+    const uniqueRowIndexesInWasm = !useUniqueMeta && uniqueRowIndexes.buffer === initialMem;
+    const savedHeap = wasm.wasm_get_heap_ptr();
+    try {
+        let contentMetaPtr;
+        if (contentMetaInWasm) {
+            contentMetaPtr = contentMeta.byteOffset;
+        } else {
+            contentMetaPtr = alloc(contentMeta.byteLength);
+            if (contentMetaPtr === 0) { return null; }
+            new Uint32Array(wasm.memory.buffer, contentMetaPtr, contentMeta.length).set(contentMeta);
+        }
+        let uniqueRowIndexesPtr = 0;
+        if (!useUniqueMeta) {
+            if (uniqueRowIndexesInWasm) {
+                uniqueRowIndexesPtr = uniqueRowIndexes.byteOffset;
+            } else {
+                uniqueRowIndexesPtr = alloc(uniqueCount * 4);
+                if (uniqueRowIndexesPtr === 0) { return null; }
+                new Uint32Array(wasm.memory.buffer, uniqueRowIndexesPtr, uniqueCount).set(uniqueRowIndexes.subarray(0, uniqueCount));
+            }
+        }
+        const outUniqueLengthsPtr = alloc(uniqueCount * 4);
+        const outUniqueHash1sPtr = alloc(uniqueCount * 4);
+        const outUniqueHash2sPtr = alloc(uniqueCount * 4);
+        const outRunOffsetsPtr = alloc(Math.max(runCapacity, uniqueCount) * 4);
+        const outRunLengthsPtr = runCapacity > 0 ? alloc(runCapacity * 4) : 0;
+        const outBlockStartsPtr = alloc((uniqueCount + 1) * 4);
+        const outBlockLengthsPtr = alloc(uniqueCount * 4);
+        const outRunBlockStartsPtr = runCapacity > 0 ? alloc((uniqueCount + 1) * 4) : 0;
+        const outSummaryPtr = alloc(5 * 4);
+        if (
+            outUniqueLengthsPtr === 0 || outUniqueHash1sPtr === 0 || outUniqueHash2sPtr === 0 ||
+            outRunOffsetsPtr === 0 || (runCapacity > 0 && (outRunLengthsPtr === 0 || outRunBlockStartsPtr === 0)) ||
+            outBlockStartsPtr === 0 || outBlockLengthsPtr === 0 || outSummaryPtr === 0
+        ) {
+            return null;
+        }
+        const ok = wasm.pack_precompressed_content_spans(
+            contentMetaPtr,
+            contentMeta.length,
+            uniqueRowIndexesPtr,
+            uniqueCount,
+            useUniqueMeta ? 1 : 0,
+            sourceByteLength,
+            targetBytes,
+            runCapacity,
+            outUniqueLengthsPtr,
+            outUniqueHash1sPtr,
+            outUniqueHash2sPtr,
+            outRunOffsetsPtr,
+            outRunLengthsPtr,
+            outBlockStartsPtr,
+            outBlockLengthsPtr,
+            outRunBlockStartsPtr,
+            outSummaryPtr,
+        );
+        if (ok !== 1) { return null; }
+        const mem = wasm.memory.buffer;
+        const summary = new Uint32Array(mem, outSummaryPtr, 5);
+        const blockCount = summary[0];
+        const spanCount = summary[1];
+        const usedRuns = summary[2] !== 0;
+        const uncompressedBytes = summary[3] + (summary[4] * 4294967296);
+        if (blockCount === 0 || uncompressedBytes === 0 || !Number.isSafeInteger(uncompressedBytes)) {
+            return null;
+        }
+        const uniqueLengths = new Uint32Array(uniqueCount);
+        uniqueLengths.set(new Uint32Array(mem, outUniqueLengthsPtr, uniqueCount));
+        const uniqueHash1s = new Uint32Array(uniqueCount);
+        uniqueHash1s.set(new Uint32Array(mem, outUniqueHash1sPtr, uniqueCount));
+        const uniqueHash2s = new Uint32Array(uniqueCount);
+        uniqueHash2s.set(new Uint32Array(mem, outUniqueHash2sPtr, uniqueCount));
+        const blockUncompressedLengths = new Uint32Array(blockCount);
+        blockUncompressedLengths.set(new Uint32Array(mem, outBlockLengthsPtr, blockCount));
+        const blockStartIndexes = new Uint32Array(blockCount + 1);
+        blockStartIndexes.set(new Uint32Array(mem, outBlockStartsPtr, blockCount + 1));
+        const spanOffsets = new Uint32Array(spanCount);
+        spanOffsets.set(new Uint32Array(mem, outRunOffsetsPtr, spanCount));
+        /** @type {Uint32Array} */
+        let spanLengths;
+        /** @type {Uint32Array} */
+        let spanBlockStarts;
+        if (usedRuns) {
+            spanLengths = new Uint32Array(spanCount);
+            spanLengths.set(new Uint32Array(mem, outRunLengthsPtr, spanCount));
+            spanBlockStarts = new Uint32Array(blockCount + 1);
+            spanBlockStarts.set(new Uint32Array(mem, outRunBlockStartsPtr, blockCount + 1));
+        } else {
+            spanLengths = uniqueLengths;
+            spanBlockStarts = blockStartIndexes;
+        }
+        return {
+            uniqueLengths,
+            uniqueHash1s,
+            uniqueHash2s,
+            blockUncompressedLengths,
+            blockStartIndexes,
+            spanOffsets,
+            spanLengths,
+            spanBlockStarts,
+            uncompressedBytes,
+        };
+    } finally {
+        wasm.wasm_set_heap_ptr(savedHeap);
+    }
+}
+
+/**
+ * Packs unique MBR6 (`raw-v6`) entries into columnar MBC5 blocks inside WASM
+ * scratch memory so `raw-block-v5` eliminates interleaved entry headers and
+ * redundant MRF5 length columns.
+ * @param {TermBankWasmExports|null} wasm
+ * @param {{
+ *   source: Uint8Array,
+ *   contentMeta: Uint32Array,
+ *   uniqueRowIndexes: Uint32Array,
+ *   uniqueCount: number,
+ *   useUniqueMeta: boolean,
+ *   targetBytes: number,
+ * }} params
+ * @returns {{
+ *   packedBuffer: Uint8Array,
+ *   uniqueHash1s: Uint32Array,
+ *   uniqueHash2s: Uint32Array,
+ *   blockStartIndexes: Uint32Array,
+ *   blockOffsets: Uint32Array,
+ *   blockUncompressedLengths: Uint32Array,
+ *   rawUncompressedBytes: number,
+ * }|null}
+ */
+export function packColumnarContentBlocksNative(wasm, params) {
+    if (
+        typeof wasm !== 'object' || wasm === null ||
+        typeof wasm.pack_columnar_content_blocks !== 'function' ||
+        typeof wasm.wasm_get_heap_ptr !== 'function' ||
+        typeof wasm.wasm_set_heap_ptr !== 'function' ||
+        typeof wasm.wasm_alloc_no_grow !== 'function'
+    ) {
+        return null;
+    }
+    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes} = params;
+    if (
+        uniqueCount <= 0 ||
+        source.byteLength <= 0 ||
+        targetBytes <= 0 ||
+        (!useUniqueMeta && uniqueRowIndexes.length < uniqueCount)
+    ) {
+        return null;
+    }
+    const savedHeap = wasm.wasm_get_heap_ptr();
+    try {
+        const initialMem = wasm.memory.buffer;
+        const isShared = typeof SharedArrayBuffer === 'function' && initialMem instanceof SharedArrayBuffer;
+        const canGrow = isShared || (
+            source.buffer !== initialMem &&
+            contentMeta.buffer !== initialMem &&
+            (useUniqueMeta || uniqueRowIndexes.buffer !== initialMem)
+        );
+        const alloc = (/** @type {number} */ size) => ((canGrow ? wasm.wasm_alloc : /** @type {(s: number) => number} */ (wasm.wasm_alloc_no_grow))(size) >>> 0);
+        let sourcePtr = 0;
+        if (source.buffer === initialMem) {
+            sourcePtr = source.byteOffset;
+        } else {
+            sourcePtr = alloc(source.byteLength);
+            if (sourcePtr === 0) { return null; }
+            new Uint8Array(wasm.memory.buffer, sourcePtr, source.byteLength).set(source);
+        }
+        let contentMetaPtr = 0;
+        if (contentMeta.buffer === initialMem) {
+            contentMetaPtr = contentMeta.byteOffset;
+        } else {
+            contentMetaPtr = alloc(contentMeta.byteLength);
+            if (contentMetaPtr === 0) { return null; }
+            new Uint32Array(wasm.memory.buffer, contentMetaPtr, contentMeta.length).set(contentMeta);
+        }
+        let uniqueRowIndexesPtr = 0;
+        if (!useUniqueMeta) {
+            if (uniqueRowIndexes.buffer === initialMem) {
+                uniqueRowIndexesPtr = uniqueRowIndexes.byteOffset;
+            } else {
+                uniqueRowIndexesPtr = alloc(uniqueCount * 4);
+                if (uniqueRowIndexesPtr === 0) { return null; }
+                new Uint32Array(wasm.memory.buffer, uniqueRowIndexesPtr, uniqueCount).set(uniqueRowIndexes.subarray(0, uniqueCount));
+            }
+        }
+        // Conservative output capacity: columnar blocks are smaller than raw MBR6
+        // entries except for 24-byte block headers + checkpoints + varint metaIds.
+        const outBufCapacity = source.byteLength + (uniqueCount * 4) + 65536;
+        const scratchCapacity = (32768 * 4) + (16384 * 20) + (65536 * 12);
+        const maxBlocks = Math.min(4096, uniqueCount + 1);
+        const outBufPtr = alloc(outBufCapacity);
+        const outUniqueHash1sPtr = alloc(uniqueCount * 4);
+        const outUniqueHash2sPtr = alloc(uniqueCount * 4);
+        const outBlockStartsPtr = alloc((maxBlocks + 1) * 4);
+        const outBlockOffsetsPtr = alloc(maxBlocks * 4);
+        const outBlockLengthsPtr = alloc(maxBlocks * 4);
+        const scratchPtr = alloc(scratchCapacity);
+        const outSummaryPtr = alloc(4 * 4);
+        if (
+            outBufPtr === 0 || outUniqueHash1sPtr === 0 || outUniqueHash2sPtr === 0 ||
+            outBlockStartsPtr === 0 || outBlockOffsetsPtr === 0 || outBlockLengthsPtr === 0 ||
+            scratchPtr === 0 || outSummaryPtr === 0
+        ) {
+            return null;
+        }
+        const ok = wasm.pack_columnar_content_blocks(
+            sourcePtr,
+            source.byteLength,
+            contentMetaPtr,
+            contentMeta.length,
+            uniqueRowIndexesPtr,
+            uniqueCount,
+            useUniqueMeta ? 1 : 0,
+            targetBytes,
+            outBufPtr,
+            outBufCapacity,
+            outUniqueHash1sPtr,
+            outUniqueHash2sPtr,
+            outBlockStartsPtr,
+            outBlockOffsetsPtr,
+            outBlockLengthsPtr,
+            scratchPtr,
+            scratchCapacity,
+            outSummaryPtr,
+        );
+        if (ok !== 1) { return null; }
+        const mem = wasm.memory.buffer;
+        const summary = new Uint32Array(mem, outSummaryPtr, 4);
+        const blockCount = summary[0];
+        const totalPackedBytes = summary[1];
+        const rawUncompressedBytes = summary[2] + (summary[3] * 4294967296);
+        if (blockCount === 0 || totalPackedBytes === 0 || rawUncompressedBytes === 0 || !Number.isSafeInteger(rawUncompressedBytes)) {
+            return null;
+        }
+        const packedBuffer = new Uint8Array(totalPackedBytes);
+        packedBuffer.set(new Uint8Array(mem, outBufPtr, totalPackedBytes));
+        const uniqueHash1s = new Uint32Array(uniqueCount);
+        uniqueHash1s.set(new Uint32Array(mem, outUniqueHash1sPtr, uniqueCount));
+        const uniqueHash2s = new Uint32Array(uniqueCount);
+        uniqueHash2s.set(new Uint32Array(mem, outUniqueHash2sPtr, uniqueCount));
+        const blockStartIndexes = new Uint32Array(blockCount + 1);
+        blockStartIndexes.set(new Uint32Array(mem, outBlockStartsPtr, blockCount + 1));
+        const blockOffsets = new Uint32Array(blockCount);
+        blockOffsets.set(new Uint32Array(mem, outBlockOffsetsPtr, blockCount));
+        const blockUncompressedLengths = new Uint32Array(blockCount);
+        blockUncompressedLengths.set(new Uint32Array(mem, outBlockLengthsPtr, blockCount));
+        return {
+            packedBuffer,
+            uniqueHash1s,
+            uniqueHash2s,
+            blockStartIndexes,
+            blockOffsets,
+            blockUncompressedLengths,
+            rawUncompressedBytes,
+        };
+    } finally {
+        wasm.wasm_set_heap_ptr(savedHeap);
+    }
 }

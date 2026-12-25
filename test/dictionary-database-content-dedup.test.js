@@ -17,6 +17,7 @@
 
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
+import {GroupLocalContentDedupPolicy} from '../ext/js/dictionary/group-local-content-dedup-policy.js';
 import {
     encodeRawTermContentSharedGlossaryBinary,
     RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
@@ -2942,6 +2943,8 @@ describe('DictionaryDatabase term lookup warming', () => {
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:jmdict'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v3:jmdict'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v4:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v5:jmdict'},
+            {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v6:jmdict'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-block-v2:unknown-codec'},
             {entryContentOffset: 64_640, entryContentLength: logicalLength, entryContentDictName: 'raw-v2'},
@@ -2956,6 +2959,8 @@ describe('DictionaryDatabase term lookup warming', () => {
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES},
+            {offset: 0, length: 16},
+            {offset: 0, length: 16},
             {offset: 64_640, length: logicalLength},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
             {offset: 64_640, length: RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES},
@@ -3469,5 +3474,246 @@ describe('recent-source cache metadata mapping', () => {
         expect([...owner._termEntryContentMetaRecentSourceBatchIdTable]).toEqual([0, 0]);
         expect([...owner._termEntryContentMetaRecentSourceOffsetTable]).toEqual([0, 0]);
         expect(owner._nextRecentTermContentSourceBatchId).toBe(1);
+    });
+
+    test('matches raw-block-v5 candidates during global dedup fallback despite placeholder length 1', () => {
+        const database = new DictionaryDatabase();
+        const canonical = Uint8Array.from([0x4d, 0x42, 0x52, 0x36, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x22, 0x61, 0x22, 0x5d]);
+        const getCandidates = Reflect.get(database, '_getMatchingPersistedTermEntryContentMetaCandidates');
+        const primaryV5 = {id: 0, offset: 4096, length: 1, dictName: 'raw-block-v5'};
+        const matchedPrimary = getCandidates.call(database, 11, 22, canonical, primaryV5, null);
+        expect(matchedPrimary).toEqual([primaryV5]);
+
+        // Empty content bytes must never match a length-1 raw-block-v5 candidate.
+        expect(getCandidates.call(database, 11, 22, new Uint8Array(0), primaryV5, null)).toBeNull();
+
+        // Collision list entries with raw-block-v5 must also be admitted.
+        Reflect.get(database, '_termEntryContentMetaCollisionsByHashPair').set('33:44', [primaryV5]);
+        const matchedCollision = getCandidates.call(database, 33, 44, canonical, {id: 0, offset: 0, length: 999, dictName: 'raw'}, null);
+        expect(matchedCollision).toEqual([primaryV5]);
+    });
+
+    test('GroupLocalContentDedupPolicy.commit accepts value-equal copies of columnar lengths and bloomLengths', () => {
+        const policy = new GroupLocalContentDedupPolicy();
+        const hash1s = Uint32Array.from([101, 202]);
+        const hash2s = Uint32Array.from([303, 404]);
+        const uniqueLengths = Uint32Array.from([1, 1]);
+        const rawLengths = Uint32Array.from([48, 64]);
+        const token = policy.preparePrepacked(hash1s, hash2s, uniqueLengths, rawLengths);
+        expect(token).not.toBeNull();
+        if (token === null) { return; }
+
+        // Value-equal copy of columnar placeholder lengths [1, 1] must succeed.
+        policy.commit(token, Float64Array.from([100, 200]), new Uint32Array(uniqueLengths), 'raw-block-v5');
+        /** @type {number[]} */
+        const replayedLengths = [];
+        policy.fallback((_h1, _h2, _offset, length) => { replayedLengths.push(length); });
+        expect(replayedLengths).toEqual([1, 1]);
+
+        // Value-equal copy of raw bloomLengths [48, 64] on fallback materialization must also succeed.
+        const policy2 = new GroupLocalContentDedupPolicy();
+        const token2 = policy2.preparePrepacked(hash1s, hash2s, uniqueLengths, rawLengths);
+        expect(token2).not.toBeNull();
+        if (token2 === null) { return; }
+        policy2.commit(token2, Float64Array.from([100, 200]), new Uint32Array(rawLengths), 'raw-block-v4');
+        /** @type {number[]} */
+        const replayedLengths2 = [];
+        policy2.fallback((_h1, _h2, _offset, length) => { replayedLengths2.push(length); });
+        expect(replayedLengths2).toEqual([48, 64]);
+
+        // Mismatched lengths must still throw.
+        const policy3 = new GroupLocalContentDedupPolicy();
+        const token3 = policy3.preparePrepacked(hash1s, hash2s, uniqueLengths, rawLengths);
+        expect(token3).not.toBeNull();
+        if (token3 === null) { return; }
+        expect(() => policy3.commit(token3, Float64Array.from([100, 200]), Uint32Array.from([1, 999]), 'raw-block-v5')).toThrow(/coordinate is invalid/);
+    });
+
+    test('_findMatchingPersistedTermEntryContentMetaBatch blocks cross-dedup between raw-v3 and raw-v4 via incomingDictName', async () => {
+        const database = new DictionaryDatabase();
+        const payload = Uint8Array.from([0x4d, 0x42, 0x52, 0x32, 0x00, 0x00, 0x00, 0x00]);
+        const primaryV3 = {id: 0, offset: 128, length: payload.byteLength, dictName: RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME};
+        const findBatch = Reflect.get(database, '_findMatchingPersistedTermEntryContentMetaBatch');
+        const results = await findBatch.call(database, [{
+            hash1: 1,
+            hash2: 2,
+            contentBytes: payload,
+            primary: primaryV3,
+            incomingDictName: 'raw-v4',
+        }]);
+        expect(results).toEqual([{existingMeta: void 0, exactFallback: false}]);
+    });
+
+    test('_tryBeginPersistArtifactTermContent and _persistArtifactTermContent preserve raw-v4 and raw-v3 instead of overwriting with raw-block-v*', async () => {
+        const database = new DictionaryDatabase();
+        const tryBeginAppendSpans = vi.fn(() => { throw new Error('must not block-compress shared-glossary content'); });
+        const append = vi.fn(async () => { throw new Error('must not block-compress shared-glossary content'); });
+        const appendSpans = vi.fn(async () => { throw new Error('must not block-compress shared-glossary content'); });
+        Reflect.set(database, '_termContentZstdInitialized', true);
+        Reflect.set(database, '_termContentBlockImportSession', {
+            tryBeginAppendSpans,
+            append,
+            appendSpans,
+            close: vi.fn(),
+        });
+        /** @type {Uint8Array[]} */
+        const appendedChunks = [];
+        Reflect.set(database, '_termContentStore', {
+            appendBatchToArrays: vi.fn(async (chunks, outOffsets, outLengths) => {
+                let offset = 0;
+                for (const c of chunks) {
+                    appendedChunks.push(c);
+                    outOffsets.push(offset);
+                    outLengths.push(c.byteLength);
+                    offset += c.byteLength;
+                }
+            }),
+        });
+
+        const payload = Uint8Array.from([0x4d, 0x42, 0x52, 0x32, 1, 2, 3, 4]);
+        const sharedBuf = new Uint8Array(new SharedArrayBuffer(payload.byteLength));
+        sharedBuf.set(payload);
+        const spans = {
+            buffer: sharedBuf,
+            offsets: Uint32Array.from([0]),
+            lengths: Uint32Array.from([payload.byteLength]),
+        };
+
+        const tryBegin = Reflect.get(database, '_tryBeginPersistArtifactTermContent');
+        const persist = Reflect.get(database, '_persistArtifactTermContent');
+        for (const storageMode of ['raw-bytes', 'zstd']) {
+            Reflect.set(database, '_termContentStorageMode', storageMode);
+            for (const dictName of ['raw-v4', RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME]) {
+                expect(tryBegin.call(database, 'TestDict', spans, dictName, null)).toBeNull();
+                expect(tryBegin.call(database, 'TestDict', spans, null, [dictName])).toBeNull();
+                const persistedUniform = await persist.call(database, 'TestDict', [], null, dictName, spans);
+                expect(persistedUniform.pendingResolvedDictNames).toBe(dictName);
+                expect(persistedUniform.blockProfile).toBeNull();
+                const persistedPerEntry = await persist.call(database, 'TestDict', [payload], [dictName], null, null);
+                expect(persistedPerEntry.pendingResolvedDictNames).toEqual([dictName]);
+                expect(persistedPerEntry.blockProfile).toBeNull();
+            }
+        }
+        expect(appendedChunks.length).toBeGreaterThan(0);
+        for (const chunk of appendedChunks) {
+            expect(chunk.buffer).toBeInstanceOf(ArrayBuffer);
+        }
+        expect(tryBeginAppendSpans).not.toHaveBeenCalled();
+        expect(append).not.toHaveBeenCalled();
+        expect(appendSpans).not.toHaveBeenCalled();
+    });
+
+    test('_fallbackGroupLocalContentDedup triggers prewarm only during raw-bytes bulk imports', async () => {
+        const zstdModule = await import('../ext/js/dictionary/zstd-term-content.js');
+        const prewarmSpy = vi.spyOn(zstdModule, 'prewarmTermContentCompression').mockImplementation(() => {});
+        try {
+            const database = new DictionaryDatabase();
+            Reflect.set(database, '_experimentalGroupLocalContentDedup', true);
+            Reflect.set(database, '_bulkImportTransactionOpen', false);
+            Reflect.set(database, '_termContentStorageMode', 'raw-bytes');
+            const fallback = Reflect.get(database, '_fallbackGroupLocalContentDedup');
+            expect(fallback.call(database)).toBe(true);
+            expect(prewarmSpy).not.toHaveBeenCalled();
+
+            const dbBulk = new DictionaryDatabase();
+            Reflect.set(dbBulk, '_experimentalGroupLocalContentDedup', true);
+            Reflect.set(dbBulk, '_bulkImportTransactionOpen', true);
+            Reflect.set(dbBulk, '_termContentStorageMode', 'raw-bytes');
+            expect(fallback.call(dbBulk)).toBe(true);
+            expect(prewarmSpy).toHaveBeenCalledTimes(1);
+            // Calling again when already global does not re-prewarm.
+            expect(fallback.call(dbBulk)).toBe(false);
+            expect(prewarmSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            prewarmSpy.mockRestore();
+        }
+    });
+
+    test('_fallbackGroupLocalContentDedup skips seeding raw-block-v5 entries while seeding raw-block-v4 entries', () => {
+        const database = new DictionaryDatabase();
+        const policy = new GroupLocalContentDedupPolicy();
+        const tokenV5 = policy.preparePrepacked(Uint32Array.from([101]), Uint32Array.from([202]), Uint32Array.from([1]), Uint32Array.from([48]));
+        if (tokenV5 === null) { throw new Error('Expected v5 token'); }
+        policy.commit(tokenV5, Float64Array.from([100]), Uint32Array.from([1]), 'raw-block-v5');
+        const tokenV4 = policy.preparePrepacked(Uint32Array.from([303]), Uint32Array.from([404]), Uint32Array.from([64]), null);
+        if (tokenV4 === null) { throw new Error('Expected v4 token'); }
+        policy.commit(tokenV4, Float64Array.from([200]), Uint32Array.from([64]), 'raw-block-v4');
+
+        Reflect.set(database, '_groupLocalContentDedupPolicy', policy);
+        const fallback = Reflect.get(database, '_fallbackGroupLocalContentDedup');
+        expect(fallback.call(database)).toBe(true);
+
+        const getMeta = Reflect.get(database, '_getTermEntryContentMetaByHashPair');
+        expect(getMeta.call(database, 101, 202)).toBeUndefined();
+        expect(getMeta.call(database, 303, 404)).toMatchObject({offset: 200, length: 64, dictName: 'raw-block-v4'});
+    });
+
+    test('_persistArtifactTermContent preserves Zstd codec names from storageChunks in baseline mode', async () => {
+        const database = new DictionaryDatabase();
+        Reflect.set(database, '_termContentStorageMode', 'baseline');
+        Reflect.set(database, '_termContentStore', {
+            appendBatchToArrays: vi.fn(async (chunks, outOffsets, outLengths) => {
+                let offset = 0;
+                for (const c of chunks) {
+                    outOffsets.push(offset);
+                    outLengths.push(c.byteLength);
+                    offset += c.byteLength;
+                }
+            }),
+        });
+        vi.spyOn(database, '_createTermContentStorageChunks').mockReturnValue({
+            storedChunks: [new Uint8Array([1, 2, 3])],
+            contentDictNames: ['jmdict'],
+            entryToStoredChunkIndexes: [0],
+            entryToStoredChunkOffsets: [0],
+        });
+        const persist = Reflect.get(database, '_persistArtifactTermContent');
+        const result = await persist.call(database, 'BaselineDict', [new Uint8Array(64)], null, 'raw-v6', null);
+        expect(result.pendingResolvedDictNames).toBe('jmdict');
+    });
+
+    test('_deserializeMediaRow inflates inline DEFLATE media content', async () => {
+        const {deflateRawSync} = await import('node:zlib');
+        const plain = new TextEncoder().encode('hello-inline-deflate');
+        const compressed = deflateRawSync(plain);
+        const database = new DictionaryDatabase();
+        const deserialize = Reflect.get(database, '_deserializeMediaRow');
+        const row = await deserialize.call(database, {
+            dictionary: 'InlineDeflate',
+            path: 'img/a.png',
+            mediaType: 'image/png',
+            width: 0,
+            height: 0,
+            content: compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength),
+            contentOffset: 0,
+            contentLength: compressed.byteLength,
+            contentCompressionMethod: 8,
+            contentUncompressedLength: plain.byteLength,
+        });
+        expect(new Uint8Array(row.content)).toEqual(plain);
+    });
+
+    test('GroupLocalContentDedupPolicy releases NativeBloomAccelerator when insert throws', async () => {
+        const nativeValidation = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+        const release = vi.fn();
+        const insertError = new RangeError('bloom memory grow failed');
+        const fakeAccelerator = {
+            wordCount: 4,
+            probe: vi.fn(() => ({rawBytes: 0, possibleDuplicateBytes: 0})),
+            insert: vi.fn(() => { throw insertError; }),
+            release,
+        };
+        const acquireSpy = vi.spyOn(nativeValidation, 'acquireNativeBloomAccelerator').mockReturnValue(fakeAccelerator);
+        try {
+            const policy = new GroupLocalContentDedupPolicy({bloomBits: 128});
+            const token = policy.preparePrepacked(new Uint32Array([1]), new Uint32Array([2]), new Uint32Array([10]), null);
+            if (token === null) { throw new Error('Expected prepared token'); }
+            expect(() => policy.commit(token, [0], [10], 'raw-v6')).toThrow(insertError);
+            expect(release).toHaveBeenCalledOnce();
+            expect(Reflect.get(policy, '_bloomAccelerator')).toBeNull();
+            policy.discard();
+        } finally {
+            acquireSpy.mockRestore();
+        }
     });
 });

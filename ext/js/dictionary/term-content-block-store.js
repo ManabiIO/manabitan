@@ -21,18 +21,26 @@ import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {
+    createRawTermContentColumnarBlockDictName,
     createRawTermContentCompactBlockDictName,
+    createRawTermContentInlineBlockDictName,
     createRawTermContentPackedBlockDictName,
     decodeRawTermContentBlockReference,
     decodeRawTermContentCompactBlockReference,
+    decodeRawTermContentInlineBlockOffset,
     decodeRawTermContentPackedBlockHeader,
     decodeRawTermContentPackedBlockReferenceWord,
     getRawTermContentBlockCompressionDictName,
     getRawTermContentBlockReferenceBytes,
+    isRawTermContentColumnarBlockDictName,
+    isRawTermContentInlineBlockDictName,
     isRawTermContentPackedBlockDictName,
     RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX,
+    RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE,
+    RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS,
+    RAW_TERM_CONTENT_INLINE_BLOCK_MAX_HEADER_SLOT,
     RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
     RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET,
     RAW_TERM_CONTENT_PACKED_BLOCK_MAX_GROUP_ENTRIES,
@@ -88,7 +96,7 @@ class TermContentReadError extends Error {
     }
 }
 
-const DEFAULT_BLOCK_TARGET_BYTES = 4 * 1024 * 1024;
+const DEFAULT_BLOCK_TARGET_BYTES = 768 * 1024;
 const DEFAULT_REFERENCE_PACK_TARGET_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MIN_INPUT_BYTES = 512 * 1024;
 const MIN_SMALL_BLOCK_PROBE_SOURCE_BYTES = 1024 * 1024 * 1024;
@@ -102,6 +110,407 @@ const EARLY_SELECTION_MAX_SPANS = 512;
 const EARLY_SELECTION_SAVINGS_MARGIN = 0.08;
 const ARRAY_BUFFER_BYTE_LENGTH_DESCRIPTOR = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength');
 const TYPED_ARRAY_TAG_DESCRIPTOR = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+const COLUMNAR_BLOCK_MAGIC = 0x3543424d;
+const COLUMNAR_BLOCK_HEADER_BYTES = 24;
+const COLUMNAR_BLOCK_CHECKPOINT_STRIDE = 256;
+
+/**
+ * @typedef {{
+ *   entryCount: number,
+ *   metaCount: number,
+ *   metaStarts: Uint32Array,
+ *   metaEnds: Uint32Array,
+ *   metaIdsStart: number,
+ *   metaIdsEnd: number,
+ *   checkpointStride: number,
+ *   checkpointStart: number,
+ *   checkpointCount: number,
+ *   glossPlaneStart: number,
+ * }} ParsedColumnarContentBlock
+ */
+
+/** @type {WeakMap<Uint8Array, ParsedColumnarContentBlock|null>} */
+const parsedColumnarBlockCache = new WeakMap();
+
+/**
+ * Parses and caches the compact header and unique-meta table of one
+ * decompressed MBC5 (`raw-block-v5`) block. Entry lookup jumps directly to the
+ * 256-entry checkpoint without allocating or scanning the full block.
+ * @param {Uint8Array} block
+ * @returns {ParsedColumnarContentBlock|null}
+ */
+function getParsedColumnarContentBlock(block) {
+    const cached = parsedColumnarBlockCache.get(block);
+    if (typeof cached !== 'undefined') { return cached; }
+    const parsed = parseColumnarContentBlock(block);
+    parsedColumnarBlockCache.set(block, parsed);
+    return parsed;
+}
+
+/**
+ * @param {Uint8Array} block
+ * @returns {ParsedColumnarContentBlock|null}
+ */
+function parseColumnarContentBlock(block) {
+    if (block.byteLength < COLUMNAR_BLOCK_HEADER_BYTES) { return null; }
+    const view = new DataView(block.buffer, block.byteOffset, COLUMNAR_BLOCK_HEADER_BYTES);
+    if (view.getUint32(0, true) !== COLUMNAR_BLOCK_MAGIC) { return null; }
+    const entryCount = view.getUint32(4, true);
+    const metaCount = view.getUint32(8, true);
+    const metaTableBytes = view.getUint32(12, true);
+    const metaIdsBytes = view.getUint32(16, true);
+    const checkpointStride = view.getUint32(20, true);
+    if (
+        entryCount === 0 || entryCount > 65536 ||
+        metaCount === 0 || metaCount > 65535 ||
+        (checkpointStride !== 0 && checkpointStride !== COLUMNAR_BLOCK_CHECKPOINT_STRIDE)
+    ) {
+        return null;
+    }
+    const checkpointCount = checkpointStride !== 0 ? Math.ceil(entryCount / checkpointStride) : 0;
+    const checkpointBytes = checkpointCount * 8;
+    const metaTableEnd = COLUMNAR_BLOCK_HEADER_BYTES + metaTableBytes;
+    const metaIdsEnd = metaTableEnd + metaIdsBytes;
+    const glossPlaneStart = metaIdsEnd + checkpointBytes;
+    if (glossPlaneStart >= block.byteLength) {
+        return null;
+    }
+    const metaStarts = new Uint32Array(metaCount);
+    const metaEnds = new Uint32Array(metaCount);
+    let pos = COLUMNAR_BLOCK_HEADER_BYTES;
+    for (let m = 0; m < metaCount; ++m) {
+        metaStarts[m] = pos;
+        let nuls = 0;
+        while (pos < metaTableEnd) {
+            if (block[pos++] === 0 && ++nuls === 3) { break; }
+        }
+        if (nuls !== 3) { return null; }
+        metaEnds[m] = pos;
+    }
+    if (pos !== metaTableEnd) { return null; }
+
+    return {
+        entryCount,
+        metaCount,
+        metaStarts,
+        metaEnds,
+        metaIdsStart: metaTableEnd,
+        metaIdsEnd,
+        checkpointStride,
+        checkpointStart: metaIdsEnd,
+        checkpointCount,
+        glossPlaneStart,
+    };
+}
+
+/**
+ * Reconstructs canonical `MBR6` (`raw-v6`) entry bytes from a decoded `MBC5` block
+ * in O(checkpointStride) time with zero per-block index allocations.
+ * @param {Uint8Array} block
+ * @param {number} entryIndex
+ * @returns {Uint8Array|null}
+ */
+function extractColumnarContentBlockEntry(block, entryIndex) {
+    const parsed = getParsedColumnarContentBlock(block);
+    if (parsed === null || entryIndex < 0 || entryIndex >= parsed.entryCount) {
+        return null;
+    }
+    const {
+        metaCount,
+        metaStarts,
+        metaEnds,
+        metaIdsStart,
+        metaIdsEnd,
+        checkpointStride,
+        checkpointStart,
+        checkpointCount,
+        glossPlaneStart,
+    } = parsed;
+    let mPos = metaIdsStart;
+    let gPos = glossPlaneStart;
+    let skip = entryIndex;
+    if (checkpointStride > 0) {
+        const cpIdx = Math.floor(entryIndex / checkpointStride);
+        if (cpIdx >= checkpointCount) { return null; }
+        const cpView = new DataView(block.buffer, block.byteOffset + checkpointStart + (cpIdx * 8), 8);
+        const cpMetaRel = cpView.getUint32(0, true);
+        const cpGlossRel = cpView.getUint32(4, true);
+        mPos = metaIdsStart + cpMetaRel;
+        gPos = glossPlaneStart + cpGlossRel;
+        if (mPos >= metaIdsEnd || gPos >= block.byteLength) { return null; }
+        skip = entryIndex - (cpIdx * checkpointStride);
+    }
+    for (let s = 0; s < skip; ++s) {
+        // Skip one LEB128 metaId.
+        let shift = 0;
+        for (;;) {
+            if (mPos >= metaIdsEnd || shift > 21) { return null; }
+            if ((block[mPos++] & 0x80) === 0) { break; }
+            shift += 7;
+        }
+        // Skip one NUL-terminated glossary.
+        const nulPos = block.indexOf(0, gPos);
+        if (nulPos < 0 || nulPos === gPos) { return null; }
+        gPos = nulPos + 1;
+    }
+    // Decode target entry's metaId.
+    let metaId = 0;
+    let shift = 0;
+    for (;;) {
+        if (mPos >= metaIdsEnd || shift > 21) { return null; }
+        const b = block[mPos++];
+        metaId |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) { break; }
+        shift += 7;
+    }
+    if (metaId >= metaCount) { return null; }
+    const gEnd = block.indexOf(0, gPos);
+    if (gEnd < 0 || gEnd === gPos) { return null; }
+
+    const mStart = metaStarts[metaId];
+    const mLen = metaEnds[metaId] - mStart;
+    const gLen = gEnd - gPos;
+    const out = new Uint8Array(4 + mLen + gLen);
+    out[0] = 0x4d;
+    out[1] = 0x42;
+    out[2] = 0x52;
+    out[3] = 0x36;
+    out.set(block.subarray(mStart, mStart + mLen), 4);
+    out.set(block.subarray(gPos, gEnd), 4 + mLen);
+    return out;
+}
+
+/**
+ * Reconstructs canonical `MBR6` (`raw-v6`) entries for multiple requested
+ * indices in a decoded `MBC5` block using a single sorted pass per checkpoint
+ * span, avoiding redundant LEB128/NUL rescans on dense lookups and dedup waves.
+ * @param {Uint8Array} block
+ * @param {number[]} entryIndexes
+ * @returns {Array<Uint8Array|null>}
+ */
+function extractColumnarContentBlockEntries(block, entryIndexes) {
+    const count = entryIndexes.length;
+    /** @type {Array<Uint8Array|null>} */
+    const out = new Array(count).fill(null);
+    if (count === 0) { return out; }
+    const parsed = getParsedColumnarContentBlock(block);
+    if (parsed === null) { return out; }
+    const {
+        entryCount,
+        metaCount,
+        metaStarts,
+        metaEnds,
+        metaIdsStart,
+        metaIdsEnd,
+        checkpointStride,
+        checkpointStart,
+        checkpointCount,
+        glossPlaneStart,
+    } = parsed;
+    const order = new Uint32Array(count);
+    for (let i = 0; i < count; ++i) { order[i] = i; }
+    order.sort((a, b) => entryIndexes[a] - entryIndexes[b]);
+    let currentCp = -1;
+    let currentIdx = -1;
+    let mPos = metaIdsStart;
+    let gPos = glossPlaneStart;
+    let prevEntryIndex = -1;
+    /** @type {Uint8Array|null} */
+    let prevBytes = null;
+    for (let oi = 0; oi < count; ++oi) {
+        const reqPos = order[oi];
+        const entryIndex = entryIndexes[reqPos];
+        if (entryIndex < 0 || entryIndex >= entryCount) { continue; }
+        if (entryIndex === prevEntryIndex && prevBytes !== null) {
+            out[reqPos] = prevBytes;
+            continue;
+        }
+        const cpIdx = checkpointStride > 0 ? Math.floor(entryIndex / checkpointStride) : 0;
+        if (cpIdx !== currentCp || entryIndex < currentIdx) {
+            if (checkpointStride > 0) {
+                if (cpIdx >= checkpointCount) { continue; }
+                const cpView = new DataView(block.buffer, block.byteOffset + checkpointStart + (cpIdx * 8), 8);
+                mPos = metaIdsStart + cpView.getUint32(0, true);
+                gPos = glossPlaneStart + cpView.getUint32(4, true);
+                if (mPos >= metaIdsEnd || gPos >= block.byteLength) {
+                    currentCp = -1;
+                    currentIdx = -1;
+                    continue;
+                }
+                currentIdx = cpIdx * checkpointStride;
+            } else {
+                mPos = metaIdsStart;
+                gPos = glossPlaneStart;
+                currentIdx = 0;
+            }
+            currentCp = cpIdx;
+        }
+        let spanValid = true;
+        while (currentIdx < entryIndex) {
+            let shift = 0;
+            for (;;) {
+                if (mPos >= metaIdsEnd || shift > 21) {
+                    spanValid = false;
+                    break;
+                }
+                if ((block[mPos++] & 0x80) === 0) { break; }
+                shift += 7;
+            }
+            if (!spanValid) { break; }
+            const nulPos = block.indexOf(0, gPos);
+            if (nulPos < 0 || nulPos === gPos) {
+                spanValid = false;
+                break;
+            }
+            gPos = nulPos + 1;
+            ++currentIdx;
+        }
+        if (!spanValid) {
+            currentCp = -1;
+            currentIdx = -1;
+            continue;
+        }
+        let metaId = 0;
+        let shift = 0;
+        for (;;) {
+            if (mPos >= metaIdsEnd || shift > 21) {
+                spanValid = false;
+                break;
+            }
+            const b = block[mPos++];
+            metaId |= (b & 0x7f) << shift;
+            if ((b & 0x80) === 0) { break; }
+            shift += 7;
+        }
+        if (!spanValid || metaId >= metaCount) {
+            currentCp = -1;
+            currentIdx = -1;
+            continue;
+        }
+        const gEnd = block.indexOf(0, gPos);
+        if (gEnd < 0 || gEnd === gPos) {
+            currentCp = -1;
+            currentIdx = -1;
+            continue;
+        }
+        const mStart = metaStarts[metaId];
+        const mLen = metaEnds[metaId] - mStart;
+        const gLen = gEnd - gPos;
+        const entry = new Uint8Array(4 + mLen + gLen);
+        entry[0] = 0x4d;
+        entry[1] = 0x42;
+        entry[2] = 0x52;
+        entry[3] = 0x36;
+        entry.set(block.subarray(mStart, mStart + mLen), 4);
+        entry.set(block.subarray(gPos, gEnd), 4 + mLen);
+        out[reqPos] = entry;
+        prevEntryIndex = entryIndex;
+        prevBytes = entry;
+        gPos = gEnd + 1;
+        ++currentIdx;
+    }
+    return out;
+}
+
+/**
+ * Losslessly unpacks decoded `MBC5` (`raw-block-v5`) blocks back into
+ * contiguous canonical `MBR6` (`raw-v6`) entries for fallback materialization.
+ * @param {Uint8Array[]} decodedBlocks
+ * @param {Uint32Array} blockStartIndexes
+ * @param {number} uniqueCount
+ * @returns {{buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}}
+ * @throws {RangeError} If any columnar block fails structural validation.
+ */
+export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIndexes, uniqueCount) {
+    const blockCount = decodedBlocks.length;
+    if (blockStartIndexes.length !== blockCount + 1 || blockStartIndexes[0] !== 0 || blockStartIndexes[blockCount] !== uniqueCount) {
+        throw new RangeError('Precompressed columnar term content block index mismatch');
+    }
+    /** @type {Array<{parsed: ParsedColumnarContentBlock, metaIds: Uint16Array, glossStarts: Uint32Array, glossEnds: Uint32Array}>} */
+    const unpackedBlocks = new Array(blockCount);
+    let totalRawBytes = 0;
+    for (let b = 0; b < blockCount; ++b) {
+        const block = decodedBlocks[b];
+        const expectedEntries = blockStartIndexes[b + 1] - blockStartIndexes[b];
+        const parsed = parseColumnarContentBlock(block);
+        if (parsed === null || parsed.entryCount !== expectedEntries) {
+            throw new RangeError(`Precompressed columnar term content block ${b} is invalid`);
+        }
+        const metaIds = new Uint16Array(expectedEntries);
+        let mPos = parsed.metaIdsStart;
+        for (let e = 0; e < expectedEntries; ++e) {
+            let value = 0;
+            let shift = 0;
+            for (;;) {
+                if (mPos >= parsed.metaIdsEnd || shift > 21) {
+                    throw new RangeError(`Precompressed columnar term content block ${b} metaId is invalid`);
+                }
+                const byte = block[mPos++];
+                value |= (byte & 0x7f) << shift;
+                if ((byte & 0x80) === 0) { break; }
+                shift += 7;
+            }
+            if (value >= parsed.metaCount) {
+                throw new RangeError(`Precompressed columnar term content block ${b} metaId out of bounds`);
+            }
+            metaIds[e] = value;
+        }
+        if (mPos !== parsed.metaIdsEnd) {
+            throw new RangeError(`Precompressed columnar term content block ${b} metaIds length mismatch`);
+        }
+        const glossStarts = new Uint32Array(expectedEntries);
+        const glossEnds = new Uint32Array(expectedEntries);
+        let gPos = parsed.glossPlaneStart;
+        for (let e = 0; e < expectedEntries; ++e) {
+            glossStarts[e] = gPos;
+            const nulPos = block.indexOf(0, gPos);
+            if (nulPos < 0 || nulPos === gPos) {
+                throw new RangeError(`Precompressed columnar term content block ${b} glossary is invalid`);
+            }
+            glossEnds[e] = nulPos;
+            gPos = nulPos + 1;
+            const metaId = metaIds[e];
+            totalRawBytes += 4 + (parsed.metaEnds[metaId] - parsed.metaStarts[metaId]) + (nulPos - glossStarts[e]);
+        }
+        if (gPos !== block.byteLength) {
+            throw new RangeError(`Precompressed columnar term content block ${b} trailing glossary bytes`);
+        }
+        unpackedBlocks[b] = {parsed, metaIds, glossStarts, glossEnds};
+    }
+    if (!Number.isSafeInteger(totalRawBytes) || totalRawBytes > 0x7fffffff) {
+        throw new RangeError('Precompressed columnar term content unpacked size exceeds limit');
+    }
+    const buffer = new Uint8Array(totalRawBytes);
+    const offsets = new Uint32Array(uniqueCount);
+    const lengths = new Uint32Array(uniqueCount);
+    let writeOffset = 0;
+    let u = 0;
+    for (let b = 0; b < blockCount; ++b) {
+        const block = decodedBlocks[b];
+        const {parsed, metaIds, glossStarts, glossEnds} = unpackedBlocks[b];
+        const entryCount = parsed.entryCount;
+        for (let e = 0; e < entryCount; ++e, ++u) {
+            const metaId = metaIds[e];
+            const mStart = parsed.metaStarts[metaId];
+            const mEnd = parsed.metaEnds[metaId];
+            const gStart = glossStarts[e];
+            const gEnd = glossEnds[e];
+            const mLen = mEnd - mStart;
+            const gLen = gEnd - gStart;
+            const entryLen = 4 + mLen + gLen;
+            offsets[u] = writeOffset;
+            lengths[u] = entryLen;
+            buffer[writeOffset] = 0x4d;
+            buffer[writeOffset + 1] = 0x42;
+            buffer[writeOffset + 2] = 0x52;
+            buffer[writeOffset + 3] = 0x36;
+            buffer.set(block.subarray(mStart, mEnd), writeOffset + 4);
+            buffer.set(block.subarray(gStart, gEnd), writeOffset + 4 + mLen);
+            writeOffset += entryLen;
+        }
+    }
+    return {buffer, offsets, lengths};
+}
 
 export class TermContentBlockImportSession {
     /**
@@ -117,6 +526,10 @@ export class TermContentBlockImportSession {
         this._blockEnabledDictionaries = new Set();
         /** @type {Set<string>} */
         this._packedBlockDictionaries = new Set();
+        /** @type {Set<string>} */
+        this._inlineBlockDictionaries = new Set();
+        /** @type {Map<number, Uint8Array>} */
+        this._inlineHeaderBytesBySlot = new Map();
         /** @type {boolean} */
         this._usedPackedBlockReferences = false;
         /** @type {boolean} */
@@ -144,26 +557,37 @@ export class TermContentBlockImportSession {
             !probes.has(dictionary) && contentBytesList.some(({byteLength}) => byteLength > 0)
         );
         if (allowSmallInput) { probes.add(dictionary); }
+        const useInline = this._inlineBlockDictionaries.has(dictionary);
         const usePacked = this._packedBlockDictionaries.has(dictionary);
-        const result = usePacked ?
+        const result = useInline ?
             await this._store.tryAppend(
                 contentBytesList,
                 compressionDictName,
                 this._blockEnabledDictionaries.has(dictionary),
                 allowSmallInput,
                 true,
+                true,
             ) :
-            await this._store.tryAppend(
-                contentBytesList,
-                compressionDictName,
-                this._blockEnabledDictionaries.has(dictionary),
-                allowSmallInput,
-            );
+            (usePacked ?
+                await this._store.tryAppend(
+                    contentBytesList,
+                    compressionDictName,
+                    this._blockEnabledDictionaries.has(dictionary),
+                    allowSmallInput,
+                    true,
+                ) :
+                await this._store.tryAppend(
+                    contentBytesList,
+                    compressionDictName,
+                    this._blockEnabledDictionaries.has(dictionary),
+                    allowSmallInput,
+                ));
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
-            if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
+            if (isRawTermContentInlineBlockDictName(result.contentDictName) || isRawTermContentPackedBlockDictName(result.contentDictName)) {
                 this._usedPackedBlockReferences = true;
             }
+            this._rememberInlineBlockHeaders(result);
         }
         return result;
     }
@@ -184,8 +608,9 @@ export class TermContentBlockImportSession {
             !probes.has(dictionary) && sourceLengths.some((length) => length > 0)
         );
         if (allowSmallInput) { probes.add(dictionary); }
+        const useInline = this._inlineBlockDictionaries.has(dictionary);
         const usePacked = this._packedBlockDictionaries.has(dictionary);
-        const result = usePacked ?
+        const result = useInline ?
             await this._store.tryAppendSpans(
                 sourceBytes,
                 sourceOffsets,
@@ -194,20 +619,32 @@ export class TermContentBlockImportSession {
                 this._blockEnabledDictionaries.has(dictionary),
                 allowSmallInput,
                 true,
+                true,
             ) :
-            await this._store.tryAppendSpans(
-                sourceBytes,
-                sourceOffsets,
-                sourceLengths,
-                compressionDictName,
-                this._blockEnabledDictionaries.has(dictionary),
-                allowSmallInput,
-            );
+            (usePacked ?
+                await this._store.tryAppendSpans(
+                    sourceBytes,
+                    sourceOffsets,
+                    sourceLengths,
+                    compressionDictName,
+                    this._blockEnabledDictionaries.has(dictionary),
+                    allowSmallInput,
+                    true,
+                ) :
+                await this._store.tryAppendSpans(
+                    sourceBytes,
+                    sourceOffsets,
+                    sourceLengths,
+                    compressionDictName,
+                    this._blockEnabledDictionaries.has(dictionary),
+                    allowSmallInput,
+                ));
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
-            if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
+            if (isRawTermContentInlineBlockDictName(result.contentDictName) || isRawTermContentPackedBlockDictName(result.contentDictName)) {
                 this._usedPackedBlockReferences = true;
             }
+            this._rememberInlineBlockHeaders(result);
         }
         return result;
     }
@@ -216,7 +653,7 @@ export class TermContentBlockImportSession {
      * Appends MBC2-enveloped dictless blocks pre-compressed inside a parser worker.
      * @param {string} dictionary
      * @param {import('./zstd-term-content.js').PrecompressedTermContentBlocks} precompressed
-     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
+     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, packedReferencesUsed: boolean, inlineBlockOffsetsUsed: boolean, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
     async appendPrecompressedBlocks(dictionary, precompressed) {
         if (this._closed) { throw new Error('Term content block import session is closed'); }
@@ -233,10 +670,15 @@ export class TermContentBlockImportSession {
         );
         if (result !== null) {
             this._blockEnabledDictionaries.add(dictionary);
-            if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
+            if (isRawTermContentInlineBlockDictName(result.contentDictName)) {
+                this._usedPackedBlockReferences = true;
+                this._inlineBlockDictionaries.add(dictionary);
+                this._packedBlockDictionaries.add(dictionary);
+            } else if (isRawTermContentPackedBlockDictName(result.contentDictName)) {
                 this._usedPackedBlockReferences = true;
                 this._packedBlockDictionaries.add(dictionary);
             }
+            this._rememberInlineBlockHeaders(result);
         }
         return result;
     }
@@ -256,8 +698,9 @@ export class TermContentBlockImportSession {
     tryBeginAppendSpans(dictionary, sourceBytes, sourceOffsets, sourceLengths, compressionDictName) {
         if (this._closed) { throw new Error('Term content block import session is closed'); }
         const force = this._blockEnabledDictionaries.has(dictionary);
+        const useInline = this._inlineBlockDictionaries.has(dictionary);
         const usePacked = this._packedBlockDictionaries.has(dictionary);
-        const operation = usePacked ?
+        const operation = useInline ?
             this._store.tryBeginAppendSpans(
                 sourceBytes,
                 sourceOffsets,
@@ -265,18 +708,236 @@ export class TermContentBlockImportSession {
                 compressionDictName,
                 force,
                 true,
+                true,
             ) :
-            this._store.tryBeginAppendSpans(
-                sourceBytes,
-                sourceOffsets,
-                sourceLengths,
-                compressionDictName,
-                force,
-            );
+            (usePacked ?
+                this._store.tryBeginAppendSpans(
+                    sourceBytes,
+                    sourceOffsets,
+                    sourceLengths,
+                    compressionDictName,
+                    force,
+                    true,
+                ) :
+                this._store.tryBeginAppendSpans(
+                    sourceBytes,
+                    sourceOffsets,
+                    sourceLengths,
+                    compressionDictName,
+                    force,
+                ));
         if (operation !== null) {
             this._blockEnabledDictionaries.add(dictionary);
+            if (useInline) {
+                const trackedCompletion = operation.completion.then((result) => {
+                    this._rememberInlineBlockHeaders(result);
+                    return result;
+                });
+                void trackedCompletion.catch(() => {});
+                return {...operation, completion: trackedCompletion, initialSelection: !force};
+            }
         }
         return operation === null ? null : {...operation, initialSelection: !force};
+    }
+
+    /**
+     * Records 16-byte `raw-block-v4` block headers written in this session so
+     * cross-chunk dedup aliasing can compact remote slots without OPFS reads.
+     * @param {{contentDictName: string, inlineHeaderBaseSlot?: number, inlineHeaderSlab?: Uint8Array, inlineHeaderPadBytes?: number, inlineHeaderCount?: number}} result
+     */
+    _rememberInlineBlockHeaders(result) {
+        if (
+            typeof result.inlineHeaderBaseSlot !== 'number' ||
+            !(result.inlineHeaderSlab instanceof Uint8Array) ||
+            typeof result.inlineHeaderPadBytes !== 'number' ||
+            typeof result.inlineHeaderCount !== 'number'
+        ) {
+            return;
+        }
+        const {inlineHeaderBaseSlot, inlineHeaderSlab, inlineHeaderPadBytes, inlineHeaderCount} = result;
+        for (let b = 0; b < inlineHeaderCount; ++b) {
+            const off = inlineHeaderPadBytes + (b * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            const copy = new Uint8Array(RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            copy.set(inlineHeaderSlab.subarray(off, off + RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES));
+            const slot = inlineHeaderBaseSlot + b;
+            this._inlineHeaderBytesBySlot.set(slot, copy);
+            this._store.cachePackedBlockHeader(slot * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES, copy);
+        }
+    }
+
+    /**
+     * Fast synchronous check for whether a chunk's `raw-block-v4` offsets span
+     * more than the 32-bit `contentOffsetDelta` window (e.g. cross-chunk dedup
+     * or mixed inline + physical offsets).
+     * @param {Float64Array} offsets
+     * @param {string|(string|null)[]|null|undefined} dictNames
+     * @param {Uint32Array|null} [activeIndexes=null]
+     * @returns {boolean}
+     */
+    needsInlineBlockOffsetAliasing(offsets, dictNames, activeIndexes = null) {
+        const uniformInline = typeof dictNames === 'string';
+        if (uniformInline) {
+            if (!isRawTermContentInlineBlockDictName(dictNames)) { return false; }
+        } else if (!Array.isArray(dictNames)) {
+            return false;
+        }
+        const scanLength = activeIndexes !== null ? activeIndexes.length : offsets.length;
+        if (scanLength <= 1) { return false; }
+        let minOffset = Number.POSITIVE_INFINITY;
+        let maxOffset = Number.NEGATIVE_INFINITY;
+        let hasInline = uniformInline;
+        for (let k = 0; k < scanLength; ++k) {
+            const i = activeIndexes !== null ? activeIndexes[k] : k;
+            const off = offsets[i];
+            if (off < 0) { continue; }
+            if (!hasInline) {
+                const name = /** @type {(string|null)[]} */ (dictNames)[i];
+                if (typeof name === 'string' && isRawTermContentInlineBlockDictName(name)) {
+                    hasInline = true;
+                }
+            }
+            if (off < minOffset) { minOffset = off; }
+            if (off > maxOffset) { maxOffset = off; }
+        }
+        return hasInline && minOffset !== Number.POSITIVE_INFINITY && (maxOffset - minOffset) > 0xfffffffe;
+    }
+
+    /**
+     * Remaps `raw-block-v4` offsets when active offsets in a chunk span more
+     * than the 32-bit delta window:
+     * - Pure `raw-block-v4`: appends compact 16-byte header aliases into one
+     *   contiguous header slab (zero block payload duplication).
+     * - Mixed `raw-block-v4` + non-inline codecs: converts only the active
+     *   `raw-block-v4` references in this chunk into 20-byte `raw-block-v2`
+     *   direct block references at the physical OPFS tail (still zero block
+     *   payload duplication).
+     * @param {Float64Array} offsets
+     * @param {string|(string|null)[]|null|undefined} dictNames
+     * @param {Uint32Array|null} [activeIndexes=null]
+     * @returns {Promise<{offsets: Float64Array, dictNames: string|(string|null)[]}|null>}
+     */
+    async aliasInlineBlockOffsetsIfNeeded(offsets, dictNames, activeIndexes = null) {
+        if (!this.needsInlineBlockOffsetAliasing(offsets, dictNames, activeIndexes)) { return null; }
+        const uniformInline = typeof dictNames === 'string';
+        const scanLength = activeIndexes !== null ? activeIndexes.length : offsets.length;
+        /** @type {Map<number, number>} */
+        const slotToLocalIndex = new Map();
+        /** @type {number[]} */
+        const uniqueSlots = [];
+        /** @type {number[]} */
+        const inlineEntryIndexes = [];
+        /** @type {Set<number>|null} */
+        const seenActiveIndexes = activeIndexes !== null ? new Set() : null;
+        let hasNonInline = false;
+        let hasColumnar = false;
+        for (let k = 0; k < scanLength; ++k) {
+            const i = activeIndexes !== null ? activeIndexes[k] : k;
+            if (seenActiveIndexes !== null) {
+                if (seenActiveIndexes.has(i)) { continue; }
+                seenActiveIndexes.add(i);
+            }
+            const off = offsets[i];
+            if (off < 0) { continue; }
+            const name = uniformInline ? /** @type {string} */ (dictNames) : /** @type {(string|null)[]} */ (dictNames)[i];
+            if (!uniformInline && (typeof name !== 'string' || !isRawTermContentInlineBlockDictName(name))) {
+                hasNonInline = true;
+                continue;
+            }
+            if (typeof name === 'string' && isRawTermContentColumnarBlockDictName(name)) {
+                hasColumnar = true;
+            }
+            inlineEntryIndexes.push(i);
+            const slot = Math.floor(off / RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+            if (!slotToLocalIndex.has(slot)) {
+                slotToLocalIndex.set(slot, uniqueSlots.length);
+                uniqueSlots.push(slot);
+            }
+        }
+        if (uniqueSlots.length === 0) { return null; }
+        /** @type {Uint8Array[]} */
+        const headers = new Array(uniqueSlots.length);
+        for (let i = 0; i < uniqueSlots.length; ++i) {
+            const slot = uniqueSlots[i];
+            let bytes = this._inlineHeaderBytesBySlot.get(slot) ?? null;
+            if (bytes === null) {
+                bytes = await this._store.readPackedBlockHeaderBytes(slot * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                if (bytes === null) { return null; }
+                this._inlineHeaderBytesBySlot.set(slot, bytes);
+            }
+            headers[i] = bytes;
+        }
+        if ((!hasNonInline || hasColumnar) && uniqueSlots.length <= RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS) {
+            const aliasBaseSlot = await this._store.appendInlineBlockHeaderAliases(headers);
+            if (aliasBaseSlot !== null) {
+                for (let i = 0; i < headers.length; ++i) {
+                    const slot = aliasBaseSlot + i;
+                    this._inlineHeaderBytesBySlot.set(slot, headers[i]);
+                    this._store.cachePackedBlockHeader(slot * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES, headers[i]);
+                }
+                const remapped = new Float64Array(offsets);
+                for (let k = 0; k < inlineEntryIndexes.length; ++k) {
+                    const i = inlineEntryIndexes[k];
+                    const off = offsets[i];
+                    const slot = Math.floor(off / RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+                    const entryOffset = off - (slot * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+                    const localIndex = /** @type {number} */ (slotToLocalIndex.get(slot));
+                    remapped[i] = ((aliasBaseSlot + localIndex) * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE) + entryOffset;
+                }
+                return {
+                    offsets: remapped,
+                    dictNames: /** @type {string|(string|null)[]} */ (dictNames),
+                };
+            }
+        }
+        // Mixed inline + physical offsets (or > 4096 distinct inline slots in
+        // one chunk): materialize 20-byte `raw-block-v2` direct references at
+        // the physical OPFS tail so all offsets stay in physical byte space.
+        // Columnar `raw-block-v5` uses entry indexes rather than byte offsets
+        // and cannot be downgraded to `raw-block-v2`.
+        for (let k = 0; k < inlineEntryIndexes.length; ++k) {
+            const i = inlineEntryIndexes[k];
+            const name = uniformInline ? dictNames : /** @type {(string|null)[]} */ (dictNames)[i];
+            if (typeof name === 'string' && isRawTermContentColumnarBlockDictName(name)) {
+                return null;
+            }
+        }
+        const refSlab = new Uint8Array(inlineEntryIndexes.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
+        const refView = new DataView(refSlab.buffer);
+        for (let k = 0; k < inlineEntryIndexes.length; ++k) {
+            const i = inlineEntryIndexes[k];
+            const off = offsets[i];
+            const slot = Math.floor(off / RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+            const entryOffset = off - (slot * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE);
+            const localIndex = /** @type {number} */ (slotToLocalIndex.get(slot));
+            const decoded = decodeRawTermContentPackedBlockHeader(headers[localIndex], entryOffset, 1);
+            if (decoded === null) { return null; }
+            writeRawTermContentCompactBlockReference(
+                refView,
+                k * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
+                decoded.blockOffset,
+                decoded.blockCompressedLength,
+                decoded.blockUncompressedLength,
+                entryOffset,
+            );
+        }
+        const appended = await this._store.appendRawBlockReferenceSlab(refSlab);
+        if (appended === null) { return null; }
+        const remappedOffsets = new Float64Array(offsets);
+        /** @type {(string|null)[]} */
+        const remappedDictNames = uniformInline ?
+            new Array(offsets.length).fill(dictNames) :
+            [...(/** @type {(string|null)[]} */ (dictNames))];
+        for (let k = 0; k < inlineEntryIndexes.length; ++k) {
+            const i = inlineEntryIndexes[k];
+            const originalDictName = uniformInline ? dictNames : /** @type {(string|null)[]} */ (dictNames)[i];
+            const compressionDictName = typeof originalDictName === 'string' ?
+                getRawTermContentBlockCompressionDictName(originalDictName) :
+                void 0;
+            if (typeof compressionDictName === 'undefined') { return null; }
+            remappedOffsets[i] = appended + (k * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
+            remappedDictNames[i] = createRawTermContentCompactBlockDictName(compressionDictName);
+        }
+        return {offsets: remappedOffsets, dictNames: remappedDictNames};
     }
 
     /** */
@@ -284,6 +945,8 @@ export class TermContentBlockImportSession {
         this._closed = true;
         this._blockEnabledDictionaries.clear();
         this._packedBlockDictionaries.clear();
+        this._inlineBlockDictionaries.clear();
+        this._inlineHeaderBytesBySlot.clear();
         this._smallInputProbeDictionaries?.clear();
     }
 }
@@ -376,6 +1039,8 @@ export class TermContentBlockStore {
         this._cacheMaxBytes = options.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
         /** @type {ByteBoundedLruCache} */
         this._cache = new ByteBoundedLruCache(this._cacheMaxBytes);
+        /** @type {Map<number, Uint8Array>} */
+        this._packedBlockHeaderCache = new Map();
         /** @type {Map<string|symbol, Promise<Uint8Array|null>>} */
         this._inFlightBlocks = new Map();
         /** @type {((identity: TermContentFrameIdentity) => Promise<TermContentResolvedFrame|null>)|null} */
@@ -399,8 +1064,28 @@ export class TermContentBlockStore {
     clearCache() {
         ++this._cacheGeneration;
         this._cache.clear();
+        this._packedBlockHeaderCache.clear();
         // Old readers retain their promises, but new readers must not join them.
         this._inFlightBlocks.clear();
+    }
+
+    /**
+     * Caches a validated 16-byte packed block header for generation-scoped reuse
+     * when no immutable online-compaction root is active.
+     * @param {number} headerOffset
+     * @param {Uint8Array} headerBytes
+     */
+    cachePackedBlockHeader(headerOffset, headerBytes) {
+        if (this._packedBlockHeaderCache.size >= 4096) {
+            this._packedBlockHeaderCache.clear();
+        }
+        const owned = (
+            headerBytes.byteOffset === 0 &&
+            headerBytes.byteLength === headerBytes.buffer.byteLength
+        ) ?
+            headerBytes :
+            new Uint8Array(headerBytes);
+        this._packedBlockHeaderCache.set(headerOffset, owned);
     }
 
     /**
@@ -460,6 +1145,81 @@ export class TermContentBlockStore {
     }
 
     /**
+     * Reads one 16-byte packed block header directly from the backing store
+     * (used only for cross-import `raw-block-v4` header aliasing).
+     * @param {number} headerOffset
+     * @returns {Promise<Uint8Array|null>}
+     */
+    async readPackedBlockHeaderBytes(headerOffset) {
+        const cached = this._packedBlockHeaderCache.get(headerOffset);
+        if (typeof cached !== 'undefined') { return cached; }
+        /** @type {TermContentReadContext|null} */
+        let readContext = null;
+        try {
+            readContext = this._readContextProvider?.() ?? null;
+            const reader = readContext ?? this._contentStore;
+            const bytes = await reader.readSlice(headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            if (!(bytes instanceof Uint8Array) || bytes.byteLength !== RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES) {
+                return null;
+            }
+            const copy = new Uint8Array(RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            copy.set(bytes);
+            return copy;
+        } finally {
+            readContext?.release();
+        }
+    }
+
+    /**
+     * Appends one slab of 20-byte `raw-block-v2` direct block references and
+     * returns its physical OPFS base offset.
+     * @param {Uint8Array} slab
+     * @returns {Promise<number|null>}
+     */
+    async appendRawBlockReferenceSlab(slab) {
+        if (slab.byteLength === 0) { return null; }
+        const spans = await this._contentStore.appendBatch([slab]);
+        if (!Array.isArray(spans) || spans.length !== 1 || !Number.isSafeInteger(spans[0].offset) || spans[0].offset < 0) {
+            return null;
+        }
+        return spans[0].offset;
+    }
+
+    /**
+     * Appends one 16-byte aligned slab of aliased `raw-block-v4` block headers
+     * referencing already-stored compressed blocks.
+     * @param {Uint8Array[]} headers
+     * @returns {Promise<number|null>}
+     */
+    async appendInlineBlockHeaderAliases(headers) {
+        const count = headers.length;
+        if (count === 0 || count > RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS) { return null; }
+        let aliasBaseSlot = -1;
+        await this._contentStore.appendBatchWithDerivedChunks(
+            [new Uint8Array(0)],
+            (primaryOffsets) => {
+                const derivedStart = primaryOffsets[0];
+                const padBytes = (RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - (derivedStart % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES)) % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                const headerBaseSlot = (derivedStart + padBytes) / RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                if (
+                    !Number.isSafeInteger(headerBaseSlot) ||
+                    headerBaseSlot < 0 ||
+                    headerBaseSlot + count - 1 > RAW_TERM_CONTENT_INLINE_BLOCK_MAX_HEADER_SLOT
+                ) {
+                    return [];
+                }
+                aliasBaseSlot = headerBaseSlot;
+                const slab = new Uint8Array(padBytes + (count * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES));
+                for (let i = 0; i < count; ++i) {
+                    slab.set(headers[i], padBytes + (i * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES));
+                }
+                return [slab];
+            },
+        );
+        return aliasBaseSlot >= 0 ? aliasBaseSlot : null;
+    }
+
+    /**
      * @returns {Record<string, unknown>}
      */
     getDiagnostics() {
@@ -508,9 +1268,29 @@ export class TermContentBlockStore {
                 if (attempt === 0 && failure.status === 'corrupt' && readContext?.isCurrentRange &&
                 (RAW_CONTENT_SELECTORS.has(contentDictName) || typeof getRawTermContentBlockCompressionDictName(contentDictName) !== 'undefined')) {
                     try {
-                        const current = await readContext.isCurrentRange(contentOffset, this._getReferenceReadLength(contentLength, contentDictName));
-                        this._assertReadGeneration(generation);
-                        if (!current) { continue; }
+                        if (isRawTermContentInlineBlockDictName(contentDictName)) {
+                            const inlineDecoded = decodeRawTermContentInlineBlockOffset(contentOffset);
+                            if (inlineDecoded !== null) {
+                                const headerCurrent = await readContext.isCurrentRange(inlineDecoded.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                                this._assertReadGeneration(generation);
+                                if (!headerCurrent) { continue; }
+                            }
+                        } else {
+                            const current = await readContext.isCurrentRange(contentOffset, this._getReferenceReadLength(contentLength, contentDictName));
+                            this._assertReadGeneration(generation);
+                            if (!current) { continue; }
+                            const failedHeaderOffset = (
+                                typeof error === 'object' && error !== null && 'packedHeaderOffset' in error &&
+                                typeof Reflect.get(error, 'packedHeaderOffset') === 'number'
+                            ) ?
+                                /** @type {number} */ (Reflect.get(error, 'packedHeaderOffset')) :
+                                null;
+                            if (failedHeaderOffset !== null) {
+                                const headerCurrent = await readContext.isCurrentRange(failedHeaderOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                                this._assertReadGeneration(generation);
+                                if (!headerCurrent) { continue; }
+                            }
+                        }
                     } catch (currentError) { return this._createReadFailure(currentError); }
                 }
                 return failure;
@@ -535,7 +1315,9 @@ export class TermContentBlockStore {
             let readContext = null;
             try {
                 readContext = this._readContextProvider?.() ?? null;
-                const results = await this._readDetailedBatch(requests, readContext);
+                /** @type {Map<number, number>} */
+                const failedPackedHeaderOffsets = new Map();
+                const results = await this._readDetailedBatch(requests, readContext, failedPackedHeaderOffsets);
                 if (attempt === 0 && readContext?.isCurrentRange && results.some((result) => result.status === 'corrupt')) {
                     const context = readContext;
                     const checks = await Promise.allSettled(results.map(async (result, index) => {
@@ -543,10 +1325,21 @@ export class TermContentBlockStore {
                         const request = requests[index];
                         if (!RAW_CONTENT_SELECTORS.has(request.contentDictName) &&
                         typeof getRawTermContentBlockCompressionDictName(request.contentDictName) === 'undefined') { return true; }
-                        return await context.isCurrentRange?.(
+                        if (isRawTermContentInlineBlockDictName(request.contentDictName)) {
+                            const inlineDecoded = decodeRawTermContentInlineBlockOffset(request.contentOffset);
+                            if (inlineDecoded === null) { return true; }
+                            return await context.isCurrentRange?.(inlineDecoded.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                        }
+                        const refCurrent = await context.isCurrentRange?.(
                             request.contentOffset,
                             this._getReferenceReadLength(request.contentLength, request.contentDictName),
                         );
+                        if (refCurrent === false) { return false; }
+                        const headerOffset = failedPackedHeaderOffsets.get(index);
+                        if (typeof headerOffset === 'number') {
+                            return await context.isCurrentRange?.(headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                        }
+                        return refCurrent;
                     }));
                     this._assertReadGeneration(generation);
                     let retry = false;
@@ -610,9 +1403,10 @@ export class TermContentBlockStore {
     /**
      * @param {Array<{contentOffset: number, contentLength: number, contentDictName: string}>} requests
      * @param {TermContentReadContext|null} readContext
+     * @param {Map<number, number>|null} [failedPackedHeaderOffsets]
      * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'temporarilyUnavailable'|'corrupt', reason: string}>>}
      */
-    async _readDetailedBatch(requests, readContext) {
+    async _readDetailedBatch(requests, readContext, failedPackedHeaderOffsets = null) {
         const generation = this._cacheGeneration;
         const results = new Array(requests.length);
         /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}, kind: 'raw'|'legacy-block'|'compact-block'|'packed-block', compressionDictName: string|null|undefined, sliceLength: number}>} */
@@ -621,6 +1415,8 @@ export class TermContentBlockStore {
         const rawRequests = [];
         /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}}>} */
         const legacyRequests = [];
+        /** @type {Array<{index: number, request: {contentOffset: number, contentLength: number, contentDictName: string}, compressionDictName: string|null, headerOffset: number, entryOffset: number}>} */
+        const inlineHeaderLookups = [];
         for (let index = 0; index < requests.length; ++index) {
             const request = requests[index];
             const {contentLength, contentDictName} = request;
@@ -636,6 +1432,22 @@ export class TermContentBlockStore {
                     continue;
                 }
                 rawRequests.push({index, request});
+                continue;
+            }
+            if (isRawTermContentInlineBlockDictName(contentDictName)) {
+                const decodedInline = decodeRawTermContentInlineBlockOffset(request.contentOffset);
+                if (decodedInline === null) {
+                    this._recordInvalidReference(request.contentOffset, contentLength, contentDictName, new Uint8Array(0), null);
+                    results[index] = {status: 'corrupt', reason: 'Term content block reference is invalid'};
+                    continue;
+                }
+                inlineHeaderLookups.push({
+                    index,
+                    request,
+                    compressionDictName,
+                    headerOffset: decodedInline.headerOffset,
+                    entryOffset: decodedInline.entryOffset,
+                });
                 continue;
             }
             const packed = isRawTermContentPackedBlockDictName(contentDictName);
@@ -698,6 +1510,35 @@ export class TermContentBlockStore {
             }
             group.entries.push({index, reference});
         };
+        for (const lookup of inlineHeaderLookups) {
+            const cachedHeader = readContext === null ? this._packedBlockHeaderCache.get(lookup.headerOffset) : void 0;
+            if (typeof cachedHeader !== 'undefined') {
+                const reference = decodeRawTermContentPackedBlockHeader(
+                    cachedHeader,
+                    lookup.entryOffset,
+                    lookup.request.contentLength,
+                );
+                if (reference === null || reference.entryLength !== lookup.request.contentLength) {
+                    failedPackedHeaderOffsets?.set(lookup.index, lookup.headerOffset);
+                    this._recordInvalidReference(
+                        lookup.request.contentOffset,
+                        lookup.request.contentLength,
+                        lookup.request.contentDictName,
+                        cachedHeader,
+                        reference,
+                    );
+                    results[lookup.index] = {status: 'corrupt', reason: 'Term content block reference is invalid'};
+                    continue;
+                }
+                addGroupEntry(lookup.index, lookup.request, lookup.compressionDictName, reference);
+                continue;
+            }
+            if (!uniqueHeaderIndexByOffset.has(lookup.headerOffset)) {
+                uniqueHeaderIndexByOffset.set(lookup.headerOffset, uniqueHeaderSlices.length);
+                uniqueHeaderSlices.push({offset: lookup.headerOffset, length: RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES});
+            }
+            packedHeaderLookups.push(lookup);
+        }
         for (let i = 0; i < sliceRequests.length; ++i) {
             const {index, request, kind, compressionDictName} = sliceRequests[i];
             const {contentOffset, contentLength, contentDictName} = request;
@@ -762,6 +1603,7 @@ export class TermContentBlockStore {
                 const headerIdx = /** @type {number} */ (uniqueHeaderIndexByOffset.get(lookup.headerOffset));
                 const headerResult = headerResults[headerIdx];
                 if (headerResult.status === 'error') {
+                    failedPackedHeaderOffsets?.set(lookup.index, lookup.headerOffset);
                     results[lookup.index] = this._createReadFailure(headerResult.error);
                     continue;
                 }
@@ -778,6 +1620,7 @@ export class TermContentBlockStore {
                     lookup.request.contentLength,
                 );
                 if (reference === null || reference.entryLength !== lookup.request.contentLength) {
+                    failedPackedHeaderOffsets?.set(lookup.index, lookup.headerOffset);
                     this._recordInvalidReference(
                         lookup.request.contentOffset,
                         lookup.request.contentLength,
@@ -787,6 +1630,9 @@ export class TermContentBlockStore {
                     );
                     results[lookup.index] = {status: 'corrupt', reason: 'Term content block reference is invalid'};
                     continue;
+                }
+                if (readContext === null) {
+                    this.cachePackedBlockHeader(lookup.headerOffset, headerResult.bytes);
                 }
                 addGroupEntry(lookup.index, lookup.request, lookup.compressionDictName, reference);
             }
@@ -825,8 +1671,30 @@ export class TermContentBlockStore {
                 continue;
             }
             const block = settled.value;
-            for (const {index, reference} of group.entries) {
+            /** @type {number[]|null} */
+            let columnarPositions = null;
+            /** @type {number[]|null} */
+            let columnarEntryIndexes = null;
+            for (let ge = 0; ge < group.entries.length; ++ge) {
+                const {index, reference} = group.entries[ge];
                 const request = requests[index];
+                if (isRawTermContentColumnarBlockDictName(request.contentDictName)) {
+                    if (group.entries.length >= 2) {
+                        columnarPositions ??= [];
+                        columnarEntryIndexes ??= [];
+                        columnarPositions.push(ge);
+                        columnarEntryIndexes.push(reference.entryOffset);
+                        continue;
+                    }
+                    const entryBytes = extractColumnarContentBlockEntry(block, reference.entryOffset);
+                    if (entryBytes === null) {
+                        this._recordEntryBoundsError(request, reference, block.byteLength);
+                        results[index] = {status: 'corrupt', reason: 'Term content columnar block entry is invalid'};
+                        continue;
+                    }
+                    results[index] = {status: 'ok', bytes: entryBytes};
+                    continue;
+                }
                 const entryEnd = reference.entryOffset + reference.entryLength;
                 if (entryEnd > block.byteLength) {
                     this._recordEntryBoundsError(request, reference, block.byteLength);
@@ -834,6 +1702,20 @@ export class TermContentBlockStore {
                     continue;
                 }
                 results[index] = {status: 'ok', bytes: block.subarray(reference.entryOffset, entryEnd)};
+            }
+            if (columnarPositions !== null && columnarEntryIndexes !== null) {
+                const extracted = extractColumnarContentBlockEntries(block, columnarEntryIndexes);
+                for (let ci = 0; ci < columnarPositions.length; ++ci) {
+                    const {index, reference} = group.entries[columnarPositions[ci]];
+                    const request = requests[index];
+                    const entryBytes = extracted[ci];
+                    if (entryBytes === null) {
+                        this._recordEntryBoundsError(request, reference, block.byteLength);
+                        results[index] = {status: 'corrupt', reason: 'Term content columnar block entry is invalid'};
+                        continue;
+                    }
+                    results[index] = {status: 'ok', bytes: entryBytes};
+                }
             }
         }
         return results;
@@ -906,6 +1788,52 @@ await (readContext ?? this._contentStore).readSlicesDetailed(direct.map(({reques
     }
 
     /**
+     * Reads (via cache, sync handle, or async slice) and validates a 16-byte
+     * packed block header for either `raw-block-v3` or inline `raw-block-v4`/`v5`.
+     * @param {number} headerOffset
+     * @param {number} entryOffset
+     * @param {number} contentOffset
+     * @param {number} contentLength
+     * @param {string} contentDictName
+     * @param {TermContentReadContext|null} readContext
+     * @param {number} generation
+     * @returns {Promise<NonNullable<ReturnType<typeof decodeRawTermContentPackedBlockHeader>>>}
+     */
+    async _readAndDecodePackedBlockHeader(headerOffset, entryOffset, contentOffset, contentLength, contentDictName, readContext, generation) {
+        let headerBytes = readContext === null ? (this._packedBlockHeaderCache.get(headerOffset) ?? null) : null;
+        const fromCache = headerBytes !== null;
+        if (headerBytes === null) {
+            try {
+                headerBytes = (
+                    readContext === null && typeof this._contentStore.tryReadSliceSync === 'function' ?
+                        this._contentStore.tryReadSliceSync(headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES) :
+                        null
+                ) ?? await (readContext ?? this._contentStore).readSlice(headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            } catch (headerError) {
+                if (typeof headerError === 'object' && headerError !== null) {
+                    Reflect.set(headerError, 'packedHeaderOffset', headerOffset);
+                }
+                throw headerError;
+            }
+            this._assertReadGeneration(generation);
+        }
+        if (!(headerBytes instanceof Uint8Array)) {
+            throw new TermContentReadError('temporarilyUnavailable', 'Term content block reference could not be read from OPFS');
+        }
+        const reference = decodeRawTermContentPackedBlockHeader(headerBytes, entryOffset, contentLength);
+        if (reference === null || reference.entryLength !== contentLength) {
+            this._recordInvalidReference(contentOffset, contentLength, contentDictName, headerBytes, reference);
+            const invalidHeaderError = new TermContentReadError('corrupt', 'Term content block reference is invalid');
+            Reflect.set(invalidHeaderError, 'packedHeaderOffset', headerOffset);
+            throw invalidHeaderError;
+        }
+        if (!fromCache && readContext === null) {
+            this.cachePackedBlockHeader(headerOffset, headerBytes);
+        }
+        return reference;
+    }
+
+    /**
      * @param {number} contentOffset
      * @param {number} contentLength
      * @param {string} contentDictName
@@ -926,51 +1854,64 @@ await (readContext ?? this._contentStore).readSlicesDetailed(direct.map(({reques
             }
             return {status: 'ok', bytes};
         }
-        const packed = isRawTermContentPackedBlockDictName(contentDictName);
-        const compact = !packed && (
-            contentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX ||
-            contentDictName.startsWith(`${RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX}:`)
-        );
-        const referenceLength = packed ?
-            RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES :
-            (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES);
-        const referenceBytes = (
-            readContext === null && typeof this._contentStore.tryReadSliceSync === 'function' ?
-                this._contentStore.tryReadSliceSync(contentOffset, referenceLength) :
-                null
-        ) ?? await (readContext ?? this._contentStore).readSlice(contentOffset, referenceLength);
-        this._assertReadGeneration(generation);
-        if (!(referenceBytes instanceof Uint8Array)) {
-            throw new TermContentReadError('temporarilyUnavailable', 'Term content block reference could not be read from OPFS');
-        }
+        const inlineBlock = isRawTermContentInlineBlockDictName(contentDictName);
         let reference;
-        if (packed) {
-            const decodedWord = decodeRawTermContentPackedBlockReferenceWord(referenceBytes, contentOffset);
-            if (decodedWord === null) {
-                this._recordInvalidReference(contentOffset, contentLength, contentDictName, referenceBytes, null);
+        if (inlineBlock) {
+            const decodedInline = decodeRawTermContentInlineBlockOffset(contentOffset);
+            if (decodedInline === null) {
+                this._recordInvalidReference(contentOffset, contentLength, contentDictName, new Uint8Array(0), null);
                 throw new TermContentReadError('corrupt', 'Term content block reference is invalid');
             }
-            const headerBytes = (
+            reference = await this._readAndDecodePackedBlockHeader(
+                decodedInline.headerOffset,
+                decodedInline.entryOffset,
+                contentOffset,
+                contentLength,
+                contentDictName,
+                readContext,
+                generation,
+            );
+        } else {
+            const packed = isRawTermContentPackedBlockDictName(contentDictName);
+            const compact = !packed && (
+                contentDictName === RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX ||
+                contentDictName.startsWith(`${RAW_TERM_CONTENT_DIRECT_BLOCK_DICT_NAME_PREFIX}:`)
+            );
+            const referenceLength = packed ?
+                RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES :
+                (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES);
+            const referenceBytes = (
                 readContext === null && typeof this._contentStore.tryReadSliceSync === 'function' ?
-                    this._contentStore.tryReadSliceSync(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES) :
+                    this._contentStore.tryReadSliceSync(contentOffset, referenceLength) :
                     null
-            ) ?? await (readContext ?? this._contentStore).readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+            ) ?? await (readContext ?? this._contentStore).readSlice(contentOffset, referenceLength);
             this._assertReadGeneration(generation);
-            if (!(headerBytes instanceof Uint8Array)) {
+            if (!(referenceBytes instanceof Uint8Array)) {
                 throw new TermContentReadError('temporarilyUnavailable', 'Term content block reference could not be read from OPFS');
             }
-            reference = decodeRawTermContentPackedBlockHeader(headerBytes, decodedWord.entryOffset, contentLength);
-            if (reference === null || reference.entryLength !== contentLength) {
-                this._recordInvalidReference(contentOffset, contentLength, contentDictName, headerBytes, reference);
-                throw new TermContentReadError('corrupt', 'Term content block reference is invalid');
-            }
-        } else {
-            reference = compact ?
-                decodeRawTermContentCompactBlockReference(referenceBytes, contentLength) :
-                decodeRawTermContentBlockReference(referenceBytes);
-            if (reference === null || reference.entryLength !== contentLength) {
-                this._recordInvalidReference(contentOffset, contentLength, contentDictName, referenceBytes, reference);
-                throw new TermContentReadError('corrupt', 'Term content block reference is invalid');
+            if (packed) {
+                const decodedWord = decodeRawTermContentPackedBlockReferenceWord(referenceBytes, contentOffset);
+                if (decodedWord === null) {
+                    this._recordInvalidReference(contentOffset, contentLength, contentDictName, referenceBytes, null);
+                    throw new TermContentReadError('corrupt', 'Term content block reference is invalid');
+                }
+                reference = await this._readAndDecodePackedBlockHeader(
+                    decodedWord.headerOffset,
+                    decodedWord.entryOffset,
+                    contentOffset,
+                    contentLength,
+                    contentDictName,
+                    readContext,
+                    generation,
+                );
+            } else {
+                reference = compact ?
+                    decodeRawTermContentCompactBlockReference(referenceBytes, contentLength) :
+                    decodeRawTermContentBlockReference(referenceBytes);
+                if (reference === null || reference.entryLength !== contentLength) {
+                    this._recordInvalidReference(contentOffset, contentLength, contentDictName, referenceBytes, reference);
+                    throw new TermContentReadError('corrupt', 'Term content block reference is invalid');
+                }
             }
         }
         const cacheKey = this._createBlockCacheKey(contentDictName, reference);
@@ -986,6 +1927,14 @@ await (readContext ?? this._contentStore).readSlicesDetailed(direct.map(({reques
                 throw new TermContentReadError('temporarilyUnavailable', 'Term content block could not be loaded');
             }
             block = loadedBlock;
+        }
+        if (isRawTermContentColumnarBlockDictName(contentDictName)) {
+            const entryBytes = extractColumnarContentBlockEntry(block, reference.entryOffset);
+            if (entryBytes === null) {
+                this._recordEntryBoundsError({contentOffset, contentLength, contentDictName}, reference, block.byteLength);
+                throw new TermContentReadError('corrupt', 'Term content columnar block entry is invalid');
+            }
+            return {status: 'ok', bytes: entryBytes};
         }
         const entryEnd = reference.entryOffset + reference.entryLength;
         if (entryEnd > block.byteLength) {
@@ -1430,9 +2379,10 @@ await readContext.resolveFrame(identity) :
      * @param {boolean} force
      * @param {boolean} [allowSmallInput]
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async tryAppend(contentBytesList, compressionDictName, force = false, allowSmallInput = false, usePackedReferences = false) {
+    async tryAppend(contentBytesList, compressionDictName, force = false, allowSmallInput = false, usePackedReferences = false, useInlineBlockOffsets = false) {
         if (contentBytesList.length === 0) { return null; }
         const sourceLengths = Uint32Array.from(contentBytesList, ({byteLength}) => byteLength);
         return await this._tryAppendPacked(
@@ -1443,6 +2393,7 @@ await readContext.resolveFrame(identity) :
             null,
             allowSmallInput,
             usePackedReferences,
+            useInlineBlockOffsets,
         );
     }
 
@@ -1456,14 +2407,15 @@ await readContext.resolveFrame(identity) :
      * @param {boolean} force
      * @param {boolean} [allowSmallInput]
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, allowSmallInput = false, usePackedReferences = false) {
+    async tryAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, allowSmallInput = false, usePackedReferences = false, useInlineBlockOffsets = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         if (uncompressedBytes === 0) { return null; }
         if (
-            (compressionDictName === 'jmdict' || compressionDictName === null || this._compressionExperiments.experimentalGenericSpanCompression === true) &&
+            (compressionDictName === 'jmdict' || (compressionDictName === null && this._compressionExperiments.experimentalGenericSpanCompression !== false) || this._compressionExperiments.experimentalGenericSpanCompression === true) &&
             typeof SharedArrayBuffer === 'function' &&
             sourceBytes.buffer instanceof SharedArrayBuffer
         ) {
@@ -1477,6 +2429,7 @@ await readContext.resolveFrame(identity) :
                 coalesceSpans,
                 allowSmallInput,
                 usePackedReferences,
+                useInlineBlockOffsets,
             );
         }
         return await this._tryAppendPacked(
@@ -1501,6 +2454,7 @@ await readContext.resolveFrame(identity) :
             },
             allowSmallInput,
             usePackedReferences,
+            useInlineBlockOffsets,
         );
     }
 
@@ -1510,7 +2464,7 @@ await readContext.resolveFrame(identity) :
      * @param {import('./zstd-term-content.js').PrecompressedTermContentBlocks} precompressed
      * @param {boolean} [force=false]
      * @param {boolean} [allowSmallInput=false]
-     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
+     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, packedReferencesUsed: boolean, inlineBlockOffsetsUsed: boolean, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
     async tryAppendPrecompressedBlocks(precompressed, force = false, allowSmallInput = false) {
         if (typeof precompressed !== 'object' || precompressed === null || precompressed.compressionDictName !== null) {
@@ -1550,6 +2504,7 @@ await readContext.resolveFrame(identity) :
         ) {
             throw new RangeError('Precompressed term content block geometry is invalid');
         }
+        const columnarBlocks = precompressed.columnarBlocks === true;
         let verifiedUncompressedBytes = 0;
         for (let b = 0; b < blockCount; ++b) {
             const start = blockStartIndexes[b];
@@ -1557,14 +2512,27 @@ await readContext.resolveFrame(identity) :
             if (end < start || end > uniqueLengths.length) {
                 throw new RangeError(`Precompressed term content block ${b} index range is invalid`);
             }
-            let blockBytes = 0;
-            for (let i = start; i < end; ++i) {
-                blockBytes += uniqueLengths[i];
+            if (columnarBlocks) {
+                const countInBlock = end - start;
+                if (countInBlock === 0 || countInBlock > 65536 || blockUncompressedLengths[b] < COLUMNAR_BLOCK_HEADER_BYTES || blockUncompressedLengths[b] < countInBlock) {
+                    throw new RangeError(`Precompressed columnar term content block ${b} geometry is invalid`);
+                }
+                for (let i = start; i < end; ++i) {
+                    if (uniqueLengths[i] !== 1) {
+                        throw new RangeError(`Precompressed columnar term content block ${b} length mismatch`);
+                    }
+                }
+                verifiedUncompressedBytes += blockUncompressedLengths[b];
+            } else {
+                let blockBytes = 0;
+                for (let i = start; i < end; ++i) {
+                    blockBytes += uniqueLengths[i];
+                }
+                if (blockBytes !== blockUncompressedLengths[b]) {
+                    throw new RangeError(`Precompressed term content block ${b} length mismatch`);
+                }
+                verifiedUncompressedBytes += blockBytes;
             }
-            if (blockBytes !== blockUncompressedLengths[b]) {
-                throw new RangeError(`Precompressed term content block ${b} length mismatch`);
-            }
-            verifiedUncompressedBytes += blockBytes;
         }
         if (verifiedUncompressedBytes !== uncompressedBytes) {
             throw new RangeError('Precompressed term content total uncompressed length mismatch');
@@ -1611,13 +2579,19 @@ await readContext.resolveFrame(identity) :
         if (blockIndex !== blockCount || verifiedCompressedBytes !== compressedBytes) {
             throw new RangeError('Precompressed term content compressed byte total mismatch');
         }
-        if (!force && !allowSmallInput && uncompressedBytes < this._minInputBytes) {
+        if (!force && !allowSmallInput && !columnarBlocks && uncompressedBytes < this._minInputBytes) {
             return null;
         }
-        const packedPlan = planPackedBlockReferences(blockStartIndexes, blockUncompressedLengths, uniqueLengths);
-        const referenceBytes = packedPlan !== null ?
-            packedPlan.totalBytes :
-            uniqueLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
+        const inlinePlan = planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, uniqueLengths);
+        if (columnarBlocks && (inlinePlan === null || this._contentStore.getLogicalLength() >= 120 * 1024 * 1024 * 1024)) {
+            return null;
+        }
+        const packedPlan = columnarBlocks ? null : planPackedBlockReferences(blockStartIndexes, blockUncompressedLengths, uniqueLengths);
+        const referenceBytes = inlinePlan !== null ?
+            inlinePlan.maxDerivedBytes :
+            (packedPlan !== null ?
+                packedPlan.totalBytes :
+                uniqueLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
         if (!force && (verifiedCompressedBytes + referenceBytes) > uncompressedBytes * (1 - this._minSavingsRatio)) {
             return null;
         }
@@ -1627,13 +2601,17 @@ await readContext.resolveFrame(identity) :
         const referenceLayout = packedPlan === null ?
             createTermContentReferenceLayout(uniqueLengths.length, this._referencePackTargetBytes) :
             null;
+        let inlineHeaderBaseSlot = -1;
+        /** @type {Uint8Array|null} */
+        let inlineHeaderSlab = null;
+        let inlineHeaderPadBytes = 0;
         let referenceMs = 0;
         const phaseStart = safePerformance.now();
         // Append the contiguous precompressed batch buffers directly so OPFS
         // sync writers skip per-block subarray tracking and scratch coalescing.
         const appendResult = await this._contentStore.appendBatchWithDerivedChunks(
             blockBatches,
-            (batchOffsets) => {
+            (batchOffsets, batchLengths) => {
                 const referenceStart = safePerformance.now();
                 /** @type {number[]} */
                 const blockOffsets = new Array(blockCount);
@@ -1649,6 +2627,29 @@ await readContext.resolveFrame(identity) :
                         blockLengths[cursorBlock] = length;
                         pos += length;
                         ++cursorBlock;
+                    }
+                }
+                if (inlinePlan !== null) {
+                    const lastBatch = blockBatches.length - 1;
+                    const derivedStart = batchOffsets[lastBatch] + batchLengths[lastBatch];
+                    const padBytes = (RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - (derivedStart % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES)) % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                    const headerBaseSlot = (derivedStart + padBytes) / RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                    if (
+                        Number.isSafeInteger(headerBaseSlot) &&
+                        headerBaseSlot >= 0 &&
+                        headerBaseSlot + blockCount - 1 <= RAW_TERM_CONTENT_INLINE_BLOCK_MAX_HEADER_SLOT
+                    ) {
+                        inlineHeaderBaseSlot = headerBaseSlot;
+                        inlineHeaderPadBytes = padBytes;
+                        const headerSlab = createTermContentInlineBlockHeaderSlab(
+                            padBytes,
+                            blockUncompressedLengths,
+                            blockOffsets,
+                            blockLengths,
+                        );
+                        inlineHeaderSlab = headerSlab;
+                        referenceMs += safePerformance.now() - referenceStart;
+                        return [headerSlab];
                     }
                 }
                 const referenceSlabs = packedPlan !== null ?
@@ -1673,19 +2674,44 @@ await readContext.resolveFrame(identity) :
             },
         );
         const opfsAppendMs = safePerformance.now() - phaseStart - referenceMs;
-        const contentOffsets = packedPlan !== null ?
-            createTermContentPackedReferenceOffsets(uniqueLengths.length, blockStartIndexes, appendResult.derivedOffsets[0]) :
-            createTermContentReferenceOffsets(
+        const inlineBlockOffsetsUsed = inlineHeaderBaseSlot >= 0;
+        if (columnarBlocks && !inlineBlockOffsetsUsed) {
+            throw new RangeError('Columnar term-content blocks require inline block offsets');
+        }
+        const contentOffsets = inlineBlockOffsetsUsed ?
+            createTermContentInlineBlockOffsets(
                 uniqueLengths.length,
-                appendResult.derivedOffsets,
-                /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
-            );
+                blockStartIndexes,
+                blockUncompressedLengths,
+                uniqueLengths,
+                inlineHeaderBaseSlot,
+                columnarBlocks,
+            ) :
+            (packedPlan !== null ?
+                createTermContentPackedReferenceOffsets(uniqueLengths.length, blockStartIndexes, appendResult.derivedOffsets[0]) :
+                createTermContentReferenceOffsets(
+                    uniqueLengths.length,
+                    appendResult.derivedOffsets,
+                    /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+                ));
         return {
             contentOffsets,
             contentLengths: uniqueLengths,
-            contentDictName: packedPlan !== null ?
-                createRawTermContentPackedBlockDictName(null) :
-                createRawTermContentCompactBlockDictName(null),
+            contentDictName: inlineBlockOffsetsUsed ?
+                (columnarBlocks ? createRawTermContentColumnarBlockDictName(null) : createRawTermContentInlineBlockDictName(null)) :
+                (packedPlan !== null ?
+                    createRawTermContentPackedBlockDictName(null) :
+                    createRawTermContentCompactBlockDictName(null)),
+            packedReferencesUsed: inlineBlockOffsetsUsed || packedPlan !== null,
+            inlineBlockOffsetsUsed,
+            ...(inlineBlockOffsetsUsed && inlineHeaderSlab !== null ?
+                {
+                    inlineHeaderBaseSlot,
+                    inlineHeaderSlab,
+                    inlineHeaderPadBytes,
+                    inlineHeaderCount: blockCount,
+                } :
+                {}),
             compressedBytes: verifiedCompressedBytes,
             uncompressedBytes,
             packMs,
@@ -1706,14 +2732,15 @@ await readContext.resolveFrame(identity) :
      * @param {string|null} compressionDictName
      * @param {boolean} force
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {{storage: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string}>, sourceConsumed: Promise<void>, completion: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number, initialSelectionSavingsMiss: boolean}>}|null}
      */
-    tryBeginAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, usePackedReferences = false) {
+    tryBeginAppendSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force = false, usePackedReferences = false, useInlineBlockOffsets = false) {
         const coalesceSpans = canCoalesceContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         const uncompressedBytes = validateTermContentSpans(sourceBytes, sourceOffsets, sourceLengths);
         if (
             uncompressedBytes === 0 ||
-            (compressionDictName !== 'jmdict' && compressionDictName !== null && this._compressionExperiments.experimentalGenericSpanCompression !== true) ||
+            (compressionDictName !== 'jmdict' && (compressionDictName === null ? this._compressionExperiments.experimentalGenericSpanCompression === false : this._compressionExperiments.experimentalGenericSpanCompression !== true)) ||
             typeof SharedArrayBuffer !== 'function' ||
             !(sourceBytes.buffer instanceof SharedArrayBuffer)
         ) {
@@ -1741,6 +2768,7 @@ await readContext.resolveFrame(identity) :
             !force,
             coalesceSpans,
             usePackedReferences,
+            useInlineBlockOffsets,
         );
     }
 
@@ -1753,17 +2781,21 @@ await readContext.resolveFrame(identity) :
      * @param {boolean} initialSelection
      * @param {boolean} [coalesceSpans] Synchronous ordinary-view witness from the public entry point.
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {{storage: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string}>, sourceConsumed: Promise<void>, completion: Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number, initialSelectionSavingsMiss: boolean}>}}
      */
-    _beginAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, uncompressedBytes, initialSelection, coalesceSpans = false, usePackedReferences = false) {
+    _beginAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, uncompressedBytes, initialSelection, coalesceSpans = false, usePackedReferences = false, useInlineBlockOffsets = false) {
         const compressionExperiments = this._compressionExperiments;
         const planStart = safePerformance.now();
         const packed = planContentSpansIntoSlabs(sourceLengths, this._blockTargetBytes, coalesceSpans ? sourceOffsets : null);
         let packMs = safePerformance.now() - planStart;
-        const packedPlan = usePackedReferences ?
+        const inlinePlan = useInlineBlockOffsets && this._contentStore.getLogicalLength() < 120 * 1024 * 1024 * 1024 ?
+            planInlineBlockHeaders(packed.blockStartIndexes, packed.packedChunkLengths, sourceLengths) :
+            null;
+        const packedPlan = inlinePlan === null && usePackedReferences ?
             planPackedBlockReferences(packed.blockStartIndexes, packed.packedChunkLengths, sourceLengths) :
             null;
-        const referenceLayout = packedPlan === null ?
+        const referenceLayout = inlinePlan === null && packedPlan === null ?
             createTermContentReferenceLayout(
                 sourceLengths.length,
                 this._referencePackTargetBytes,
@@ -1847,25 +2879,50 @@ await readContext.resolveFrame(identity) :
         void compression.catch((error) => { rejectSourceConsumed(error); });
 
         let referenceMs = 0;
+        /** @type {number} */
+        let inlineHeaderBaseSlot = -1;
+        /** @type {Uint8Array|null} */
+        let inlineHeaderSlab = null;
+        /** @type {number} */
+        let inlineHeaderPadBytes = 0;
         const primaryChunks = compression.then(({chunks}) => chunks);
         /** @type {ReturnType<import('./term-content-opfs-store.js').TermContentOpfsStore['beginAppendBatchWithDerivedPrefix']>} */
         let append;
         try {
             append = this._contentStore.beginAppendBatchWithDerivedPrefix(
                 primaryChunks,
-                packedPlan !== null ? new Uint32Array([packedPlan.totalBytes]) : /** @type {{slabLengths: Uint32Array}} */ (referenceLayout).slabLengths,
+                inlinePlan !== null ?
+                    new Uint32Array([inlinePlan.maxDerivedBytes]) :
+                    (packedPlan !== null ? new Uint32Array([packedPlan.totalBytes]) : /** @type {{slabLengths: Uint32Array}} */ (referenceLayout).slabLengths),
                 (blockOffsets, blockLengths) => {
                     const referenceStart = safePerformance.now();
-                    const references = packedPlan !== null ?
-                        [createTermContentPackedReferenceSlab(
+                    let references;
+                    if (inlinePlan !== null) {
+                        const derivedStart = blockOffsets[0] - inlinePlan.maxDerivedBytes;
+                        const padBytes = (RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - (derivedStart % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES)) % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                        const trailingPadBytes = RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - padBytes;
+                        const slab = createTermContentInlineBlockHeaderSlab(
+                            padBytes,
+                            packed.packedChunkLengths,
+                            blockOffsets,
+                            blockLengths,
+                            trailingPadBytes,
+                        );
+                        inlineHeaderBaseSlot = (derivedStart + padBytes) / RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                        inlineHeaderSlab = slab;
+                        inlineHeaderPadBytes = padBytes;
+                        references = [slab];
+                    } else if (packedPlan !== null) {
+                        references = [createTermContentPackedReferenceSlab(
                             packedPlan,
                             packed.blockStartIndexes,
                             packed.packedChunkLengths,
                             sourceLengths,
                             blockOffsets,
                             blockLengths,
-                        )] :
-                        createTermContentReferenceSlabs(
+                        )];
+                    } else {
+                        references = createTermContentReferenceSlabs(
                             packed,
                             packed.packedChunkLengths,
                             sourceLengths,
@@ -1873,6 +2930,7 @@ await readContext.resolveFrame(identity) :
                             blockLengths,
                             /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
                         );
+                    }
                     referenceMs += safePerformance.now() - referenceStart;
                     return references;
                 },
@@ -1886,20 +2944,39 @@ await readContext.resolveFrame(identity) :
             void failed.catch(() => {});
             append = {reserved: failed, completion: failed};
         }
-        const storage = append.reserved.then(({derivedOffsets}) => ({
-            contentOffsets: packedPlan !== null ?
-                createTermContentPackedReferenceOffsets(sourceLengths.length, packed.blockStartIndexes, derivedOffsets[0]) :
-                createTermContentReferenceOffsets(
-                    sourceLengths.length,
-                    derivedOffsets,
-                    /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
-                ),
-            contentLengths: sourceLengths,
-            contentDictName: packedPlan !== null ?
-                createRawTermContentPackedBlockDictName(compressionDictName) :
-                createRawTermContentCompactBlockDictName(compressionDictName),
-            singleReferenceSlab: packedPlan === null && sourceLengths.length <= /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
-        }));
+        const storage = append.reserved.then(({derivedOffsets}) => {
+            if (inlinePlan !== null) {
+                const derivedStart = derivedOffsets[0];
+                const padBytes = (RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - (derivedStart % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES)) % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                const headerBaseSlot = (derivedStart + padBytes) / RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                return {
+                    contentOffsets: createTermContentInlineBlockOffsets(
+                        sourceLengths.length,
+                        packed.blockStartIndexes,
+                        packed.packedChunkLengths,
+                        sourceLengths,
+                        headerBaseSlot,
+                    ),
+                    contentLengths: sourceLengths,
+                    contentDictName: createRawTermContentInlineBlockDictName(compressionDictName),
+                    singleReferenceSlab: false,
+                };
+            }
+            return {
+                contentOffsets: packedPlan !== null ?
+                    createTermContentPackedReferenceOffsets(sourceLengths.length, packed.blockStartIndexes, derivedOffsets[0]) :
+                    createTermContentReferenceOffsets(
+                        sourceLengths.length,
+                        derivedOffsets,
+                        /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+                    ),
+                contentLengths: sourceLengths,
+                contentDictName: packedPlan !== null ?
+                    createRawTermContentPackedBlockDictName(compressionDictName) :
+                    createRawTermContentCompactBlockDictName(compressionDictName),
+                singleReferenceSlab: packedPlan === null && sourceLengths.length <= /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+            };
+        });
         void storage.catch(() => {});
         const completion = (async () => {
             const pending = /** @type {const} */ ([append.completion, compression, storage]);
@@ -1918,9 +2995,11 @@ await readContext.resolveFrame(identity) :
                 0,
                 safePerformance.now() - compressionResult.completedAt - referenceMs,
             );
-            const referenceBytes = packedPlan !== null ?
-                packedPlan.totalBytes :
-                sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
+            const referenceBytes = inlinePlan !== null ?
+                inlinePlan.maxDerivedBytes :
+                (packedPlan !== null ?
+                    packedPlan.totalBytes :
+                    sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
             const initialSelectionSavingsMiss = initialSelection && (
                 compressionResult.compressedBytes + referenceBytes >
                 uncompressedBytes * (1 - this._minSavingsRatio)
@@ -1938,6 +3017,14 @@ await readContext.resolveFrame(identity) :
                 ...storageResult,
                 compressedBytes: compressionResult.compressedBytes,
                 uncompressedBytes,
+                ...(inlineHeaderSlab !== null ?
+                    {
+                        inlineHeaderBaseSlot,
+                        inlineHeaderSlab,
+                        inlineHeaderPadBytes,
+                        inlineHeaderCount: packed.packedChunkLengths.length,
+                    } :
+                    {}),
                 packMs: compressionResult.packMs,
                 compressMs: compressionResult.compressMs,
                 envelopeMs: compressionResult.envelopeMs,
@@ -1960,9 +3047,10 @@ await readContext.resolveFrame(identity) :
      * @param {boolean} [coalesceSpans] Synchronous ordinary-view witness from the public entry point.
      * @param {boolean} [allowSmallInput]
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async _tryAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force, uncompressedBytes, coalesceSpans = false, allowSmallInput = false, usePackedReferences = false) {
+    async _tryAppendSharedSpans(sourceBytes, sourceOffsets, sourceLengths, compressionDictName, force, uncompressedBytes, coalesceSpans = false, allowSmallInput = false, usePackedReferences = false, useInlineBlockOffsets = false) {
         const compressionExperiments = this._compressionExperiments;
         if (!force && !allowSmallInput && uncompressedBytes < this._minInputBytes) { return null; }
 
@@ -1999,6 +3087,7 @@ await readContext.resolveFrame(identity) :
                 null,
                 allowSmallInput,
                 usePackedReferences,
+                useInlineBlockOffsets,
             );
         }
         const compressMs = Math.max(0, safePerformance.now() - phaseStart - envelopeMs);
@@ -2014,6 +3103,7 @@ await readContext.resolveFrame(identity) :
             compressMs,
             envelopeMs,
             usePackedReferences,
+            useInlineBlockOffsets,
         );
     }
 
@@ -2025,9 +3115,10 @@ await readContext.resolveFrame(identity) :
      * @param {(() => {blockStartIndexes: Uint32Array, packedChunkLengths: Uint32Array, createBlock: (index: number) => Uint8Array})|null} [prepareBlocks]
      * @param {boolean} [allowSmallInput]
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
-    async _tryAppendPacked(pack, sourceLengths, compressionDictName, force, prepareBlocks = null, allowSmallInput = false, usePackedReferences = false) {
+    async _tryAppendPacked(pack, sourceLengths, compressionDictName, force, prepareBlocks = null, allowSmallInput = false, usePackedReferences = false, useInlineBlockOffsets = false) {
         const compressionExperiments = this._compressionExperiments;
         let uncompressedBytes = 0;
         for (const length of sourceLengths) { uncompressedBytes += length; }
@@ -2095,6 +3186,7 @@ await readContext.resolveFrame(identity) :
             compressMs,
             envelopeMs,
             usePackedReferences,
+            useInlineBlockOffsets,
         );
     }
 
@@ -2110,6 +3202,7 @@ await readContext.resolveFrame(identity) :
      * @param {number} compressMs
      * @param {number} envelopeMs
      * @param {boolean} [usePackedReferences]
+     * @param {boolean} [useInlineBlockOffsets]
      * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
     async _appendCompressedBlocks(
@@ -2124,17 +3217,23 @@ await readContext.resolveFrame(identity) :
         compressMs,
         envelopeMs,
         usePackedReferences = false,
+        useInlineBlockOffsets = false,
     ) {
         let compressedBytes = 0;
         for (const compressed of compressedChunks) {
             compressedBytes += compressed.byteLength;
         }
+        const inlinePlan = useInlineBlockOffsets ?
+            planInlineBlockHeaders(packed.blockStartIndexes, packedChunkLengths, sourceLengths) :
+            null;
         const packedPlan = usePackedReferences ?
             planPackedBlockReferences(packed.blockStartIndexes, packedChunkLengths, sourceLengths) :
             null;
-        const referenceBytes = packedPlan !== null ?
-            packedPlan.totalBytes :
-            sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES;
+        const referenceBytes = inlinePlan !== null ?
+            inlinePlan.maxDerivedBytes :
+            (packedPlan !== null ?
+                packedPlan.totalBytes :
+                sourceLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
         if (!force && (compressedBytes + referenceBytes) > uncompressedBytes * (1 - this._minSavingsRatio)) {
             return null;
         }
@@ -2145,12 +3244,39 @@ await readContext.resolveFrame(identity) :
                 this._referencePackTargetBytes,
             ) :
             null;
+        let inlineHeaderBaseSlot = -1;
+        /** @type {Uint8Array|null} */
+        let inlineHeaderSlab = null;
+        let inlineHeaderPadBytes = 0;
         let referenceMs = 0;
         const phaseStart = safePerformance.now();
         const appendResult = await this._contentStore.appendBatchWithDerivedChunks(
             compressedChunks,
             (blockOffsets, blockLengths) => {
                 const referenceStart = safePerformance.now();
+                if (inlinePlan !== null) {
+                    const lastBlock = blockOffsets.length - 1;
+                    const derivedStart = blockOffsets[lastBlock] + blockLengths[lastBlock];
+                    const padBytes = (RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES - (derivedStart % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES)) % RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                    const headerBaseSlot = (derivedStart + padBytes) / RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                    if (
+                        Number.isSafeInteger(headerBaseSlot) &&
+                        headerBaseSlot >= 0 &&
+                        headerBaseSlot + packedChunkLengths.length - 1 <= RAW_TERM_CONTENT_INLINE_BLOCK_MAX_HEADER_SLOT
+                    ) {
+                        inlineHeaderBaseSlot = headerBaseSlot;
+                        inlineHeaderPadBytes = padBytes;
+                        const headerSlab = createTermContentInlineBlockHeaderSlab(
+                            padBytes,
+                            packedChunkLengths,
+                            blockOffsets,
+                            blockLengths,
+                        );
+                        inlineHeaderSlab = headerSlab;
+                        referenceMs += safePerformance.now() - referenceStart;
+                        return [headerSlab];
+                    }
+                }
                 const referenceSlabs = packedPlan !== null ?
                     [createTermContentPackedReferenceSlab(
                         packedPlan,
@@ -2173,19 +3299,38 @@ await readContext.resolveFrame(identity) :
             },
         );
         const opfsAppendMs = safePerformance.now() - phaseStart - referenceMs;
-        const contentOffsets = packedPlan !== null ?
-            createTermContentPackedReferenceOffsets(sourceLengths.length, packed.blockStartIndexes, appendResult.derivedOffsets[0]) :
-            createTermContentReferenceOffsets(
+        const inlineBlockOffsetsUsed = inlineHeaderBaseSlot >= 0;
+        const contentOffsets = inlineBlockOffsetsUsed ?
+            createTermContentInlineBlockOffsets(
                 sourceLengths.length,
-                appendResult.derivedOffsets,
-                /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
-            );
+                packed.blockStartIndexes,
+                packedChunkLengths,
+                sourceLengths,
+                inlineHeaderBaseSlot,
+            ) :
+            (packedPlan !== null ?
+                createTermContentPackedReferenceOffsets(sourceLengths.length, packed.blockStartIndexes, appendResult.derivedOffsets[0]) :
+                createTermContentReferenceOffsets(
+                    sourceLengths.length,
+                    appendResult.derivedOffsets,
+                    /** @type {{entriesPerSlab: number}} */ (referenceLayout).entriesPerSlab,
+                ));
         return {
             contentOffsets,
             contentLengths: sourceLengths,
-            contentDictName: packedPlan !== null ?
-                createRawTermContentPackedBlockDictName(compressionDictName) :
-                createRawTermContentCompactBlockDictName(compressionDictName),
+            contentDictName: inlineBlockOffsetsUsed ?
+                createRawTermContentInlineBlockDictName(compressionDictName) :
+                (packedPlan !== null ?
+                    createRawTermContentPackedBlockDictName(compressionDictName) :
+                    createRawTermContentCompactBlockDictName(compressionDictName)),
+            ...(inlineBlockOffsetsUsed && inlineHeaderSlab !== null ?
+                {
+                    inlineHeaderBaseSlot,
+                    inlineHeaderSlab,
+                    inlineHeaderPadBytes,
+                    inlineHeaderCount: packedChunkLengths.length,
+                } :
+                {}),
             compressedBytes,
             uncompressedBytes,
             packMs,
@@ -2477,6 +3622,139 @@ function createTermContentReferenceOffsets(entryCount, slabOffsets, entriesPerSl
         }
         for (let i = startIndex, end = startIndex + count, off = slabOffset; i < end; ++i, off += RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES) {
             contentOffsets[i] = off;
+        }
+    }
+    return contentOffsets;
+}
+
+/**
+ * Checks whether every block entry offset fits in the 20-bit inline block
+ * format (`raw-block-v4`) and returns the maximum derived header slab size.
+ * @param {Uint32Array} blockStartIndexes
+ * @param {Uint32Array} blockUncompressedLengths
+ * @param {Uint32Array} sourceLengths
+ * @returns {{blockCount: number, maxDerivedBytes: number}|null}
+ */
+function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sourceLengths) {
+    const blockCount = blockUncompressedLengths.length;
+    if (
+        blockCount === 0 ||
+        blockCount > RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS ||
+        sourceLengths.length === 0
+    ) {
+        return null;
+    }
+    for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+        const start = blockStartIndexes[blockIndex];
+        const end = blockStartIndexes[blockIndex + 1];
+        const blockLen = blockUncompressedLengths[blockIndex];
+        if (!Number.isInteger(start) || !Number.isInteger(end) || end <= start || end > sourceLengths.length || blockLen <= 0) {
+            return null;
+        }
+        if (blockLen > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET + 1) {
+            let offset = 0;
+            for (let i = start; i < end; ++i) {
+                const len = sourceLengths[i];
+                if (len > 0 && offset > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET) {
+                    return null;
+                }
+                offset += len;
+            }
+        }
+    }
+    const maxDerivedBytes = RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES + (blockCount * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+    if (!Number.isSafeInteger(maxDerivedBytes) || maxDerivedBytes > 0x7fffffff) { return null; }
+    return {blockCount, maxDerivedBytes};
+}
+
+/**
+ * Builds a `raw-block-v4` header-only slab containing alignment padding plus
+ * `blockCount` contiguous 16-byte block headers (no per-entry reference words).
+ * @param {number} padBytes
+ * @param {Uint32Array} blockUncompressedLengths
+ * @param {number[]} blockOffsets
+ * @param {number[]} blockLengths
+ * @param {number} [trailingPadBytes]
+ * @returns {Uint8Array}
+ * @throws {RangeError} If any block header field is invalid.
+ */
+function createTermContentInlineBlockHeaderSlab(
+    padBytes,
+    blockUncompressedLengths,
+    blockOffsets,
+    blockLengths,
+    trailingPadBytes = 0,
+) {
+    const blockCount = blockUncompressedLengths.length;
+    const totalBytes = padBytes + (blockCount * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES) + trailingPadBytes;
+    const slab = new Uint8Array(totalBytes);
+    const view = new DataView(slab.buffer, slab.byteOffset, slab.byteLength);
+    let cursor = padBytes;
+    for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+        writeRawTermContentPackedBlockHeader(
+            view,
+            cursor,
+            blockOffsets[blockIndex],
+            blockLengths[blockIndex],
+            blockUncompressedLengths[blockIndex],
+        );
+        cursor += RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+    }
+    return slab;
+}
+
+/**
+ * Encodes `raw-block-v4` / `raw-block-v5` entry offsets as `((headerBaseSlot + blockIndex) * 0x100000) + entryOffset`.
+ * @param {number} entryCount
+ * @param {Uint32Array} blockStartIndexes
+ * @param {Uint32Array} blockUncompressedLengths
+ * @param {Uint32Array} sourceLengths
+ * @param {number} headerBaseSlot
+ * @param {boolean} [columnarBlocks]
+ * @returns {Float64Array}
+ * @throws {RangeError} If the header slot or any entry offset is invalid.
+ */
+function createTermContentInlineBlockOffsets(
+    entryCount,
+    blockStartIndexes,
+    blockUncompressedLengths,
+    sourceLengths,
+    headerBaseSlot,
+    columnarBlocks = false,
+) {
+    const blockCount = blockUncompressedLengths.length;
+    if (
+        !Number.isSafeInteger(headerBaseSlot) ||
+        headerBaseSlot < 0 ||
+        headerBaseSlot + blockCount - 1 > RAW_TERM_CONTENT_INLINE_BLOCK_MAX_HEADER_SLOT
+    ) {
+        throw new RangeError(`Invalid term content inline block header slot: ${headerBaseSlot}`);
+    }
+    const contentOffsets = new Float64Array(entryCount);
+    for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+        const blockStart = blockStartIndexes[blockIndex];
+        const blockEnd = blockStartIndexes[blockIndex + 1];
+        const blockUncompressedLength = blockUncompressedLengths[blockIndex];
+        const blockBase = (headerBaseSlot + blockIndex) * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE;
+        let sourceOffset = 0;
+        for (let i = blockStart; i < blockEnd; ++i) {
+            const entryOffset = sourceOffset;
+            const entryLength = sourceLengths[i];
+            if (columnarBlocks && entryLength !== 1) {
+                throw new RangeError('Invalid columnar term-content block reference');
+            }
+            sourceOffset += entryLength;
+            if (sourceOffset > blockUncompressedLength) {
+                throw new RangeError('Invalid inline term-content block reference');
+            }
+            const encodedOffset = (!columnarBlocks && entryOffset === blockUncompressedLength) ? 0 : entryOffset;
+            if (encodedOffset > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET) {
+                throw new RangeError('Inline term-content entry offset exceeds 20-bit limit');
+            }
+            contentOffsets[i] = blockBase + encodedOffset;
+        }
+        if (columnarBlocks ? sourceOffset !== (blockEnd - blockStart) : sourceOffset !== blockUncompressedLength) {
+            throw new RangeError('Invalid inline term-content block reference');
         }
     }
     return contentOffsets;

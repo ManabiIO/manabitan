@@ -23,8 +23,10 @@ import {isObjectNotArray} from '../core/object-utilities.js';
 import {base64ToArrayBuffer} from '../data/array-buffer-util.js';
 import {getDictionaryRuntimeActionPolicy} from './dictionary-runtime-action-policy.js';
 import {DictionaryWorkerClient} from './dictionary-worker-client.js';
+import {createImportResponsePortRelay} from './import-response-port-relay.js';
 
 const offscreenControlRequestTimeoutMs = 30_000;
+const offscreenMaintenanceMessageTimeoutMs = 305_000;
 const offscreenRetriedLookupRequestTimeoutMs = 65_000;
 const offscreenLookupAcceptanceTimeoutMs = 3_000;
 
@@ -96,6 +98,8 @@ export class OffscreenProxy {
 
         /** @type {?MessagePort} */
         this._currentOffscreenPort = null;
+        /** @type {?MessagePort} */
+        this._directLookupPort = null;
         /** @type {?Promise<void>} */
         this._registeringOffscreenPort = null;
         /** @type {Promise<void>} */
@@ -179,11 +183,11 @@ export class OffscreenProxy {
     async _ensureOffscreenPort() {
         // Develop's acknowledged control protocol detects a silently stale port
         // itself, so avoid a getContexts preflight on every healthy request.
-        if (this._currentOffscreenPort !== null) { return; }
-        if (this._registeringOffscreenPort !== null) {
+        while (this._registeringOffscreenPort !== null) {
             await this._registeringOffscreenPort;
-            return;
+            if (this._currentOffscreenPort !== null) { return; }
         }
+        if (this._currentOffscreenPort !== null) { return; }
         const registeringPromise = (async () => {
             await this._ensureOffscreenDocument();
             if (this._currentOffscreenPort !== null) { return; }
@@ -221,6 +225,9 @@ export class OffscreenProxy {
             return;
         }
         this._currentOffscreenPort = null;
+        if (this._directLookupPort !== null) {
+            this._clearDirectLookupPort(this._directLookupPort);
+        }
         this._resetOffscreenPortReadyPromise();
         const error = new OffscreenControlTransportError('Offscreen control port disconnected');
         for (const [id, handler] of this._offscreenControlResponseHandlers) {
@@ -278,7 +285,11 @@ export class OffscreenProxy {
             return this._getMessageResponseResult(/** @type {import('core').Response<import('offscreen').ApiReturn<TMessageType>>} */ (response));
         }
         await this._ensureOffscreenDocument();
-        const response = await this._webExtension.sendMessagePromise({...message, ...(this._termContentOptimizationState ? {optimizationState: this._termContentOptimizationState} : {})});
+        const payload = {...message, ...(this._termContentOptimizationState ? {optimizationState: this._termContentOptimizationState} : {})};
+        const policy = getDictionaryRuntimeActionPolicy(message.action);
+        const response = policy.timeoutClass === 'maintenance' ?
+            await this._webExtension.sendMessagePromise(payload, offscreenMaintenanceMessageTimeoutMs) :
+            await this._webExtension.sendMessagePromise(payload);
         return this._getMessageResponseResult(/** @type {import('core').Response<import('offscreen').ApiReturn<TMessageType>>} */ (response));
     }
 
@@ -305,8 +316,9 @@ export class OffscreenProxy {
 
     /**
      * @param {MessagePort} port
+     * @param {?MessagePort} [directLookupPort=null]
      */
-    async registerOffscreenPort(port) {
+    async registerOffscreenPort(port, directLookupPort = null) {
         /** @type {(event: MessageEvent<{id?: number, result?: unknown, error?: import('core').SerializedError}>) => void} */
         const onMessage = (event) => { this._onOffscreenControlMessage(port, event); };
         port.onmessage = onMessage;
@@ -317,8 +329,38 @@ export class OffscreenProxy {
             this._clearCurrentOffscreenPort(this._currentOffscreenPort);
         }
         this._currentOffscreenPort = port;
+        if (this._directLookupPort !== null && this._directLookupPort !== directLookupPort) {
+            this._clearDirectLookupPort(this._directLookupPort);
+        }
+        if (directLookupPort !== null) {
+            /** @type {(event: MessageEvent<{id?: number, accepted?: boolean, result?: unknown, error?: import('core').SerializedError}>) => void} */
+            const onDirectMessage = (event) => { this._onOffscreenControlMessage(directLookupPort, event); };
+            directLookupPort.onmessage = onDirectMessage;
+            directLookupPort.onmessageerror = () => { this._clearDirectLookupPort(directLookupPort); };
+            this._directLookupPort = directLookupPort;
+        }
         this._resolveOffscreenPortReady?.();
         this._resolveOffscreenPortReady = null;
+    }
+
+    /**
+     * @param {MessagePort} port
+     * @returns {void}
+     */
+    _clearDirectLookupPort(port) {
+        if (this._directLookupPort !== port) { return; }
+        this._directLookupPort = null;
+        const error = new OffscreenControlTransportError('Direct lookup port disconnected');
+        for (const [id, handler] of this._offscreenControlResponseHandlers) {
+            if (handler.port !== port) { continue; }
+            this._offscreenControlResponseHandlers.delete(id);
+            handler.reject(error);
+        }
+        try {
+            port.close();
+        } catch (_) {
+            // Ignore close failures for dead ports.
+        }
     }
 
     /**
@@ -341,7 +383,12 @@ export class OffscreenProxy {
         }
         let dispatchAttempted = false;
         try {
-            const attemptCount = transfers.length === 0 ? 2 : 1;
+            const tryDirectFirst = (
+                message.action === 'findTermsStructuredOffscreen' &&
+                transfers.length === 0 &&
+                this._directLookupPort !== null
+            );
+            const attemptCount = transfers.length === 0 ? (tryDirectFirst ? 3 : 2) : 1;
             for (let attempt = 0; attempt < attemptCount; ++attempt) {
                 /** @type {MessagePort|null} */
                 let port = null;
@@ -356,7 +403,13 @@ export class OffscreenProxy {
                         });
                         await this.prepare();
                     }
-                    port = this._currentOffscreenPort;
+                    port = (
+                        attempt === 0 &&
+                        tryDirectFirst &&
+                        this._directLookupPort !== null
+                    ) ?
+                        this._directLookupPort :
+                        this._currentOffscreenPort;
                     if (port === null) {
                         throw new OffscreenControlTransportError('Offscreen control port is unavailable');
                     }
@@ -374,7 +427,11 @@ export class OffscreenProxy {
                         throw error;
                     }
                     if (port !== null) {
-                        this._clearCurrentOffscreenPort(port);
+                        if (port === this._directLookupPort) {
+                            this._clearDirectLookupPort(port);
+                        } else {
+                            this._clearCurrentOffscreenPort(port);
+                        }
                     }
                     if (attempt + 1 >= attemptCount) {
                         if (error instanceof DictionaryImportNotAdmittedError) { throw error; }
@@ -399,8 +456,9 @@ export class OffscreenProxy {
     async _sendOffscreenControlMessage(port, message, transfers) {
         const id = ++this._offscreenControlRequestId;
         const isStructuredLookup = message.action === 'findTermsStructuredOffscreen';
+        const isDirectLookup = isStructuredLookup && port === this._directLookupPort;
         const timeoutMs = isStructuredLookup ?
-            offscreenRetriedLookupRequestTimeoutMs :
+            (isDirectLookup ? offscreenControlRequestTimeoutMs : offscreenRetriedLookupRequestTimeoutMs) :
             offscreenControlRequestTimeoutMs;
         return await new Promise((resolve, reject) => {
             /** @type {ReturnType<typeof globalThis.setTimeout>|null} */
@@ -465,20 +523,35 @@ null,
 
     /**
      * @param {MessagePort} port
-     * @param {MessageEvent<{id?: number, accepted?: boolean, result?: unknown, error?: import('core').SerializedError}>} event
+     * @param {MessageEvent<{id?: number, accepted?: boolean, directLookupClosed?: boolean, result?: unknown, error?: import('core').SerializedError}>} event
      * @returns {void}
      */
     _onOffscreenControlMessage(port, event) {
-        if (port !== this._currentOffscreenPort) { return; }
+        const isControlPort = port === this._currentOffscreenPort;
+        const isDirectLookupPort = port === this._directLookupPort;
+        if (!isControlPort && !isDirectLookupPort) { return; }
+        if ((isControlPort || isDirectLookupPort) && event.data?.directLookupClosed === true) {
+            if (this._directLookupPort !== null) {
+                this._clearDirectLookupPort(this._directLookupPort);
+            }
+            return;
+        }
+        const clearPort = () => {
+            if (isDirectLookupPort) {
+                this._clearDirectLookupPort(port);
+            } else {
+                this._clearCurrentOffscreenPort(port);
+            }
+        };
         const id = typeof event.data?.id === 'number' ? event.data.id : null;
         if (id === null) {
-            this._clearCurrentOffscreenPort(port);
+            clearPort();
             return;
         }
         const handler = this._offscreenControlResponseHandlers.get(id);
         if (typeof handler === 'undefined' || handler.port !== port) {
             reportDiagnostics('offscreen-control-unmatched-response', {id});
-            this._clearCurrentOffscreenPort(port);
+            clearPort();
             return;
         }
         if (event.data?.accepted === true) {
@@ -489,7 +562,7 @@ null,
             ) {
                 handler.reject(new OffscreenControlTransportError('Invalid offscreen control acceptance response'));
                 this._offscreenControlResponseHandlers.delete(id);
-                this._clearCurrentOffscreenPort(port);
+                clearPort();
                 return;
             }
             handler.accept();
@@ -501,7 +574,7 @@ null,
                 handler.reject(ExtensionError.deserialize(event.data.error));
             } catch (error) {
                 handler.reject(new OffscreenControlTransportError('Invalid offscreen control error response', {cause: error}));
-                this._clearCurrentOffscreenPort(port);
+                clearPort();
             }
             return;
         }
@@ -521,8 +594,23 @@ export class DictionaryRuntimeWorkerProxy {
      * @param {string} workerPath
      */
     constructor(workerPath) {
+        /** @type {Set<(error: Error) => void>} */
+        this._activeImportErrorReporters = new Set();
         /** @type {DictionaryWorkerClient} */
-        this._client = new DictionaryWorkerClient(workerPath, {context: 'Dictionary runtime worker'});
+        this._client = new DictionaryWorkerClient(workerPath, {
+            context: 'Dictionary runtime worker',
+            onFatalError: (error) => {
+                const reporters = [...this._activeImportErrorReporters];
+                this._activeImportErrorReporters.clear();
+                for (const report of reporters) {
+                    try {
+                        report(error);
+                    } catch (_) {
+                        // NOP
+                    }
+                }
+            },
+        });
         /** @type {import('offscreen').TermContentOptimizationState|undefined} */
         this._termContentOptimizationState = void 0;
     }
@@ -567,6 +655,30 @@ export class DictionaryRuntimeWorkerProxy {
         const action = payload.action ?? '';
         const params = /** @type {import('core').SerializableObject} */ ({...(/** @type {import('core').SerializableObject} */ (payload.params)), ...(this._termContentOptimizationState && {optimizationState: this._termContentOptimizationState})});
         if (getDictionaryRuntimeActionPolicy(action).concurrency === 'streamed-import') {
+            if (transfers.length > 0 && transfers[0] instanceof MessagePort) {
+                /** @type {((error: Error) => void)|null} */
+                let fatalErrorReporter = null;
+                const relay = createImportResponsePortRelay(transfers[0], {
+                    onTerminal: () => {
+                        if (fatalErrorReporter !== null) {
+                            this._activeImportErrorReporters?.delete(fatalErrorReporter);
+                        }
+                    },
+                });
+                fatalErrorReporter = relay.reportFatalError;
+                try {
+                    this._client.post(action, params, [relay.workerPort, ...transfers.slice(1)], relay.onWorkerSettled);
+                } catch (error) {
+                    relay.abortBeforeAdmit();
+                    // post is synchronous: a throw proves no worker owns this request.
+                    throw new DictionaryImportNotAdmittedError(error);
+                }
+                if (!relay.isSettled()) {
+                    this._activeImportErrorReporters ??= new Set();
+                    this._activeImportErrorReporters.add(fatalErrorReporter);
+                }
+                return /** @type {TReturn} */ (void 0);
+            }
             try {
                 this._client.post(action, params, transfers);
             } catch (error) {

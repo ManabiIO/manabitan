@@ -7619,4 +7619,494 @@ describe('TermRecordOpfsStore persisted reference-table fields', () => {
         expect(fallbackResult.writableCreates).toBe(1);
         expect(fallbackResult.shardBytes?.byteLength).toBe(syncResult.shardBytes?.byteLength);
     });
+
+    test('populates state.fileHandle when async import shard creation resolves and closes preopened handle on error', async () => {
+        const files = new Map();
+        const directory = createFakeDirectoryHandle(files);
+        const origGetFileHandle = directory.getFileHandle.bind(directory);
+        let preopenedCloses = 0;
+        directory.getFileHandle = async (name, options) => {
+            const handle = await origGetFileHandle(name, options);
+            Reflect.set(handle, 'createSyncAccessHandle', async () => ({
+                getSize: () => 0,
+                write: () => 0,
+                flush: () => {},
+                close: () => { ++preopenedCloses; },
+            }));
+            return handle;
+        };
+        const store = new TermRecordOpfsStore();
+        store._recordsDirectoryHandle = directory;
+        await store.beginImportSession();
+        const state = await store._getOrCreateShardState('AsyncHandleDict', 'raw');
+        if (state === null) { throw new Error('Expected shard state'); }
+        await state.freshSyncAccessPromise;
+        expect(state.fileHandle).not.toBeNull();
+        expect(state.fileHandlePromise).toBeNull();
+
+        // Simulate _ensureShardFileHandle rejecting while a preopened SyncAccessHandle exists.
+        const ensureSpy = vi.spyOn(store, '_ensureShardFileHandle').mockRejectedValueOnce(new Error('handle failure'));
+        await expect(store._tryFinalizeFreshShardWithSyncAccess(state)).rejects.toThrow('handle failure');
+        expect(preopenedCloses).toBe(1);
+        ensureSpy.mockRestore();
+        await store._closeAllWritables();
+    });
+
+    test('closes preopened SyncAccessHandle when _openRangedLookupIndexReader returns early', async () => {
+        const store = new TermRecordOpfsStore();
+        let closed = 0;
+        const preopened = Promise.resolve(/** @type {FileSystemSyncAccessHandle} */ (/** @type {unknown} */ ({
+            close: () => { ++closed; },
+        })));
+        const fakeHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({}));
+        const fakeFile = /** @type {File} */ (/** @type {unknown} */ ({size: 64}));
+        const reader = await store._openRangedLookupIndexReader(fakeHandle, fakeFile, true, preopened);
+        expect(reader).toBeNull();
+        expect(closed).toBe(1);
+    });
+
+    test('_tryFinalizeFreshShardWithSyncAccess rejects oversized write progress, truncates, and preserves write error on close failure', async () => {
+        const store = new TermRecordOpfsStore();
+        let truncatedTo = -1;
+        const closeError = new Error('close failed');
+        const fakeHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({
+            createSyncAccessHandle: async () => ({
+                getSize: () => 0,
+                write: (/** @type {Uint8Array} */ buf) => buf.byteLength + 10,
+                truncate: (/** @type {number} */ size) => { truncatedTo = size; },
+                flush: () => {},
+                close: () => { throw closeError; },
+            }),
+        }));
+        const state = store._createShardState('oversized-write.mbtr', fakeHandle, 0);
+        state.pendingWriteChunks = [new Uint8Array(16)];
+        state.pendingWriteBytes = 16;
+        state.fileLength = 16;
+        await expect(store._tryFinalizeFreshShardWithSyncAccess(state)).rejects.toSatisfy((error) => (
+            error instanceof AggregateError &&
+            error.errors.length === 2 &&
+            error.errors[0] instanceof Error &&
+            error.errors[0].message.includes('Short SyncAccessHandle write') &&
+            error.errors[1] === closeError
+        ));
+        expect(truncatedTo).toBe(0);
+    });
+
+    test('renameDictionary aborts instead of closing a shard writable when write fails', async () => {
+        const store = new TermRecordOpfsStore();
+        const fileBytesByName = new Map();
+        const dir = createFakeDirectoryHandle(fileBytesByName);
+        Reflect.set(store, '_recordsDirectoryHandle', dir);
+        const textEncoder = new TextEncoder();
+        await store.appendBatchFromArtifactChunkResolvedContent({
+            dictionary: 'RenameSource',
+            dictionaryTotalRows: 10,
+            rowCount: 1,
+            expressionBytesList: [textEncoder.encode('日本')],
+            readingBytesList: [textEncoder.encode('にほん')],
+            readingEqualsExpressionList: new Uint8Array([0]),
+            scoreList: new Int32Array([1]),
+            sequenceList: new Int32Array([1]),
+        }, [0], [8], 'raw');
+        await store._closeAllWritables();
+
+        const writeFailure = new Error('disk full');
+        const abortSpy = vi.fn(async () => {});
+        const closeSpy = vi.fn(async () => {});
+        const origGetFileHandle = dir.getFileHandle.bind(dir);
+        dir.getFileHandle = async (name, options) => {
+            const handle = await origGetFileHandle(name, options);
+            if (name.includes('RenameTarget')) {
+                return /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({
+                    ...handle,
+                    getFile: handle.getFile.bind(handle),
+                    createWritable: async () => ({
+                        truncate: async () => {},
+                        write: async () => { throw writeFailure; },
+                        close: closeSpy,
+                        abort: abortSpy,
+                    }),
+                }));
+            }
+            return handle;
+        };
+
+        await expect(store.replaceDictionaryName('RenameSource', 'RenameTarget')).rejects.toThrow('disk full');
+        expect(abortSpy).toHaveBeenCalledWith(writeFailure);
+        expect(closeSpy).not.toHaveBeenCalled();
+    });
+
+    test('appendBatchFromArtifactChunkResolvedContent splits uniform chunks whose contentOffsets span > 0xfffffffe', async () => {
+        const store = new TermRecordOpfsStore();
+        const fileBytesByName = new Map();
+        const dir = createFakeDirectoryHandle(fileBytesByName);
+        Reflect.set(store, '_recordsDirectoryHandle', dir);
+        const textEncoder = new TextEncoder();
+        const farOffset = 0x100000000 + 0x100000;
+        store.beginImportSession();
+        await expect(store.appendBatchFromArtifactChunkResolvedContent({
+            dictionary: 'WideSpanV5',
+            dictionaryTotalRows: 2,
+            rowCount: 2,
+            expressionBytesList: [textEncoder.encode('語一'), textEncoder.encode('語二')],
+            readingBytesList: [textEncoder.encode('ごいち'), textEncoder.encode('ごに')],
+            readingEqualsExpressionList: new Uint8Array([0, 0]),
+            scoreList: new Int32Array([1, 2]),
+            sequenceList: new Int32Array([10, 20]),
+        }, [0, farOffset], [1, 1], ['raw-block-v5', 'raw-block-v5'])).resolves.toBeDefined();
+        await store.endImportSession();
+    });
+
+    test('splits an omitted-plan chunk across mixed contentDictNames by materializing from preparedLookupIndexes', async () => {
+        const fileBytesByName = new Map();
+        const dir = createFakeDirectoryHandle(fileBytesByName);
+        const writerStore = new TermRecordOpfsStore();
+        Reflect.set(writerStore, '_recordsDirectoryHandle', dir);
+        const textEncoder = new TextEncoder();
+        const dictionary = 'OmittedPlanMixedSplit';
+        const rows = [
+            {expression: '日本', reading: 'にほん', score: 100, sequence: 1, contentOffset: 10, contentLength: 20},
+            {expression: '日本語', reading: 'にほんご', score: 90, sequence: 2, contentOffset: 30, contentLength: 24},
+            {expression: '東京', reading: '東京', score: 80, sequence: 4294967296, contentOffset: 54, contentLength: 18},
+            {expression: '辞書', reading: 'じしょ', score: 70, sequence: null, contentOffset: 72, contentLength: 22},
+        ];
+        const seg0Bytes = encodePersistedTermLookupIndex(rows.slice(0, 2).map((row, i) => ({
+            id: i + 1,
+            dictionary,
+            readingEqualsExpression: row.expression === row.reading,
+            expressionBytes: textEncoder.encode(row.expression),
+            readingBytes: row.expression === row.reading ? null : textEncoder.encode(row.reading),
+            entryContentOffset: row.contentOffset,
+            entryContentLength: row.contentLength,
+            entryContentDictName: 'raw-block-v5',
+            score: row.score,
+            sequence: row.sequence,
+        })));
+        const seg1Bytes = encodePersistedTermLookupIndex(rows.slice(2, 4).map((row, i) => ({
+            id: i + 3,
+            dictionary,
+            readingEqualsExpression: row.expression === row.reading,
+            expressionBytes: textEncoder.encode(row.expression),
+            readingBytes: row.expression === row.reading ? null : textEncoder.encode(row.reading),
+            entryContentOffset: row.contentOffset,
+            entryContentLength: row.contentLength,
+            entryContentDictName: 'raw-block-v4',
+            score: row.score,
+            sequence: row.sequence,
+        })));
+        const omittedPlan = {
+            stringLengths: new Uint16Array(0),
+            stringsBuffer: new Uint8Array(0),
+            expressionIndexes: new Uint16Array(0),
+            readingIndexes: new Uint16Array(0),
+        };
+        const preparedLookupIndexes = new Map([
+            ['0:2', {bytes: seg0Bytes, planOmittedForNativeIndex: true, preinternedPlan: omittedPlan}],
+            ['2:2', {bytes: seg1Bytes, planOmittedForNativeIndex: true, preinternedPlan: omittedPlan}],
+        ]);
+        writerStore.beginImportSession();
+        await writerStore.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary,
+                dictionaryTotalRows: 300_000,
+                rowCount: 4,
+                expressionBytesList: [],
+                readingBytesList: [],
+                readingEqualsExpressionList: new Uint8Array(0),
+                scoreList: new Int32Array(rows.map((r) => r.score)),
+                sequenceList: new Int32Array(0),
+                termRecordPreinternedPlan: omittedPlan,
+                preparedLookupIndexes,
+            },
+            rows.map((r) => r.contentOffset),
+            rows.map((r) => r.contentLength),
+            ['raw-block-v5', 'raw-block-v5', 'raw-block-v4', 'raw-block-v4'],
+        );
+        await writerStore.endImportSession();
+
+        const readerStore = new TermRecordOpfsStore();
+        Reflect.set(readerStore, '_recordsDirectoryHandle', dir);
+        await readerStore._loadShardFiles(false);
+        await readerStore.ensureDictionariesLoaded([dictionary]);
+        expect(readerStore.getDictionaryRecordCount(dictionary)).toBe(4);
+        for (const expected of rows) {
+            const ids = readerStore.findTermIds(dictionary, expected.expression, 'expression');
+            expect(ids).toHaveLength(1);
+            const record = (await readerStore.getByIdsAsync(ids)).get(ids[0]);
+            expect(record).toMatchObject({
+                expression: expected.expression,
+                reading: expected.reading,
+                score: expected.score,
+                sequence: expected.sequence,
+                entryContentOffset: expected.contentOffset,
+                entryContentLength: expected.contentLength,
+            });
+        }
+    });
+
+    test('deduplicates keys across segments when materializing split omitted-plan chunks', async () => {
+        const dictionary = 'SplitOmittedDupKeys';
+        const textEncoder = new TextEncoder();
+        const fileBytesByName = new Map();
+        const dir = createFakeDirectoryHandle(fileBytesByName);
+        const writerStore = new TermRecordOpfsStore();
+        Reflect.set(writerStore, '_recordsDirectoryHandle', dir);
+        const rows = [
+            {expression: '同じ', reading: 'おなじ', score: 1, sequence: 10, contentOffset: 100, contentLength: 20},
+            {expression: '左', reading: 'ひだり', score: 2, sequence: 11, contentOffset: 120, contentLength: 20},
+            {expression: '同じ', reading: 'おなじ', score: 3, sequence: 12, contentOffset: 140, contentLength: 20},
+            {expression: '右', reading: 'みぎ', score: 4, sequence: 13, contentOffset: 160, contentLength: 20},
+        ];
+        const seg0Bytes = encodePersistedTermLookupIndex(rows.slice(0, 2).map((row, id) => ({
+            id: id + 1,
+            dictionary,
+            readingEqualsExpression: false,
+            expressionBytes: textEncoder.encode(row.expression),
+            readingBytes: textEncoder.encode(row.reading),
+            entryContentOffset: row.contentOffset,
+            entryContentLength: row.contentLength,
+            entryContentDictName: 'raw-block-v5',
+            score: row.score,
+            sequence: row.sequence,
+        })));
+        const seg1Bytes = encodePersistedTermLookupIndex(rows.slice(2, 4).map((row, id) => ({
+            id: id + 3,
+            dictionary,
+            readingEqualsExpression: false,
+            expressionBytes: textEncoder.encode(row.expression),
+            readingBytes: textEncoder.encode(row.reading),
+            entryContentOffset: row.contentOffset,
+            entryContentLength: row.contentLength,
+            entryContentDictName: 'raw-block-v5',
+            score: row.score,
+            sequence: row.sequence,
+        })));
+        const omittedPlan = {
+            stringLengths: new Uint16Array(0),
+            stringsBuffer: new Uint8Array(0),
+            expressionIndexes: new Uint16Array(0),
+            readingIndexes: new Uint16Array(0),
+        };
+        const preparedLookupIndexes = new Map([
+            ['0:2', {bytes: seg0Bytes, planOmittedForNativeIndex: true, preinternedPlan: omittedPlan}],
+            ['2:2', {bytes: seg1Bytes, planOmittedForNativeIndex: true, preinternedPlan: omittedPlan}],
+        ]);
+        writerStore.beginImportSession();
+        await writerStore.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary,
+                dictionaryTotalRows: 300_000,
+                rowCount: 4,
+                expressionBytesList: [],
+                readingBytesList: [],
+                readingEqualsExpressionList: new Uint8Array(0),
+                scoreList: new Int32Array(rows.map((r) => r.score)),
+                sequenceList: new Int32Array(0),
+                termRecordPreinternedPlan: omittedPlan,
+                preparedLookupIndexes,
+            },
+            rows.map((r) => r.contentOffset),
+            rows.map((r) => r.contentLength),
+            ['raw-block-v5', 'raw-block-v5', 'raw-block-v5', 'raw-block-v4'],
+        );
+        await writerStore.endImportSession();
+
+        const readerStore = new TermRecordOpfsStore();
+        Reflect.set(readerStore, '_recordsDirectoryHandle', dir);
+        await readerStore._loadShardFiles(false);
+        await readerStore.ensureDictionariesLoaded([dictionary]);
+        // Both rows for '同じ' (from seg0 and seg1) must be returned by exact lookup.
+        const dupIds = readerStore.findTermIds(dictionary, '同じ', 'expression');
+        expect(dupIds).toHaveLength(2);
+        const dupRecords = [...(await readerStore.getByIdsAsync(dupIds)).values()].sort((a, b) => a.score - b.score);
+        expect(dupRecords.map((r) => r.sequence)).toEqual([10, 12]);
+    });
+
+    test('handles omitted plans in !skipRecordMaterialization, whole-chunk split, fixed span split, and in-memory mode', async () => {
+        const textEncoder = new TextEncoder();
+        const omittedPlan = {
+            stringLengths: new Uint16Array(0),
+            stringsBuffer: new Uint8Array(0),
+            expressionIndexes: new Uint16Array(0),
+            readingIndexes: new Uint16Array(0),
+        };
+        const rows = [
+            {expression: '犬', reading: 'いぬ', score: 1, sequence: 101, contentOffset: 10, contentLength: 8},
+            {expression: '猫', reading: 'ねこ', score: 2, sequence: 102, contentOffset: 18, contentLength: 8},
+        ];
+        const seg0 = encodePersistedTermLookupIndex(rows.slice(0, 1).map((row) => ({
+            id: 1,
+            dictionary: 'OmittedMat',
+            readingEqualsExpression: false,
+            expressionBytes: textEncoder.encode(row.expression),
+            readingBytes: textEncoder.encode(row.reading),
+            entryContentOffset: row.contentOffset,
+            entryContentLength: row.contentLength,
+            entryContentDictName: 'raw-block-v5',
+            score: row.score,
+            sequence: row.sequence,
+        })));
+        const seg1 = encodePersistedTermLookupIndex(rows.slice(1, 2).map((row) => ({
+            id: 2,
+            dictionary: 'OmittedMat',
+            readingEqualsExpression: false,
+            expressionBytes: textEncoder.encode(row.expression),
+            readingBytes: textEncoder.encode(row.reading),
+            entryContentOffset: row.contentOffset,
+            entryContentLength: row.contentLength,
+            entryContentDictName: 'raw-block-v5',
+            score: row.score,
+            sequence: row.sequence,
+        })));
+        const preparedLookupIndexes = new Map([
+            ['0:1', {bytes: seg0, planOmittedForNativeIndex: true, preinternedPlan: omittedPlan}],
+            ['1:1', {bytes: seg1, planOmittedForNativeIndex: true, preinternedPlan: omittedPlan}],
+        ]);
+
+        // 1) !skipRecordMaterialization with omitted plan + fixedContentOffsetBase split across dictNames.
+        const fileBytesByName = new Map();
+        const dir = createFakeDirectoryHandle(fileBytesByName);
+        const store = new TermRecordOpfsStore();
+        Reflect.set(store, '_recordsDirectoryHandle', dir);
+        await store.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary: 'OmittedMat',
+                dictionaryTotalRows: 2,
+                rowCount: 2,
+                expressionBytesList: [],
+                readingBytesList: [],
+                readingEqualsExpressionList: new Uint8Array(0),
+                scoreList: new Int32Array([1, 2]),
+                sequenceList: new Int32Array(0),
+                fixedContentOffsetBase: 10,
+                fixedContentLength: 8,
+                termRecordPreinternedPlan: omittedPlan,
+                preparedLookupIndexes,
+            },
+            [],
+            [],
+            ['raw-block-v5', 'raw-block-v4'],
+        );
+        const dogIds = store.findTermIds('OmittedMat', '犬', 'expression');
+        expect(dogIds).toHaveLength(1);
+        const dog = (await store.getByIdsAsync(dogIds)).get(dogIds[0]);
+        expect(dog).toMatchObject({expression: '犬', reading: 'いぬ', sequence: 101, entryContentOffset: 10, entryContentLength: 8});
+        const catIds = store.findTermIds('OmittedMat', '猫', 'expression');
+        expect(catIds).toHaveLength(1);
+        const cat = (await store.getByIdsAsync(catIds)).get(catIds[0]);
+        expect(cat).toMatchObject({expression: '猫', reading: 'ねこ', sequence: 102, entryContentOffset: 18, entryContentLength: 8});
+
+        // 2) _encodeAndAppendArtifactChunkForState with isWholeChunk === true and preparedLookupIndex === null (multi-segment map).
+        const wholeFileBytes = new Map();
+        const wholeDir = createFakeDirectoryHandle(wholeFileBytes);
+        const wholeStore = new TermRecordOpfsStore();
+        Reflect.set(wholeStore, '_recordsDirectoryHandle', wholeDir);
+        const wholeState = await wholeStore._getOrCreateShardState('OmittedWhole', 'raw-block-v5');
+        if (wholeState === null) { throw new Error('Expected shard state'); }
+        await wholeStore._encodeAndAppendArtifactChunkForState(
+            wholeState,
+            {
+                dictionary: 'OmittedWhole',
+                rowCount: 2,
+                expressionBytesList: [],
+                readingBytesList: [],
+                readingEqualsExpressionList: new Uint8Array(0),
+                scoreList: new Int32Array([1, 2]),
+                sequenceList: new Int32Array(0),
+            },
+            1,
+            [10, 18],
+            [8, 8],
+            omittedPlan,
+            'raw-block-v5',
+            preparedLookupIndexes,
+        );
+        await wholeStore._closeAllWritables();
+        const wholeReader = new TermRecordOpfsStore();
+        Reflect.set(wholeReader, '_recordsDirectoryHandle', wholeDir);
+        await wholeReader._loadShardFiles(false);
+        await wholeReader.ensureDictionariesLoaded(['OmittedWhole']);
+        expect(wholeReader.getDictionaryRecordCount('OmittedWhole')).toBe(2);
+        expect(wholeReader.findTermIds('OmittedWhole', '犬', 'expression')).toHaveLength(1);
+        expect(wholeReader.findTermIds('OmittedWhole', '猫', 'expression')).toHaveLength(1);
+
+        // 3) In-memory mode (_recordsDirectoryHandle === null) never skips record materialization.
+        const memStore = new TermRecordOpfsStore();
+        memStore.beginImportSession();
+        await memStore.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary: 'InMemoryLarge',
+                dictionaryTotalRows: 300_000,
+                rowCount: 2,
+                expressionBytesList: rows.map((r) => textEncoder.encode(r.expression)),
+                readingBytesList: rows.map((r) => textEncoder.encode(r.reading)),
+                readingEqualsExpressionList: new Uint8Array([0, 0]),
+                scoreList: new Int32Array([1, 2]),
+                sequenceList: new Int32Array([101, 102]),
+            },
+            [10, 18],
+            [8, 8],
+            'raw-block-v5',
+        );
+        expect(memStore.findTermIds('InMemoryLarge', '犬', 'expression')).toHaveLength(1);
+    });
+
+    test('splits uniform string contentDictNames when contentOffsets span > 0xfffffffe', async () => {
+        const textEncoder = new TextEncoder();
+        const dir = createFakeDirectoryHandle(new Map());
+        const store = new TermRecordOpfsStore();
+        Reflect.set(store, '_recordsDirectoryHandle', dir);
+        const hugeOffset = 0x100000000 + 64;
+        await store.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary: 'UniformSplitDict',
+                dictionaryTotalRows: 2,
+                rowCount: 2,
+                expressionBytesList: [textEncoder.encode('低'), textEncoder.encode('高')],
+                readingBytesList: [textEncoder.encode('てい'), textEncoder.encode('こう')],
+                readingEqualsExpressionList: new Uint8Array([0, 0]),
+                scoreList: new Int32Array([1, 2]),
+                sequenceList: new Int32Array([1, 2]),
+            },
+            [16, hugeOffset],
+            [8, 8],
+            'raw-block-v5',
+        );
+        const lowIds = store.findTermIds('UniformSplitDict', '低', 'expression');
+        const highIds = store.findTermIds('UniformSplitDict', '高', 'expression');
+        expect(lowIds).toHaveLength(1);
+        expect(highIds).toHaveLength(1);
+        expect((await store.getByIdsAsync(highIds)).get(highIds[0])?.entryContentOffset).toBe(hugeOffset);
+    });
+
+    test('reuses shard state for interleaved mixed contentDictNames outside an import session', async () => {
+        const textEncoder = new TextEncoder();
+        const dir = createFakeDirectoryHandle(new Map());
+        const store = new TermRecordOpfsStore();
+        Reflect.set(store, '_recordsDirectoryHandle', dir);
+        await store.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary: 'InterleavedCodecDict',
+                dictionaryTotalRows: 3,
+                rowCount: 3,
+                expressionBytesList: [textEncoder.encode('一'), textEncoder.encode('二'), textEncoder.encode('三')],
+                readingBytesList: [textEncoder.encode('いち'), textEncoder.encode('に'), textEncoder.encode('さん')],
+                readingEqualsExpressionList: new Uint8Array([0, 0, 0]),
+                scoreList: new Int32Array([1, 2, 3]),
+                sequenceList: new Int32Array([1, 2, 3]),
+            },
+            [0, 8, 16],
+            [8, 8, 8],
+            ['raw', 'raw-v4', 'raw'],
+        );
+        for (const [expr, offset, dictName] of /** @type {const} */ ([['一', 0, 'raw'], ['二', 8, 'raw-v4'], ['三', 16, 'raw']])) {
+            const ids = store.findTermIds('InterleavedCodecDict', expr, 'expression');
+            expect(ids).toHaveLength(1);
+            expect((await store.getByIdsAsync(ids)).get(ids[0])).toMatchObject({
+                expression: expr,
+                entryContentOffset: offset,
+                entryContentDictName: dictName,
+            });
+        }
+    });
 });

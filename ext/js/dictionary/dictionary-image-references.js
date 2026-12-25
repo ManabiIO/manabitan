@@ -57,6 +57,76 @@ function collectGlossaryImagePaths(glossary) {
 }
 
 /**
+ * Strict variant for fast media projection: returns null if any image node
+ * has a missing/non-string path or an unsupported image extension so callers
+ * fall back to the general media resolver instead of silently skipping it.
+ * @param {string} glossaryJson
+ * @returns {string[]|null}
+ */
+export function tryCollectStrictGlossaryImagePaths(glossaryJson) {
+    let glossary;
+    try {
+        glossary = /** @type {unknown} */ (parseJson(glossaryJson));
+    } catch (_) {
+        return null;
+    }
+    /** @type {string[]} */
+    const paths = [];
+    if (!Array.isArray(glossary)) { return null; }
+    for (const value of /** @type {unknown[]} */ (glossary)) {
+        if (typeof value === 'string') { continue; }
+        if (typeof value !== 'object' || value === null || Array.isArray(value)) { return null; }
+        const item = /** @type {Record<string, unknown>} */ (value);
+        if (item.type === 'image') {
+            if (typeof item.path !== 'string' || getImageMediaTypeFromFileName(item.path) === null) {
+                return null;
+            }
+            paths.push(item.path);
+            continue;
+        }
+        if (item.type === 'structured-content') {
+            if (!collectStrictStructuredContentImagePaths(item.content, paths)) {
+                return null;
+            }
+            continue;
+        }
+        if (item.type !== 'text') {
+            return null;
+        }
+    }
+    return paths;
+}
+
+/**
+ * @param {unknown} content
+ * @param {string[]} paths
+ * @returns {boolean}
+ */
+function collectStrictStructuredContentImagePaths(content, paths) {
+    if (Array.isArray(content)) {
+        for (const item of content) {
+            if (!collectStrictStructuredContentImagePaths(item, paths)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!(typeof content === 'object' && content !== null)) { return true; }
+    const value = /** @type {Record<string, unknown>} */ (content);
+    if (value.tag === 'img') {
+        if (typeof value.path !== 'string' || getImageMediaTypeFromFileName(value.path) === null) {
+            return false;
+        }
+        paths.push(value.path);
+        return true;
+    }
+    if (typeof value.content !== 'undefined') {
+        return collectStrictStructuredContentImagePaths(value.content, paths);
+    }
+    return true;
+}
+
+/**
  * @param {unknown} content
  * @param {string[]} paths
  */

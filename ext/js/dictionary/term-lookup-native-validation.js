@@ -22,7 +22,7 @@ const MAX_COMPACT_INDEX_BYTES = 8 * 1024 * 1024;
 const MAX_LZ4_WORK_BYTES = 32 * 1024 * 1024;
 const REQUEST_WORD_COUNT = 22;
 const BUILD_DERIVED_REQUEST_WORD_COUNT = 27;
-const QUERY_BASE_EXACT_REQUEST_WORD_COUNT = 28;
+const QUERY_BASE_EXACT_REQUEST_WORD_COUNT = 33;
 const EMPTY_U8 = new Uint8Array(0);
 const EMPTY_U16 = new Uint16Array(0);
 const EMPTY_U32 = new Uint32Array(0);
@@ -35,7 +35,8 @@ const MAX_BLOOM_BATCH_ENTRIES = 65536;
 
 /** @typedef {(params: {uniqueIndexList: Uint32Array, resolvedOffsets: Float64Array, resolvedLengths: Uint32Array, count: number, contentOffsetBase: number, scoreList: Int32Array|null, uniformScore: number, hasUniformScore: boolean, maxPackedCap: number, borrowOutput?: boolean}) => Uint8Array|null} NativeEncodePackedOffsetRecordFields */
 /** @typedef {(bytes: Uint8Array, count: number, runCount: number) => Uint32Array|null} NativeValidatePackedRecordFields */
-/** @typedef {{validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null}} NativeLookupChecks */
+/** @typedef {(bytes: Uint8Array, count: number, expectedHash?: number|null) => {checksumMismatch: true}|{mrf5Bytes: Uint8Array, runEnds: Uint32Array}|null} NativeValidatePackedLz4RecordFields */
+/** @typedef {{validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null, validatePackedLz4RecordFields?: NativeValidatePackedLz4RecordFields|null}} NativeLookupChecks */
 
 /** @type {Promise<NativeLookupChecks|null>|null} */
 let validatorPromise = null;
@@ -147,6 +148,9 @@ export function createNativeBloomAccelerator(instance, wordCount, onRelease = ()
         probe(hash1s, hash2s, lengths) {
             if (released) { throw new Error('Native Bloom accelerator has been released'); }
             const count = lengths.length;
+            if (hash1s.length !== count || hash2s.length !== count) {
+                throw new RangeError('Native Bloom accelerator input column lengths must match');
+            }
             if (count === 0) {
                 return {rawBytes: 0, possibleDuplicateBytes: 0};
             }
@@ -182,6 +186,9 @@ export function createNativeBloomAccelerator(instance, wordCount, onRelease = ()
         insert(hash1s, hash2s, lengths) {
             if (released) { throw new Error('Native Bloom accelerator has been released'); }
             const count = lengths.length;
+            if (hash1s.length !== count || hash2s.length !== count) {
+                throw new RangeError('Native Bloom accelerator input column lengths must match');
+            }
             if (count === 0) { return; }
             if (
                 count === cachedCount &&
@@ -296,6 +303,7 @@ export function loadNativeLookupChecks() {
         const queryBaseExact = createNativeExactBaseQuerier(instance);
         const encodePackedOffsetRecordFields = createNativePackedOffsetRecordFieldsEncoder(instance);
         const validatePackedRecordFields = createNativePackedRecordFieldsValidator(instance);
+        const validatePackedLz4RecordFields = createNativePackedLz4RecordFieldsValidator(instance);
         if (decompressLz4 !== null || decodeBaseColumns !== null || buildDerived !== null || queryBaseExact !== null) {
             registerNativeLookupIndexAccelerators({
                 ...(decompressLz4 !== null ? {decompressLz4} : {}),
@@ -304,7 +312,54 @@ export function loadNativeLookupChecks() {
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
             });
         }
-        return {validate, checksum, encodePackedOffsetRecordFields, validatePackedRecordFields};
+        // Best-effort warmup of WASM exports so V8 Liftoff compiles hot exact-lookup
+        // paths during background route prewarm instead of on the first user lookup.
+        try {
+            const warmKey = new Uint8Array([0x61]);
+            checksum(new Uint8Array(16 * 1024));
+            if (queryBaseExact !== null) {
+                queryBaseExact({
+                    storedKeyBytes: warmKey,
+                    keyBytesLength: 1,
+                    useLz4Keys: false,
+                    keyLengths: new Uint8Array([1]),
+                    useU8KeyLengths: true,
+                    keyCount: 1,
+                    expressionKeys: new Uint16Array([0]),
+                    readingKeys: new Uint16Array(0),
+                    rowCount: 1,
+                    readingPostingCount: 0,
+                    noReadings: true,
+                    sequenceKeys: new Int32Array(0),
+                    sequenceKeyCount: 0,
+                    sequenceRowKeys: new Uint16Array(0),
+                    useUniformSequence: true,
+                    exactQueryKeys: [{bytes: warmKey, hash: 0}],
+                    skipRowValidation: true,
+                    compactMatchedRowsOnly: true,
+                });
+            }
+            if (validatePackedRecordFields !== null) {
+                // Minimal valid 1-row MRF5 offset-run fixture (28B header + 4B score + 8B run + 4B u8 length).
+                const warmMrf5 = new Uint8Array(44);
+                const warmHdr = new Uint32Array(warmMrf5.buffer, 0, 10);
+                warmHdr[0] = 0x3546524d;
+                warmHdr[1] = 1;
+                warmHdr[2] = 1;
+                warmHdr[3] = 5;
+                warmHdr[4] = 1 | 8 | 16;
+                warmHdr[5] = 0;
+                warmHdr[6] = 1;
+                warmHdr[7] = 0;
+                warmHdr[8] = 0;
+                warmHdr[9] = 0;
+                warmMrf5[40] = 1;
+                validatePackedRecordFields(warmMrf5, 1, 1);
+            }
+        } catch (_) {
+            // Ignore warmup errors; real lookups validate all inputs independently.
+        }
+        return {validate, checksum, encodePackedOffsetRecordFields, validatePackedRecordFields, validatePackedLz4RecordFields};
     })().catch(() => null);
     return validatorPromise;
 }
@@ -750,7 +805,7 @@ export function createNativeBaseColumnsDecoder(instance) {
         return null;
     }
     const baseStart = Math.ceil(heapBase.value / 8) * 8;
-    return (src, uncompressedLength, keyLengthsBytes, rowCount, noReadings, useUniformSequence, rawDelta = false) => {
+    return (src, uncompressedLength, keyLengthsBytes, rowCount, noReadings, useUniformSequence, rawDelta = false, deltaSequenceKeys = false) => {
         if (
             src.byteLength === 0 ||
             uncompressedLength <= 0 ||
@@ -776,7 +831,7 @@ export function createNativeBaseColumnsDecoder(instance) {
                 keyLengthsBytes,
                 rowCount,
                 noReadings ? 1 : 0,
-                useUniformSequence ? 1 : 0,
+                (useUniformSequence ? 1 : 0) | (deltaSequenceKeys ? 2 : 0),
             ));
             if (ok !== 1) { return null; }
             return new Uint8Array(memory.buffer.slice(dstPtr, dstPtr + uncompressedLength));
@@ -791,7 +846,7 @@ export function createNativeBaseColumnsDecoder(instance) {
  * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['queryBaseExact']>|null}
  */
 export function createNativeExactBaseQuerier(instance) {
-    const {memory, __heap_base: heapBase, queryBaseExact, decodeBaseColumns} = instance.exports;
+    const {memory, __heap_base: heapBase, queryBaseExact, updateTermKeyHashStripes} = instance.exports;
     if (
         !(memory instanceof WebAssembly.Memory) ||
         !(heapBase instanceof WebAssembly.Global) ||
@@ -801,7 +856,7 @@ export function createNativeExactBaseQuerier(instance) {
         return null;
     }
     const requestStart = Math.ceil(heapBase.value / 8) * 8;
-    const dataStart = Math.ceil((requestStart + QUERY_BASE_EXACT_REQUEST_WORD_COUNT * 4) / 8) * 8;
+    const dataStart = Math.ceil((requestStart + QUERY_BASE_EXACT_REQUEST_WORD_COUNT * 4) / 16) * 16;
     return (params) => {
         const {
             storedKeyBytes,
@@ -823,17 +878,52 @@ export function createNativeExactBaseQuerier(instance) {
             sequenceKeyCount,
             sequenceRowKeys,
             useUniformSequence,
+            deltaSequenceKeys = false,
             exactQueryKeys,
             skipRowValidation,
+            baseSection = null,
+            baseSectionKeysOffset = 0,
+            baseSectionCompColsOffset = 0,
+            expectedBaseHash = null,
+            compactMatchedRowsOnly = false,
         } = params;
         const useCompressedCols = compressedBaseColumns !== null && rawBaseColumnsLength > 0;
-        if (useCompressedCols && (typeof decodeBaseColumns !== 'function' || (rawDeltaBaseColumns && compressedBaseColumns.byteLength !== rawBaseColumnsLength))) {
+        if (useCompressedCols) {
+            if (rawDeltaBaseColumns) {
+                if (compressedBaseColumns.byteLength !== rawBaseColumnsLength) { return null; }
+            } else if (compressedBaseColumns.byteLength === 0) {
+                return null;
+            }
+            const colCount = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+            const usedColsBytes = paramKeyLengthsBytes + (rowCount * 2 * colCount);
+            const alignedSeqOff = align4(usedColsBytes);
+            if (
+                (paramKeyLengthsBytes & 1) !== 0 ||
+                alignedSeqOff > rawBaseColumnsLength ||
+                (alignedSeqOff + (sequenceKeyCount * 4)) > rawBaseColumnsLength ||
+                (deltaSequenceKeys && !useUniformSequence && (rawBaseColumnsLength - alignedSeqOff) !== (sequenceKeyCount * 4))
+            ) {
+                return null;
+            }
+        }
+        const fuseBaseChecksum = (
+            baseSection instanceof Uint8Array &&
+            typeof expectedBaseHash === 'number' &&
+            useCompressedCols &&
+            !rawDeltaBaseColumns &&
+            typeof updateTermKeyHashStripes === 'function' &&
+            baseSectionKeysOffset >= 0 &&
+            baseSectionKeysOffset + storedKeyBytes.byteLength <= baseSection.byteLength &&
+            baseSectionCompColsOffset >= 0 &&
+            baseSectionCompColsOffset + compressedBaseColumns.byteLength <= baseSection.byteLength
+        );
+        if (typeof expectedBaseHash === 'number' && !fuseBaseChecksum) {
             return null;
         }
         const queryCount = exactQueryKeys.length;
         if (
             queryCount > 64 ||
-            (storedKeyBytes.byteLength + keyBytesLength + (useCompressedCols ? (rawDeltaBaseColumns ? 0 : compressedBaseColumns.byteLength) + rawBaseColumnsLength : 0)) > MAX_LZ4_WORK_BYTES
+            ((fuseBaseChecksum ? baseSection.byteLength : storedKeyBytes.byteLength) + keyBytesLength + (useCompressedCols ? (rawDeltaBaseColumns || fuseBaseChecksum ? 0 : compressedBaseColumns.byteLength) + rawBaseColumnsLength : 0)) > MAX_LZ4_WORK_BYTES
         ) {
             return null;
         }
@@ -843,8 +933,19 @@ export function createNativeExactBaseQuerier(instance) {
                 totalQueryBytes += exactQueryKeys[i].bytes.byteLength;
             }
             let cursor = dataStart;
-            const storedKeyBytesPtr = cursor;
-            cursor += align4(storedKeyBytes.byteLength);
+            let hashLanesPtr = 0;
+            let baseSectionPtr = 0;
+            let storedKeyBytesPtr = 0;
+            if (fuseBaseChecksum) {
+                hashLanesPtr = cursor;
+                cursor += 16;
+                baseSectionPtr = cursor;
+                cursor += align4(baseSection.byteLength);
+                storedKeyBytesPtr = baseSectionPtr + baseSectionKeysOffset;
+            } else {
+                storedKeyBytesPtr = cursor;
+                cursor += align4(storedKeyBytes.byteLength);
+            }
             const keyBytesOutPtr = useLz4Keys ? cursor : storedKeyBytesPtr;
             if (useLz4Keys) { cursor += align4(keyBytesLength + 16); }
             let compColsSrcPtr = 0;
@@ -862,6 +963,10 @@ export function createNativeExactBaseQuerier(instance) {
                 if (rawDeltaBaseColumns) {
                     decodedColsPtr = cursor;
                     compColsSrcPtr = decodedColsPtr;
+                    cursor += align4(rawBaseColumnsLength + 16);
+                } else if (fuseBaseChecksum) {
+                    compColsSrcPtr = baseSectionPtr + baseSectionCompColsOffset;
+                    decodedColsPtr = cursor;
                     cursor += align4(rawBaseColumnsLength + 16);
                 } else {
                     compColsSrcPtr = cursor;
@@ -918,7 +1023,35 @@ export function createNativeExactBaseQuerier(instance) {
                 memory.grow(Math.ceil(missing / 65536));
             }
             const buf = memory.buffer;
-            new Uint8Array(buf, storedKeyBytesPtr, storedKeyBytes.byteLength).set(storedKeyBytes);
+            if (fuseBaseChecksum) {
+                new Uint8Array(buf, baseSectionPtr, baseSection.byteLength).set(baseSection);
+                let actualBaseHash;
+                if (baseSection.byteLength < 16) {
+                    actualBaseHash = hashTermKeyBytes(baseSection);
+                } else {
+                    const state = createTermKeyHashState();
+                    const lanes = new Uint32Array(buf, hashLanesPtr, 4);
+                    lanes.set(state.lanes);
+                    const stripeCount = baseSection.byteLength >>> 4;
+                    /** @type {(...args: number[]) => void} */ (updateTermKeyHashStripes)(hashLanesPtr, baseSectionPtr, stripeCount);
+                    state.lanes = [lanes[0], lanes[1], lanes[2], lanes[3]];
+                    const tailStart = stripeCount << 4;
+                    state.tail = tailStart < baseSection.byteLength ? [...baseSection.subarray(tailStart)] : [];
+                    actualBaseHash = finishTermKeyHashState(state, baseSection.byteLength);
+                }
+                if (actualBaseHash !== expectedBaseHash) {
+                    return {
+                        hasMatch: false,
+                        baseChecksumMismatch: true,
+                        keyBytes: EMPTY_U8,
+                        keyOffsets: EMPTY_U32,
+                        decodedBaseColumns: null,
+                        exactOnlyMatches: [],
+                    };
+                }
+            } else {
+                new Uint8Array(buf, storedKeyBytesPtr, storedKeyBytes.byteLength).set(storedKeyBytes);
+            }
             const qBytesView = new Uint8Array(buf, queryBytesPtr, totalQueryBytes);
             const qOffsetsView = new Uint32Array(buf, queryOffsetsPtr, queryCount + 1);
             let qPos = 0;
@@ -932,18 +1065,9 @@ export function createNativeExactBaseQuerier(instance) {
             }
             qOffsetsView[queryCount] = qPos;
             if (useCompressedCols) {
-                new Uint8Array(buf, compColsSrcPtr, compressedBaseColumns.byteLength).set(compressedBaseColumns);
-                const colsOk = Number(/** @type {(...args: number[]) => number} */ (decodeBaseColumns)(
-                    compColsSrcPtr,
-                    rawDeltaBaseColumns ? 0 : compressedBaseColumns.byteLength,
-                    decodedColsPtr,
-                    rawBaseColumnsLength,
-                    paramKeyLengthsBytes,
-                    rowCount,
-                    noReadings ? 1 : 0,
-                    useUniformSequence ? 1 : 0,
-                ));
-                if (colsOk !== 1) { return null; }
+                if (!fuseBaseChecksum) {
+                    new Uint8Array(buf, compColsSrcPtr, compressedBaseColumns.byteLength).set(compressedBaseColumns);
+                }
             } else {
                 if (useU8KeyLengths) {
                     new Uint8Array(buf, keyLengthsPtr, keyLengths.byteLength).set(/** @type {Uint8Array} */ (keyLengths));
@@ -981,7 +1105,7 @@ export function createNativeExactBaseQuerier(instance) {
                 sequenceKeysPtr,
                 sequenceKeyCount,
                 sequenceRowKeysPtr,
-                useUniformSequence ? 1 : 0,
+                (useUniformSequence ? 1 : 0) | (deltaSequenceKeys ? 2 : 0),
                 skipRowValidation ? 1 : 0,
                 outKeyOffsetsPtr,
                 outMatchedKeysPtr,
@@ -990,6 +1114,11 @@ export function createNativeExactBaseQuerier(instance) {
                 outReadRowsPtr,
                 outCountsPtr,
                 seqScratchPtr,
+                useCompressedCols ? compColsSrcPtr : 0,
+                useCompressedCols ? (rawDeltaBaseColumns ? 0 : compressedBaseColumns.byteLength) : 0,
+                useCompressedCols ? decodedColsPtr : 0,
+                useCompressedCols ? rawBaseColumnsLength : 0,
+                useCompressedCols ? paramKeyLengthsBytes : 0,
             ]);
             const status = Number(queryBaseExact(requestStart));
             if (status !== 1) { return null; }
@@ -999,9 +1128,6 @@ export function createNativeExactBaseQuerier(instance) {
             if (matchedCount === 0) {
                 return {hasMatch: false, keyBytes: EMPTY_U8, keyOffsets: EMPTY_U32, decodedBaseColumns: null, exactOnlyMatches: []};
             }
-            const decodedBaseColumns = useCompressedCols ?
-                new Uint8Array(memory.buffer.slice(decodedColsPtr, decodedColsPtr + rawBaseColumnsLength)) :
-                null;
             const exprMatchCount = counts[1];
             const readMatchCount = counts[2];
             /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
@@ -1022,8 +1148,10 @@ export function createNativeExactBaseQuerier(instance) {
                 }
                 entry.expressionRows.push(row);
             }
-            if (!noReadings && readMatchCount > 0) {
-                const readView = new Uint32Array(memory.buffer, outReadRowsPtr, readMatchCount);
+            const readView = (!noReadings && readMatchCount > 0) ?
+                new Uint32Array(memory.buffer, outReadRowsPtr, readMatchCount) :
+                null;
+            if (readView !== null) {
                 for (let i = 0; i < readMatchCount; ++i) {
                     const packed = readView[i];
                     const qi = packed >>> 16;
@@ -1038,6 +1166,58 @@ export function createNativeExactBaseQuerier(instance) {
                     entry.readingRows.push(row);
                 }
             }
+            if (compactMatchedRowsOnly) {
+                /** @type {Map<number, {expressionBytes: Uint8Array, readingBytes: Uint8Array|null, sequence: number|null}>} */
+                const exactMatchedRows = new Map();
+                const keyBytesMem = new Uint8Array(memory.buffer, keyBytesOutPtr, keyBytesLength);
+                const keyOffsetsMem = new Uint32Array(memory.buffer, outKeyOffsetsPtr, keyCount + 1);
+                const exprKeysMem = new Uint16Array(memory.buffer, expressionKeysPtr, rowCount);
+                const readKeysMem = noReadings ? null : new Uint16Array(memory.buffer, readingKeysPtr, rowCount);
+                const seqRowKeysView = useUniformSequence ?
+                    null :
+                    (sequenceRowKeysPtr !== 0 ? new Uint16Array(memory.buffer, sequenceRowKeysPtr, rowCount) : sequenceRowKeys);
+                const seqKeysView = sequenceKeyCount > 0 ?
+                    (sequenceKeysPtr !== 0 ? new Int32Array(memory.buffer, sequenceKeysPtr, sequenceKeyCount) : sequenceKeys) :
+                    null;
+                let uniformSeq = null;
+                if (useUniformSequence && sequenceKeyCount > 0 && seqKeysView !== null && seqKeysView[0] >= 0) {
+                    uniformSeq = seqKeysView[0];
+                }
+                const extractRow = (/** @type {number} */ row) => {
+                    if (exactMatchedRows.has(row)) { return; }
+                    const exprKey = exprKeysMem[row];
+                    const expressionBytes = keyBytesMem.slice(keyOffsetsMem[exprKey], keyOffsetsMem[exprKey + 1]);
+                    const readKey = readKeysMem === null ? 0xffff : readKeysMem[row];
+                    const readingBytes = readKey === 0xffff ?
+                        null :
+                        keyBytesMem.slice(keyOffsetsMem[readKey], keyOffsetsMem[readKey + 1]);
+                    let sequence = uniformSeq;
+                    if (!useUniformSequence) {
+                        const seqKey = seqRowKeysView === null ? 0xffff : seqRowKeysView[row];
+                        sequence = (seqKey === 0xffff || seqKeysView === null) ? null : seqKeysView[seqKey];
+                    }
+                    exactMatchedRows.set(row, {expressionBytes, readingBytes, sequence});
+                };
+                for (let i = 0; i < exprMatchCount; ++i) {
+                    extractRow(exprView[i] & 0xffff);
+                }
+                if (readView !== null) {
+                    for (let i = 0; i < readMatchCount; ++i) {
+                        extractRow(readView[i] & 0xffff);
+                    }
+                }
+                return {
+                    hasMatch: true,
+                    keyBytes: EMPTY_U8,
+                    keyOffsets: EMPTY_U32,
+                    decodedBaseColumns: null,
+                    exactOnlyMatches,
+                    exactMatchedRows,
+                };
+            }
+            const decodedBaseColumns = useCompressedCols ?
+                new Uint8Array(memory.buffer.slice(decodedColsPtr, decodedColsPtr + rawBaseColumnsLength)) :
+                null;
             const keyBytes = useLz4Keys ?
                 new Uint8Array(memory.buffer.slice(keyBytesOutPtr, keyBytesOutPtr + keyBytesLength)) :
                 storedKeyBytes;
@@ -1112,7 +1292,11 @@ export function createNativePackedOffsetRecordFieldsEncoder(instance) {
         if (needed > MAX_LZ4_WORK_BYTES) { return null; }
         const missing = needed - memory.buffer.byteLength;
         if (missing > 0) {
-            memory.grow(Math.ceil(missing / 65536));
+            try {
+                memory.grow(Math.ceil(missing / 65536));
+            } catch (_) {
+                return null;
+            }
         }
         const buf = memory.buffer;
         new Uint32Array(buf, uniqueIdxPtr, count).set(
@@ -1171,16 +1355,79 @@ export function createNativePackedRecordFieldsValidator(instance) {
     return (bytes, count, runCount) => {
         const byteLen = bytes.byteLength;
         if (byteLen < 28 || count <= 0 || runCount <= 0 || runCount > count) { return null; }
+        const headerRunCount = new DataView(bytes.buffer, bytes.byteOffset, 28).getUint32(24, true);
+        if (headerRunCount !== runCount) { return null; }
         const runEndsPtr = align4(baseStart + byteLen);
         const needed = runEndsPtr + runCount * 4;
         if (needed > MAX_LZ4_WORK_BYTES) { return null; }
         const missing = needed - memory.buffer.byteLength;
-        if (missing > 0) {
-            memory.grow(Math.ceil(missing / 65536));
+        try {
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            new Uint8Array(memory.buffer, baseStart, byteLen).set(bytes);
+            const ok = Number(validatePackedRecordFields(baseStart, byteLen, count, runEndsPtr, runCount));
+            if (ok !== 1) { return null; }
+            return new Uint32Array(memory.buffer.slice(runEndsPtr, runEndsPtr + runCount * 4));
+        } catch (_) {
+            return null;
         }
-        new Uint8Array(memory.buffer, baseStart, byteLen).set(bytes);
-        const ok = Number(validatePackedRecordFields(baseStart, byteLen, count, runEndsPtr));
-        if (ok !== 1) { return null; }
-        return new Uint32Array(memory.buffer.slice(runEndsPtr, runEndsPtr + runCount * 4));
+    };
+}
+
+/**
+ * Fused XXH32 checksum + SIMD128 LZ4 decompress + MRF5 validation for MRF7
+ * packed record fields in a single WASM call.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NativeValidatePackedLz4RecordFields|null}
+ */
+export function createNativePackedLz4RecordFieldsValidator(instance) {
+    const {memory, __heap_base: heapBase, validatePackedLz4RecordFields} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof validatePackedLz4RecordFields !== 'function'
+    ) {
+        return null;
+    }
+    const baseStart = Math.ceil(heapBase.value / 8) * 8;
+    return (bytes, count, expectedHash = null) => {
+        const srcLen = bytes.byteLength;
+        if (srcLen < 20 || count <= 0) { return null; }
+        const view = new DataView(bytes.buffer, bytes.byteOffset, 20);
+        const rawLen = view.getUint32(8, true);
+        if (rawLen <= 28 || rawLen > 192 * 1024) { return null; }
+        const mrf5Ptr = align4(baseStart + srcLen);
+        const runEndsPtr = align4(mrf5Ptr + rawLen);
+        const needed = runEndsPtr + count * 4;
+        if (needed > MAX_LZ4_WORK_BYTES) { return null; }
+        const missing = needed - memory.buffer.byteLength;
+        try {
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            new Uint8Array(memory.buffer, baseStart, srcLen).set(bytes);
+            const hasExpectedHash = typeof expectedHash === 'number';
+            const runCount = Number(validatePackedLz4RecordFields(
+                baseStart,
+                srcLen,
+                hasExpectedHash ? (expectedHash >>> 0) : 0,
+                hasExpectedHash ? 1 : 0,
+                count,
+                mrf5Ptr,
+                rawLen,
+                runEndsPtr,
+                count,
+            ));
+            if (runCount === -1) { return {checksumMismatch: true}; }
+            if (runCount <= 0 || runCount > count) { return null; }
+            return {
+                mrf5Bytes: new Uint8Array(memory.buffer.slice(mrf5Ptr, mrf5Ptr + rawLen)),
+                runEnds: new Uint32Array(memory.buffer.slice(runEndsPtr, runEndsPtr + runCount * 4)),
+            };
+        } catch (_) {
+            return null;
+        }
     };
 }

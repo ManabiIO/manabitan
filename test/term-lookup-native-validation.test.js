@@ -37,6 +37,7 @@ import {
     createNativeDerivedBuilder,
     createNativeExactBaseQuerier,
     createNativeLz4Decompressor,
+    createNativePackedLz4RecordFieldsValidator,
     createNativePackedOffsetRecordFieldsEncoder,
     createNativePackedRecordFieldsValidator,
 } from '../ext/js/dictionary/term-lookup-native-validation.js';
@@ -254,6 +255,27 @@ test('accelerates v9 LZ4 decompression, derived rebuild, and exact base queries 
         expect(findExactRows(wasmExactMulti, q1, 'expression', q1Hash)).toEqual(findExactRows(jsExact, q1, 'expression', q1Hash));
         expect(findExactRows(wasmExactMulti, q2, 'reading', q2Hash)).toEqual(findExactRows(jsExact, q2, 'reading', q2Hash));
 
+        // Bucketed multi-query path (query_count > 2, up to 64 queries including misses & duplicate query keys)
+        const manyQueries = [
+            {bytes: q1, hash: q1Hash},
+            {bytes: qMiss, hash: qMissHash},
+            {bytes: q2, hash: q2Hash},
+            {bytes: q1, hash: q1Hash},
+        ];
+        for (let i = 0; i < 60; ++i) {
+            const qb = encoder.encode(i % 3 === 0 ? `term-${String((i * 7) % 300).padStart(4, '0')}` : `missing-key-${i}`);
+            manyQueries.push({bytes: qb, hash: hashTermKeyBytes(qb)});
+        }
+        const wasmExactMany = parseChecksummedPersistedTermLookupIndex(encoded, null, null, manyQueries);
+        expect(findExactRows(wasmExactMany, q1, 'expression', q1Hash)).toEqual(findExactRows(jsExact, q1, 'expression', q1Hash));
+        expect(findExactRows(wasmExactMany, q2, 'reading', q2Hash)).toEqual(findExactRows(jsExact, q2, 'reading', q2Hash));
+        expect(findExactRows(wasmExactMany, qMiss, 'expression', qMissHash)).toEqual([]);
+        const sampleTermBytes = encoder.encode('term-0021');
+        const sampleTermHash = hashTermKeyBytes(sampleTermBytes);
+        expect(findExactRows(wasmExactMany, sampleTermBytes, 'expression', sampleTermHash)).toEqual(
+            findExactRows(jsExact, sampleTermBytes, 'expression', sampleTermHash),
+        );
+
         // Zero-match path leaves keyBytes empty
         const wasmExactMiss = parseChecksummedPersistedTermLookupIndex(encoded, null, null, [{bytes: qMiss, hash: qMissHash}]);
         expect(wasmExactMiss.keyBytes.byteLength).toBe(0);
@@ -444,4 +466,541 @@ test('encodes and validates MRF5 packed offset record fields in WASM across scor
         hasUniformScore: false,
         maxPackedCap: 192 * 1024,
     })).toBeNull();
+});
+
+test('verifies fused base checksum and extracts compact matched rows in native exact lookup', () => {
+    const queryBaseExact = createNativeExactBaseQuerier(instance);
+    const decodeBaseColumns = createNativeBaseColumnsDecoder(instance);
+    const checksum = createIndexChecksum(instance);
+    if (queryBaseExact === null || decodeBaseColumns === null || checksum === null) {
+        throw new Error('Missing native exact-lookup accelerators');
+    }
+    registerNativeLookupIndexAccelerators({
+        decompressLz4: createNativeLz4Decompressor(instance) ?? void 0,
+        buildDerived: createNativeDerivedBuilder(instance) ?? void 0,
+        queryBaseExact,
+        decodeBaseColumns,
+    });
+    try {
+        const rows = [];
+        for (let i = 0; i < 640; ++i) {
+            rows.push({
+                expressionBytes: encoder.encode(`compact-expr-${String(i % 240).padStart(4, '0')}`),
+                readingBytes: i % 3 === 0 ? null : encoder.encode(`compact-read-${String(i % 180).padStart(4, '0')}`),
+                sequence: i % 4 === 0 ? null : 500 + (i % 40),
+            });
+        }
+        const encoded = encodePersistedTermLookupIndex(rows);
+        const containerHeader = new DataView(encoded.buffer, encoded.byteOffset, 16);
+        const baseLength = containerHeader.getUint32(8, true);
+        const derivedLength = containerHeader.getUint32(12, true);
+        expect(derivedLength).toBe(0);
+        const expectedBaseHash = checksum(encoded.subarray(16, 16 + baseLength));
+        const full = parsePersistedTermLookupIndex(encoded);
+
+        const qHit = encoder.encode('compact-expr-0042');
+        const qHitHash = hashTermKeyBytes(qHit);
+        const qRead = encoder.encode('compact-read-0019');
+        const qReadHash = hashTermKeyBytes(qRead);
+        const compactHit = parseChecksummedPersistedTermLookupIndex(
+            encoded,
+            null,
+            null,
+            [
+                {bytes: qHit, hash: qHitHash},
+                {bytes: qRead, hash: qReadHash},
+            ],
+            {compactMatchedRowsOnly: true, expectedBaseHash, baseChecksumFn: checksum},
+        );
+        expect(compactHit.exactMatchedRows).toBeInstanceOf(Map);
+        expect(compactHit.keyBytes.byteLength).toBe(0);
+        expect(compactHit.expressionKeys.length).toBe(0);
+
+        const hitExprRows = findExactRows(compactHit, qHit, 'expression', qHitHash);
+        expect(hitExprRows).toEqual(findExactRows(full, qHit, 'expression', qHitHash));
+        expect(hitExprRows.length).toBeGreaterThan(0);
+        for (const rowIndex of hitExprRows) {
+            expect(getPersistedTermKeyBytes(compactHit, rowIndex, 'expression')).toEqual(getPersistedTermKeyBytes(full, rowIndex, 'expression'));
+            expect(getPersistedTermKeyBytes(compactHit, rowIndex, 'reading')).toEqual(getPersistedTermKeyBytes(full, rowIndex, 'reading'));
+            expect(getPersistedTermSequence(compactHit, rowIndex)).toBe(getPersistedTermSequence(full, rowIndex));
+        }
+
+        const hitReadRows = findExactRows(compactHit, qRead, 'reading', qReadHash);
+        expect(hitReadRows).toEqual(findExactRows(full, qRead, 'reading', qReadHash));
+        expect(hitReadRows.length).toBeGreaterThan(0);
+        for (const rowIndex of hitReadRows) {
+            expect(getPersistedTermKeyBytes(compactHit, rowIndex, 'expression')).toEqual(getPersistedTermKeyBytes(full, rowIndex, 'expression'));
+            expect(getPersistedTermKeyBytes(compactHit, rowIndex, 'reading')).toEqual(getPersistedTermKeyBytes(full, rowIndex, 'reading'));
+            expect(getPersistedTermSequence(compactHit, rowIndex)).toBe(getPersistedTermSequence(full, rowIndex));
+        }
+
+        // Mismatched fused base checksum must be rejected before returning matches.
+        expect(() => parseChecksummedPersistedTermLookupIndex(
+            encoded,
+            null,
+            null,
+            [{bytes: qHit, hash: qHitHash}],
+            {compactMatchedRowsOnly: true, expectedBaseHash: (expectedBaseHash ^ 1) >>> 0, baseChecksumFn: checksum},
+        )).toThrow(/base checksum failed/i);
+
+        // Single-bit corruption in base section must also be rejected.
+        const corrupted = Uint8Array.from(encoded);
+        corrupted[16 + Math.floor(baseLength / 2)] ^= 0x01;
+        expect(() => parseChecksummedPersistedTermLookupIndex(
+            corrupted,
+            null,
+            null,
+            [{bytes: qHit, hash: qHitHash}],
+            {compactMatchedRowsOnly: true, expectedBaseHash, baseChecksumFn: checksum},
+        )).toThrow(/base checksum failed/i);
+
+        // Two simultaneous queries matching two different keys in the same chunk
+        // exercise the 2-query hoisted key scan and 2-key SIMD128 row scan.
+        const q2 = encoder.encode('term-25');
+        const q2Hash = hashTermKeyBytes(q2);
+        const twoQuery = parseChecksummedPersistedTermLookupIndex(
+            encoded,
+            null,
+            null,
+            [{bytes: qHit, hash: qHitHash}, {bytes: q2, hash: q2Hash}],
+            {compactMatchedRowsOnly: true, expectedBaseHash, baseChecksumFn: checksum},
+        );
+        expect(findExactRows(twoQuery, qHit, 'expression', qHitHash)).toEqual(findExactRows(full, qHit, 'expression', qHitHash));
+        expect(findExactRows(twoQuery, q2, 'expression', q2Hash)).toEqual(findExactRows(full, q2, 'expression', q2Hash));
+
+        // When updateTermKeyHashStripes is absent, createNativeExactBaseQuerier
+        // must decline fused base-checksum requests rather than bypassing the checksum.
+        const instanceWithoutHash = /** @type {WebAssembly.Instance} */ ({
+            exports: {
+                memory: instance.exports.memory,
+                __heap_base: instance.exports.__heap_base,
+                queryBaseExact: instance.exports.queryBaseExact,
+                decodeBaseColumns: instance.exports.decodeBaseColumns,
+            },
+        });
+        const noHashQueryBaseExact = createNativeExactBaseQuerier(instanceWithoutHash);
+        expect(noHashQueryBaseExact).not.toBeNull();
+        registerNativeLookupIndexAccelerators({
+            decompressLz4: createNativeLz4Decompressor(instance) ?? void 0,
+            buildDerived: createNativeDerivedBuilder(instance) ?? void 0,
+            decodeBaseColumns,
+            queryBaseExact: noHashQueryBaseExact ?? void 0,
+        });
+        expect(() => parseChecksummedPersistedTermLookupIndex(
+            encoded,
+            null,
+            null,
+            [{bytes: qHit, hash: qHitHash}],
+            {compactMatchedRowsOnly: true, expectedBaseHash: (expectedBaseHash ^ 1) >>> 0, baseChecksumFn: checksum},
+        )).toThrow(/base checksum failed/i);
+    } finally {
+        registerNativeLookupIndexAccelerators(null);
+    }
+});
+
+test('fuses lazy base-column decode and SIMD query pre-check in queryBaseExact without bypassing untrusted validation', () => {
+    const queryBaseExact = createNativeExactBaseQuerier(instance);
+    if (queryBaseExact === null) {
+        throw new Error('Missing queryBaseExact export');
+    }
+
+    const encoder = new TextEncoder();
+    const rows = [];
+    for (let i = 0; i < 640; ++i) {
+        rows.push({
+            expressionBytes: encoder.encode(`alpha-${String(i % 240).padStart(4, '0')}-omega`),
+            readingBytes: i % 3 === 0 ? null : encoder.encode(`beta-${String((i * 5) % 240).padStart(4, '0')}`),
+            sequence: i % 4 === 0 ? null : 500 + (i % 40),
+        });
+    }
+    const encoded = encodePersistedTermLookupIndex(rows);
+    const dv = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+    const baseOff = 16;
+    const rowCount = dv.getUint32(baseOff + 0, true);
+    const keyCount = dv.getUint32(baseOff + 4, true);
+    const keyBytesLength = dv.getUint32(baseOff + 8, true);
+    const readingPostingCount = dv.getUint32(baseOff + 12, true);
+    const sequenceKeyCount = dv.getUint32(baseOff + 16, true);
+    const flags = dv.getUint32(baseOff + 24, true);
+    const storedKeyBytesLen = dv.getUint32(baseOff + 28, true);
+    const storedKeyBytes = encoded.subarray(baseOff + 32, baseOff + 32 + storedKeyBytesLen);
+    const colsOff = baseOff + 32 + ((storedKeyBytesLen + 3) & ~3);
+    const compColsLen = dv.getUint32(colsOff, true);
+    const compressedBaseColumns = encoded.subarray(colsOff + 4, colsOff + 4 + compColsLen);
+    const useLz4Keys = (flags & 8) !== 0;
+    const useU8KeyLengths = (flags & 16) !== 0;
+    const noReadings = (flags & 4) !== 0;
+    const useUniformSequence = (flags & 2) !== 0;
+    const keyLengthsBytes = useU8KeyLengths ? ((keyCount + 3) & ~3) : keyCount * 2;
+    const colCount = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+    const rawBaseColumnsLength = ((keyLengthsBytes + rowCount * 2 * colCount + 3) & ~3) + sequenceKeyCount * 4;
+
+    const makeParams = (
+        /** @type {Uint8Array[]} */ queries,
+        /** @type {boolean} */ skipRowValidation,
+        /** @type {Uint8Array} */ compCols = compressedBaseColumns,
+    ) => ({
+        storedKeyBytes,
+        keyBytesLength,
+        useLz4Keys,
+        compressedBaseColumns: compCols,
+        rawDeltaBaseColumns: false,
+        rawBaseColumnsLength,
+        keyLengthsBytes,
+        keyLengths: new Uint8Array(0),
+        useU8KeyLengths,
+        keyCount,
+        expressionKeys: new Uint16Array(0),
+        rowCount,
+        readingKeys: new Uint16Array(0),
+        readingPostingCount,
+        noReadings,
+        sequenceKeys: new Int32Array(0),
+        sequenceKeyCount,
+        sequenceRowKeys: new Uint16Array(0),
+        useUniformSequence,
+        exactQueryKeys: queries.map((bytes) => ({bytes, hash: hashTermKeyBytes(bytes)})),
+        skipRowValidation,
+        compactMatchedRowsOnly: true,
+    });
+
+    // 1. Trusted SIMD fast-reject on absent 1-byte, 2-byte, and multi-byte queries
+    for (const absent of ['Z', 'ZZ', 'nonexistent-term']) {
+        const res = queryBaseExact(makeParams([encoder.encode(absent)], true));
+        expect(res?.hasMatch).toBe(false);
+        expect(res?.exactOnlyMatches).toEqual([]);
+    }
+
+    // 2. Trusted substring false-positive (bytes exist inside a key, but not as a whole key)
+    // passes SIMD pre-check, scans key_lengths, finds 0 matches, and still returns clean miss.
+    const subMiss = queryBaseExact(makeParams([encoder.encode('ha-0010-om')], true));
+    expect(subMiss?.hasMatch).toBe(false);
+    expect(subMiss?.exactOnlyMatches).toEqual([]);
+
+    // 3. Trusted exact hit lazily decodes base columns and returns exact matched rows
+    const hitBytes = encoder.encode('alpha-0015-omega');
+    const hitRes = queryBaseExact(makeParams([hitBytes], true));
+    expect(hitRes?.hasMatch).toBe(true);
+    expect(hitRes?.exactOnlyMatches).toHaveLength(1);
+    expect(hitRes?.exactOnlyMatches[0]?.expressionRows.length).toBeGreaterThan(0);
+    expect(hitRes?.exactMatchedRows?.size).toBe(hitRes?.exactOnlyMatches[0]?.expressionRows.length);
+
+    // 4. Untrusted query (skipRowValidation=false) MUST still decompress and reject
+    // corrupted compressed base columns even when the query string is absent.
+    const corruptCols = Uint8Array.from(compressedBaseColumns);
+    corruptCols.fill(0xff, 0, Math.min(16, corruptCols.byteLength));
+    expect(queryBaseExact(makeParams([encoder.encode('nonexistent-term')], false, corruptCols))).toBeNull();
+});
+
+test('packed record-field WASM encoder and validators return null on memory growth failure or trap', () => {
+    const oomMemory = new WebAssembly.Memory({initial: 1, maximum: 1});
+    const heapBase = new WebAssembly.Global({value: 'i32', mutable: false}, 65500);
+    const fakeInstance = /** @type {WebAssembly.Instance} */ (/** @type {unknown} */ ({
+        exports: {
+            memory: oomMemory,
+            __heap_base: heapBase,
+            encodePackedOffsetRecordFields: () => 0,
+            validatePackedRecordFields: () => { throw new WebAssembly.RuntimeError('trap'); },
+            validatePackedLz4RecordFields: () => { throw new WebAssembly.RuntimeError('trap'); },
+        },
+    }));
+
+    const encodePacked = createNativePackedOffsetRecordFieldsEncoder(fakeInstance);
+    const validatePacked = createNativePackedRecordFieldsValidator(fakeInstance);
+    const validateLz4 = createNativePackedLz4RecordFieldsValidator(fakeInstance);
+    expect(encodePacked).not.toBeNull();
+    expect(validatePacked).not.toBeNull();
+    expect(validateLz4).not.toBeNull();
+
+    // OOM on memory.grow must return null so callers fall back cleanly to JS.
+    expect(encodePacked?.({
+        uniqueIndexList: new Uint32Array(512),
+        resolvedOffsets: new Float64Array(1),
+        resolvedLengths: new Uint32Array([4]),
+        count: 512,
+        contentOffsetBase: 0,
+        scoreList: null,
+        uniformScore: 0,
+        hasUniformScore: true,
+        maxPackedCap: 4096,
+    })).toBeNull();
+    expect(validatePacked?.(new Uint8Array(64), 16, 4)).toBeNull();
+
+    const mrf7Header = new Uint8Array(64);
+    new DataView(mrf7Header.buffer).setUint32(8, 128, true);
+    expect(validateLz4?.(mrf7Header, 16, null)).toBeNull();
+
+    // Trap inside WASM validator with ample memory must also return null.
+    const trappingInstance = /** @type {WebAssembly.Instance} */ (/** @type {unknown} */ ({
+        exports: {
+            memory: new WebAssembly.Memory({initial: 4, maximum: 4}),
+            __heap_base: new WebAssembly.Global({value: 'i32', mutable: false}, 1024),
+            validatePackedRecordFields: () => { throw new WebAssembly.RuntimeError('trap'); },
+            validatePackedLz4RecordFields: () => { throw new WebAssembly.RuntimeError('trap'); },
+        },
+    }));
+    expect(createNativePackedRecordFieldsValidator(trappingInstance)?.(new Uint8Array(64), 16, 4)).toBeNull();
+    expect(createNativePackedLz4RecordFieldsValidator(trappingInstance)?.(mrf7Header, 16, null)).toBeNull();
+});
+
+test('MRF5 stride-+4 encoder does not wrap uint32 near 0xfffffffe boundary', () => {
+    const encodePacked = createNativePackedOffsetRecordFieldsEncoder(instance);
+    const validatePacked = createNativePackedRecordFieldsValidator(instance);
+    if (encodePacked === null || validatePacked === null) {
+        throw new Error('Missing native MRF5 packed record-field exports');
+    }
+    const count = 600;
+    const contentOffsetBase = 1024;
+    // Reference 0 has delta=0, ref 1 has delta=0xfffffff8, ref 2 has delta=0xfffffffc.
+    // A 32-bit `start_delta + 8u` would wrap 0xfffffff8 + 8 -> 0 and falsely merge ref 0
+    // into the stride-+4 run, producing an invalid MRF5 run exceeding 0xfffffffe.
+    const resolvedOffsets = new Float64Array([
+        contentOffsetBase,
+        contentOffsetBase + 0xfffffff8,
+        contentOffsetBase + 0xfffffffc,
+    ]);
+    const resolvedLengths = new Uint32Array([4, 4, 4]);
+    const uniqueIndexList = new Uint32Array(count);
+    uniqueIndexList[0] = 1;
+    uniqueIndexList[1] = 2;
+    uniqueIndexList[2] = 0;
+    for (let i = 3; i < count; ++i) { uniqueIndexList[i] = 0; }
+
+    const encoded = encodePacked({
+        uniqueIndexList,
+        resolvedOffsets,
+        resolvedLengths,
+        count,
+        contentOffsetBase,
+        scoreList: null,
+        uniformScore: 0,
+        hasUniformScore: true,
+        maxPackedCap: 192 * 1024,
+    });
+    expect(encoded).not.toBeNull();
+    const hdr = new Uint32Array(
+        /** @type {Uint8Array} */ (encoded).buffer,
+        /** @type {Uint8Array} */ (encoded).byteOffset,
+        7,
+    );
+    const runEnds = validatePacked(/** @type {Uint8Array} */ (encoded), count, hdr[6]);
+    expect(runEnds).not.toBeNull();
+    expect(/** @type {Uint32Array} */ (runEnds)[0]).toBe(2);
+    expect(/** @type {Uint32Array} */ (runEnds)[hdr[6] - 1]).toBe(count);
+});
+
+test('validatePackedRecordFields rejects uint32 length wraparound, ref-run cursor wraparound, and runCount mismatch', () => {
+    const encodePacked = createNativePackedOffsetRecordFieldsEncoder(instance);
+    const validatePacked = createNativePackedRecordFieldsValidator(instance);
+    if (encodePacked === null || validatePacked === null) {
+        throw new Error('Missing native MRF5 packed record-field exports');
+    }
+
+    // 1. 32-bit `count * 2u` wraparound: count = 0x80000000 with 40-byte buffer.
+    const wrappedLenBuf = new Uint8Array(40);
+    const wrappedView = new DataView(wrappedLenBuf.buffer);
+    wrappedView.setUint32(0, 0x3546524d, true);
+    wrappedView.setUint32(4, 0x80000000, true);
+    wrappedView.setUint32(8, 1, true);
+    wrappedView.setUint32(12, 5, true);
+    wrappedView.setUint32(16, 1 | 8, true); // UNIFORM_SCORE | OFFSET_RUNS (u16 lengths)
+    wrappedView.setUint32(20, 0, true);
+    wrappedView.setUint32(24, 1, true);
+    wrappedView.setInt32(28, 0, true);
+    wrappedView.setUint32(32, 0, true);
+    wrappedView.setUint32(36, 0x7fffffff, true);
+    expect(validatePacked(wrappedLenBuf, 0x80000000, 1)).toBeNull();
+
+    // 2. 32-bit `row_cursor += run_len` wraparound in MRF5_FLAG_REF_RUNS.
+    const refRunCount = 262144;
+    const refWrapBuf = new Uint8Array(28 + 4 + 4 + 4 + refRunCount * 4);
+    const refView = new DataView(refWrapBuf.buffer);
+    refView.setUint32(0, 0x3546524d, true);
+    refView.setUint32(4, 0xffffffff, true);
+    refView.setUint32(8, 1, true);
+    refView.setUint32(12, 5, true);
+    refView.setUint32(16, 1 | 4, true); // UNIFORM_SCORE | REF_RUNS
+    refView.setUint32(20, 1, true);
+    refView.setUint32(24, refRunCount, true);
+    refView.setInt32(28, 0, true);
+    refView.setUint32(32, 0, true);
+    refView.setUint16(36, 10, true);
+    for (let r = 0; r < refRunCount - 1; ++r) {
+        refView.setUint32(40 + r * 4, (32767 << 17) >>> 0, true);
+    }
+    refView.setUint32(40 + (refRunCount - 1) * 4, (32766 << 17) >>> 0, true);
+    expect(validatePacked(refWrapBuf, 0xffffffff, refRunCount)).toBeNull();
+
+    // 3. Mismatched runCount (< header[6]) must return null rather than truncating or writing OOB.
+    const count = 600;
+    const resolvedOffsets = new Float64Array(count);
+    const resolvedLengths = new Uint32Array(count);
+    const uniqueIndexList = new Uint32Array(count);
+    const scoreList = new Int32Array(count);
+    for (let i = 0; i < count; ++i) {
+        // 200 stride-+4 runs of length 3, 300 distinct scores, u16 lengths:
+        // MRF5 size = 5228, strictly between compact(6 B/row)=4816 and compact(8 B/row)=6016.
+        const group = Math.floor(i / 3);
+        const within = i % 3;
+        resolvedOffsets[i] = group * 100 + within * 4;
+        resolvedLengths[i] = 300;
+        uniqueIndexList[i] = i;
+        scoreList[i] = i % 300;
+    }
+    const encoded = encodePacked({
+        uniqueIndexList,
+        resolvedOffsets,
+        resolvedLengths,
+        count,
+        contentOffsetBase: 0,
+        scoreList,
+        uniformScore: 0,
+        hasUniformScore: false,
+        maxPackedCap: 192 * 1024,
+    });
+    expect(encoded).not.toBeNull();
+    const encodedHdr = new Uint32Array(
+        /** @type {Uint8Array} */ (encoded).buffer,
+        /** @type {Uint8Array} */ (encoded).byteOffset,
+        7,
+    );
+    expect(encodedHdr[6]).toBe(200);
+    expect(validatePacked(/** @type {Uint8Array} */ (encoded), count, 1)).toBeNull();
+    expect(validatePacked(/** @type {Uint8Array} */ (encoded), count, 200)?.[199]).toBe(count);
+});
+
+test('validatePackedRecordFields validates MRF5_FLAG_INLINE_BLOCK_RUNS and rejects corrupt inline runs', () => {
+    const validatePacked = createNativePackedRecordFieldsValidator(instance);
+    if (validatePacked === null) {
+        throw new Error('Missing native MRF5 packed record-field validator export');
+    }
+
+    /**
+     * Builds a minimal MRF5 buffer with uniform score, u16 lengths, and 1 run.
+     * @param {number} count
+     * @param {number} flags
+     * @param {number} startDelta
+     * @param {number} mode
+     * @param {number} entryLength
+     * @returns {Uint8Array}
+     */
+    const buildInlineMrf5 = (count, flags, startDelta, mode, entryLength) => {
+        const lenBytes = Math.ceil((count * 2) / 4) * 4;
+        const buf = new Uint8Array(28 + 4 + 8 + lenBytes);
+        const dv = new DataView(buf.buffer);
+        dv.setUint32(0, 0x3546524d, true);
+        dv.setUint32(4, count, true);
+        dv.setUint32(8, 1, true);
+        dv.setUint32(12, 5, true);
+        dv.setUint32(16, flags, true);
+        dv.setUint32(20, 0, true);
+        dv.setUint32(24, 1, true);
+        dv.setInt32(28, 0, true);
+        dv.setUint32(32, startDelta >>> 0, true);
+        dv.setUint32(36, ((mode << 31) | (count - 1)) >>> 0, true);
+        for (let i = 0; i < count; ++i) {
+            dv.setUint16(40 + i * 2, entryLength, true);
+        }
+        return buf;
+    };
+
+    // Valid inline block run of 256 entries within block 0 (255 * 1000 = 255,000 <= 0xfffff).
+    const valid = buildInlineMrf5(256, 1 | 8 | 32, 0, 1, 1000);
+    const validRunEnds = validatePacked(valid, 256, 1);
+    expect(validRunEnds).not.toBeNull();
+    expect(/** @type {Uint32Array} */ (validRunEnds)[0]).toBe(256);
+
+    // Reject MRF5_FLAG_INLINE_BLOCK_RUNS (32) without MRF5_FLAG_OFFSET_RUNS (8).
+    const invalidFlagCombo = buildInlineMrf5(16, 1 | 4 | 32, 0, 0, 10);
+    expect(validatePacked(invalidFlagCombo, 16, 1)).toBeNull();
+
+    // Reject mode=1 run exceeding 256 entries.
+    const tooLong = buildInlineMrf5(257, 1 | 8 | 32, 0, 1, 10);
+    expect(validatePacked(tooLong, 257, 1)).toBeNull();
+
+    // Reject mode=1 run overflowing 20-bit in-block offset (start 0xfffe0 + 3 * 16 = 0x100010 > 0xfffff).
+    const blockOverflow = buildInlineMrf5(4, 1 | 8 | 32, (2 << 20) | 0xfffe0, 1, 16);
+    expect(validatePacked(blockOverflow, 4, 1)).toBeNull();
+
+    // Reject mode=1 run starting at U32_NULL.
+    const nullStart = buildInlineMrf5(4, 1 | 8 | 32, 0xffffffff, 1, 16);
+    expect(validatePacked(nullStart, 4, 1)).toBeNull();
+});
+
+test('queryBaseExact and decodeBaseColumns reject empty compressed columns, short sequence buffers, and unaligned delta tails', () => {
+    const queryBaseExact = createNativeExactBaseQuerier(instance);
+    const decodeBaseColumns = createNativeBaseColumnsDecoder(instance);
+    if (queryBaseExact === null || decodeBaseColumns === null) {
+        throw new Error('Missing native lookup validator exports');
+    }
+
+    const encoder = new TextEncoder();
+    const keyBytes = encoder.encode('alpha');
+    const keyHash = hashTermKeyBytes(keyBytes);
+
+    // 1) Empty compressedBaseColumns with rawDeltaBaseColumns=false must return null (never read stale heap).
+    expect(queryBaseExact({
+        storedKeyBytes: keyBytes,
+        keyBytesLength: keyBytes.byteLength,
+        useLz4Keys: false,
+        compressedBaseColumns: new Uint8Array(0),
+        rawDeltaBaseColumns: false,
+        rawBaseColumnsLength: 16,
+        keyLengthsBytes: 4,
+        keyLengths: new Uint8Array(0),
+        keyCount: 1,
+        useU8KeyLengths: true,
+        rowCount: 1,
+        expressionKeys: new Uint16Array(0),
+        readingKeys: new Uint16Array(0),
+        noReadings: true,
+        readingPostingCount: 0,
+        sequenceKeys: new Int32Array(0),
+        sequenceKeyCount: 0,
+        sequenceRowKeys: new Uint16Array(0),
+        useUniformSequence: true,
+        exactQueryKeys: [{bytes: keyBytes, hash: keyHash}],
+        skipRowValidation: false,
+    })).toBeNull();
+
+    // 2) rawBaseColumnsLength too small for aligned row columns + sequenceKeyCount * 4 must return null.
+    expect(queryBaseExact({
+        storedKeyBytes: keyBytes,
+        keyBytesLength: keyBytes.byteLength,
+        useLz4Keys: false,
+        compressedBaseColumns: new Uint8Array(8),
+        rawDeltaBaseColumns: true,
+        rawBaseColumnsLength: 8,
+        keyLengthsBytes: 4,
+        keyLengths: new Uint8Array(0),
+        keyCount: 1,
+        useU8KeyLengths: true,
+        rowCount: 1,
+        expressionKeys: new Uint16Array(0),
+        readingKeys: new Uint16Array(0),
+        noReadings: true,
+        readingPostingCount: 0,
+        sequenceKeys: new Int32Array(0),
+        sequenceKeyCount: 2,
+        sequenceRowKeys: new Uint16Array(0),
+        useUniformSequence: false,
+        exactQueryKeys: [{bytes: keyBytes, hash: keyHash}],
+        skipRowValidation: false,
+        compactMatchedRowsOnly: true,
+    })).toBeNull();
+
+    // 3) decodeBaseColumns with deltaSequenceKeys=true must reject unaligned sequence tail (10 - 8 = 2 bytes).
+    expect(decodeBaseColumns(new Uint8Array(10), 10, 4, 1, true, false, true, true)).toBeNull();
+});
+
+test('createNativeBloomAccelerator rejects mismatched hash1s/hash2s column lengths', async () => {
+    const {instance: bloomInstance} = await WebAssembly.instantiate(await readFile(validatorAsset));
+    const bloom = createNativeBloomAccelerator(bloomInstance, 1024);
+    if (bloom === null) { throw new Error('Missing native Bloom accelerator'); }
+    try {
+        expect(() => bloom.probe(new Uint32Array([1]), new Uint32Array([2, 3]), new Uint32Array([10, 20]))).toThrow(RangeError);
+        expect(() => bloom.insert(new Uint32Array([1, 2, 3]), new Uint32Array([2, 3]), new Uint32Array([10, 20]))).toThrow(RangeError);
+    } finally {
+        bloom.release();
+    }
 });

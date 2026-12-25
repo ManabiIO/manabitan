@@ -5,6 +5,11 @@
 
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
+import {
+    RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
+    RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
+    encodeRawTermContentSharedGlossaryBinary,
+} from '../ext/js/dictionary/raw-term-content.js';
 import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-loader.js';
 
 const MANIFEST_FILE = 'manabitan-import-artifact.json';
@@ -155,5 +160,20 @@ describe('DictionaryImporter artifact media manifest completeness', () => {
         const readFileNames = getData.mock.calls.map(([entry]) => /** @type {{filename?: unknown}} */ (entry).filename);
         expect(readFileNames).toContain('fallback.png');
         expect(readFileNames).not.toContain('media.bin');
+    });
+
+    test('_normalizeArtifactTermContent keeps rebased raw-v3 shared glossary rows labeled raw-v3', () => {
+        const importer = new DictionaryImporter(new DictionaryImporterMediaLoader());
+        const encoded = encodeRawTermContentSharedGlossaryBinary('v1', 'n', '', 16, 32, new TextEncoder());
+        const normalize = Reflect.get(importer, '_normalizeArtifactTermContent').bind(importer);
+
+        const rebased = normalize(encoded, 4096, RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME);
+        expect(rebased.contentDictName).toBe(RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME);
+
+        const compressedZeroBase = normalize(encoded, 0, RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME);
+        expect(compressedZeroBase.contentDictName).toBe(RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME);
+
+        const uncompressedZeroBase = normalize(encoded, 0, RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME);
+        expect(uncompressedZeroBase.contentDictName).toBe(RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME);
     });
 });

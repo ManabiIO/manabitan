@@ -48,18 +48,24 @@ import {
     decodeRawTermContentTokenHeader,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
     getRawTermContentBlockReferenceBytes,
+    createRawTermContentColumnarBlockDictName,
     createRawTermContentCompactBlockDictName,
+    createRawTermContentInlineBlockDictName,
     createRawTermContentPackedBlockDictName,
+    decodeRawTermContentInlineBlockOffset,
     decodeRawTermContentSharedGlossaryHeader,
     encodeRawTermContentBinary,
     getRawTermContentGlossaryJsonBytes,
     isRawTermContentBinary,
+    isRawTermContentColumnarBlockDictName,
+    isRawTermContentInlineBlockDictName,
     isValidRawTermContentBinary,
     isRawTermContentSharedGlossaryBinary,
     isRawTermContentTokenBinary,
     isValidRawTermContentSharedGlossaryBinary,
     RAW_TERM_CONTENT_DICT_NAME,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
     RAW_TERM_CONTENT_TOKEN_DICT_NAME,
 } from './raw-term-content.js';
@@ -78,7 +84,7 @@ import {TermContentOptimizationReclaimer} from './term-content-optimization-recl
 import {TermContentOptimizationReplacement} from './term-content-optimization-replacement.js';
 import {decodeOnlineContentFrameCheckpoint, encodeOnlineContentFrameCheckpoint, ONLINE_CONTENT_FRAME_PAGE_BYTES, ONLINE_CONTENT_FRAME_PAGE_ROWS, ONLINE_CONTENT_FRAME_ROW_BYTES} from './term-content-optimization-checkpoint.js';
 import {ContentStorageSnapshots} from './term-content-storage-snapshots.js';
-import {TermContentBlockStore} from './term-content-block-store.js';
+import {TermContentBlockStore, unpackColumnarContentBlocksToEntries} from './term-content-block-store.js';
 import {loadNativeLookupChecks} from './term-lookup-native-validation.js';
 import {createTermImportMetrics} from './term-import-metrics.js';
 import {createDictionaryImportSessionId, DictionaryImportJournal} from './dictionary-import-journal.js';
@@ -271,6 +277,7 @@ const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
  * @property {number} hash2
  * @property {Uint8Array} contentBytes
  * @property {TermContentMeta} primary
+ * @property {string|null} [incomingDictName]
  */
 
 /**
@@ -294,6 +301,8 @@ export class DictionaryDatabase {
         this._sqlite3 = null;
         /** @type {import('@sqlite.org/sqlite-wasm').Database|null} */
         this._db = null;
+        /** @type {import('@sqlite.org/sqlite-wasm').Database|null} */
+        this._staticPragmasAppliedDb = null;
         /** @type {boolean} */
         this._isOpening = false;
         /** @type {Promise<void>|null} */
@@ -772,6 +781,13 @@ export class DictionaryDatabase {
                 this._rollbackBulkImportSqlite(db, errors);
                 await this._endBulkImportStoreSessions(errors, true, true);
             }
+            if (typeof this._termRecordStore.stopBackgroundWork === 'function') {
+                try {
+                    await this._termRecordStore.stopBackgroundWork();
+                } catch (error) {
+                    errors.push(toError(error));
+                }
+            }
             this._releaseRuntimeConnection(errors);
         } finally {
             this._endBulkImportLifecycle();
@@ -807,8 +823,18 @@ export class DictionaryDatabase {
         this._clearTermsVtabCursorState();
         this._termsVtabModuleRegistered = false;
         this._onlineContentPhysicalFileStore.invalidate();
+        this._onlineContentSnapshots = null;
+        this._onlineContentSnapshotsRootId = null;
+        this._onlineContentKnownLegacyRoot = false;
+        this._onlineContentLayoutWindowCache.clear();
+        this._onlineContentLayoutManifestCache.clear();
+        this._onlineContentDictionaryCache.clear();
+        if (typeof this._termContentStore.detachCommittedRoot === 'function') {
+            this._termContentStore.detachCommittedRoot();
+        }
         const db = this._db;
         this._db = null;
+        this._staticPragmasAppliedDb = null;
         this._bulkImportTransactionOpen = false;
         if (db !== null) {
             try {
@@ -816,6 +842,14 @@ export class DictionaryDatabase {
             } catch (error) {
                 errors.push(toError(error));
             }
+        }
+        if (this._worker !== null) {
+            try {
+                this._worker.terminate();
+            } catch (error) {
+                errors.push(toError(error));
+            }
+            this._worker = null;
         }
         this._usesFallbackStorage = false;
     }
@@ -1196,12 +1230,19 @@ export class DictionaryDatabase {
             if (typeof record === 'undefined') { continue; }
             const entryContentOffset = this._asNumber(record.entryContentOffset, -1);
             const entryContentLength = this._asNumber(record.entryContentLength, -1);
-            const outOfBounds = (
-                persistedTotalLength >= 0 &&
-                entryContentOffset >= 0 &&
-                entryContentLength > 0 &&
-                (entryContentOffset + entryContentLength) > persistedTotalLength
-            );
+            const entryContentDictName = this._asNullableString(record.entryContentDictName);
+            let outOfBounds = false;
+            if (persistedTotalLength >= 0 && entryContentOffset >= 0 && entryContentLength > 0) {
+                if (typeof entryContentDictName === 'string' && isRawTermContentInlineBlockDictName(entryContentDictName)) {
+                    const decodedInline = decodeRawTermContentInlineBlockOffset(entryContentOffset);
+                    outOfBounds = (
+                        decodedInline === null ||
+                        (decodedInline.headerOffset + RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES) > persistedTotalLength
+                    );
+                } else {
+                    outOfBounds = (entryContentOffset + entryContentLength) > persistedTotalLength;
+                }
+            }
             if (outOfBounds) {
                 ++outOfBoundsRecordCount;
             }
@@ -1211,7 +1252,7 @@ export class DictionaryDatabase {
                 reading: this._asString(record.reading),
                 entryContentOffset,
                 entryContentLength,
-                entryContentDictName: this._asNullableString(record.entryContentDictName),
+                entryContentDictName,
                 outOfBounds,
             });
         }
@@ -1284,6 +1325,10 @@ export class DictionaryDatabase {
             }
             let termContentSessionStartAttempted = false;
             let termRecordSessionStartAttempted = false;
+            const preparedJournalPromise = typeof this._importJournal.prepareFreshWrite === 'function' ?
+                this._importJournal.prepareFreshWrite().catch(() => null) :
+                null;
+            let preparedJournalConsumed = false;
             try {
                 const checkpointReads = [
                     this._termContentStore.createImportCheckpoint(),
@@ -1349,7 +1394,11 @@ export class DictionaryDatabase {
                     recordCheckpoint,
                     createdAt: Date.now(),
                 };
-                await this._importJournal.write(this._bulkImportJournalRecord);
+                const preparedJournal = preparedJournalPromise !== null ? await preparedJournalPromise : null;
+                preparedJournalConsumed = true;
+                await (preparedJournal !== null ?
+                    this._importJournal.write(this._bulkImportJournalRecord, preparedJournal) :
+                    this._importJournal.write(this._bulkImportJournalRecord));
                 if (
                     sampleSparseTermContent && contentCheckpoint.version !== 2 &&
                     contentCheckpoint.segments.every(({fileLength}) => fileLength === 0) &&
@@ -1392,6 +1441,13 @@ export class DictionaryDatabase {
                 this._bulkImportTransactionOpen = true;
                 return this._bulkImportJournalRecord.sessionId;
             } catch (e) {
+                if (!preparedJournalConsumed && preparedJournalPromise !== null) {
+                    try {
+                        (await preparedJournalPromise)?.close();
+                    } catch (_) {
+                        // Best-effort close for pre-opened empty journal handle.
+                    }
+                }
                 const errors = [toError(e)];
                 const rollbackSucceeded = await this._rollbackBulkImport(
                     db,
@@ -1510,6 +1566,10 @@ export class DictionaryDatabase {
             let termContentSessionEnded = false;
             let termRecordSessionEnded = false;
             let sqlitePublished = false;
+            /** @type {Set<string>|null} */
+            let committedDictionariesWithTermMeta = null;
+            /** @type {Set<string>|null} */
+            let committedDictionariesWithTagMeta = null;
             /** @type {{checkpoint: import('dictionary-import-journal').TermContentArenaCheckpoint, expected: OnlineContentStorageState, rootId: string, plan: OnlineContentIdentityPlan, committed: OnlineContentRootSnapshot|null}|null} */
             let arenaPublication = null;
             try {
@@ -1519,6 +1579,7 @@ export class DictionaryDatabase {
                 if (this._generationMediaWrite !== null || typeof generationMedia !== 'undefined') {
                     await this._awaitGenerationMediaPublication(generationMedia);
                 }
+                void loadNativeLookupChecks();
                 const tTermContentEndImportSessionStart = safePerformance.now();
                 const termContentEndImportSessionPromise = this._termContentStore.endImportSession()
                     .then(() => {
@@ -1675,20 +1736,35 @@ export class DictionaryDatabase {
                     this._bulkImportJournalRecord = null;
                     this._importJournalRecoveryPending = true;
                     commitMs = safePerformance.now() - tCommitStart;
-                    if (arenaPublication !== null) {
-                        if (arenaPublication.committed === null) { throw new Error('Content arena publication receipt is missing'); }
-                        await this._termContentStore.adoptImportArena(arenaPublication.checkpoint, {
-                            storageEpoch: arenaPublication.committed.epoch,
-                            logicalHighWater: arenaPublication.committed.logicalHighWater,
-                        });
-                        this._onlineContentLayoutWindowCache.clear();
-                        this.getOnlineContentStorageState();
-                    }
-                    if (publication !== null) {
+                    let publishedLiveState = false;
+                    const publishLiveState = () => {
+                        if (publishedLiveState || publication === null) { return; }
+                        publishedLiveState = true;
                         const storageName = this._getSummaryTermRecordStorageName(publication.summary, publication.summary.title);
                         this._termRecordGenerationByStorage.set(storageName, sessionId);
                         this._setGenerationMediaDescriptor(publication.summary.title, publication.summary.generationMedia);
                         this._termRecordStore.publishExactLookupRoute?.(storageName);
+                    };
+                    if (arenaPublication !== null) {
+                        if (arenaPublication.committed === null) { throw new Error('Content arena publication receipt is missing'); }
+                        try {
+                            await this._termContentStore.adoptImportArena(arenaPublication.checkpoint, {
+                                storageEpoch: arenaPublication.committed.epoch,
+                                logicalHighWater: arenaPublication.committed.logicalHighWater,
+                            });
+                        } finally {
+                            this._onlineContentLayoutWindowCache.clear();
+                            try {
+                                this.getOnlineContentStorageState();
+                            } catch (stateError) {
+                                this._onlineContentPublicationRecoveryRequired = true;
+                                cleanupErrors.push(toError(stateError));
+                            }
+                        }
+                    }
+                    if (publication !== null) {
+                        publishLiveState();
+                        this._termRecordStore.prewarmExactLookupRoute?.();
                     }
                     try {
                         await this._importJournal.clear();
@@ -1704,6 +1780,8 @@ export class DictionaryDatabase {
                     }
                 }
                 const tCacheResetStart = safePerformance.now();
+                committedDictionariesWithTermMeta = this._dictionariesWithTermMeta;
+                committedDictionariesWithTagMeta = this._dictionariesWithTagMeta;
                 this._clearBulkImportRuntimeCaches();
                 cacheResetMs = safePerformance.now() - tCacheResetStart;
                 this._deferTermsVirtualTableSync = false;
@@ -1813,14 +1891,27 @@ export class DictionaryDatabase {
                     // Never compensate by deleting files now owned by that commit.
                     sqlitePublished = true;
                     this._bulkImportTransactionOpen = false;
+                    // Detach the live rollback journal immediately so a later
+                    // close() cannot roll back and wipe OPFS files owned by this commit.
+                    this._bulkImportJournalRecord = null;
+                    this._importJournalRecoveryPending = true;
                     if (arenaPublication?.committed) {
                         try {
                             await this._termContentStore.adoptImportArena(arenaPublication.checkpoint, {
                                 storageEpoch: arenaPublication.committed.epoch,
                                 logicalHighWater: arenaPublication.committed.logicalHighWater,
                             });
-                            this.getOnlineContentStorageState();
-                        } catch (adoptionError) { cleanupErrors.push(toError(adoptionError)); }
+                        } catch (adoptionError) {
+                            cleanupErrors.push(toError(adoptionError));
+                        } finally {
+                            this._onlineContentLayoutWindowCache.clear();
+                            try {
+                                this.getOnlineContentStorageState();
+                            } catch (stateError) {
+                                this._onlineContentPublicationRecoveryRequired = true;
+                                cleanupErrors.push(toError(stateError));
+                            }
+                        }
                     }
                 }
                 operationError = toError(e);
@@ -1858,14 +1949,22 @@ export class DictionaryDatabase {
                 if (!rollbackSucceeded) {
                     this._quarantineBulkImportConnection(cleanupErrors);
                 }
-                if (sqlitePublished && operationError === null && this._stagedBulkImportTagMetaByDictionary.size > 0) {
-                    for (const [dictionaryName, tagMap] of this._stagedBulkImportTagMetaByDictionary) {
-                        if (tagMap === null) {
-                            this._tagMetaByDictionaryCache.delete(dictionaryName);
-                        } else {
-                            this._tagMetaByDictionaryCache.set(dictionaryName, tagMap);
-                            if (this._dictionariesWithTagMeta !== null && tagMap.size > 0) {
-                                this._dictionariesWithTagMeta.add(dictionaryName);
+                if (sqlitePublished && operationError === null) {
+                    if (committedDictionariesWithTermMeta !== null) {
+                        this._dictionariesWithTermMeta = committedDictionariesWithTermMeta;
+                    }
+                    if (committedDictionariesWithTagMeta !== null) {
+                        this._dictionariesWithTagMeta = committedDictionariesWithTagMeta;
+                    }
+                    if (this._stagedBulkImportTagMetaByDictionary.size > 0) {
+                        for (const [dictionaryName, tagMap] of this._stagedBulkImportTagMetaByDictionary) {
+                            if (tagMap === null) {
+                                this._tagMetaByDictionaryCache.delete(dictionaryName);
+                            } else {
+                                this._tagMetaByDictionaryCache.set(dictionaryName, tagMap);
+                                if (this._dictionariesWithTagMeta !== null && tagMap.size > 0) {
+                                    this._dictionariesWithTagMeta.add(dictionaryName);
+                                }
                             }
                         }
                     }
@@ -1873,6 +1972,14 @@ export class DictionaryDatabase {
                 this._endBulkImportLifecycle();
             }
             if (sqlitePublished) {
+                if (publication !== null) {
+                    const storageName = this._getSummaryTermRecordStorageName(publication.summary, publication.summary.title);
+                    if (typeof publication.summary.storageGenerationId === 'string') {
+                        this._termRecordGenerationByStorage.set(storageName, publication.summary.storageGenerationId);
+                    }
+                    this._setGenerationMediaDescriptor(publication.summary.title, publication.summary.generationMedia);
+                    this._termRecordStore.publishExactLookupRoute?.(storageName);
+                }
                 void loadNativeLookupChecks();
                 this._termRecordStore.prewarmExactLookupRoute?.();
                 // COMMIT is the durable publication boundary. Runtime repair
@@ -2158,6 +2265,8 @@ export class DictionaryDatabase {
         // Commit is the public deletion boundary. Invalidate before any fallible
         // cleanup so callers can reconcile even when orphan bytes remain in OPFS.
         this._termsVirtualTableDirty = true;
+        this._generationMediaByDictionary.delete(dictionaryName);
+        this._invalidateGenerationMediaReads();
         this._clearBulkImportRuntimeCaches();
         this._clearSharedGlossaryArtifactCaches();
         /**
@@ -2498,6 +2607,7 @@ null;
             this._setGenerationMediaDescriptor(targetTitle, generationMedia);
         }
         this._termsVirtualTableDirty = true;
+        this._invalidateGenerationMediaReads();
         this._clearBulkImportRuntimeCaches();
         this._clearSharedGlossaryArtifactCaches();
         const backup = metadataRenames.find(({targetTitle}) => targetTitle === temporaryReplacedTitle);
@@ -2546,9 +2656,25 @@ null;
             }
             // Commit metadata removal before resetting OPFS. An interruption
             // may leave unreferenced bytes, but never offsets into deleted data.
-            await (this._onlineContentSnapshots === null ?
-                this._termContentStore.reset() :
-                this._resetEmptyOnlineContentStorage());
+            if (this._onlineContentSnapshots === null) {
+                await this._termContentStore.reset();
+                try {
+                    db.exec(
+                        `UPDATE termContentStorageRoots SET logicalHighWater = 0
+                            WHERE rootId = 'legacy-root-v0' AND state = 'active'
+                                AND EXISTS (SELECT 1 FROM termContentStorageState
+                                    WHERE singleton = 1 AND activeRootId = 'legacy-root-v0')`,
+                    );
+                    db.exec(
+                        `UPDATE termContentStorageState SET logicalHighWater = 0
+                            WHERE singleton = 1 AND activeRootId = 'legacy-root-v0'`,
+                    );
+                } catch (_) {
+                    // Best-effort reset; startup reconciliation also handles legacy-root-v0.
+                }
+            } else {
+                await this._resetEmptyOnlineContentStorage();
+            }
             return;
         }
         await this._beginImmediateTransaction(db);
@@ -4039,8 +4165,13 @@ null;
         const results = [];
         const characterIndexMap = this._buildTermIndexMap(kanjiList);
         const dictionaryNames = this._getDictionaryNames(dictionaries);
-        const {clause: characterInClause, bind: characterBind} = this._buildTextInClause(characterIndexMap.keys(), 'ch');
-        const {clause: dictionaryInClause, bind: dictionaryBind} = this._buildTextInClause(dictionaryNames, 'dict');
+        const useJson = (characterIndexMap.size + dictionaryNames.length) > SQLITE_MAX_VARIABLE_NUMBER;
+        const {clause: characterInClause, bind: characterBind} = useJson ?
+            {clause: 'SELECT value FROM json_each($charactersJson)', bind: {$charactersJson: JSON.stringify([...characterIndexMap.keys()])}} :
+            this._buildTextInClause(characterIndexMap.keys(), 'ch');
+        const {clause: dictionaryInClause, bind: dictionaryBind} = useJson ?
+            {clause: 'SELECT value FROM json_each($dictionariesJson)', bind: {$dictionariesJson: JSON.stringify(dictionaryNames)}} :
+            this._buildTextInClause(dictionaryNames, 'dict');
         const sql = `SELECT * FROM kanji WHERE character IN (${characterInClause}) AND dictionary IN (${dictionaryInClause})`;
         const stmt = this._getCachedStatement(sql);
         stmt.reset(true);
@@ -4070,8 +4201,13 @@ null;
         const results = [];
         const characterIndexMap = this._buildTermIndexMap(kanjiList);
         const dictionaryNames = this._getDictionaryNames(dictionaries);
-        const {clause: characterInClause, bind: characterBind} = this._buildTextInClause(characterIndexMap.keys(), 'ch');
-        const {clause: dictionaryInClause, bind: dictionaryBind} = this._buildTextInClause(dictionaryNames, 'dict');
+        const useJson = (characterIndexMap.size + dictionaryNames.length) > SQLITE_MAX_VARIABLE_NUMBER;
+        const {clause: characterInClause, bind: characterBind} = useJson ?
+            {clause: 'SELECT value FROM json_each($charactersJson)', bind: {$charactersJson: JSON.stringify([...characterIndexMap.keys()])}} :
+            this._buildTextInClause(characterIndexMap.keys(), 'ch');
+        const {clause: dictionaryInClause, bind: dictionaryBind} = useJson ?
+            {clause: 'SELECT value FROM json_each($dictionariesJson)', bind: {$dictionariesJson: JSON.stringify(dictionaryNames)}} :
+            this._buildTextInClause(dictionaryNames, 'dict');
         const sql = `SELECT * FROM kanjiMeta WHERE character IN (${characterInClause}) AND dictionary IN (${dictionaryInClause})`;
         const stmt = this._getCachedStatement(sql);
         stmt.reset(true);
@@ -5995,6 +6131,11 @@ null :
             ),
         };
         if (result.epoch === 0) {
+            this._onlineContentSnapshots = null;
+            this._onlineContentSnapshotsRootId = null;
+            this._onlineContentLayoutWindowCache.clear();
+            this._onlineContentLayoutManifestCache.clear();
+            this._onlineContentDictionaryCache.clear();
             this._onlineContentKnownLegacyRoot = !this._onlineContentPublicationRecoveryRequired;
             return result;
         }
@@ -7750,11 +7891,15 @@ db.selectObjects(`
         if (useLocalTransaction) {
             await this._beginImmediateTransaction(db);
         }
+        /** @type {Set<string>|null} */
+        let touchedTagMetaDictionaries = null;
         try {
             if (objectStoreName === 'tagMeta' && this._bulkImportTransactionOpen) {
+                touchedTagMetaDictionaries = new Set();
                 const tagItems = /** @type {import('dictionary-database').Tag[]} */ (items);
                 for (let i = start, end = start + count; i < end; ++i) {
                     const dict = tagItems[i].dictionary;
+                    touchedTagMetaDictionaries.add(dict);
                     if (!this._stagedBulkImportTagMetaByDictionary.has(dict)) {
                         const hasExisting = db.selectValue('SELECT 1 FROM tagMeta WHERE dictionary = ? LIMIT 1', [dict]) === 1;
                         this._stagedBulkImportTagMetaByDictionary.set(dict, hasExisting ? null : new Map());
@@ -7790,6 +7935,11 @@ db.selectObjects(`
                 }
             }
         } catch (e) {
+            if (touchedTagMetaDictionaries !== null) {
+                for (const dict of touchedTagMetaDictionaries) {
+                    this._stagedBulkImportTagMetaByDictionary.set(dict, null);
+                }
+            }
             if (useLocalTransaction) {
                 try {
                     db.exec('ROLLBACK');
@@ -8105,6 +8255,24 @@ db.selectObjects(`
     }
 
     /**
+     * Pre-session capability check: whether generation media will be writable
+     * once the bulk import session opens.
+     * @returns {boolean}
+     */
+    canPrepareGenerationMedia() {
+        return !this._usesFallbackStorage && DictionaryGenerationMediaStore.supportsWrite();
+    }
+
+    /**
+     * Whether external media blobs can be appended to OPFS without materializing
+     * the entire payload into JS heap fallback storage.
+     * @returns {boolean}
+     */
+    canWriteExternalMediaBlob() {
+        return !this._usesFallbackStorage;
+    }
+
+    /**
      * @returns {boolean}
      */
     canWriteGenerationMedia() {
@@ -8184,7 +8352,7 @@ db.selectObjects(`
     /**
      * Begin a journal-owned media range write before source CRC validation
      * completes. Publication still requires the completed validated index.
-     * @param {Omit<import('./dictionary-generation-media-store.js').GenerationMediaDescriptor, 'dataBytes'>} geometry
+     * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
      * @returns {{appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
      * @throws {Error} If there is no active journal-owned media import.
      */
@@ -8444,20 +8612,23 @@ db.selectObjects(`
                     const row = items[i + j];
                     valueRows.push('(?, ?, ?, ?, ?, x\'\', ?, ?, ?, ?)');
                     const packedLength = row.packedLength;
+                    const compressionMethod = preserveCompressedMedia ?
+                        (typeof row.compressionMethod === 'number' ? row.compressionMethod : ZIP_COMPRESSION_METHOD_STORE) :
+                        ZIP_COMPRESSION_METHOD_STORE;
+                    const uncompressedLength = preserveCompressedMedia ?
+                        (typeof row.uncompressedLength === 'number' ? row.uncompressedLength : packedLength) :
+                        packedLength;
+                    const isEmptyEntry = packedLength === 0 || (preserveCompressedMedia && uncompressedLength === 0);
                     bind.push(
                         dictionary,
                         row.path,
                         row.mediaType,
                         0,
                         0,
-                        baseOffset + row.packedOffset,
-                        packedLength,
-                        preserveCompressedMedia ?
-                            (typeof row.compressionMethod === 'number' ? row.compressionMethod : ZIP_COMPRESSION_METHOD_STORE) :
-                            ZIP_COMPRESSION_METHOD_STORE,
-                        preserveCompressedMedia ?
-                            (typeof row.uncompressedLength === 'number' ? row.uncompressedLength : packedLength) :
-                            packedLength,
+                        isEmptyEntry ? 0 : baseOffset + row.packedOffset,
+                        isEmptyEntry ? 0 : packedLength,
+                        isEmptyEntry ? ZIP_COMPRESSION_METHOD_STORE : compressionMethod,
+                        isEmptyEntry ? 0 : uncompressedLength,
                     );
                 }
                 const sql = 'INSERT INTO media(dictionary, path, mediaType, width, height, content, contentOffset, contentLength, contentCompressionMethod, contentUncompressedLength) VALUES ' + valueRows.join(',');
@@ -8658,12 +8829,30 @@ db.selectObjects(`
         const db = this._requireDb();
         // Keep this small transaction synchronous, and do not join an existing
         // one. A failed BEGIN must not roll back somebody else's transaction.
+        /** @type {string|null} */
+        let deletedTitle = null;
+        let hasRemainingTitleRow = false;
         db.exec('BEGIN IMMEDIATE');
         try {
+            if (typeof db.selectValue === 'function') {
+                const titleValue = db.selectValue(
+                    "SELECT title FROM dictionaries WHERE id = $id AND json_type(summaryJson, '$.importSuccess') = 'false'",
+                    {$id: primaryKey},
+                );
+                if (typeof titleValue === 'string' && titleValue.length > 0) {
+                    deletedTitle = titleValue;
+                }
+            }
             db.exec({
                 sql: "DELETE FROM dictionaries WHERE id = $id AND json_type(summaryJson, '$.importSuccess') = 'false'",
                 bind: {$id: primaryKey},
             });
+            if (deletedTitle !== null && typeof db.selectValue === 'function') {
+                hasRemainingTitleRow = this._asNumber(
+                    db.selectValue('SELECT COUNT(*) FROM dictionaries WHERE title = $title', {$title: deletedTitle}),
+                    0,
+                ) > 0;
+            }
             db.exec('COMMIT');
         } catch (error) {
             try {
@@ -8676,6 +8865,9 @@ db.selectObjects(`
                 throw new AggregateError(errors, 'Incomplete dictionary summary cleanup and rollback failed');
             }
             throw error;
+        }
+        if (deletedTitle !== null && !hasRemainingTitleRow) {
+            this._unregisterTermRecordStorageName(deletedTitle);
         }
     }
 
@@ -9011,7 +9203,8 @@ db.selectObjects(`
                 }
                 computeContentMs += safePerformance.now() - tComputeStart;
 
-                let existingMeta = this._findMatchingTermEntryContentMeta(contentHash1, contentHash2, contentBytes);
+                const incomingDictName = row.termEntryContentDictName ?? null;
+                let existingMeta = this._findMatchingTermEntryContentMeta(contentHash1, contentHash2, contentBytes, void 0, incomingDictName);
                 if (existingMeta instanceof Promise) {
                     existingMeta = await existingMeta;
                 }
@@ -9031,12 +9224,18 @@ db.selectObjects(`
                 if (pendingContentRowIndexByHash !== null && contentHash !== null) {
                     pendingHashCandidates = /** @type {number|number[]|undefined} */ (pendingContentRowIndexByHash.get(contentHash));
                     if (typeof pendingHashCandidates === 'number') {
-                        if (this._termContentBytesEqual(pendingContentBytes[pendingHashCandidates], contentBytes)) {
+                        if (
+                            this._areDedupContentDictNamesCompatible(pendingContentDictNames[pendingHashCandidates] ?? 'raw', incomingDictName) &&
+                            this._termContentBytesEqual(pendingContentBytes[pendingHashCandidates], contentBytes)
+                        ) {
                             pendingContentIndex = pendingHashCandidates;
                         }
                     } else if (Array.isArray(pendingHashCandidates)) {
                         for (const candidateIndex of pendingHashCandidates) {
-                            if (this._termContentBytesEqual(pendingContentBytes[candidateIndex], contentBytes)) {
+                            if (
+                                this._areDedupContentDictNamesCompatible(pendingContentDictNames[candidateIndex] ?? 'raw', incomingDictName) &&
+                                this._termContentBytesEqual(pendingContentBytes[candidateIndex], contentBytes)
+                            ) {
                                 pendingContentIndex = candidateIndex;
                                 break;
                             }
@@ -9322,13 +9521,32 @@ db.selectObjects(`
      * @param {number} hash2
      * @param {Uint8Array} contentBytes
      * @param {{id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number, tableIndex?: number}|undefined} [primary]
+     * @param {string|null} [incomingDictName]
      * @returns {{id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number, tableIndex?: number}|Promise<{id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number, tableIndex?: number}|undefined>|undefined}
      */
-    _findMatchingTermEntryContentMeta(hash1, hash2, contentBytes, primary = this._getTermEntryContentMetaByHashPair(hash1, hash2)) {
-        const persistedCandidates = this._getMatchingPersistedTermEntryContentMetaCandidates(hash1, hash2, contentBytes, primary);
+    _findMatchingTermEntryContentMeta(hash1, hash2, contentBytes, primary = this._getTermEntryContentMetaByHashPair(hash1, hash2), incomingDictName = null) {
+        const persistedCandidates = this._getMatchingPersistedTermEntryContentMetaCandidates(hash1, hash2, contentBytes, primary, incomingDictName);
         return persistedCandidates === null ?
             void 0 :
             this._findMatchingPersistedTermEntryContentMeta(persistedCandidates, contentBytes);
+    }
+
+    /**
+     * Prevents cross-format deduplication between raw-v3 (OPFS shared glossary
+     * offsets) and raw-v4 (dictionary-relative compressed shared glossary offsets),
+     * which share the same MBR2 binary header format.
+     * @param {string} existingDictName
+     * @param {string|null} incomingDictName
+     * @returns {boolean}
+     */
+    _areDedupContentDictNamesCompatible(existingDictName, incomingDictName) {
+        if (incomingDictName === null || existingDictName === incomingDictName) { return true; }
+        const existingCompressedShared = existingDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME;
+        const incomingCompressedShared = incomingDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME;
+        if (existingCompressedShared !== incomingCompressedShared) { return false; }
+        const existingShared = existingDictName === RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME;
+        const incomingShared = incomingDictName === RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME;
+        return existingShared === incomingShared;
     }
 
     /**
@@ -9336,9 +9554,10 @@ db.selectObjects(`
      * @param {number} hash2
      * @param {Uint8Array} contentBytes
      * @param {{id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number, tableIndex?: number}|undefined} primary
+     * @param {string|null} [incomingDictName]
      * @returns {Array<{id: number, offset: number, length: number, dictName: string, signature1?: number, signature2?: number, signature3?: number, tableIndex?: number}>|null}
      */
-    _getMatchingPersistedTermEntryContentMetaCandidates(hash1, hash2, contentBytes, primary) {
+    _getMatchingPersistedTermEntryContentMetaCandidates(hash1, hash2, contentBytes, primary, incomingDictName = null) {
         const lastOffset = Math.max(0, contentBytes.byteLength - 4);
         const signature1 = this._readTermContentSignature(contentBytes, 0);
         const signature2 = this._readTermContentSignature(contentBytes, Math.floor(lastOffset / 2));
@@ -9347,8 +9566,12 @@ db.selectObjects(`
         let persistedCandidates = null;
         if (
             typeof primary !== 'undefined' &&
-            primary.length === contentBytes.byteLength &&
+            (
+                primary.length === contentBytes.byteLength ||
+                (contentBytes.byteLength > 0 && primary.length === 1 && isRawTermContentColumnarBlockDictName(primary.dictName))
+            ) &&
             this._canExactlyComparePersistedTermContent(primary.dictName) &&
+            this._areDedupContentDictNamesCompatible(primary.dictName, incomingDictName) &&
             (
                 typeof primary.signature1 !== 'number' ||
                 (
@@ -9365,8 +9588,12 @@ db.selectObjects(`
             void 0;
         if (typeof collisions !== 'undefined') {
             for (const meta of collisions) {
-                if (meta.length !== contentBytes.byteLength) { continue; }
+                if (
+                    meta.length !== contentBytes.byteLength &&
+                    !(contentBytes.byteLength > 0 && meta.length === 1 && isRawTermContentColumnarBlockDictName(meta.dictName))
+                ) { continue; }
                 if (!this._canExactlyComparePersistedTermContent(meta.dictName)) { continue; }
+                if (!this._areDedupContentDictNamesCompatible(meta.dictName, incomingDictName)) { continue; }
                 if (
                     typeof meta.signature1 === 'number' &&
                     (
@@ -9456,12 +9683,13 @@ db.selectObjects(`
         const completed = new Uint8Array(count);
         let remaining = count;
         for (let i = 0; i < count; ++i) {
-            const {hash1, hash2, contentBytes, primary} = descriptors[i];
+            const {hash1, hash2, contentBytes, primary, incomingDictName = null} = descriptors[i];
             const candidates = this._getMatchingPersistedTermEntryContentMetaCandidates(
                 hash1,
                 hash2,
                 contentBytes,
                 primary,
+                incomingDictName,
             );
             candidateLists[i] = candidates;
             if (candidates === null) {
@@ -11452,10 +11680,17 @@ this._readTermContentSignature(
             this._groupLocalContentDedupPolicy = policy;
         }
         const before = policy.getDiagnostics();
-        if (before.journalEntries > 0) {
-            this._ensureTermEntryContentMetaHashPairCapacity(this._termEntryContentMetaHashPairCount + before.journalEntries);
-        }
+        let reservedCapacity = false;
         policy.fallback((hash1, hash2, offset, length, dictName) => {
+            // Global dedup persistence writes `raw-block-v4` blocks; seeding
+            // `raw-block-v5` (columnar MBC5) entries into the global dedup map
+            // would interleave v5 and v4 rows across subsequent chunks and
+            // shatter `.mbtr.mbti` into tens of thousands of tiny chunks.
+            if (isRawTermContentColumnarBlockDictName(dictName)) { return; }
+            if (!reservedCapacity && before.journalEntries > 0) {
+                reservedCapacity = true;
+                this._ensureTermEntryContentMetaHashPairCapacity(this._termEntryContentMetaHashPairCount + before.journalEntries);
+            }
             const existing = this._getTermEntryContentMetaByHashPair(hash1, hash2);
             const meta = {id: 0, offset, length, dictName};
             if (typeof existing === 'undefined') {
@@ -11475,7 +11710,15 @@ this._readTermContentSignature(
                 collisions.push(meta);
             }
         });
-        return !before.global;
+        const transitioned = !before.global;
+        if (
+            transitioned &&
+            this._bulkImportTransactionOpen &&
+            this._termContentStorageMode === TERM_CONTENT_STORAGE_MODE_RAW_BYTES
+        ) {
+            prewarmTermContentCompression();
+        }
+        return transitioned;
     }
 
     /**
@@ -11533,15 +11776,19 @@ this._readTermContentSignature(
             blockBatchCounts,
             blockCompressedLengths,
             blockUncompressedLengths,
+            blockStartIndexes,
             uniqueLengths,
             uncompressedBytes,
+            columnarBlocks,
         } = precompressed;
+        const isColumnar = columnarBlocks === true;
         if (
             compressionDictName !== null ||
             !Array.isArray(blockBatches) ||
             !(blockBatchCounts instanceof Uint32Array) ||
             !(blockCompressedLengths instanceof Uint32Array) ||
             !(blockUncompressedLengths instanceof Uint32Array) ||
+            !(blockStartIndexes instanceof Uint32Array) ||
             !(uniqueLengths instanceof Uint32Array) ||
             blockBatches.length !== blockBatchCounts.length ||
             blockCompressedLengths.length !== blockUncompressedLengths.length ||
@@ -11550,52 +11797,82 @@ this._readTermContentSignature(
         ) {
             throw new TypeError('Invalid precompressed term content descriptor for fallback');
         }
-        const buffer = new Uint8Array(uncompressedBytes);
         const blockCount = blockUncompressedLengths.length;
-        let blockIndex = 0;
-        let writeOffset = 0;
-        for (let batchIndex = 0; batchIndex < blockBatches.length; ++batchIndex) {
-            const batch = blockBatches[batchIndex];
-            const countInBatch = blockBatchCounts[batchIndex];
-            if (!(batch instanceof Uint8Array) || blockIndex + countInBatch > blockCount) {
-                throw new RangeError('Precompressed term content fallback batch is invalid');
-            }
-            let readOffset = 0;
-            for (let local = 0; local < countInBatch; ++local) {
-                const compressedLength = blockCompressedLengths[blockIndex];
-                const expectedLength = blockUncompressedLengths[blockIndex];
-                if (readOffset + compressedLength > batch.byteLength) {
-                    throw new RangeError(`Precompressed term content fallback block ${blockIndex} is out of bounds`);
-                }
-                const decoded = decompressEnvelopedTermContentZstd(
-                    batch.subarray(readOffset, readOffset + compressedLength),
-                    null,
-                    {maxOutputSize: expectedLength},
-                );
-                if (decoded.byteLength !== expectedLength || writeOffset + expectedLength > uncompressedBytes) {
-                    throw new RangeError(`Precompressed term content fallback block ${blockIndex} length mismatch`);
-                }
-                buffer.set(decoded, writeOffset);
-                writeOffset += expectedLength;
-                readOffset += compressedLength;
-                ++blockIndex;
-            }
-            if (readOffset !== batch.byteLength) {
-                throw new RangeError('Precompressed term content fallback batch has trailing bytes');
-            }
-        }
-        if (blockIndex !== blockCount || writeOffset !== uncompressedBytes) {
-            throw new RangeError('Precompressed term content fallback total byte mismatch');
-        }
         const uniqueCount = uniqueLengths.length;
-        const reconstructedOffsets = new Uint32Array(uniqueCount);
-        let cursor = 0;
-        for (let u = 0; u < uniqueCount; ++u) {
-            reconstructedOffsets[u] = cursor;
-            cursor += uniqueLengths[u];
-        }
-        if (cursor !== uncompressedBytes) {
-            throw new RangeError('Precompressed term content fallback unique length sum mismatch');
+        /**
+         * Decompresses every precompressed Zstd block in order while verifying batch
+         * boundaries, per-block lengths, and total decoded byte counts.
+         * @param {(blockIndex: number, decoded: Uint8Array, expectedLength: number, decodedOffset: number) => void} onBlock
+         * @throws {RangeError} If any batch or block is invalid or has a length mismatch.
+         */
+        const forEachDecodedPrecompressedBlock = (onBlock) => {
+            let blockIndex = 0;
+            let totalDecodedBytes = 0;
+            for (let batchIndex = 0; batchIndex < blockBatches.length; ++batchIndex) {
+                const batch = blockBatches[batchIndex];
+                const countInBatch = blockBatchCounts[batchIndex];
+                if (!(batch instanceof Uint8Array) || blockIndex + countInBatch > blockCount) {
+                    throw new RangeError('Precompressed term content fallback batch is invalid');
+                }
+                let readOffset = 0;
+                for (let local = 0; local < countInBatch; ++local) {
+                    const compressedLength = blockCompressedLengths[blockIndex];
+                    const expectedLength = blockUncompressedLengths[blockIndex];
+                    if (readOffset + compressedLength > batch.byteLength) {
+                        throw new RangeError(`Precompressed term content fallback block ${blockIndex} is out of bounds`);
+                    }
+                    const decoded = decompressEnvelopedTermContentZstd(
+                        batch.subarray(readOffset, readOffset + compressedLength),
+                        null,
+                        {maxOutputSize: expectedLength},
+                    );
+                    if (decoded.byteLength !== expectedLength || (!isColumnar && totalDecodedBytes + expectedLength > uncompressedBytes)) {
+                        throw new RangeError(`Precompressed term content fallback block ${blockIndex} length mismatch`);
+                    }
+                    onBlock(blockIndex, decoded, expectedLength, totalDecodedBytes);
+                    totalDecodedBytes += expectedLength;
+                    readOffset += compressedLength;
+                    ++blockIndex;
+                }
+                if (readOffset !== batch.byteLength) {
+                    throw new RangeError('Precompressed term content fallback batch has trailing bytes');
+                }
+            }
+            if (blockIndex !== blockCount || totalDecodedBytes !== uncompressedBytes) {
+                throw new RangeError('Precompressed term content fallback total byte mismatch');
+            }
+        };
+        /** @type {Uint8Array} */
+        let buffer;
+        /** @type {Uint32Array} */
+        let reconstructedOffsets;
+        /** @type {Uint32Array} */
+        let reconstructedLengths;
+        if (isColumnar) {
+            /** @type {Uint8Array[]} */
+            const decodedBlocks = new Array(blockCount);
+            forEachDecodedPrecompressedBlock((blockIndex, decoded) => {
+                decodedBlocks[blockIndex] = decoded;
+            });
+            const unpacked = unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIndexes, uniqueCount);
+            buffer = unpacked.buffer;
+            reconstructedOffsets = unpacked.offsets;
+            reconstructedLengths = unpacked.lengths;
+        } else {
+            buffer = new Uint8Array(uncompressedBytes);
+            forEachDecodedPrecompressedBlock((_blockIndex, decoded, _expectedLength, decodedOffset) => {
+                buffer.set(decoded, decodedOffset);
+            });
+            reconstructedOffsets = new Uint32Array(uniqueCount);
+            reconstructedLengths = uniqueLengths;
+            let cursor = 0;
+            for (let u = 0; u < uniqueCount; ++u) {
+                reconstructedOffsets[u] = cursor;
+                cursor += uniqueLengths[u];
+            }
+            if (cursor !== uncompressedBytes) {
+                throw new RangeError('Precompressed term content fallback unique length sum mismatch');
+            }
         }
         let meta;
         if (
@@ -11611,7 +11888,7 @@ this._readTermContentSignature(
             const uniqueHash2s = precompressed.uniqueHash2s;
             for (let u = 0, m = 0; u < uniqueCount; ++u, m += 4) {
                 meta[m] = reconstructedOffsets[u];
-                meta[m + 1] = uniqueLengths[u];
+                meta[m + 1] = reconstructedLengths[u];
                 meta[m + 2] = uniqueHash1s[u];
                 meta[m + 3] = uniqueHash2s[u];
             }
@@ -11622,7 +11899,7 @@ this._readTermContentSignature(
                     throw new RangeError('Precompressed term content fallback unique metadata length mismatch');
                 }
                 for (let u = 0; u < uniqueCount; ++u) {
-                    if (meta[u * 4 + 1] !== uniqueLengths[u]) {
+                    if (meta[u * 4 + 1] !== reconstructedLengths[u]) {
                         throw new RangeError(`Precompressed term content fallback length mismatch at unique index ${u}`);
                     }
                     meta[u * 4] = reconstructedOffsets[u];
@@ -11634,7 +11911,7 @@ this._readTermContentSignature(
                 }
                 for (let rowIndex = 0; rowIndex < chunk.rowCount; ++rowIndex) {
                     const u = uniqueIndexList[rowIndex];
-                    if (u >= uniqueCount || meta[rowIndex * 4 + 1] !== uniqueLengths[u]) {
+                    if (u >= uniqueCount || meta[rowIndex * 4 + 1] !== reconstructedLengths[u]) {
                         throw new RangeError(`Precompressed term content fallback length mismatch at row ${rowIndex}`);
                     }
                     meta[rowIndex * 4] = reconstructedOffsets[u];
@@ -11645,7 +11922,7 @@ this._readTermContentSignature(
         chunk.contentBytesBaseOffset = 0;
         chunk.contentMetaList = meta;
         delete chunk.precompressedTermContent;
-        return {buffer, offsets: reconstructedOffsets, lengths: uniqueLengths};
+        return {buffer, offsets: reconstructedOffsets, lengths: reconstructedLengths};
     }
 
     /**
@@ -11834,6 +12111,14 @@ this._readTermContentSignature(
                 dedup = await this._resolveArtifactTermContentDedup(chunk, false, false, true);
                 const tGroupLocalPrepareStart = safePerformance.now();
                 const precompressed = chunk.precompressedTermContent;
+                const precompressedRawLengths = (
+                    typeof precompressed === 'object' &&
+                    precompressed !== null &&
+                    precompressed.uniqueRawLengths instanceof Uint32Array &&
+                    precompressed.uniqueRawLengths.length === precompressed.uniqueLengths.length
+                ) ?
+                    precompressed.uniqueRawLengths :
+                    null;
                 const token = (
                     typeof precompressed === 'object' &&
                     precompressed !== null &&
@@ -11847,6 +12132,7 @@ this._readTermContentSignature(
                         precompressed.uniqueHash1s,
                         precompressed.uniqueHash2s,
                         precompressed.uniqueLengths,
+                        precompressedRawLengths,
                     ) :
                     policy.prepare(
                         chunk.contentMetaList,
@@ -11942,6 +12228,8 @@ this._readTermContentSignature(
             }
             const tContentStoreStart = safePerformance.now();
             let preparedLookupIndexes = null;
+            /** @type {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} */
+            let precompressedRecordFields = null;
             let recordAppended = false;
             if (pendingContentCount > 0) {
                 /** @type {Awaited<ReturnType<import('./term-content-block-store.js').TermContentBlockImportSession['appendPrecompressedBlocks']>>} */
@@ -11959,6 +12247,15 @@ this._readTermContentSignature(
                             chunk.dictionary,
                             chunk.precompressedTermContent,
                         );
+                        if (
+                            precompressedBlockStorage !== null &&
+                            precompressedBlockStorage.packedReferencesUsed &&
+                            typeof chunk.precompressedTermContent.recordFields === 'object' &&
+                            chunk.precompressedTermContent.recordFields !== null &&
+                            Boolean(chunk.precompressedTermContent.recordFields.inlineBlockOffsets) === Boolean(precompressedBlockStorage.inlineBlockOffsetsUsed)
+                        ) {
+                            precompressedRecordFields = chunk.precompressedTermContent.recordFields;
+                        }
                     }
                     if (precompressedBlockStorage === null) {
                         const materialized = this._materializePrecompressedTermContent(chunk);
@@ -11974,6 +12271,8 @@ this._readTermContentSignature(
                     this._tryBeginPersistArtifactTermContent(
                         chunk.dictionary,
                         pendingContentSpans,
+                        uniformContentDictName,
+                        pendingContentDictNames,
                     );
                 if (earlyContentPersistence?.initialSelection === true) {
                     importMetrics.contentInitialReservationCount += 1;
@@ -12138,104 +12437,179 @@ this._readTermContentSignature(
                     if (earlyContentPersistence !== null) {
                         const metadataPublishedAt = safePerformance.now();
                         let contentCompletedAt = metadataPublishedAt;
+                        resolvedContentDictNames = this._compactUniformContentDictNames(resolvedContentDictNames);
+                        /** @type {Float64Array|null} */
+                        let aliasedEarlyOffsets = null;
+                        let earlyCompletionDrained = false;
+                        if (
+                            this._termContentBlockImportSession !== null &&
+                            typeof this._termContentBlockImportSession.needsInlineBlockOffsetAliasing === 'function'
+                        ) {
+                            const earlyTargetOffsets = (useResolvedContentReferences && contentDedupPlan !== null) ?
+                                contentDedupPlan.resolvedOffsets :
+                                contentOffsets;
+                            const earlyTargetDictNames = (useResolvedContentReferences && contentDedupPlan !== null) ?
+                                (contentDedupPlan.resolvedUniformDictName ?? contentDedupPlan.resolvedDictNames) :
+                                resolvedContentDictNames;
+                            const earlyActiveIndexes = (
+                                useResolvedContentReferences &&
+                                contentDedupPlan !== null &&
+                                chunk.contentUniqueIndexList instanceof Uint32Array &&
+                                contentDedupPlan.sourceRowCount > chunk.rowCount
+                            ) ?
+                                chunk.contentUniqueIndexList :
+                                null;
+                            if (this._termContentBlockImportSession.needsInlineBlockOffsetAliasing(earlyTargetOffsets, earlyTargetDictNames, earlyActiveIndexes)) {
+                                // Ensure all in-flight early block writes (including this chunk's)
+                                // finish and register their 16-byte headers before aliasing.
+                                if (this._pendingEarlyTermContentCompletions.length > 0) {
+                                    await this._drainPendingEarlyTermContentCompletions({
+                                        throwOnError: true,
+                                        importMetrics,
+                                        maxRemaining: 0,
+                                    });
+                                }
+                                let blockProfile;
+                                try {
+                                    blockProfile = await earlyContentPersistence.completion;
+                                    contentCompletedAt = safePerformance.now();
+                                } finally {
+                                    releaseInFlightContentSources();
+                                }
+                                earlyCompletionDrained = true;
+                                earlyContentOwnershipTransferred = true;
+                                this._addTermContentBlockProfile(importMetrics, blockProfile ?? null);
+                                importMetrics.contentStoreMs += contentCompletedAt - tContentStoreStart;
+                                importMetrics.contentAppendMs +=
+                                    Math.max(metadataPublishedAt, contentCompletedAt) - tContentAppendStart;
+                                const aliased = await this._termContentBlockImportSession.aliasInlineBlockOffsetsIfNeeded(
+                                    earlyTargetOffsets,
+                                    earlyTargetDictNames,
+                                    earlyActiveIndexes,
+                                );
+                                if (aliased !== null) {
+                                    aliasedEarlyOffsets = aliased.offsets;
+                                    if (aliased.dictNames !== earlyTargetDictNames) {
+                                        if (useResolvedContentReferences && contentDedupPlan !== null && chunk.contentUniqueIndexList instanceof Uint32Array) {
+                                            const uniqueIndexListForRows = chunk.contentUniqueIndexList;
+                                            const mappedDictNames = new Array(chunk.rowCount);
+                                            for (let row = 0; row < chunk.rowCount; ++row) {
+                                                mappedDictNames[row] = typeof aliased.dictNames === 'string' ?
+                                                    aliased.dictNames :
+                                                    aliased.dictNames[uniqueIndexListForRows[row]];
+                                            }
+                                            resolvedContentDictNames = this._compactUniformContentDictNames(mappedDictNames);
+                                        } else {
+                                            resolvedContentDictNames = this._compactUniformContentDictNames(aliased.dictNames);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         const recordChunk = this._createResolvedArtifactTermRecordChunk(
                             chunk,
                             preparedLookupIndexes,
                             contentDedupPlan,
                             useResolvedContentReferences,
+                            null,
+                            aliasedEarlyOffsets,
                         );
-                        resolvedContentDictNames = this._compactUniformContentDictNames(resolvedContentDictNames);
                         pendingRecordAppend = this._appendResolvedArtifactTermRecords(
                             recordChunk,
-                            contentOffsets,
+                            (!useResolvedContentReferences && aliasedEarlyOffsets !== null) ? aliasedEarlyOffsets : contentOffsets,
                             contentLengths,
                             resolvedContentDictNames,
                             importMetrics,
                         );
-                        const canPipelineEarlyContent = (
-                            !useLocalTransaction &&
-                            this._bulkImportState === BULK_IMPORT_STATE_ACTIVE &&
-                            !earlyContentPersistence.initialSelection &&
-                            pendingContentSpans !== null &&
-                            pendingContentSpans.buffer.byteLength <= 32 * 1024 * 1024
-                        );
-                        if (canPipelineEarlyContent) {
-                            const chunkBytes = pendingContentSpans.buffer.byteLength;
-                            /** @type {{promise: Promise<void>, bytes: number, groupLocal: boolean, settled: boolean, accounted: boolean, blockProfile: {packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null, contentStoreMs: number, contentAppendMs: number, error: Error|null}} */
-                            const pendingEntry = {
-                                promise: Promise.resolve(),
-                                bytes: chunkBytes,
-                                groupLocal: groupLocalContentDedup,
-                                settled: false,
-                                accounted: false,
-                                blockProfile: null,
-                                contentStoreMs: 0,
-                                contentAppendMs: 0,
-                                error: null,
-                            };
-                            pendingEntry.promise = earlyContentPersistence.completion
-                                .then((blockProfile) => {
-                                    const completedAt = safePerformance.now();
-                                    pendingEntry.blockProfile = blockProfile;
-                                    pendingEntry.contentStoreMs = completedAt - tContentStoreStart;
-                                    pendingEntry.contentAppendMs = Math.max(metadataPublishedAt, completedAt) - tContentAppendStart;
-                                })
-                                .catch((error) => {
-                                    const normalized = toError(error);
-                                    pendingEntry.error = normalized;
-                                    if (this._pendingEarlyTermContentError === null) {
-                                        this._pendingEarlyTermContentError = normalized;
-                                    }
-                                })
-                                .finally(() => {
-                                    pendingEntry.settled = true;
-                                    releaseInFlightContentSources();
-                                });
-                            earlyContentOwnershipTransferred = true;
-                            this._pendingEarlyTermContentCompletions.push(pendingEntry);
-                            this._pendingEarlyTermContentBytes += chunkBytes;
+                        if (earlyCompletionDrained) {
                             await pendingRecordAppend;
-                            const maxInFlightChunks = 2;
-                            await this._drainPendingEarlyTermContentCompletions({
-                                throwOnError: true,
-                                importMetrics,
-                                maxRemaining: maxInFlightChunks,
-                                maxRemainingBytes: 40 * 1024 * 1024,
-                            });
                             recordAppended = true;
                         } else {
+                            const canPipelineEarlyContent = (
+                                !useLocalTransaction &&
+                                this._bulkImportState === BULK_IMPORT_STATE_ACTIVE &&
+                                !earlyContentPersistence.initialSelection &&
+                                pendingContentSpans !== null &&
+                                pendingContentSpans.buffer.byteLength <= 32 * 1024 * 1024
+                            );
+                            if (canPipelineEarlyContent) {
+                                const chunkBytes = pendingContentSpans.buffer.byteLength;
+                                /** @type {{promise: Promise<void>, bytes: number, groupLocal: boolean, settled: boolean, accounted: boolean, blockProfile: {packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null, contentStoreMs: number, contentAppendMs: number, error: Error|null}} */
+                                const pendingEntry = {
+                                    promise: Promise.resolve(),
+                                    bytes: chunkBytes,
+                                    groupLocal: groupLocalContentDedup,
+                                    settled: false,
+                                    accounted: false,
+                                    blockProfile: null,
+                                    contentStoreMs: 0,
+                                    contentAppendMs: 0,
+                                    error: null,
+                                };
+                                pendingEntry.promise = earlyContentPersistence.completion
+                                    .then((blockProfile) => {
+                                        const completedAt = safePerformance.now();
+                                        pendingEntry.blockProfile = blockProfile;
+                                        pendingEntry.contentStoreMs = completedAt - tContentStoreStart;
+                                        pendingEntry.contentAppendMs = Math.max(metadataPublishedAt, completedAt) - tContentAppendStart;
+                                    })
+                                    .catch((error) => {
+                                        const normalized = toError(error);
+                                        pendingEntry.error = normalized;
+                                        if (this._pendingEarlyTermContentError === null) {
+                                            this._pendingEarlyTermContentError = normalized;
+                                        }
+                                    })
+                                    .finally(() => {
+                                        pendingEntry.settled = true;
+                                        releaseInFlightContentSources();
+                                    });
+                                earlyContentOwnershipTransferred = true;
+                                this._pendingEarlyTermContentCompletions.push(pendingEntry);
+                                this._pendingEarlyTermContentBytes += chunkBytes;
+                                await pendingRecordAppend;
+                                const maxInFlightChunks = 2;
+                                await this._drainPendingEarlyTermContentCompletions({
+                                    throwOnError: true,
+                                    importMetrics,
+                                    maxRemaining: maxInFlightChunks,
+                                    maxRemainingBytes: 40 * 1024 * 1024,
+                                });
+                                recordAppended = true;
+                            } else {
                             // Prepare the record append before creating the derived
                             // promise so both operations can be joined immediately.
-                            const measuredContentCompletion = earlyContentPersistence.completion
-                                .then((blockProfile) => {
-                                    contentCompletedAt = safePerformance.now();
-                                    return blockProfile;
-                                })
-                                .finally(releaseInFlightContentSources);
-                            const concurrentResults = await Promise.allSettled([
-                                measuredContentCompletion,
-                                pendingRecordAppend,
-                            ]);
-                            const concurrentErrors = concurrentResults
-                                .filter((result) => result.status === 'rejected')
-                                .map((result) => toError(result.reason));
-                            if (concurrentErrors.length === 1) {
-                                throw concurrentErrors[0];
-                            }
-                            if (concurrentErrors.length > 1) {
-                                throw new AggregateError(
-                                    concurrentErrors,
-                                    'Term content and record persistence both failed',
-                                );
-                            }
-                            this._addTermContentBlockProfile(
-                                importMetrics,
+                                const measuredContentCompletion = earlyContentPersistence.completion
+                                    .then((blockProfile) => {
+                                        contentCompletedAt = safePerformance.now();
+                                        return blockProfile;
+                                    })
+                                    .finally(releaseInFlightContentSources);
+                                const concurrentResults = await Promise.allSettled([
+                                    measuredContentCompletion,
+                                    pendingRecordAppend,
+                                ]);
+                                const concurrentErrors = concurrentResults
+                                    .filter((result) => result.status === 'rejected')
+                                    .map((result) => toError(result.reason));
+                                if (concurrentErrors.length === 1) {
+                                    throw concurrentErrors[0];
+                                }
+                                if (concurrentErrors.length > 1) {
+                                    throw new AggregateError(
+                                        concurrentErrors,
+                                        'Term content and record persistence both failed',
+                                    );
+                                }
+                                this._addTermContentBlockProfile(
+                                    importMetrics,
                                 concurrentResults[0].status === 'fulfilled' ? concurrentResults[0].value : null,
-                            );
-                            importMetrics.contentStoreMs += contentCompletedAt - tContentStoreStart;
-                            importMetrics.contentAppendMs +=
+                                );
+                                importMetrics.contentStoreMs += contentCompletedAt - tContentStoreStart;
+                                importMetrics.contentAppendMs +=
                                 Math.max(metadataPublishedAt, contentCompletedAt) - tContentAppendStart;
-                            recordAppended = true;
+                                recordAppended = true;
+                            }
                         }
                     }
                 } catch (error) {
@@ -12264,16 +12638,71 @@ this._readTermContentSignature(
             }
             if (!recordAppended) {
                 resolvedContentDictNames = this._compactUniformContentDictNames(resolvedContentDictNames);
+                /** @type {Float64Array|null} */
+                let aliasedOffsets = null;
+                if (
+                    this._termContentBlockImportSession !== null &&
+                    typeof this._termContentBlockImportSession.needsInlineBlockOffsetAliasing === 'function'
+                ) {
+                    const targetOffsets = (useResolvedContentReferences && contentDedupPlan !== null) ?
+                        contentDedupPlan.resolvedOffsets :
+                        contentOffsets;
+                    const targetDictNames = (useResolvedContentReferences && contentDedupPlan !== null) ?
+                        (contentDedupPlan.resolvedUniformDictName ?? contentDedupPlan.resolvedDictNames) :
+                        resolvedContentDictNames;
+                    const activeIndexes = (
+                        useResolvedContentReferences &&
+                        contentDedupPlan !== null &&
+                        chunk.contentUniqueIndexList instanceof Uint32Array &&
+                        contentDedupPlan.sourceRowCount > chunk.rowCount
+                    ) ?
+                        chunk.contentUniqueIndexList :
+                        null;
+                    if (this._termContentBlockImportSession.needsInlineBlockOffsetAliasing(targetOffsets, targetDictNames, activeIndexes)) {
+                        if (this._pendingEarlyTermContentCompletions.length > 0) {
+                            await this._drainPendingEarlyTermContentCompletions({
+                                throwOnError: true,
+                                importMetrics,
+                                maxRemaining: 0,
+                            });
+                        }
+                        const aliased = await this._termContentBlockImportSession.aliasInlineBlockOffsetsIfNeeded(
+                            targetOffsets,
+                            targetDictNames,
+                            activeIndexes,
+                        );
+                        if (aliased !== null) {
+                            aliasedOffsets = aliased.offsets;
+                            if (aliased.dictNames !== targetDictNames) {
+                                if (useResolvedContentReferences && contentDedupPlan !== null && chunk.contentUniqueIndexList instanceof Uint32Array) {
+                                    const uniqueIndexListForRows = chunk.contentUniqueIndexList;
+                                    const mappedDictNames = new Array(chunk.rowCount);
+                                    for (let row = 0; row < chunk.rowCount; ++row) {
+                                        mappedDictNames[row] = typeof aliased.dictNames === 'string' ?
+                                            aliased.dictNames :
+                                            aliased.dictNames[uniqueIndexListForRows[row]];
+                                    }
+                                    resolvedContentDictNames = this._compactUniformContentDictNames(mappedDictNames);
+                                } else {
+                                    resolvedContentDictNames = this._compactUniformContentDictNames(aliased.dictNames);
+                                }
+                            }
+                            precompressedRecordFields = null;
+                        }
+                    }
+                }
                 importMetrics.contentAppendMs += safePerformance.now() - tContentAppendStart;
                 const recordChunk = this._createResolvedArtifactTermRecordChunk(
                     chunk,
                     preparedLookupIndexes,
                     contentDedupPlan,
                     useResolvedContentReferences,
+                    precompressedRecordFields,
+                    aliasedOffsets,
                 );
                 await this._appendResolvedArtifactTermRecords(
                     recordChunk,
-                    contentOffsets,
+                    (!useResolvedContentReferences && aliasedOffsets !== null) ? aliasedOffsets : contentOffsets,
                     contentLengths,
                     resolvedContentDictNames,
                     importMetrics,
@@ -12610,6 +13039,7 @@ null :
             /** @type {Uint32Array} */
             let outSpanLengths;
             if (precompressedUniqueLengths !== null) {
+                const isColumnarPrecompressed = chunk.precompressedTermContent?.columnarBlocks === true;
                 // `_canUseGroupLocalContentDedup` already proved `contentRowStart === 0`
                 // and exact 0..uniqueCount-1 correspondence between `uniqueRowIndexes`
                 // and `uniqueIndexList` on these immutable ArrayBuffer views.
@@ -12619,14 +13049,16 @@ null :
                     } else if (contentBytesBaseOffset === 0) {
                         if (useUniqueContentMetadata) {
                             for (let uniqueIndex = 0, meta = 1; uniqueIndex < uniqueCount; ++uniqueIndex, meta += 4) {
-                                if (contentMetaList[meta] !== precompressedUniqueLengths[uniqueIndex]) {
+                                const expectedLen = isColumnarPrecompressed ? 1 : contentMetaList[meta];
+                                if (expectedLen !== precompressedUniqueLengths[uniqueIndex]) {
                                     throw new TypeError(`Precompressed term content length mismatch at row ${uniqueRowIndexes[uniqueIndex]}`);
                                 }
                             }
                         } else {
                             for (let uniqueIndex = 0; uniqueIndex < uniqueCount; ++uniqueIndex) {
                                 const rowIndex = uniqueRowIndexes[uniqueIndex];
-                                if (contentMetaList[rowIndex * 4 + 1] !== precompressedUniqueLengths[uniqueIndex]) {
+                                const expectedLen = isColumnarPrecompressed ? 1 : contentMetaList[rowIndex * 4 + 1];
+                                if (expectedLen !== precompressedUniqueLengths[uniqueIndex]) {
                                     throw new TypeError(`Precompressed term content length mismatch at row ${rowIndex}`);
                                 }
                             }
@@ -12634,8 +13066,8 @@ null :
                     } else if (useUniqueContentMetadata) {
                         for (let uniqueIndex = 0, meta = 0; uniqueIndex < uniqueCount; ++uniqueIndex, meta += 4) {
                             const offset = contentBytesBaseOffset + contentMetaList[meta];
-                            const length = contentMetaList[meta + 1];
-                            if (offset < contentBytesBaseOffset || length !== precompressedUniqueLengths[uniqueIndex]) {
+                            const expectedLen = isColumnarPrecompressed ? 1 : contentMetaList[meta + 1];
+                            if (offset < contentBytesBaseOffset || expectedLen !== precompressedUniqueLengths[uniqueIndex]) {
                                 throw new TypeError(`Precompressed term content length mismatch at row ${uniqueRowIndexes[uniqueIndex]}`);
                             }
                             if (offset > 0xffffffff) {
@@ -12647,8 +13079,8 @@ null :
                             const rowIndex = uniqueRowIndexes[uniqueIndex];
                             const meta = rowIndex * 4;
                             const offset = contentBytesBaseOffset + contentMetaList[meta];
-                            const length = contentMetaList[meta + 1];
-                            if (offset < contentBytesBaseOffset || length !== precompressedUniqueLengths[uniqueIndex]) {
+                            const expectedLen = isColumnarPrecompressed ? 1 : contentMetaList[meta + 1];
+                            if (offset < contentBytesBaseOffset || expectedLen !== precompressedUniqueLengths[uniqueIndex]) {
                                 throw new TypeError(`Precompressed term content length mismatch at row ${rowIndex}`);
                             }
                             if (offset > 0xffffffff) {
@@ -13050,9 +13482,12 @@ null :
                 if (exactCandidates.length === 0) { return; }
                 const exactCompareStart = safePerformance.now();
                 const matchResults = await this._findMatchingPersistedTermEntryContentMetaBatch(exactCandidates.map((descriptor) => {
-                    const {contentOffset, contentLength, hash1, hash2, existingMeta} = descriptor;
+                    const {contentOffset, contentLength, hash1, hash2, existingMeta, rowIndex} = descriptor;
                     const contentBytes = contentBytesBuffer.subarray(contentOffset, contentOffset + contentLength);
-                    return {hash1, hash2, contentBytes, primary: existingMeta};
+                    const incomingDictName = explicitContentDictNames !== null ?
+                        (explicitContentDictNames[rowIndex] ?? null) :
+                        uniformContentDictName;
+                    return {hash1, hash2, contentBytes, primary: existingMeta, incomingDictName};
                 }));
                 for (let i = 0; i < exactCandidates.length; ++i) {
                     const descriptor = exactCandidates[i];
@@ -13377,7 +13812,10 @@ null :
                     if (contentBytes === null) {
                         contentBytes = contentBytesBuffer.subarray(contentOffset, contentOffset + contentLength);
                     }
-                    const matchingMeta = this._findMatchingTermEntryContentMeta(hash1, hash2, contentBytes, existingMeta);
+                    const rowIncomingDictName = explicitContentDictNames !== null ?
+                        (explicitContentDictNames[i] ?? null) :
+                        uniformContentDictName;
+                    const matchingMeta = this._findMatchingTermEntryContentMeta(hash1, hash2, contentBytes, existingMeta, rowIncomingDictName);
                     if (matchingMeta instanceof Promise) {
                         ++exactFallbackCount;
                         existingMeta = await matchingMeta;
@@ -13479,17 +13917,48 @@ null :
     }
 
     /**
+     * Returns true when any pending entry uses a shared-glossary format
+     * (`raw-v3` or `raw-v4`) whose exact contentDictName must be preserved
+     * rather than replaced by a block-store codec name (`raw-block-v*`).
+     * @param {string|null} uniformContentDictName
+     * @param {(string|null)[]|null} pendingContentDictNames
+     * @returns {boolean}
+     */
+    _hasSharedGlossaryContentDictName(uniformContentDictName, pendingContentDictNames) {
+        if (
+            uniformContentDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ||
+            uniformContentDictName === RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME
+        ) {
+            return true;
+        }
+        if (pendingContentDictNames !== null) {
+            for (const dictName of pendingContentDictNames) {
+                if (
+                    dictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ||
+                    dictName === RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME
+                ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Starts the reservation-capable block path for an already-enabled JMdict
      * import. A null result means the caller must use normal persistence.
      * @param {string} dictionary
      * @param {{buffer: Uint8Array, offsets: Uint32Array, lengths: Uint32Array}|null} pendingContentSpans
+     * @param {string|null} [uniformContentDictName]
+     * @param {(string|null)[]|null} [pendingContentDictNames]
      * @returns {{storage: Promise<{pendingOffsets: Float64Array, pendingLengths: Uint32Array, pendingResolvedDictNames: string}>, completion: Promise<{packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number, initialSelectionSavingsMiss: boolean}>, initialSelection: boolean}|null}
      */
-    _tryBeginPersistArtifactTermContent(dictionary, pendingContentSpans) {
+    _tryBeginPersistArtifactTermContent(dictionary, pendingContentSpans, uniformContentDictName = null, pendingContentDictNames = null) {
         if (
             !this._termContentZstdInitialized ||
             pendingContentSpans === null ||
-            this._termContentBlockImportSession === null
+            this._termContentBlockImportSession === null ||
+            this._hasSharedGlossaryContentDictName(uniformContentDictName, pendingContentDictNames)
         ) {
             return null;
         }
@@ -13564,7 +14033,7 @@ null :
         const blockSession = this._termContentBlockImportSession ?? this._termContentBlockStore.beginImportSession();
         let blockStorage = null;
         try {
-            if (this._termContentZstdInitialized) {
+            if (this._termContentZstdInitialized && !this._hasSharedGlossaryContentDictName(uniformContentDictName, pendingContentDictNames)) {
                 blockStorage = pendingContentSpans === null ?
                     await blockSession.append(dictionary, pendingContentBytes, blockCompressionDictName) :
                     await blockSession.appendSpans(
@@ -13619,16 +14088,27 @@ null :
         const pendingOffsets = new Array(pendingContentBytes.length);
         const pendingLengths = new Array(pendingContentBytes.length);
         /** @type {string|string[]} */
-        const pendingResolvedDictNames = pendingContentDictNames === null ?
-            (uniformContentDictName ?? 'raw') :
-            new Array(pendingContentBytes.length);
-        for (let i = 0; i < pendingContentBytes.length; ++i) {
-            const storedChunkIndex = storageChunks.entryToStoredChunkIndexes[i];
-            pendingOffsets[i] = storedOffsets[storedChunkIndex] + (storageChunks.entryToStoredChunkOffsets[i] ?? 0);
-            pendingLengths[i] = pendingContentBytes[i].byteLength;
-            if (Array.isArray(pendingResolvedDictNames)) {
-                pendingResolvedDictNames[i] = storageChunks.contentDictNames[i] ?? 'raw';
+        let pendingResolvedDictNames;
+        if (typeof storageChunks.contentDictNames === 'string') {
+            pendingResolvedDictNames = storageChunks.contentDictNames;
+            for (let i = 0; i < pendingContentBytes.length; ++i) {
+                const storedChunkIndex = storageChunks.entryToStoredChunkIndexes[i];
+                pendingOffsets[i] = storedOffsets[storedChunkIndex] + (storageChunks.entryToStoredChunkOffsets[i] ?? 0);
+                pendingLengths[i] = pendingContentBytes[i].byteLength;
             }
+        } else {
+            const dictNamesArray = new Array(pendingContentBytes.length);
+            let allSame = pendingContentBytes.length > 0;
+            const firstDictName = storageChunks.contentDictNames[0] ?? 'raw';
+            for (let i = 0; i < pendingContentBytes.length; ++i) {
+                const storedChunkIndex = storageChunks.entryToStoredChunkIndexes[i];
+                pendingOffsets[i] = storedOffsets[storedChunkIndex] + (storageChunks.entryToStoredChunkOffsets[i] ?? 0);
+                pendingLengths[i] = pendingContentBytes[i].byteLength;
+                const resolvedDictName = storageChunks.contentDictNames[i] ?? 'raw';
+                dictNamesArray[i] = resolvedDictName;
+                if (resolvedDictName !== firstDictName) { allSame = false; }
+            }
+            pendingResolvedDictNames = (pendingContentDictNames === null && allSame) ? firstDictName : dictNamesArray;
         }
         return {pendingOffsets, pendingLengths, pendingResolvedDictNames, blockProfile: null};
     }
@@ -14057,6 +14537,8 @@ null :
      * @param {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|null} preparedLookupIndexes
      * @param {ArtifactTermContentDedupPlan|null} contentDedupPlan
      * @param {boolean} useResolvedContentReferences
+     * @param {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} [precompressedRecordFields=null]
+     * @param {Float64Array|null} [overrideOffsets=null]
      * @returns {ArtifactTermRecordChunk}
      */
     _createResolvedArtifactTermRecordChunk(
@@ -14064,6 +14546,8 @@ null :
         preparedLookupIndexes,
         contentDedupPlan,
         useResolvedContentReferences,
+        precompressedRecordFields = null,
+        overrideOffsets = null,
     ) {
         if (
             useResolvedContentReferences &&
@@ -14073,9 +14557,10 @@ null :
             return createArtifactTermRecordChunkWithResolvedContent(
                 chunk,
                 chunk.contentUniqueIndexList,
-                contentDedupPlan.resolvedOffsets,
+                overrideOffsets ?? contentDedupPlan.resolvedOffsets,
                 contentDedupPlan.resolvedLengths,
                 preparedLookupIndexes,
+                precompressedRecordFields,
             );
         }
         return preparedLookupIndexes === null ? chunk : {...chunk, preparedLookupIndexes};
@@ -14182,6 +14667,7 @@ null :
         // Release its VFS ownership before deleting the files.
         this._requireDb().close();
         this._db = null;
+        this._staticPragmasAppliedDb = null;
         await this._finishPersistentDictionaryPurge(root);
         return true;
     }
@@ -14209,6 +14695,7 @@ null :
     async _openSupportedDictionaryConnection() {
         try {
             this._db = await openOpfsDatabase('DictionaryDatabase._openConnection');
+            this._staticPragmasAppliedDb = null;
         } catch (error) {
             const diagnostics = getLastOpenStorageDiagnostics();
             const message = (error instanceof Error) ? error.message : String(error);
@@ -14620,6 +15107,26 @@ null :
                     sql: 'INSERT INTO dictionaryStorageHealth (title, generationId, reason) VALUES (?, ?, ?)',
                     bind: [title, this._getSummaryStorageGenerationId(summary, title), DICTIONARY_STORAGE_UPGRADE_REASON],
                 });
+            }
+            const hasOnlineStorageRootsTable = this._asNumber(
+                db.selectValue("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'termContentStorageRoots'"),
+                0,
+            ) > 0;
+            const hasOnlineStorageStateTable = this._asNumber(
+                db.selectValue("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'termContentStorageState'"),
+                0,
+            ) > 0;
+            if (hasOnlineStorageRootsTable && hasOnlineStorageStateTable) {
+                db.exec(
+                    `UPDATE termContentStorageRoots SET logicalHighWater = 0
+                        WHERE rootId = 'legacy-root-v0' AND state = 'active'
+                            AND EXISTS (SELECT 1 FROM termContentStorageState
+                                WHERE singleton = 1 AND activeRootId = 'legacy-root-v0')`,
+                );
+                db.exec(
+                    `UPDATE termContentStorageState SET logicalHighWater = 0
+                        WHERE singleton = 1 AND activeRootId = 'legacy-root-v0'`,
+                );
             }
             db.exec('COMMIT');
         } catch (e) {
@@ -15132,15 +15639,34 @@ null :
             }
         }
         const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
+        const beginDirectReadSession = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'beginDirectReadSession'));
+        const canTryDirectRead = (
+            this._onlineContentSnapshots === null &&
+            !this._onlineContentPublicationRecoveryRequired &&
+            typeof beginDirectReadSession === 'function'
+        );
+        const isLoadedForRead = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'isLoadedForRead'));
+        const wasLoadedForRead = (typeof isLoadedForRead === 'function') ?
+            /** @type {() => boolean} */ (isLoadedForRead).call(this._termContentStore) :
+            false;
         let contentIntegrityFailed = false;
-        /** @type {Promise<void>} */
-        const contentReadyPromise = this._termContentStore.ensureLoadedForRead().catch((error) => {
-            // Required reads below attach confirmed content damage to its owning
-            // dictionary. A speculative preparation failure has no row identity.
-            if (!(error instanceof TermContentIntegrityError)) { throw error; }
-            contentIntegrityFailed = true;
-            this._clearContentCachesAfterIntegrityFailure(generation);
-        });
+        /** @type {(() => void)|null} */
+        let releaseDirectReadSession = null;
+        /** @type {Promise<(() => void)|null>|null} */
+        const directReadPromise = canTryDirectRead ?
+            /** @type {() => Promise<(() => void)|null>} */ (beginDirectReadSession).call(this._termContentStore).catch(() => null) :
+            null;
+        /** @type {Promise<void>|null} */
+        let contentReadyPromise = null;
+        if (directReadPromise === null) {
+            contentReadyPromise = this._termContentStore.ensureLoadedForRead().catch((error) => {
+                // Required reads below attach confirmed content damage to its owning
+                // dictionary. A speculative preparation failure has no row identity.
+                if (!(error instanceof TermContentIntegrityError)) { throw error; }
+                contentIntegrityFailed = true;
+                this._clearContentCachesAfterIntegrityFailure(generation);
+            });
+        }
         /** @type {Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>|null} */
         let recordsPromise = null;
         if (uncachedIds.length > 0) {
@@ -15152,51 +15678,65 @@ null :
         }
         /** @type {Map<number, import('./term-record-opfs-store.js').TermRecord>} */
         let recordsById;
-        if (recordsPromise !== null) {
+        if (directReadPromise !== null) {
+            if (recordsPromise !== null) {
+                try {
+                    [releaseDirectReadSession, recordsById] = await Promise.all([directReadPromise, recordsPromise]);
+                } catch (error) {
+                    (await directReadPromise)?.();
+                    throw error;
+                }
+            } else {
+                releaseDirectReadSession = await directReadPromise;
+                recordsById = new Map();
+            }
+        } else if (recordsPromise !== null) {
             [, recordsById] = await Promise.all([contentReadyPromise, recordsPromise]);
         } else {
             await contentReadyPromise;
             recordsById = new Map();
         }
-        this._assertTermLookupGeneration(generation);
-        if (contentIntegrityFailed && rowsById.size > 0) {
-            // Content integrity failure cleared row caches; force re-read of
-            // every requested ID so damaged content is never hidden by stale rows.
-            rowsById.clear();
-            uncachedIds = idList;
-            if (view !== null) {
-                recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
-            } else if (typeof getByIdsAsync === 'function') {
-                recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
-            } else {
-                recordsById = this._termRecordStore.getByIds(uncachedIds);
-            }
-            this._assertTermLookupGeneration(generation);
-        } else if (uncachedIds.length === 0) {
-            return rowsById;
-        } else if (recordsPromise === null) {
-            recordsById = this._termRecordStore.getByIds(uncachedIds);
-            this._assertTermLookupGeneration(generation);
-        }
-        const beginDirectReadSession = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'beginDirectReadSession'));
-        /** @type {(() => void)|null} */
-        let releaseDirectReadSession = null;
-        if (
-            this._onlineContentSnapshots === null &&
-            !this._onlineContentPublicationRecoveryRequired &&
-            typeof beginDirectReadSession === 'function'
-        ) {
-            releaseDirectReadSession = await /** @type {() => Promise<(() => void)|null>} */ (beginDirectReadSession).call(this._termContentStore);
-            if (releaseDirectReadSession !== null) {
+        try {
+            if (releaseDirectReadSession === null && directReadPromise !== null) {
                 try {
-                    this._assertTermLookupGeneration(generation);
+                    await this._termContentStore.ensureLoadedForRead();
                 } catch (error) {
-                    releaseDirectReadSession();
-                    throw error;
+                    if (!(error instanceof TermContentIntegrityError)) { throw error; }
+                    contentIntegrityFailed = true;
+                    this._clearContentCachesAfterIntegrityFailure(generation);
+                }
+                if (
+                    !wasLoadedForRead &&
+                    canTryDirectRead &&
+                    !contentIntegrityFailed &&
+                    typeof isLoadedForRead === 'function' &&
+                    /** @type {() => boolean} */ (isLoadedForRead).call(this._termContentStore)
+                ) {
+                    releaseDirectReadSession = await /** @type {() => Promise<(() => void)|null>} */ (beginDirectReadSession)
+                        .call(this._termContentStore)
+                        .catch(() => null);
                 }
             }
-        }
-        try {
+            this._assertTermLookupGeneration(generation);
+            if (contentIntegrityFailed && rowsById.size > 0) {
+                // Content integrity failure cleared row caches; force re-read of
+                // every requested ID so damaged content is never hidden by stale rows.
+                rowsById.clear();
+                uncachedIds = idList;
+                if (view !== null) {
+                    recordsById = await this._termRecordStore.getByIdsAsync(uncachedIds, view);
+                } else if (typeof getByIdsAsync === 'function') {
+                    recordsById = await /** @type {(ids: Iterable<number>) => Promise<Map<number, import('./term-record-opfs-store.js').TermRecord>>} */ (getByIdsAsync).call(this._termRecordStore, uncachedIds);
+                } else {
+                    recordsById = this._termRecordStore.getByIds(uncachedIds);
+                }
+                this._assertTermLookupGeneration(generation);
+            } else if (uncachedIds.length === 0) {
+                return rowsById;
+            } else if (recordsPromise === null) {
+                recordsById = this._termRecordStore.getByIds(uncachedIds);
+                this._assertTermLookupGeneration(generation);
+            }
             /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
             const groupedForSchedule = releaseDirectReadSession === null && view !== null && recordsById.size >= 8 && recordsById.size <= 64 ?
                 this._groupTermRecordEntriesByContentCacheKey(recordsById) :
@@ -15288,22 +15828,37 @@ null :
         const eligibleJmdictDictName = createRawTermContentCompactBlockDictName('jmdict');
         const eligibleGenericDictName = createRawTermContentCompactBlockDictName(null);
         const eligiblePackedGenericDictName = createRawTermContentPackedBlockDictName(null);
+        const eligibleInlineGenericDictName = createRawTermContentInlineBlockDictName(null);
+        const eligibleColumnarGenericDictName = createRawTermContentColumnarBlockDictName(null);
         let referenceWidth = 0;
         for (const group of groups) {
             const record = group[0][1];
             // The suffix identifies the persisted codec/layout, not the dictionary title.
-            const width = getRawTermContentBlockReferenceBytes(record.entryContentDictName);
+            const isInline = (
+                record.entryContentDictName === eligibleInlineGenericDictName ||
+                record.entryContentDictName === eligibleColumnarGenericDictName
+            );
+            const width = isInline ?
+                RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES :
+                getRawTermContentBlockReferenceBytes(record.entryContentDictName);
             if (group.some(([, item]) => item.dictionary !== view.dictionaryName) ||
             (
                 record.entryContentDictName !== eligibleJmdictDictName &&
                 record.entryContentDictName !== eligibleGenericDictName &&
-                record.entryContentDictName !== eligiblePackedGenericDictName
+                record.entryContentDictName !== eligiblePackedGenericDictName &&
+                !isInline
             ) ||
             typeof width !== 'number' ||
             (referenceWidth !== 0 && width !== referenceWidth) ||
             !Number.isSafeInteger(record.entryContentLength) || record.entryContentLength <= 0) { return null; }
             referenceWidth = width;
-            offsets.push(record.entryContentOffset);
+            if (isInline) {
+                const decodedInline = decodeRawTermContentInlineBlockOffset(record.entryContentOffset);
+                if (decodedInline === null) { return null; }
+                offsets.push(decodedInline.headerOffset);
+            } else {
+                offsets.push(record.entryContentOffset);
+            }
         }
         const pages = this._termContentStore.getColdReferencePageKeys(offsets, referenceWidth);
         if (pages === null || pages.length !== groups.length || pages.some((page) => !Number.isSafeInteger(page) || page < 0)) { return null; }
@@ -15329,15 +15884,24 @@ null :
      */
     *_iterateTermRecordContentSpans(records) {
         for (const {entryContentOffset: offset, entryContentLength: length, entryContentDictName} of records) {
+            let prefetchOffset = offset;
             let prefetchLength = length;
             if (offset >= 0 && length > 0) {
                 const dictName = typeof entryContentDictName === 'string' ? entryContentDictName : '';
-                const referenceBytes = getRawTermContentBlockReferenceBytes(dictName);
-                if (typeof referenceBytes !== 'undefined') {
-                    prefetchLength = referenceBytes;
+                if (isRawTermContentInlineBlockDictName(dictName)) {
+                    const decodedInline = decodeRawTermContentInlineBlockOffset(offset);
+                    if (decodedInline !== null) {
+                        prefetchOffset = decodedInline.headerOffset;
+                        prefetchLength = RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+                    }
+                } else {
+                    const referenceBytes = getRawTermContentBlockReferenceBytes(dictName);
+                    if (typeof referenceBytes !== 'undefined') {
+                        prefetchLength = referenceBytes;
+                    }
                 }
             }
-            yield {offset, length: prefetchLength};
+            yield {offset: prefetchOffset, length: prefetchLength};
         }
     }
 
@@ -15356,7 +15920,9 @@ null :
                 record.entryContentOffset >= 0 &&
                 record.entryContentLength > 0
             ) ?
-                `span:${record.entryContentOffset}:${record.entryContentLength}:${record.entryContentDictName}` :
+                (record.entryContentDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ?
+                    `span:${record.entryContentOffset}:${record.entryContentLength}:${record.entryContentDictName}:${record.dictionary.length}:${record.dictionary}` :
+                    `span:${record.entryContentOffset}:${record.entryContentLength}:${record.entryContentDictName}`) :
                 '';
             if (cacheKey.length === 0) {
                 groups.push([entry]);
@@ -15387,7 +15953,9 @@ null :
         const contentDictName = this._asNullableString(row.entryContentDictName) ?? '';
         const hasExternalContentSpan = contentOffset >= 0 && contentLength > 0;
         const cacheKey = hasExternalContentSpan ?
-            `span:${contentOffset}:${contentLength}:${contentDictName}` :
+            (contentDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ?
+                `span:${contentOffset}:${contentLength}:${contentDictName}:${dictionaryName.length}:${dictionaryName}` :
+                `span:${contentOffset}:${contentLength}:${contentDictName}`) :
             (typeof entryContentId === 'number' && entryContentId > 0 ? `id:${entryContentId}` : '');
         /** @type {string|null} */
         let definitionTags;
@@ -15520,7 +16088,11 @@ null :
                                 if (!Array.isArray(glossary)) {
                                     throw new Error('Term glossary payload is not an array');
                                 }
-                                if (isRawTermContentTokenBinary(contentBytes) && this._normalizeNativeTermGlossaryImages(glossary)) {
+                                if (
+                                    (glossaryJson.includes('"image"') || glossaryJson.includes('"img"') || glossaryJson.includes('\\u')) &&
+                                    isRawTermContentTokenBinary(contentBytes) &&
+                                    this._normalizeNativeTermGlossaryImages(glossary)
+                                ) {
                                     glossaryJson = JSON.stringify(glossary);
                                 }
                                 cached = {
@@ -15990,14 +16562,33 @@ null :
                         contentBytes = await inflateZipMediaContent(contentBytes, contentCompressionMethod, contentUncompressedLength);
                     }
                     content = (
+                        contentBytes.buffer instanceof ArrayBuffer &&
                         contentBytes.byteOffset === 0 &&
                         contentBytes.byteLength === contentBytes.buffer.byteLength
                     ) ?
                         contentBytes.buffer :
-                        contentBytes.buffer.slice(contentBytes.byteOffset, contentBytes.byteOffset + contentBytes.byteLength);
+                        new Uint8Array(contentBytes).buffer;
                 }
             } catch (e) {
                 logTermContentZstdError(e);
+            }
+        } else if (content.byteLength > 0 && contentCompressionMethod !== ZIP_COMPRESSION_METHOD_STORE) {
+            try {
+                const contentBytes = await inflateZipMediaContent(
+                    new Uint8Array(content),
+                    contentCompressionMethod,
+                    contentUncompressedLength,
+                );
+                content = (
+                    contentBytes.buffer instanceof ArrayBuffer &&
+                    contentBytes.byteOffset === 0 &&
+                    contentBytes.byteLength === contentBytes.buffer.byteLength
+                ) ?
+                    contentBytes.buffer :
+                    new Uint8Array(contentBytes).buffer;
+            } catch (e) {
+                logTermContentZstdError(e);
+                content = new ArrayBuffer(0);
             }
         }
         return {
@@ -16303,10 +16894,16 @@ null :
         const storedChunks = [];
         /** @type {string[]} */
         const contentDictNames = [];
-        for (const contentBytes of contentBytesList) {
-            let storedBytes = contentBytes;
-            let effectiveDictName = 'raw';
-            if (contentBytes.byteLength >= this._termContentCompressionMinBytes) {
+        for (let index = 0; index < contentBytesList.length; ++index) {
+            const contentBytes = contentBytesList[index];
+            const rawOverride = contentDictNameOverrides[index] ?? uniformRawContentDictName;
+            const isSharedGlossary = (
+                rawOverride === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ||
+                rawOverride === RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME
+            );
+            let storedBytes = contentBytes.buffer instanceof ArrayBuffer ? contentBytes : new Uint8Array(contentBytes);
+            let effectiveDictName = isSharedGlossary ? rawOverride : 'raw';
+            if (!isSharedGlossary && contentBytes.byteLength >= this._termContentCompressionMinBytes) {
                 const compressed = compressTermContentZstd(contentBytes, compressionDictName);
                 if (compressed.byteLength < contentBytes.byteLength) {
                     storedBytes = compressed;
@@ -16428,14 +17025,17 @@ null :
     /** */
     _applyRuntimePragmas() {
         const db = this._requireDb();
-        db.exec('PRAGMA journal_mode = WAL');
+        if (this._staticPragmasAppliedDb !== db) {
+            db.exec('PRAGMA journal_mode = WAL');
+            db.exec('PRAGMA temp_store = MEMORY');
+            db.exec('PRAGMA foreign_keys = OFF');
+            db.exec('PRAGMA locking_mode = NORMAL');
+            this._staticPragmasAppliedDb = db;
+        }
         db.exec('PRAGMA synchronous = NORMAL');
-        db.exec('PRAGMA temp_store = MEMORY');
-        db.exec('PRAGMA foreign_keys = OFF');
         db.exec('PRAGMA wal_autocheckpoint = 1000');
         db.exec('PRAGMA cache_size = -16384');
         db.exec('PRAGMA cache_spill = ON');
-        db.exec('PRAGMA locking_mode = NORMAL');
     }
 
     /** */
@@ -16443,11 +17043,13 @@ null :
         const db = this._requireDb();
         /**
          * @param {string} sql
+         * @returns {boolean} True when executed, false when skipped inside a transaction.
          * @throws {Error} When a PRAGMA fails for a reason other than an active transaction.
          */
         const execBestEffort = (sql) => {
             try {
                 db.exec(sql);
+                return true;
             } catch (e) {
                 const message = toError(e).message;
                 if (!/inside a transaction|cannot change .* within a transaction/i.test(message)) {
@@ -16457,19 +17059,25 @@ null :
                     sql,
                     reason: message,
                 });
+                return false;
             }
         };
-        execBestEffort('PRAGMA journal_mode = WAL');
+        if (this._staticPragmasAppliedDb !== db) {
+            const walOk = execBestEffort('PRAGMA journal_mode = WAL');
+            const tempOk = execBestEffort('PRAGMA temp_store = MEMORY');
+            const fkOk = execBestEffort('PRAGMA foreign_keys = OFF');
+            // OPFS-backed sqlite handles can see generic I/O/CANTOPEN failures under
+            // contention when EXCLUSIVE mode is held for long imports. Keep NORMAL
+            // here so concurrent extension handles can continue to cooperate.
+            const lockOk = execBestEffort('PRAGMA locking_mode = NORMAL');
+            if (walOk && tempOk && fkOk && lockOk) {
+                this._staticPragmasAppliedDb = db;
+            }
+        }
         execBestEffort('PRAGMA synchronous = OFF');
-        execBestEffort('PRAGMA temp_store = MEMORY');
-        execBestEffort('PRAGMA foreign_keys = OFF');
         execBestEffort('PRAGMA cache_size = -131072');
         execBestEffort('PRAGMA cache_spill = OFF');
         execBestEffort('PRAGMA wal_autocheckpoint = 0');
-        // OPFS-backed sqlite handles can see generic I/O/CANTOPEN failures under
-        // contention when EXCLUSIVE mode is held for long imports. Keep NORMAL
-        // here so concurrent extension handles can continue to cooperate.
-        execBestEffort('PRAGMA locking_mode = NORMAL');
     }
 
     /**

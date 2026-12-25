@@ -30,7 +30,7 @@ self.postMessage({type: 'ready'});
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     try {
         const writerId = data.writerId;
@@ -66,7 +66,17 @@ async function handleRequest(value) {
             if (typeof writer === 'undefined') { throw new Error('Import index writer is unavailable'); }
             switch (data.action) {
                 case 'writeChunks':
-                    await writer.writeChunks(/** @type {Uint8Array[]} */ (data.chunks));
+                    await writer.writeChunks(/** @type {Uint8Array[]} */ (data.chunks), data.allowYield !== false);
+                    break;
+                case 'finalizeWithHeader':
+                    if (!(data.header instanceof Uint8Array)) {
+                        throw new TypeError('Import index header requires Uint8Array');
+                    }
+                    try {
+                        await writer.finalizeWithHeader(data.header);
+                    } finally {
+                        writers.delete(writerId);
+                    }
                     break;
                 case 'seek':
                     await writer.seek(/** @type {number} */ (data.offset));

@@ -17,7 +17,9 @@
 
 import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import {describe, expect, test} from 'vitest';
+import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {
+    ZIP_COMPRESSION_METHOD_DEFLATE,
     ZIP_COMPRESSION_METHOD_STORE,
     estimateCachedTermEntryContentBytes,
     expandUniformContentDictNames,
@@ -119,9 +121,14 @@ describe('dictionary-database-content-helpers', () => {
         }, 1, 120)).toThrow(TermContentIntegrityError);
     });
 
-    test('inflateZipMediaContent passes through stored bytes', async () => {
+    test('inflateZipMediaContent passes through stored bytes and decodes 0-byte DEFLATE streams', async () => {
         const bytes = new Uint8Array([10, 20, 30]);
         expect(await inflateZipMediaContent(bytes, ZIP_COMPRESSION_METHOD_STORE, 3)).toBe(bytes);
+        // Standard raw DEFLATE empty final block [0x03, 0x00] decodes to 0 bytes.
+        const emptyDeflate = new Uint8Array([0x03, 0x00]);
+        const inflatedEmpty = await inflateZipMediaContent(emptyDeflate, ZIP_COMPRESSION_METHOD_DEFLATE, 0);
+        expect(inflatedEmpty).toBeInstanceOf(Uint8Array);
+        expect(inflatedEmpty.byteLength).toBe(0);
     });
 });
 
@@ -147,5 +154,30 @@ describe('dictionary-database-schema', () => {
         } finally {
             db.close();
         }
+    });
+
+    test('re-applies static pragmas when DictionaryDatabase._db is replaced', () => {
+        const makeMockDb = () => {
+            /** @type {string[]} */
+            const executed = [];
+            return {
+                executed,
+                exec(/** @type {string} */ sql) { executed.push(sql); },
+            };
+        };
+        const database = new DictionaryDatabase();
+        const db1 = makeMockDb();
+        Reflect.set(database, '_db', db1);
+        Reflect.get(database, '_applyRuntimePragmas').call(database);
+        expect(db1.executed).toContain('PRAGMA foreign_keys = OFF');
+        db1.executed.length = 0;
+        Reflect.get(database, '_applyRuntimePragmas').call(database);
+        expect(db1.executed).not.toContain('PRAGMA foreign_keys = OFF');
+
+        const db2 = makeMockDb();
+        Reflect.set(database, '_db', db2);
+        Reflect.get(database, '_applyRuntimePragmas').call(database);
+        expect(db2.executed).toContain('PRAGMA journal_mode = WAL');
+        expect(db2.executed).toContain('PRAGMA foreign_keys = OFF');
     });
 });

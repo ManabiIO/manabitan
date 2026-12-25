@@ -11,14 +11,19 @@ import {describe, expect, test} from 'vitest';
 import {
     createRawTermContentBlockDictName,
     createRawTermContentCompactBlockDictName,
+    createRawTermContentInlineBlockDictName,
     decodeRawTermContentBlockReference,
     decodeRawTermContentCompactBlockReference,
+    decodeRawTermContentInlineBlockOffset,
     encodeRawTermContentBlockReference,
     encodeRawTermContentCompactBlockReference,
     getRawTermContentBlockCompressionDictName,
     getRawTermContentBlockReferenceBytes,
+    isRawTermContentInlineBlockDictName,
     RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
     RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE,
+    RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
     writeRawTermContentBlockReference,
     writeRawTermContentCompactBlockReference,
 } from '../ext/js/dictionary/raw-term-content.js';
@@ -158,5 +163,29 @@ describe('raw term content block references', () => {
             100,
             5,
         )).toThrow(RangeError);
+    });
+
+    test('encodes and decodes raw-block-v4 inline block names and offsets', () => {
+        expect(createRawTermContentInlineBlockDictName(null)).toBe('raw-block-v4');
+        expect(createRawTermContentInlineBlockDictName('jmdict')).toBe('raw-block-v4:jmdict');
+        expect(isRawTermContentInlineBlockDictName('raw-block-v4')).toBe(true);
+        expect(isRawTermContentInlineBlockDictName('raw-block-v4:jmdict')).toBe(true);
+        expect(isRawTermContentInlineBlockDictName('raw-block-v3')).toBe(false);
+        expect(getRawTermContentBlockCompressionDictName('raw-block-v4')).toBeNull();
+        expect(getRawTermContentBlockCompressionDictName('raw-block-v4:jmdict')).toBe('jmdict');
+        expect(getRawTermContentBlockReferenceBytes('raw-block-v4')).toBeUndefined();
+
+        expect(decodeRawTermContentInlineBlockOffset(0)).toStrictEqual({headerOffset: 0, entryOffset: 0});
+        expect(decodeRawTermContentInlineBlockOffset(0xfffff)).toStrictEqual({headerOffset: 0, entryOffset: 0xfffff});
+        const slot = 123456;
+        const entryOffset = 43210;
+        const encoded = (slot * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE) + entryOffset;
+        expect(decodeRawTermContentInlineBlockOffset(encoded)).toStrictEqual({
+            headerOffset: slot * RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
+            entryOffset,
+        });
+        expect(decodeRawTermContentInlineBlockOffset(-1)).toBeNull();
+        expect(decodeRawTermContentInlineBlockOffset(Number.NaN)).toBeNull();
+        expect(decodeRawTermContentInlineBlockOffset(1.5)).toBeNull();
     });
 });

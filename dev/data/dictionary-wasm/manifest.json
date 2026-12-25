@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "41e924165e0c24f86327572aecc0abbfff1546d988e9956990bfaa88d09e0237",
+    "sourceDigest": "302fa18d3f85f33f8d6cce5a6a5431738556ac5f3269fca86ba7ea9765ece5b8",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -42,11 +42,15 @@
                 "-Wl,--max-memory=4294967296",
                 "-Wl,--export=wasm_reset_heap",
                 "-Wl,--export=wasm_alloc",
+                "-Wl,--export=wasm_get_heap_ptr",
+                "-Wl,--export=wasm_set_heap_ptr",
+                "-Wl,--export=wasm_alloc_no_grow",
                 "-Wl,--export=wasm_get_last_parse_capacity",
                 "-Wl,--export=wasm_get_last_content_capacity",
                 "-Wl,--export=inflate_and_join_term_banks",
                 "-Wl,--export=verify_term_bank_source_crcs",
                 "-Wl,--export=inflate_zip_media_batch",
+                "-Wl,--export=pack_zip_media_batch",
                 "-Wl,--export=project_single_glossary_image_path",
                 "-Wl,--export=get_media_batch_rows_ptr",
                 "-Wl,--export=get_media_batch_spans_ptr",
@@ -56,15 +60,21 @@
                 "-Wl,--export=parse_and_encode_term_bank_token_binary_dedup",
                 "-Wl,--export=build_term_string_plan",
                 "-Wl,--export=encode_term_lookup_index",
+                "-Wl,--export=prepare_sorted_fc_term_lookup_keys",
                 "-Wl,--export=hash_term_lookup_index_section",
                 "-Wl,--export=compact_term_lookup_keys",
+                "-Wl,--export=build_term_lookup_filter",
+                "-Wl,--export=encode_precompressed_packed_record_fields",
+                "-Wl,--export=encode_precompressed_packed_record_fields_lz4",
+                "-Wl,--export=pack_precompressed_content_spans",
+                "-Wl,--export=pack_columnar_content_blocks",
                 "-Wl,--export=encode_term_content",
                 "-Wl,--export=encode_term_content_no_hash",
                 "-Wl,--export=encode_term_content_token_binary",
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "11282f30460993b31bccab37ef9dcd8aa3d3e7e5a3ec9848fb08c8dbbe44897e"
+            "sha256": "1553d1535a80946ca372b83a4af9b92d1c7c1caeef1c040be75adc1403faef74"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
@@ -90,11 +100,12 @@
                 "-Wl,--export=decodeBaseColumns",
                 "-Wl,--export=encodePackedOffsetRecordFields",
                 "-Wl,--export=validatePackedRecordFields",
+                "-Wl,--export=validatePackedLz4RecordFields",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "7c61060e0958d292e05f07e64f1c9feed7a2dc8d729e97f1ea8776b9f73ee125"
+            "sha256": "91a06b05984729a4269d751f89a929f064ac526d73fe86218b8a3f481e1eff38"
         }
     ]
 }

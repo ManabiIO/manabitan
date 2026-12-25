@@ -10,6 +10,18 @@ const [rootArg = '.', output, model = 'terminal'] = process.argv.slice(2)
 // eslint-disable-next-line no-unsanitized/method -- The test runner imports production source from the explicitly supplied checkout path.
 const {DictionaryImportJournal} = await import(pathToFileURL(path.resolve(rootArg, 'ext/js/dictionary/dictionary-import-journal.js')).href)
 const filename = 'manabitan-dictionary-import-journal.json'
+function parsePersistedJournal(rawBytes) {
+    const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes)
+    if (bytes.byteLength >= 4 && bytes[0] === 0x4d && bytes[1] === 0x42 && bytes[2] === 0x4a && bytes[3] === 0x31) {
+        assert.ok(bytes.byteLength >= 16, 'Truncated MBJ1 journal frame')
+        const headerView = new DataView(bytes.buffer, bytes.byteOffset, 16)
+        assert.equal(headerView.getUint32(4, true), 1, 'Expected committed MBJ1 journal frame')
+        const payloadLength = headerView.getUint32(8, true)
+        assert.equal(bytes.byteLength, 16 + payloadLength, 'MBJ1 journal payload length mismatch')
+        return JSON.parse(new TextDecoder().decode(bytes.subarray(16, 16 + payloadLength)))
+    }
+    return JSON.parse(new TextDecoder().decode(bytes))
+}
 const makeRecord = () => ({
     version: 1,
     sessionId: 'session-α',
@@ -86,7 +98,7 @@ for (const boundary of ['root', 'handle', 'writable']) {
                 }
             }
             await journal.write(record)
-            assert.deepEqual(JSON.parse(await readFile(path.join(fs.rootPath, filename), 'utf8')), expected, 'Persisted recovery instructions changed after validation')
+            assert.deepEqual(parsePersistedJournal(await readFile(path.join(fs.rootPath, filename))), expected, 'Persisted recovery instructions changed after validation')
         })
     }
 }
@@ -105,7 +117,7 @@ for (const converted of [null, {}, {version: 2}, {...makeRecord(), sessionId: ''
         await assert.rejects(journal.write(record))
         assert.equal(rootCalls, 0, 'Invalid serialized state must not acquire filesystem access')
         assert.equal(fs.operations.length, 0)
-        assert.deepEqual(JSON.parse(await readFile(path.join(fs.rootPath, filename), 'utf8')), old)
+        assert.deepEqual(parsePersistedJournal(await readFile(path.join(fs.rootPath, filename))), old)
     })
 }
 for (const failure of ['cycle', 'throw']) {
@@ -133,7 +145,7 @@ for (const location of ['beforeWrite', 'beforeClose']) {
         const next = makeRecord()
         next.sessionId = 'next'
         await assert.rejects(journal.write(next), (e) => e === injected)
-        assert.deepEqual(JSON.parse(await readFile(path.join(fs.rootPath, filename), 'utf8')), old)
+        assert.deepEqual(parsePersistedJournal(await readFile(path.join(fs.rootPath, filename))), old)
         assert(fs.operations.some((x) => x.type === 'abort'))
     })
 }

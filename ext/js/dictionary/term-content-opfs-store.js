@@ -27,6 +27,7 @@ const ARENA_IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const FILE_NAME = 'manabitan-term-content.bin';
 const FILE_NAME_SEGMENT_SEPARATOR = '^';
 const MAX_FILE_SEGMENT_BYTES = 128 * 1024 * 1024;
+const BLOB_SYNC_WRITE_CHUNK_BYTES = 16 * 1024 * 1024;
 const READ_PAGE_SIZE_BYTES = 64 * 1024;
 const DEFAULT_READ_PAGE_CACHE_MAX_PAGES = 128;
 const LOW_MEMORY_READ_PAGE_CACHE_MAX_PAGES = 48;
@@ -134,6 +135,8 @@ export class TermContentOpfsStore {
         this._loadedForRead = false;
         /** @type {number} */
         this._readStateGeneration = 0;
+        /** @type {number} */
+        this._detachGeneration = 0;
         /** @type {{generation: number, promise: Promise<void>}|null} */
         this._ensureLoadedForReadOperation = null;
         /** @type {Map<string, Uint8Array>} */
@@ -166,6 +169,8 @@ export class TermContentOpfsStore {
         this._lastReadErrorDetails = null;
         /** @type {Promise<void>} */
         this._mutationQueue = Promise.resolve();
+        /** @type {boolean} */
+        this._mutationActive = false;
         /** @type {{storageEpoch: number, logicalHighWater: number}|null} */
         this._committedRoot = null;
         /** @type {FileSystemDirectoryHandle|null} */
@@ -269,11 +274,77 @@ export class TermContentOpfsStore {
         const admitted = {...root};
         await this._runMutationExclusive(async () => {
             if (this._arenaCheckpoint !== null || this._importSessionActive) { throw new Error('Cannot replace root during content import'); }
+            if (
+                this._pendingWriteBytes === 0 &&
+                this._pendingWriteChunks.length === 0 &&
+                this._queuedWritePromise === null
+            ) {
+                this._queuedWriteError = null;
+            }
             await this._flushPendingWrites();
             await this._awaitQueuedWrites();
             await this._closeWritable();
             this._setCommittedRoot(admitted);
         });
+    }
+
+    /** Detaches an immutable root and releases open handles when releasing a closed database runtime connection. */
+    detachCommittedRoot() {
+        const hasCommittedRoot = this._committedRoot !== null;
+        const staleQueuedWrite = this._queuedWritePromise;
+        const staleWritable = this._writable;
+        const staleSyncReservation = this._firstLegacySyncWriter;
+        const hasOpenWriters = staleQueuedWrite !== null || staleWritable !== null || staleSyncReservation !== null;
+        const hasSessionOrPendingState = this._importSessionActive || this._pendingWriteBytes > 0 || this._importReadOverlayBytes > 0;
+        ++this._detachGeneration;
+        this._closeDirectReadHandles();
+        if (!hasCommittedRoot && !hasOpenWriters && !hasSessionOrPendingState) { return; }
+        this._queuedWritePromise = null;
+        this._writable = null;
+        this._firstLegacySyncWriter = null;
+        this._importSessionActive = false;
+        this._pendingWriteBytes = 0;
+        this._pendingWriteChunks = [];
+        this._queuedWriteChunks = [];
+        this._queuedWriteBytes = 0;
+        this._inFlightWriteBytes = 0;
+        this._queuedWriteError = null;
+        if (hasCommittedRoot) {
+            this._committedRoot = null;
+            this._logicalBase = 0;
+            this._length = 0;
+            this._arenaCheckpoint = null;
+            this._arenaDirectory = null;
+            this._arenaSealed = false;
+            this._segmentStates = [];
+            this._syncActiveSegmentState();
+        }
+        this._clearImportReadOverlay();
+        this._invalidateReadState();
+        if (hasOpenWriters) {
+            const releaseDetachedWriters = async () => {
+                if (staleQueuedWrite !== null) {
+                    try { await staleQueuedWrite; } catch { /* Detached write errors are discarded. */ }
+                }
+                if (staleSyncReservation !== null) {
+                    try {
+                        if (staleSyncReservation.writer === null) {
+                            this._releaseFirstLegacySyncHandle(staleSyncReservation);
+                        } else {
+                            await staleSyncReservation.writer.abort();
+                        }
+                    } catch { /* Best-effort release on detach. */ }
+                }
+                if (staleWritable !== null) {
+                    try {
+                        await staleWritable.abort();
+                    } catch {
+                        try { await staleWritable.close(); } catch { /* Best-effort release on detach. */ }
+                    }
+                }
+            };
+            this._mutationQueue = this._mutationQueue.then(releaseDetachedWriters, releaseDetachedWriters);
+        }
     }
 
     /**
@@ -325,6 +396,7 @@ export class TermContentOpfsStore {
         this._syncActiveSegmentState();
         this._chunks = [];
         this._chunkOffsets = [];
+        this._queuedWriteError = null;
         this._clearImportReadOverlay();
         this._invalidateReadState();
     }
@@ -409,6 +481,9 @@ export class TermContentOpfsStore {
             if (committedRoot.storageEpoch < checkpoint.storageEpoch || committedRoot.logicalHighWater < checkpoint.logicalHighWater) {
                 throw new Error('Committed content root precedes import checkpoint');
             }
+            if (this._queuedWritePromise === null) {
+                this._queuedWriteError = null;
+            }
             await this._awaitQueuedWrites();
             await this._closeWritable();
             this._publishedArenas.add(checkpoint.arenaNamespace);
@@ -461,10 +536,16 @@ export class TermContentOpfsStore {
             release = resolve;
         });
         await previous;
+        this._mutationActive = true;
+        const pendingDirectOpens = [...this._directReadOpenPromises.values()];
         this._closeDirectReadHandles();
+        if (pendingDirectOpens.length > 0) {
+            await Promise.allSettled(pendingDirectOpens);
+        }
         try {
             return await callback();
         } finally {
+            this._mutationActive = false;
             release();
         }
     }
@@ -477,8 +558,32 @@ export class TermContentOpfsStore {
             this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
             this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
             if (this._committedRoot !== null) { return; }
-            await this._awaitQueuedWrites();
-            await this._closeWritable();
+            if (this._queuedWritePromise !== null) {
+                try { await this._queuedWritePromise; } catch (_) { /* Reopen resets stale write errors. */ }
+            }
+            this._queuedWritePromise = null;
+            this._queuedWriteError = null;
+            this._queuedWriteChunks = [];
+            this._queuedWriteBytes = 0;
+            this._inFlightWriteBytes = 0;
+            if (this._firstLegacySyncWriter !== null) {
+                try {
+                    await this._finishFirstLegacySyncWriter(true);
+                } catch (_) {
+                    this._firstLegacySyncWriter = null;
+                }
+            }
+            if (this._writable !== null) {
+                const staleWritable = this._writable;
+                this._writable = null;
+                try {
+                    await staleWritable.abort();
+                } catch {
+                    try {
+                        await staleWritable.close();
+                    } catch { /* Reopen discards stale writable errors. */ }
+                }
+            }
             if (!this._hasStorageDirectoryApi()) {
                 return;
             }
@@ -539,41 +644,59 @@ export class TermContentOpfsStore {
                 if (error instanceof Error && error.name === 'NotSupportedError') { return false; }
                 throw error;
             }
-            /** @type {FirstLegacySyncWriter} */
-            const reservation = {
-                access,
-                writer: null,
-                fileHandle: state.fileHandle,
-                active: false,
-                released: false,
-                releaseError: null,
-            };
-            this._firstLegacySyncWriter = reservation;
-            try {
-                if (access.getSize() !== 0) { throw new Error('Fresh term-content segment is not empty under the lock'); }
-                /** @type {SyncImportIndexWriter} */
-                const writer = new SyncImportIndexWriter({
-                    write: (bytes, options) => access.write(bytes, options),
-                    truncate: () => { throw new Error('First content sync writer may not truncate'); },
-                    flush: () => {
-                        if (access.getSize() !== writer.position) {
-                            throw new Error('First content sync writer did not persist the expected extent');
-                        }
-                        access.flush();
-                    },
-                    close: () => this._releaseFirstLegacySyncHandle(reservation),
-                });
-                reservation.writer = writer;
-            } catch (error) {
-                try {
-                    await this._finishFirstLegacySyncWriter(true);
-                } catch (releaseError) {
-                    throw new AggregateError([error, releaseError], 'Could not safely abandon first content sync writer reservation');
-                }
-                throw error;
-            }
-            return true;
+            return await this._bindSegmentSyncWriter(state.fileHandle, access, false, true);
         });
+    }
+
+    /**
+     * Binds a freshly opened FileSystemSyncAccessHandle to a SyncImportIndexWriter.
+     * @param {FileSystemFileHandle} fileHandle
+     * @param {FileSystemSyncAccessHandle} access
+     * @param {boolean} active
+     * @param {boolean} throwIfNonEmpty
+     * @returns {Promise<boolean>}
+     */
+    async _bindSegmentSyncWriter(fileHandle, access, active, throwIfNonEmpty) {
+        /** @type {FirstLegacySyncWriter} */
+        const reservation = {
+            access,
+            writer: null,
+            fileHandle,
+            active,
+            released: false,
+            releaseError: null,
+        };
+        this._firstLegacySyncWriter = reservation;
+        try {
+            if (access.getSize() !== 0) {
+                if (throwIfNonEmpty) {
+                    throw new Error('Fresh term-content segment is not empty under the lock');
+                }
+                await this._finishFirstLegacySyncWriter(true);
+                return false;
+            }
+            /** @type {SyncImportIndexWriter} */
+            const writer = new SyncImportIndexWriter({
+                write: (bytes, options) => access.write(bytes, options),
+                truncate: () => { throw new Error('First content sync writer may not truncate'); },
+                flush: () => {
+                    if (access.getSize() !== writer.position) {
+                        throw new Error('First content sync writer did not persist the expected extent');
+                    }
+                    access.flush();
+                },
+                close: () => this._releaseFirstLegacySyncHandle(reservation),
+            });
+            reservation.writer = writer;
+        } catch (error) {
+            try {
+                await this._finishFirstLegacySyncWriter(true);
+            } catch (releaseError) {
+                throw new AggregateError([error, releaseError], 'Could not safely abandon first content sync writer reservation');
+            }
+            throw error;
+        }
+        return true;
     }
 
     /**
@@ -611,8 +734,41 @@ export class TermContentOpfsStore {
             // successful release. Rollback may restore the owned zero target.
             if (!abort || !reservation.released) { throw error; }
         } finally {
-            if (reservation.released) { this._firstLegacySyncWriter = null; }
+            if (reservation.released && this._firstLegacySyncWriter === reservation) {
+                this._firstLegacySyncWriter = null;
+            }
         }
+    }
+
+    /**
+     * Opens a synchronous access handle on a newly created empty segment during
+     * an active import session so multi-segment imports avoid .crswap stream copies.
+     * @param {NonNullable<ReturnType<TermContentOpfsStore['_getActiveSegmentState']>>} state
+     * @returns {Promise<boolean>}
+     */
+    async _tryOpenSegmentSyncWriter(state) {
+        if (
+            !this._importSessionActive ||
+            this._firstLegacySyncWriter !== null ||
+            this._writable !== null ||
+            state.fileLength !== 0 ||
+            typeof state.fileHandle.createSyncAccessHandle !== 'function'
+        ) {
+            return false;
+        }
+        const generation = this._detachGeneration;
+        let access;
+        try {
+            access = await state.fileHandle.createSyncAccessHandle();
+        } catch (error) {
+            if (error instanceof Error && error.name === 'NotSupportedError') { return false; }
+            throw error;
+        }
+        if (this._detachGeneration !== generation || !this._importSessionActive) {
+            try { access.close(); } catch { /* Best-effort release on detach. */ }
+            return false;
+        }
+        return await this._bindSegmentSyncWriter(state.fileHandle, access, true, false);
     }
 
     /**
@@ -1246,8 +1402,13 @@ export class TermContentOpfsStore {
             }
             const fileHandle = await root.getFileHandle(FILE_NAME, {create: true});
             const writable = await fileHandle.createWritable();
-            await writable.truncate(0);
-            await writable.close();
+            try {
+                await writable.truncate(0);
+                await writable.close();
+            } catch (error) {
+                try { await writable.abort(error); } catch { /* Preserve original error. */ }
+                throw error;
+            }
             this._segmentStates = [this._createSegmentState(0, FILE_NAME, fileHandle, 0, 0)];
             this._syncActiveSegmentState();
             this._chunks = [];
@@ -1321,6 +1482,9 @@ export class TermContentOpfsStore {
                 await this._awaitQueuedWrites();
             }
             await this._writeBlobToActiveSegments(blob);
+            if (!this._importSessionActive) {
+                await this._closeWritable();
+            }
             return {offset, length};
         });
     }
@@ -1580,6 +1744,13 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * @returns {boolean}
+     */
+    isLoadedForRead() {
+        return this._loadedForRead;
+    }
+
+    /**
      * @returns {Promise<void>}
      */
     async ensureLoadedForRead() {
@@ -1758,9 +1929,10 @@ export class TermContentOpfsStore {
      * @returns {Promise<void>}
      */
     async _drainQueuedWrites() {
+        const detachGeneration = this._detachGeneration;
         try {
             ++this._writeDrainMetrics.drainCycleCount;
-            while (this._queuedWriteChunks.length > 0) {
+            while (this._detachGeneration === detachGeneration && this._queuedWriteChunks.length > 0) {
                 const chunks = this._queuedWriteChunks;
                 this._queuedWriteChunks = [];
                 let inFlightBytes = 0;
@@ -1770,32 +1942,39 @@ export class TermContentOpfsStore {
                 this._queuedWriteBytes = Math.max(0, this._queuedWriteBytes - inFlightBytes);
                 this._inFlightWriteBytes += inFlightBytes;
                 try {
-                    await this._writePendingChunksCoalesced(chunks);
+                    await this._writePendingChunksCoalesced(chunks, detachGeneration);
                 } finally {
-                    this._inFlightWriteBytes = Math.max(0, this._inFlightWriteBytes - inFlightBytes);
+                    if (this._detachGeneration === detachGeneration) {
+                        this._inFlightWriteBytes = Math.max(0, this._inFlightWriteBytes - inFlightBytes);
+                    }
                 }
             }
         } catch (error) {
-            this._queuedWriteError = error instanceof Error ? error : new Error(String(error));
-            this._queuedWriteChunks = [];
-            this._queuedWriteBytes = 0;
+            if (this._detachGeneration === detachGeneration) {
+                this._queuedWriteError = error instanceof Error ? error : new Error(String(error));
+                this._queuedWriteChunks = [];
+                this._queuedWriteBytes = 0;
+            }
             throw error;
         } finally {
-            this._queuedWritePromise = null;
+            if (this._detachGeneration === detachGeneration) {
+                this._queuedWritePromise = null;
+            }
         }
     }
 
     /**
      * @param {Uint8Array[]} chunks
+     * @param {number} [expectedDetachGeneration]
      * @returns {Promise<void>}
      */
-    async _writePendingChunksCoalesced(chunks) {
-        if (this._fileHandle === null) { return; }
+    async _writePendingChunksCoalesced(chunks, expectedDetachGeneration = this._detachGeneration) {
+        if (this._fileHandle === null || this._detachGeneration !== expectedDetachGeneration) { return; }
         /** @type {Uint8Array[]} */
         let group = [];
         let groupBytes = 0;
         const flushGroup = async (reason = 'final') => {
-            if (group.length === 0) {
+            if (group.length === 0 || this._detachGeneration !== expectedDetachGeneration) {
                 group = [];
                 groupBytes = 0;
                 return;
@@ -1817,7 +1996,7 @@ export class TermContentOpfsStore {
             }
             if (group.length === 1) {
                 ++this._writeDrainMetrics.singleChunkWriteCount;
-                await this._writeChunkToActiveSegment(group[0]);
+                await this._writeChunkToActiveSegment(group[0], expectedDetachGeneration);
                 group = [];
                 groupBytes = 0;
                 return;
@@ -1837,17 +2016,19 @@ export class TermContentOpfsStore {
             // Blob construction lets the browser assemble the write payload
             // without allocating and filling another large JavaScript buffer.
             if (this._firstLegacySyncWriter === null || !await this._tryWriteFirstLegacySyncChunks(group, groupBytes)) {
-                await this._writeDataToActiveSegments(new Blob(group));
+                await this._writeDataToActiveSegments(new Blob(group), false, expectedDetachGeneration);
             }
             group = [];
             groupBytes = 0;
         };
         for (const chunk of chunks) {
+            if (this._detachGeneration !== expectedDetachGeneration) { return; }
             if (chunk.byteLength <= 0) { continue; }
             const wouldOverflow = groupBytes > 0 && (groupBytes + chunk.byteLength) > this._writeCoalesceTargetBytes;
             if (wouldOverflow) {
                 await flushGroup('bytes');
             }
+            if (this._detachGeneration !== expectedDetachGeneration) { return; }
             group.push(chunk);
             groupBytes += chunk.byteLength;
             if (group.length >= this._writeCoalesceMaxChunks || groupBytes >= this._writeCoalesceTargetBytes) {
@@ -1895,16 +2076,47 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Best-effort abort/close for a detached or failed writable stream.
+     * @param {FileSystemWritableFileStream} writable
      * @returns {Promise<void>}
      */
-    async _reopenWritableAtActiveSegmentOffset() {
+    async _abortWritableBestEffort(writable) {
+        try {
+            await writable.abort();
+        } catch {
+            try { await writable.close(); } catch { /* Best-effort release. */ }
+        }
+    }
+
+    /**
+     * @param {number} [expectedDetachGeneration]
+     * @returns {Promise<void>}
+     */
+    async _reopenWritableAtActiveSegmentOffset(expectedDetachGeneration = this._detachGeneration) {
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            throw new Error('Term-content store was detached before reopening writable stream');
+        }
         const activeSegment = this._getActiveSegmentState();
         if (activeSegment === null) {
             this._writable = null;
             return;
         }
-        this._writable = await activeSegment.fileHandle.createWritable({keepExistingData: true});
-        await this._writable.seek(activeSegment.fileLength);
+        const writable = await activeSegment.fileHandle.createWritable({keepExistingData: true});
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            await this._abortWritableBestEffort(writable);
+            throw new Error('Term-content store was detached while reopening writable stream');
+        }
+        try {
+            await writable.seek(activeSegment.fileLength);
+        } catch (error) {
+            await this._abortWritableBestEffort(writable);
+            throw error;
+        }
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            await this._abortWritableBestEffort(writable);
+            throw new Error('Term-content store was detached while seeking writable stream');
+        }
+        this._writable = writable;
     }
 
     /**
@@ -1963,7 +2175,7 @@ export class TermContentOpfsStore {
                     this._invalidateReadState();
                 }
             }
-            if (!this._loadedForRead) {
+            if (!this._loadedForRead && !this._hasActiveDirectReadForRange(offset, end)) {
                 await this.ensureLoadedForRead();
             }
             try {
@@ -2301,13 +2513,16 @@ export class TermContentOpfsStore {
      * @returns {Promise<(() => void)|null>}
      */
     async beginDirectReadSession() {
+        const hasVerifiedSingleSegment = (
+            this._segmentStates.length === 1 &&
+            this._segmentStates[0].fileHandle === this._fileHandle &&
+            this._segmentStates[0].fileLength > 0 &&
+            this._segmentStates[0].startOffset + this._segmentStates[0].fileLength === this._length
+        );
         if (
-            this._committedRoot !== null ||
-            this._importSessionActive ||
-            !this._loadedForRead ||
+            this._isDirectReadBlocked() ||
+            (!this._loadedForRead && !hasVerifiedSingleSegment) ||
             this._fileHandle === null ||
-            this._writable !== null ||
-            this._firstLegacySyncWriter !== null ||
             this._segmentStates.length === 0 ||
             this._importReadOverlayChunks.length > 0
         ) {
@@ -2339,6 +2554,23 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * @param {number} offset
+     * @param {number} end
+     * @returns {boolean}
+     */
+    _hasActiveDirectReadForRange(offset, end) {
+        if (this._directReadSessionCount <= 0 || this._directReadHandles.size === 0 || this._segmentStates.length !== 1) {
+            return false;
+        }
+        const state = this._segmentStates[0];
+        return (
+            this._directReadHandles.has(state.index) &&
+            offset >= state.startOffset &&
+            end <= state.startOffset + state.fileLength
+        );
+    }
+
+    /**
      * Closes any open read-only sync access handles used by scoped lookup waves.
      */
     _closeDirectReadHandles() {
@@ -2353,17 +2585,32 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Returns true while any mutation, committed root, import session, open
+     * writer, or pending write buffer prohibits opening a read-only sync handle.
+     * @returns {boolean}
+     */
+    _isDirectReadBlocked() {
+        return (
+            this._mutationActive ||
+            this._committedRoot !== null ||
+            this._importSessionActive ||
+            this._writable !== null ||
+            this._firstLegacySyncWriter !== null ||
+            this._pendingWriteBytes !== 0 ||
+            this._queuedWriteBytes !== 0 ||
+            this._inFlightWriteBytes !== 0
+        );
+    }
+
+    /**
      * @param {{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}} state
      * @param {number} expectedGeneration
      * @returns {Promise<FileSystemSyncAccessHandle|null>}
      */
     async _getOrOpenDirectReadHandle(state, expectedGeneration) {
         if (
+            this._isDirectReadBlocked() ||
             this._directReadSessionCount <= 0 ||
-            this._committedRoot !== null ||
-            this._importSessionActive ||
-            this._writable !== null ||
-            this._firstLegacySyncWriter !== null ||
             expectedGeneration !== this._readStateGeneration ||
             typeof state.fileHandle.createSyncAccessHandle !== 'function'
         ) {
@@ -2393,11 +2640,8 @@ export class TermContentOpfsStore {
                     typeof access.close !== 'function' ||
                     openGeneration !== this._directReadGeneration ||
                     expectedGeneration !== this._readStateGeneration ||
+                    this._isDirectReadBlocked() ||
                     this._directReadSessionCount <= 0 ||
-                    this._committedRoot !== null ||
-                    this._importSessionActive ||
-                    this._writable !== null ||
-                    this._firstLegacySyncWriter !== null ||
                     !this._segmentStates.includes(state) ||
                     access.getSize() !== state.fileLength
                 ) {
@@ -2432,12 +2676,12 @@ export class TermContentOpfsStore {
     tryReadSliceSync(offset, length) {
         if (
             this._directReadSessionCount <= 0 ||
-            !this._loadedForRead ||
             this._importSessionActive ||
             this._committedRoot !== null ||
             this._importReadOverlayChunks.length > 0 ||
             !Number.isSafeInteger(offset) || offset < 0 ||
-            !Number.isSafeInteger(length) || length <= 0
+            !Number.isSafeInteger(length) || length <= 0 ||
+            (!this._loadedForRead && !this._hasActiveDirectReadForRange(offset, offset + length))
         ) {
             return null;
         }
@@ -2529,6 +2773,9 @@ export class TermContentOpfsStore {
             const directBytes = await this._tryReadSliceFromDirectHandle(offset, length, directGeneration);
             if (directBytes !== null && directGeneration === this._readStateGeneration) {
                 return directBytes;
+            }
+            if (!this._loadedForRead) {
+                await this.ensureLoadedForRead();
             }
         }
         for (let attempt = 0; attempt < 2; ++attempt) {
@@ -3191,15 +3438,19 @@ export class TermContentOpfsStore {
 
     /**
      * @param {number} nextChunkBytes
+     * @param {number} [expectedDetachGeneration]
      * @returns {Promise<void>}
      */
-    async _rollActiveSegmentIfNeeded(nextChunkBytes) {
+    async _rollActiveSegmentIfNeeded(nextChunkBytes, expectedDetachGeneration = this._detachGeneration) {
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            throw new Error('Term-content store was detached during segment rollover');
+        }
         const activeSegment = this._getActiveSegmentState();
         if (activeSegment === null) {
             return;
         }
-        if (this._writable === null) {
-            await this._reopenWritableAtActiveSegmentOffset();
+        if (this._writable === null && this._firstLegacySyncWriter === null) {
+            await this._reopenWritableAtActiveSegmentOffset(expectedDetachGeneration);
         }
         if (activeSegment.fileLength <= 0 || (activeSegment.fileLength + nextChunkBytes) <= MAX_FILE_SEGMENT_BYTES) {
             return;
@@ -3207,21 +3458,34 @@ export class TermContentOpfsStore {
         const nextIndex = activeSegment.index + 1;
         const nextFileName = this._getSegmentFileName(nextIndex);
         await this._closeWritable();
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            throw new Error('Term-content store was detached during segment rollover');
+        }
         const root = await this._getStorageDirectory();
         const nextFileHandle = await root.getFileHandle(nextFileName, {create: true});
         const nextFile = await nextFileHandle.getFile();
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            throw new Error('Term-content store was detached during segment rollover');
+        }
         const nextState = this._createSegmentState(nextIndex, nextFileName, nextFileHandle, nextFile.size, activeSegment.startOffset + activeSegment.fileLength);
         this._segmentStates.push(nextState);
         this._syncActiveSegmentState();
-        await this._reopenWritableAtActiveSegmentOffset();
+        if (this._importSessionActive && nextState.fileLength === 0 && await this._tryOpenSegmentSyncWriter(nextState)) {
+            return;
+        }
+        if (this._detachGeneration !== expectedDetachGeneration) {
+            throw new Error('Term-content store was detached during segment rollover');
+        }
+        await this._reopenWritableAtActiveSegmentOffset(expectedDetachGeneration);
     }
 
     /**
      * @param {Uint8Array} chunk
+     * @param {number} [expectedDetachGeneration]
      * @returns {Promise<void>}
      */
-    async _writeChunkToActiveSegment(chunk) {
-        await this._writeDataToActiveSegments(chunk);
+    async _writeChunkToActiveSegment(chunk, expectedDetachGeneration = this._detachGeneration) {
+        await this._writeDataToActiveSegments(chunk, false, expectedDetachGeneration);
     }
 
     /**
@@ -3229,57 +3493,195 @@ export class TermContentOpfsStore {
      * @returns {Promise<void>}
      */
     async _writeBlobToActiveSegments(blob) {
-        await this._writeDataToActiveSegments(blob, true);
+        await this._writeDataToActiveSegments(blob, true, this._detachGeneration);
     }
 
     /**
      * @param {Uint8Array|Blob} data
      * @param {boolean} [recordMetrics]
+     * @param {number} [expectedDetachGeneration]
      * @returns {Promise<void>}
      */
-    async _writeDataToActiveSegments(data, recordMetrics = false) {
+    async _writeDataToActiveSegments(data, recordMetrics = false, expectedDetachGeneration = this._detachGeneration) {
         try {
-            await this._writeDataToActiveSegmentsInternal(data, recordMetrics);
+            await this._writeDataToActiveSegmentsInternal(data, recordMetrics, expectedDetachGeneration);
         } catch (error) {
-            this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
-            throw this._queuedWriteError;
+            if (this._detachGeneration === expectedDetachGeneration) {
+                this._queuedWriteError ??= error instanceof Error ? error : new Error(String(error));
+                throw this._queuedWriteError;
+            }
+            throw error;
         }
+    }
+
+    /**
+     * @param {number} chunkSize
+     */
+    _recordSingleChunkWriteMetric(chunkSize) {
+        ++this._writeDrainMetrics.writeCallCount;
+        ++this._writeDrainMetrics.singleChunkWriteCount;
+        this._writeDrainMetrics.totalWriteBytes += chunkSize;
+        if (chunkSize > this._writeDrainMetrics.maxWriteBytes) {
+            this._writeDrainMetrics.maxWriteBytes = chunkSize;
+        }
+        if (this._writeDrainMetrics.minWriteBytes === 0 || chunkSize < this._writeDrainMetrics.minWriteBytes) {
+            this._writeDrainMetrics.minWriteBytes = chunkSize;
+        }
+    }
+
+    /**
+     * Streams a Blob in pipelined 16 MiB slices through active FileSystemSyncAccessHandle
+     * segments, returning the updated Blob offset (which may be less than `data.size`
+     * if a rolled segment falls back to FileSystemWritableFileStream).
+     * @param {Blob} data
+     * @param {boolean} recordMetrics
+     * @param {number} [startOffset=0]
+     * @param {number} [expectedDetachGeneration]
+     * @returns {Promise<number>}
+     */
+    async _writeBlobToSyncWriter(data, recordMetrics, startOffset = 0, expectedDetachGeneration = this._detachGeneration) {
+        const size = data.size;
+        let blobOffset = startOffset;
+        /** @type {Promise<ArrayBuffer>|null} */
+        let pendingSlice = null;
+        let pendingSliceStart = 0;
+        let pendingSliceLength = 0;
+        /**
+         * @param {number} start
+         * @param {number} length
+         * @returns {Promise<ArrayBuffer>}
+         */
+        const readBlobSlice = (start, length) => data.slice(start, start + length).arrayBuffer();
+        try {
+            while (blobOffset < size) {
+                if (this._detachGeneration !== expectedDetachGeneration) { return size; }
+                const activeSegment = this._getActiveSegmentState();
+                if (activeSegment === null) { return size; }
+                if (activeSegment.fileLength >= MAX_FILE_SEGMENT_BYTES) {
+                    await this._rollActiveSegmentIfNeeded(1, expectedDetachGeneration);
+                    continue;
+                }
+                if (this._firstLegacySyncWriter === null) { break; }
+                const remainingInSegment = MAX_FILE_SEGMENT_BYTES - activeSegment.fileLength;
+                const chunkSize = Math.min(BLOB_SYNC_WRITE_CHUNK_BYTES, remainingInSegment, size - blobOffset);
+                /** @type {Promise<ArrayBuffer>} */
+                let slicePromise;
+                if (pendingSlice !== null && pendingSliceStart === blobOffset && pendingSliceLength === chunkSize) {
+                    slicePromise = pendingSlice;
+                    pendingSlice = null;
+                } else {
+                    if (pendingSlice !== null) {
+                        await pendingSlice.catch(() => {});
+                        pendingSlice = null;
+                    }
+                    slicePromise = readBlobSlice(blobOffset, chunkSize);
+                }
+                const nextOffset = blobOffset + chunkSize;
+                if (nextOffset < size) {
+                    const nextRemaining = remainingInSegment - chunkSize;
+                    const nextSegmentCap = nextRemaining > 0 ? nextRemaining : MAX_FILE_SEGMENT_BYTES;
+                    const nextLength = Math.min(BLOB_SYNC_WRITE_CHUNK_BYTES, nextSegmentCap, size - nextOffset);
+                    if (nextLength > 0) {
+                        pendingSliceStart = nextOffset;
+                        pendingSliceLength = nextLength;
+                        pendingSlice = readBlobSlice(nextOffset, nextLength);
+                        void pendingSlice.catch(() => {});
+                    }
+                }
+                const buffer = await slicePromise;
+                if (this._detachGeneration !== expectedDetachGeneration) { return size; }
+                if (buffer.byteLength !== chunkSize) {
+                    throw new Error('Short Blob slice read during sync content write');
+                }
+                if (!await this._tryWriteFirstLegacySyncChunks([new Uint8Array(buffer)], chunkSize)) {
+                    break;
+                }
+                if (recordMetrics) { this._recordSingleChunkWriteMetric(chunkSize); }
+                blobOffset += chunkSize;
+            }
+        } finally {
+            if (pendingSlice !== null) {
+                await pendingSlice.catch(() => {});
+            }
+        }
+        return blobOffset;
     }
 
     /**
      * @param {Uint8Array|Blob} data
      * @param {boolean} recordMetrics
+     * @param {number} [expectedDetachGeneration]
      * @returns {Promise<void>}
      */
-    async _writeDataToActiveSegmentsInternal(data, recordMetrics) {
+    async _writeDataToActiveSegmentsInternal(data, recordMetrics, expectedDetachGeneration = this._detachGeneration) {
+        if (this._detachGeneration !== expectedDetachGeneration) { return; }
         const size = data instanceof Blob ? data.size : data.byteLength;
+        let blobOffset = 0;
         if (this._firstLegacySyncWriter !== null && size > 0) {
             if (data instanceof Blob) {
-                // Prefetched Blob writes keep their stock streaming behavior.
-                // Do not materialize the Blob or reacquire a direct handle.
-                await this._closeWritable();
-            } else if (await this._tryWriteFirstLegacySyncChunks([data], size)) {
-                return;
+                if (this._importSessionActive) {
+                    blobOffset = await this._writeBlobToSyncWriter(data, recordMetrics, 0, expectedDetachGeneration);
+                    if (blobOffset >= size || this._detachGeneration !== expectedDetachGeneration) { return; }
+                }
+                if (this._firstLegacySyncWriter !== null) {
+                    await this._closeWritable();
+                }
+            } else {
+                const activeSegment = this._getActiveSegmentState();
+                if (
+                    activeSegment !== null &&
+                    size <= MAX_FILE_SEGMENT_BYTES - activeSegment.fileLength &&
+                    await this._tryWriteFirstLegacySyncChunks([data], size)
+                ) {
+                    if (recordMetrics) { this._recordSingleChunkWriteMetric(size); }
+                    return;
+                }
             }
         }
-        let blobOffset = 0;
         while (blobOffset < size) {
+            if (this._detachGeneration !== expectedDetachGeneration) { return; }
             const activeSegment = this._getActiveSegmentState();
             if (activeSegment === null) {
                 return;
             }
             if (activeSegment.fileLength >= MAX_FILE_SEGMENT_BYTES) {
-                await this._rollActiveSegmentIfNeeded(1);
+                await this._rollActiveSegmentIfNeeded(1, expectedDetachGeneration);
                 continue;
             }
             const remainingInSegment = MAX_FILE_SEGMENT_BYTES - activeSegment.fileLength;
             const chunkSize = Math.min(remainingInSegment, size - blobOffset);
             if (chunkSize <= 0) {
-                await this._rollActiveSegmentIfNeeded(1);
+                await this._rollActiveSegmentIfNeeded(1, expectedDetachGeneration);
                 continue;
             }
-            await this._rollActiveSegmentIfNeeded(chunkSize);
-            if (this._writable === null) {
+            await this._rollActiveSegmentIfNeeded(chunkSize, expectedDetachGeneration);
+            if (this._detachGeneration !== expectedDetachGeneration) { return; }
+            if (this._firstLegacySyncWriter !== null) {
+                if (data instanceof Blob) {
+                    if (this._importSessionActive) {
+                        const nextOffset = await this._writeBlobToSyncWriter(data, recordMetrics, blobOffset, expectedDetachGeneration);
+                        if (this._detachGeneration !== expectedDetachGeneration) { return; }
+                        if (nextOffset > blobOffset) {
+                            blobOffset = nextOffset;
+                            continue;
+                        }
+                    }
+                    await this._closeWritable();
+                    await this._reopenWritableAtActiveSegmentOffset(expectedDetachGeneration);
+                } else {
+                    const sub = chunkSize === size ? data : data.subarray(blobOffset, blobOffset + chunkSize);
+                    if (await this._tryWriteFirstLegacySyncChunks([sub], chunkSize)) {
+                        if (recordMetrics) { this._recordSingleChunkWriteMetric(chunkSize); }
+                        blobOffset += chunkSize;
+                        continue;
+                    }
+                    if (this._firstLegacySyncWriter !== null) {
+                        await this._closeWritable();
+                    }
+                    await this._reopenWritableAtActiveSegmentOffset(expectedDetachGeneration);
+                }
+            }
+            if (this._writable === null || this._detachGeneration !== expectedDetachGeneration) {
                 return;
             }
             let chunk = data;
@@ -3288,30 +3690,21 @@ export class TermContentOpfsStore {
                     data.slice(blobOffset, blobOffset + chunkSize) :
                     data.subarray(blobOffset, blobOffset + chunkSize);
             }
-            if (recordMetrics) {
-                ++this._writeDrainMetrics.writeCallCount;
-                ++this._writeDrainMetrics.singleChunkWriteCount;
-                this._writeDrainMetrics.totalWriteBytes += chunkSize;
-                if (chunkSize > this._writeDrainMetrics.maxWriteBytes) {
-                    this._writeDrainMetrics.maxWriteBytes = chunkSize;
-                }
-                if (this._writeDrainMetrics.minWriteBytes === 0 || chunkSize < this._writeDrainMetrics.minWriteBytes) {
-                    this._writeDrainMetrics.minWriteBytes = chunkSize;
-                }
-            }
+            if (recordMetrics) { this._recordSingleChunkWriteMetric(chunkSize); }
             try {
                 await /** @type {FileSystemWritableFileStream} */ (this._writable).write(chunk);
             } catch (error) {
-                if (!this._isClosingWritableStreamError(error)) {
+                if (this._detachGeneration !== expectedDetachGeneration || !this._isClosingWritableStreamError(error)) {
                     throw error;
                 }
                 this._writable = null;
-                await this._reopenWritableAtActiveSegmentOffset();
-                if (this._writable === null) {
+                await this._reopenWritableAtActiveSegmentOffset(expectedDetachGeneration);
+                if (this._writable === null || this._detachGeneration !== expectedDetachGeneration) {
                     throw error;
                 }
                 await /** @type {FileSystemWritableFileStream} */ (this._writable).write(chunk);
             }
+            if (this._detachGeneration !== expectedDetachGeneration) { return; }
             const currentActiveSegment = this._getActiveSegmentState();
             if (currentActiveSegment !== null) {
                 this._advancePersistedContent(currentActiveSegment, chunkSize);

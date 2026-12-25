@@ -17,6 +17,7 @@
 
 import {describe, expect, test, vi} from 'vitest';
 import {Backend} from '../ext/js/background/backend.js';
+import {DictionaryDatabaseProxy} from '../ext/js/background/offscreen-proxy.js';
 
 const messageSender = /** @type {chrome.runtime.MessageSender} */ (/** @type {unknown} */ ({}));
 
@@ -654,5 +655,128 @@ describe('Backend lookup refresh gating', () => {
 
         expect(deleteDictionary).toHaveBeenCalledOnce();
         expect(refreshDictionaryDatabaseAfterUpdate).toHaveBeenCalledOnce();
+    });
+
+    test('import-mode exit ensures non-proxy databases are prepared before adopting connection', async () => {
+        const ensureReady = vi.fn().mockResolvedValue(void 0);
+        const refreshAfterUpdate = vi.fn().mockResolvedValue(void 0);
+        const backend = /** @type {Backend} */ (/** @type {unknown} */ (Object.create(Backend.prototype)));
+        Reflect.set(backend, '_dictionaryImportModeActive', true);
+        Reflect.set(backend, '_dictionaryImportOwners', new Set(['owner-1']));
+        Reflect.set(backend, '_setDictionaryImportModePromise', null);
+        Reflect.set(backend, '_deferredDictionaryRefreshDuringImport', false);
+        Reflect.set(backend, '_pendingDatabaseUpdatedNotifications', [{type: 'dictionary', cause: 'import'}]);
+        Reflect.set(backend, '_databaseUpdatedNotificationGeneration', 1);
+        Reflect.set(backend, '_dictionaryCacheInvalidationGeneration', 0);
+        Reflect.set(backend, '_dictionaryCacheInvalidationCompletedGeneration', 0);
+        Reflect.set(backend, '_dictionaryDatabase', {adoptCurrentConnectionAfterImport: vi.fn().mockResolvedValue(void 0)});
+        Reflect.set(backend, '_ensureDictionaryDatabaseReady', ensureReady);
+        Reflect.set(backend, '_refreshDictionaryDatabaseAfterUpdate', refreshAfterUpdate);
+        Reflect.set(backend, '_sendApplicationDatabaseUpdated', vi.fn());
+        Reflect.set(backend, '_clearDictionaryRefreshRetry', vi.fn());
+        Reflect.set(backend, '_setTermContentOptimizationHold', vi.fn());
+
+        await Backend.prototype._setDictionaryImportMode.call(backend, false, 'owner-1');
+        expect(ensureReady).toHaveBeenCalledOnce();
+        expect(refreshAfterUpdate).toHaveBeenCalledWith({reuseActiveImportConnection: true});
+
+        // An unprepared DictionaryDatabaseProxy still calls _ensureDictionaryDatabaseReady so
+        // runtime diagnostics / fallback-storage state are populated.
+        const coldProxyEnsureReady = vi.fn().mockResolvedValue(void 0);
+        const coldProxyRefreshAfterUpdate = vi.fn().mockResolvedValue(void 0);
+        const coldProxyDb = new DictionaryDatabaseProxy(/** @type {never} */ ({}));
+        Reflect.set(backend, '_dictionaryImportModeActive', true);
+        Reflect.set(backend, '_dictionaryImportOwners', new Set(['owner-2']));
+        Reflect.set(backend, '_pendingDatabaseUpdatedNotifications', [{type: 'dictionary', cause: 'import'}]);
+        Reflect.set(backend, '_dictionaryDatabase', coldProxyDb);
+        Reflect.set(backend, '_ensureDictionaryDatabaseReady', coldProxyEnsureReady);
+        Reflect.set(backend, '_refreshDictionaryDatabaseAfterUpdate', coldProxyRefreshAfterUpdate);
+
+        await Backend.prototype._setDictionaryImportMode.call(backend, false, 'owner-2');
+        expect(coldProxyEnsureReady).toHaveBeenCalledOnce();
+        expect(coldProxyRefreshAfterUpdate).toHaveBeenCalledWith({reuseActiveImportConnection: true});
+
+        // A prepared DictionaryDatabaseProxy skips redundant pre-adoption prepare IPCs on import-only exit.
+        const proxyEnsureReady = vi.fn().mockResolvedValue(void 0);
+        const proxyRefreshAfterUpdate = vi.fn().mockResolvedValue(void 0);
+        const proxyDb = new DictionaryDatabaseProxy(/** @type {never} */ ({}));
+        Reflect.set(proxyDb, '_isPrepared', true);
+        Reflect.set(backend, '_dictionaryImportModeActive', true);
+        Reflect.set(backend, '_dictionaryImportOwners', new Set(['owner-3']));
+        Reflect.set(backend, '_pendingDatabaseUpdatedNotifications', [{type: 'dictionary', cause: 'import'}]);
+        Reflect.set(backend, '_dictionaryDatabase', proxyDb);
+        Reflect.set(backend, '_ensureDictionaryDatabaseReady', proxyEnsureReady);
+        Reflect.set(backend, '_refreshDictionaryDatabaseAfterUpdate', proxyRefreshAfterUpdate);
+
+        await Backend.prototype._setDictionaryImportMode.call(backend, false, 'owner-3');
+        expect(proxyEnsureReady).not.toHaveBeenCalled();
+        expect(proxyRefreshAfterUpdate).toHaveBeenCalledWith({reuseActiveImportConnection: true});
+    });
+
+    test('releases leaked ownerId optimization hold when anonymous retry succeeds after failed import-mode exit refresh', async () => {
+        const backend = /** @type {Backend} */ (/** @type {unknown} */ (Object.create(Backend.prototype)));
+        Reflect.set(backend, '_dictionaryImportModeActive', true);
+        Reflect.set(backend, '_dictionaryImportOwners', new Set(['owner-fail']));
+        Reflect.set(backend, '_ownedDictionaryImports', new Map());
+        Reflect.set(backend, '_termContentOptimizationHolds', new Set(['owner-fail']));
+        Reflect.set(backend, '_pendingOptimizationHoldReleases', new Set());
+        Reflect.set(backend, '_setDictionaryImportModePromise', null);
+        Reflect.set(backend, '_deferredDictionaryRefreshDuringImport', true);
+        Reflect.set(backend, '_pendingDatabaseUpdatedNotifications', [{type: 'dictionary', cause: 'import'}]);
+        Reflect.set(backend, '_databaseUpdatedNotificationGeneration', 1);
+        Reflect.set(backend, '_dictionaryCacheInvalidationGeneration', 0);
+        Reflect.set(backend, '_dictionaryCacheInvalidationCompletedGeneration', 0);
+        Reflect.set(backend, '_dictionaryDatabase', {});
+        Reflect.set(backend, '_ensureDictionaryDatabaseReady', vi.fn().mockResolvedValue(void 0));
+        const refreshAfterUpdate = vi.fn()
+            .mockRejectedValueOnce(new Error('transient refresh failure'))
+            .mockResolvedValueOnce(void 0);
+        Reflect.set(backend, '_refreshDictionaryDatabaseAfterUpdate', refreshAfterUpdate);
+        Reflect.set(backend, '_sendApplicationDatabaseUpdated', vi.fn());
+        Reflect.set(backend, '_clearDictionaryRefreshRetry', vi.fn());
+        Reflect.set(backend, '_scheduleDictionaryRefreshRetry', vi.fn());
+        Reflect.set(backend, '_syncTermContentOptimizationState', vi.fn());
+        Reflect.set(backend, '_clearTextParseCache', vi.fn());
+
+        await expect(Backend.prototype._setDictionaryImportMode.call(backend, false, 'owner-fail', false))
+            .rejects.toThrow('transient refresh failure');
+        expect(Reflect.get(backend, '_termContentOptimizationHolds').has('owner-fail')).toBe(true);
+
+        // Anonymous retry (as invoked by _scheduleDictionaryRefreshRetry / _flushPendingDictionaryRefreshBeforeLookup)
+        // must drain the deferred owner-fail hold release once refresh succeeds.
+        await Backend.prototype._setDictionaryImportMode.call(backend, false);
+        expect(Reflect.get(backend, '_termContentOptimizationHolds').has('owner-fail')).toBe(false);
+        expect(Reflect.get(backend, '_termContentOptimizationHolds').size).toBe(0);
+    });
+
+    test('recomputes reuseActiveImportConnection after awaiting _ensureDictionaryDatabaseReady when a delete arrives mid-exit', async () => {
+        const backend = /** @type {Backend} */ (/** @type {unknown} */ (Object.create(Backend.prototype)));
+        Reflect.set(backend, '_dictionaryImportModeActive', true);
+        Reflect.set(backend, '_dictionaryImportOwners', new Set(['owner-race']));
+        Reflect.set(backend, '_ownedDictionaryImports', new Map());
+        Reflect.set(backend, '_termContentOptimizationHolds', new Set());
+        Reflect.set(backend, '_pendingOptimizationHoldReleases', new Set());
+        Reflect.set(backend, '_setDictionaryImportModePromise', null);
+        Reflect.set(backend, '_deferredDictionaryRefreshDuringImport', true);
+        Reflect.set(backend, '_pendingDatabaseUpdatedNotifications', [{type: 'dictionary', cause: 'import'}]);
+        Reflect.set(backend, '_databaseUpdatedNotificationGeneration', 1);
+        Reflect.set(backend, '_dictionaryCacheInvalidationGeneration', 0);
+        Reflect.set(backend, '_dictionaryCacheInvalidationCompletedGeneration', 0);
+        Reflect.set(backend, '_dictionaryDatabase', {});
+        Reflect.set(backend, '_ensureDictionaryDatabaseReady', vi.fn(async () => {
+            // Simulate a concurrent delete arriving while _ensureDictionaryDatabaseReady is awaiting.
+            Reflect.set(backend, '_pendingDatabaseUpdatedNotifications', [{type: 'dictionary', cause: 'delete'}]);
+            Reflect.set(backend, '_databaseUpdatedNotificationGeneration', 2);
+        }));
+        const refreshAfterUpdate = vi.fn().mockResolvedValue(void 0);
+        Reflect.set(backend, '_refreshDictionaryDatabaseAfterUpdate', refreshAfterUpdate);
+        Reflect.set(backend, '_sendApplicationDatabaseUpdated', vi.fn());
+        Reflect.set(backend, '_clearDictionaryRefreshRetry', vi.fn());
+        Reflect.set(backend, '_scheduleDictionaryRefreshRetry', vi.fn());
+        Reflect.set(backend, '_syncTermContentOptimizationState', vi.fn());
+        Reflect.set(backend, '_clearTextParseCache', vi.fn());
+
+        await Backend.prototype._setDictionaryImportMode.call(backend, false, 'owner-race', false);
+        expect(refreshAfterUpdate).toHaveBeenCalledWith({reuseActiveImportConnection: false});
     });
 });

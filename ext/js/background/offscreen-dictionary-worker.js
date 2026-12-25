@@ -51,6 +51,8 @@ export class OffscreenDictionaryWorkerHandler {
         this._databaseSuspended = false;
         /** @type {DictionaryImporterMediaLoader} */
         this._mediaLoader = new DictionaryImporterMediaLoader();
+        /** @type {MessagePort|null} */
+        this._directLookupPort = null;
         /** @type {Promise<void>} */
         this._requestQueue = Promise.resolve();
         /** @type {Set<Promise<void>>} */
@@ -113,6 +115,12 @@ export class OffscreenDictionaryWorkerHandler {
             if (!this._dictionaryDatabase.isPrepared()) {
                 await this._dictionaryDatabase.prepare();
             }
+            if (this._databaseSuspended) {
+                if (this._dictionaryDatabase.isPrepared()) {
+                    await this._dictionaryDatabase.close();
+                }
+                throw new Error('Dictionary database access is suspended while import is in progress');
+            }
             this._translator.prepare();
             this._databaseReady = true;
             if (this._dictionaryDatabase.hasCommittedDictionaries?.() === false) {
@@ -171,8 +179,9 @@ export class OffscreenDictionaryWorkerHandler {
 
     /**
      * @param {MessageEvent<WorkerRequest|WorkerOptimizationNotification>} event
+     * @param {MessagePort|null} [replyPort=null]
      */
-    _onMessage(event) {
+    _onMessage(event, replyPort = null) {
         if (event.data.id === termContentOptimizationNotificationId) {
             try {
                 this._applyTermContentOptimizationState(event.data.optimizationState);
@@ -183,11 +192,22 @@ export class OffscreenDictionaryWorkerHandler {
         }
         const request = /** @type {MessageEvent<WorkerRequest>} */ (event);
         const action = request.data.action;
+        const postReply = (/** @type {unknown} */ payload) => {
+            if (replyPort !== null) {
+                try {
+                    replyPort.postMessage(payload);
+                } catch (_) {
+                    // Direct lookup port may have closed.
+                }
+            } else {
+                self.postMessage(payload);
+            }
+        };
         const policy = getDictionaryRuntimeActionPolicy(action);
         if (policy.concurrency === 'observation') {
             // Bypass foreground admissions and control-state reconciliation.
             // The snapshot itself checks whether a transition is in flight.
-            void this._onMessageAsync(request).catch((error) => log.error(error));
+            void this._onMessageAsync(request, () => {}, replyPort).catch((error) => log.error(error));
             return;
         }
         this._applyTermContentOptimizationState(/** @type {import('offscreen').TermContentOptimizationState|undefined} */ (
@@ -197,7 +217,7 @@ export class OffscreenDictionaryWorkerHandler {
             const releaseMaintenanceAdmission = request.data.params?.lookupOnly === true ?
                 () => {} :
                 this._termContentIdleScheduler.foregroundStarted();
-            void this._onMessageAsync(request, releaseMaintenanceAdmission).catch((error) => {
+            void this._onMessageAsync(request, releaseMaintenanceAdmission, replyPort).catch((error) => {
                 releaseMaintenanceAdmission();
                 log.error(error);
             });
@@ -218,7 +238,7 @@ export class OffscreenDictionaryWorkerHandler {
                     this._postImportError(port, error);
                     port.close();
                 }
-                self.postMessage({id: request.data.id, error: ExtensionError.serialize(error)});
+                postReply({id: request.data.id, error: ExtensionError.serialize(error)});
                 return;
             }
             ++this._queuedImportRequestCount;
@@ -229,7 +249,7 @@ export class OffscreenDictionaryWorkerHandler {
         ) {
             releaseMaintenanceAdmission();
             const id = request.data.id;
-            self.postMessage({
+            postReply({
                 id,
                 error: ExtensionError.serialize(createDictionaryImportBusyError(action)),
             });
@@ -240,7 +260,7 @@ export class OffscreenDictionaryWorkerHandler {
             (this._queuedImportRequestCount > 0 || this._activeImportAbortController !== null)
         ) {
             releaseMaintenanceAdmission();
-            self.postMessage({
+            postReply({
                 id: request.data.id,
                 error: ExtensionError.serialize(createDictionaryImportBusyError(action)),
             });
@@ -251,7 +271,7 @@ export class OffscreenDictionaryWorkerHandler {
             this._queuedExclusiveRequestCount === 0 &&
             this._activeImportAbortController === null
         ) {
-            this._startConcurrentLookup(request, releaseMaintenanceAdmission);
+            this._startConcurrentLookup(request, releaseMaintenanceAdmission, replyPort);
             return;
         }
         if (policy.concurrency === 'lookup') {
@@ -261,7 +281,7 @@ export class OffscreenDictionaryWorkerHandler {
             // fan out and a later mutation will wait for the active read set.
             this._requestQueue = this._requestQueue
                 .then(() => {
-                    this._startConcurrentLookup(request, releaseMaintenanceAdmission);
+                    this._startConcurrentLookup(request, releaseMaintenanceAdmission, replyPort);
                 })
                 .catch((error) => {
                     releaseMaintenanceAdmission();
@@ -276,7 +296,7 @@ export class OffscreenDictionaryWorkerHandler {
                 if (activeLookupPromises.length > 0) {
                     await Promise.allSettled(activeLookupPromises);
                 }
-                await this._onMessageAsync(request, releaseMaintenanceAdmission);
+                await this._onMessageAsync(request, releaseMaintenanceAdmission, replyPort);
             })
             .catch((error) => {
                 releaseMaintenanceAdmission();
@@ -290,10 +310,11 @@ export class OffscreenDictionaryWorkerHandler {
     /**
      * @param {MessageEvent<WorkerRequest>} event
      * @param {() => void} releaseMaintenanceAdmission
+     * @param {MessagePort|null} [replyPort=null]
      * @returns {void}
      */
-    _startConcurrentLookup(event, releaseMaintenanceAdmission) {
-        const lookupPromise = this._onMessageAsync(event, releaseMaintenanceAdmission);
+    _startConcurrentLookup(event, releaseMaintenanceAdmission, replyPort = null) {
+        const lookupPromise = this._onMessageAsync(event, releaseMaintenanceAdmission, replyPort);
         this._activeConcurrentLookupPromises.add(lookupPromise);
         void lookupPromise
             .catch((error) => {
@@ -307,8 +328,9 @@ export class OffscreenDictionaryWorkerHandler {
     /**
      * @param {MessageEvent<WorkerRequest>} event
      * @param {() => void} releaseMaintenanceAdmission
+     * @param {MessagePort|null} [replyPort=null]
      */
-    async _onMessageAsync(event, releaseMaintenanceAdmission = () => {}) {
+    async _onMessageAsync(event, releaseMaintenanceAdmission = () => {}, replyPort = null) {
         const {id, action, params} = event.data;
         /** @type {WorkerResponse} */
         const response = {id};
@@ -318,12 +340,24 @@ export class OffscreenDictionaryWorkerHandler {
             response.error = ExtensionError.serialize(e);
         }
         try {
-            try {
-                self.postMessage(response);
-            } catch (error) {
-                // Retry only delivery, never the action: a mutation may already
-                // have committed. A second transport failure reaches the owner.
-                self.postMessage({id, error: this._serializeTransportSafeError(error)});
+            if (replyPort !== null) {
+                try {
+                    replyPort.postMessage(response);
+                } catch (error) {
+                    try {
+                        replyPort.postMessage({id, error: this._serializeTransportSafeError(error)});
+                    } catch (_) {
+                        // Direct lookup port may have closed.
+                    }
+                }
+            } else {
+                try {
+                    self.postMessage(response);
+                } catch (error) {
+                    // Retry only delivery, never the action: a mutation may already
+                    // have committed. A second transport failure reaches the owner.
+                    self.postMessage({id, error: this._serializeTransportSafeError(error)});
+                }
             }
         } finally {
             releaseMaintenanceAdmission();
@@ -518,7 +552,13 @@ export class OffscreenDictionaryWorkerHandler {
         // A stale worker receipt cannot authorize an operation still owned here.
         // In particular, do not reconcile its uncommitted summary during import.
         if (operation && ['queued', 'running'].includes(operation.status.state)) { return unknown; }
-        if (!/^[0-9]{13}:[a-zA-Z0-9_-]{1,64}$/.test(operationId) || this._databaseSuspended) { return unknown; }
+        if (
+            !/^[0-9]{13}:[a-zA-Z0-9_-]{1,64}$/.test(operationId) ||
+            this._databaseSuspended ||
+            this._queuedExclusiveRequestCount > 0 ||
+            this._queuedImportRequestCount > 0 ||
+            this._activeImportAbortController !== null
+        ) { return unknown; }
         try {
             await this._ensureDatabasePrepared();
             const receipt = this._dictionaryDatabase.getPublishedDictionaryImport(operationId);
@@ -625,6 +665,11 @@ export class OffscreenDictionaryWorkerHandler {
                 this._activeImportAbortController = null;
             }
             try {
+                port.postMessage({type: 'end'});
+            } catch (_) {
+                // Ignore end-sentinel failures on dead import response ports.
+            }
+            try {
                 port.close();
             } catch (_) {
                 // Ignore close failures for dead import response ports.
@@ -663,6 +708,9 @@ export class OffscreenDictionaryWorkerHandler {
                 if (suspended) {
                     this._databaseSuspended = true;
                     await this._joinTermContentOptimization();
+                    if (this._prepareDatabasePromise !== null) {
+                        try { await this._prepareDatabasePromise; } catch (_) { /* Suspension wins over in-flight open. */ }
+                    }
                     this._databaseReady = false;
                     if (this._dictionaryDatabase.isPrepared()) {
                         await this._dictionaryDatabase.close();
@@ -763,12 +811,12 @@ export class OffscreenDictionaryWorkerHandler {
                     /** @type {string[]} */ (params.dictionaryNames ?? []),
                 );
             case 'databasePurgeOffscreen':
-                await this._joinTermContentOptimization();
                 // Join an existing open attempt, but do not require a damaged
                 // database to open successfully before the user can reset it.
                 if (this._prepareDatabasePromise !== null) {
                     try { await this._prepareDatabasePromise; } catch (_) { /* Explicit reset recovers failed opens. */ }
                 }
+                await this._joinTermContentOptimization();
                 this._databaseReady = false;
                 try {
                     return await this._dictionaryDatabase.purge();
@@ -776,6 +824,9 @@ export class OffscreenDictionaryWorkerHandler {
                     this._translator.clearDatabaseCaches();
                 }
             case 'databaseRefreshOffscreen':
+                if (this._prepareDatabasePromise !== null) {
+                    try { await this._prepareDatabasePromise; } catch (_) { /* Refresh recovers failed opens. */ }
+                }
                 await this._joinTermContentOptimization();
                 this._databaseReady = false;
                 if (this._dictionaryDatabase.isPrepared()) {
@@ -882,6 +933,66 @@ export class OffscreenDictionaryWorkerHandler {
                 await this._ensureDatabasePrepared();
                 if (ports.length > 0) {
                     await this._dictionaryDatabase.connectToDatabaseWorker(ports[0], () => this._termContentIdleScheduler.foregroundStarted());
+                }
+                return;
+            case 'connectDirectLookupPort':
+                if (ports.length > 0) {
+                    const directPort = ports[0];
+                    if (this._directLookupPort !== null && this._directLookupPort !== directPort) {
+                        this._directLookupPort.onmessage = null;
+                        this._directLookupPort.onmessageerror = null;
+                        try {
+                            this._directLookupPort.close();
+                        } catch (_) {
+                            // NOP
+                        }
+                    }
+                    this._directLookupPort = directPort;
+                    directPort.onmessage = (/** @type {MessageEvent<WorkerRequest>} */ portEvent) => {
+                        const data = portEvent.data;
+                        if (
+                            typeof data !== 'object' ||
+                            data === null ||
+                            Array.isArray(data) ||
+                            typeof data.id !== 'number' ||
+                            !Number.isSafeInteger(data.id)
+                        ) { return; }
+                        if (data.action !== 'findTermsStructuredOffscreen') {
+                            try {
+                                directPort.postMessage({
+                                    id: data.id,
+                                    error: ExtensionError.serialize(new Error(`Unsupported direct lookup action: ${String(data.action)}`)),
+                                });
+                            } catch (_) {
+                                // NOP
+                            }
+                            return;
+                        }
+                        try {
+                            directPort.postMessage({id: data.id, accepted: true});
+                        } catch (_) {
+                            return;
+                        }
+                        this._onMessage(portEvent, directPort);
+                    };
+                    directPort.onmessageerror = (/** @type {MessageEvent<WorkerRequest>} */ portEvent) => {
+                        this._onMessageError(portEvent);
+                        try {
+                            directPort.postMessage({directLookupClosed: true});
+                        } catch {
+                            // NOP
+                        }
+                        if (this._directLookupPort === directPort) {
+                            this._directLookupPort = null;
+                        }
+                        directPort.onmessage = null;
+                        directPort.onmessageerror = null;
+                        try {
+                            directPort.close();
+                        } catch {
+                            // NOP
+                        }
+                    };
                 }
                 return;
             default:

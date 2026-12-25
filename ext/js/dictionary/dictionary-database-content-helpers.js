@@ -210,7 +210,7 @@ export async function inflateZipMediaContent(bytes, compressionMethod, uncompres
             if (typeof DecompressionStream === 'undefined') {
                 throw new Error('DecompressionStream is unavailable for compressed media content');
             }
-            if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
+            if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength < 0) {
                 throw new RangeError(`Invalid compressed media output length: ${String(uncompressedLength)}`);
             }
             const blobBytes = /** @type {BlobPart} */ (bytes);

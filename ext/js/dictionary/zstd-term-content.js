@@ -57,7 +57,7 @@ const COMPRESSION_WORKER_COUNT = 4;
 const COMPRESSION_WORKER_READY_TIMEOUT_MS = 30_000;
 const COMPRESSION_JOB_TIMEOUT_MS = 60_000;
 const JMDICT_COMPRESSION_LEVEL = 1;
-const GENERIC_COMPRESSION_LEVEL = -1;
+const GENERIC_COMPRESSION_LEVEL = 1;
 const MIN_PARALLEL_SPAN_BYTES = 384 * 1024;
 const MIN_PARALLEL_SPAN_BYTES_LOW_CORE = 768 * 1024;
 const EMPTY_COMPRESSION_DICTIONARY = new Uint8Array(0);
@@ -71,6 +71,7 @@ const EMPTY_COMPRESSION_DICTIONARY = new Uint8Array(0);
  *   blockUncompressedLengths: Uint32Array,
  *   blockStartIndexes: Uint32Array,
  *   uniqueLengths: Uint32Array,
+ *   uniqueRawLengths?: Uint32Array,
  *   uniqueHash1s?: Uint32Array,
  *   uniqueHash2s?: Uint32Array,
  *   uncompressedBytes: number,
@@ -78,6 +79,8 @@ const EMPTY_COMPRESSION_DICTIONARY = new Uint8Array(0);
  *   packMs: number,
  *   compressMs: number,
  *   envelopeMs: number,
+ *   columnarBlocks?: boolean,
+ *   recordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields,
  * }} PrecompressedTermContentBlocks
  */
 
@@ -250,7 +253,13 @@ export class TermContentCompressionPool {
         let packingFailure = noFailure;
         try {
             for (let index = 0; index < blockLengths.length; ++index) {
-                const content = createOwnedCompressionBlock(createBlock, index, blockLengths[index]);
+                let content;
+                try {
+                    content = createOwnedCompressionBlock(createBlock, index, blockLengths[index]);
+                } catch (error) {
+                    if (error instanceof Error) { callerFactoryErrors.add(error); }
+                    throw error;
+                }
                 const job = this._dispatch(
                     index % workerCount,
                     {content, dictName, wrap: true, compressionExperiments},
@@ -875,6 +884,9 @@ export async function compressWrappedTermContentZstdBlocks(blockLengths, createB
             try {
                 return await pool.compressWrappedBlocks(blockLengths, createBlock, dictName, options);
             } catch (error) {
+                if (error instanceof Error && callerFactoryErrors.has(error)) {
+                    throw error;
+                }
                 log.warn(new Error(`Parallel packed term content compression failed; caller repack required: ${error}`));
                 discardCompressionPool(pool);
                 throw error;
@@ -1007,6 +1019,13 @@ export function beginCompressWrappedTermContentZstdSpansBatch(
     /** @type {TermContentCompressionPool|null} */
     let pool = null;
     const operation = (async () => {
+        if (typeof SharedArrayBuffer !== 'function' || !(source.buffer instanceof SharedArrayBuffer)) {
+            throw new TypeError('Parallel span compression requires shared source bytes');
+        }
+        validateTermContentCompressionBlockPlan(sourceOffsets, sourceLengths, blockStartIndexes, blockLengths);
+        if (dictName !== 'jmdict' && options.experimentalGenericSpanCompression === false) {
+            throw new Error('Term content zstd dictionary is unavailable');
+        }
         pool = await initializeCompressionPool();
         if (pool === null || pool.failed) {
             throw new Error('Parallel span compression is unavailable');
@@ -1030,6 +1049,9 @@ export function beginCompressWrappedTermContentZstdSpansBatch(
     void completion.catch(() => {});
     return {sourceConsumed, completion};
 }
+
+/** @type {WeakSet<Error>} */
+const callerFactoryErrors = new WeakSet();
 
 /**
  * A failed batch owns only the pool which accepted its jobs. Other batches
@@ -1237,6 +1259,26 @@ export function compressWrappedTermContentZstdSpans(source, sourceOffsets, sourc
 }
 
 /**
+ * Validates availability and resolves the Zstd context, dictionary, and
+ * compression level for wrapped term-content span compression.
+ * @param {string|null} dictName
+ * @param {import('dictionary-importer').ImportExperiments} options
+ * @param {number|undefined} compressionLevel
+ * @returns {{context: number, dictionary: Uint8Array, level: number}}
+ * @throws {Error} If the dictionary is unavailable.
+ */
+function resolveWrappedSpanCompressionConfig(dictName, options, compressionLevel) {
+    if (!isInitialized || cctx === null || (dictName === 'jmdict' && jmdictDict === null) || (dictName !== 'jmdict' && options.experimentalGenericSpanCompression === false)) {
+        throw new Error('Term content zstd dictionary is unavailable');
+    }
+    const level = typeof compressionLevel === 'number' && Number.isInteger(compressionLevel) ?
+        compressionLevel :
+        (dictName === 'jmdict' ? JMDICT_COMPRESSION_LEVEL : GENERIC_COMPRESSION_LEVEL);
+    const dictionary = dictName === 'jmdict' && jmdictDict !== null ? jmdictDict : EMPTY_COMPRESSION_DICTIONARY;
+    return {context: cctx, dictionary, level};
+}
+
+/**
  * Copies span bytes into retained Zstd memory so the shared parser source can
  * be released before compression completes.
  * @param {Uint8Array} source
@@ -1245,22 +1287,21 @@ export function compressWrappedTermContentZstdSpans(source, sourceOffsets, sourc
  * @param {number} contentBytes
  * @param {string|null} dictName
  * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @param {number} [compressionLevel]
  * @returns {ReturnType<typeof prepareSpanCompression>}
  * @throws {Error} If the dictionary is unavailable or a span is invalid.
  */
-export function prepareWrappedTermContentZstdSpans(source, sourceOffsets, sourceLengths, contentBytes, dictName, options = {}) {
-    if (!isInitialized || cctx === null || (dictName === 'jmdict' && jmdictDict === null) || (dictName !== 'jmdict' && options.experimentalGenericSpanCompression === false)) {
-        throw new Error('Term content zstd dictionary is unavailable');
-    }
+export function prepareWrappedTermContentZstdSpans(source, sourceOffsets, sourceLengths, contentBytes, dictName, options = {}, compressionLevel = void 0) {
+    const {context, dictionary, level} = resolveWrappedSpanCompressionConfig(dictName, options, compressionLevel);
     return prepareSpanCompression(
-        cctx,
+        context,
         source,
         sourceOffsets,
         sourceLengths,
         contentBytes,
-        dictName === 'jmdict' && jmdictDict !== null ? jmdictDict : EMPTY_COMPRESSION_DICTIONARY,
+        dictionary,
         TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
-        dictName === 'jmdict' ? JMDICT_COMPRESSION_LEVEL : GENERIC_COMPRESSION_LEVEL,
+        level,
         true,
     );
 }
@@ -1273,22 +1314,21 @@ export function prepareWrappedTermContentZstdSpans(source, sourceOffsets, source
  * @param {Uint32Array} blockLengths
  * @param {string|null} dictName
  * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @param {number} [compressionLevel]
  * @returns {ReturnType<typeof prepareBatchSpanCompression>}
  * @throws {Error} If the dictionary is unavailable or a span is invalid.
  */
-export function prepareWrappedTermContentZstdSpansBatch(source, sourceOffsets, sourceLengths, blockLengths, dictName, options = {}) {
-    if (!isInitialized || cctx === null || (dictName === 'jmdict' && jmdictDict === null) || (dictName !== 'jmdict' && options.experimentalGenericSpanCompression === false)) {
-        throw new Error('Term content zstd dictionary is unavailable');
-    }
+export function prepareWrappedTermContentZstdSpansBatch(source, sourceOffsets, sourceLengths, blockLengths, dictName, options = {}, compressionLevel = void 0) {
+    const {context, dictionary, level} = resolveWrappedSpanCompressionConfig(dictName, options, compressionLevel);
     return prepareBatchSpanCompression(
-        cctx,
+        context,
         source,
         sourceOffsets,
         sourceLengths,
         blockLengths,
-        dictName === 'jmdict' && jmdictDict !== null ? jmdictDict : EMPTY_COMPRESSION_DICTIONARY,
+        dictionary,
         TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
-        dictName === 'jmdict' ? JMDICT_COMPRESSION_LEVEL : GENERIC_COMPRESSION_LEVEL,
+        level,
         true,
     );
 }

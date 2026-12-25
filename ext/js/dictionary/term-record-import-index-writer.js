@@ -133,8 +133,9 @@ export class SyncImportIndexWriter {
     /**
      * The caller retains the immutable chunk bytes until the write settles.
      * @param {Uint8Array[]} chunks
+     * @param {boolean} [allowYield=true]
      */
-    async writeChunks(chunks) {
+    async writeChunks(chunks, allowYield = true) {
         if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
         const ownedChunks = [...chunks];
         let total = 0;
@@ -146,7 +147,7 @@ export class SyncImportIndexWriter {
         await this._enqueue(async () => {
             this._validateWriteLength(total);
             if (ownedChunks.length === 1) {
-                await this._writeBytes(ownedChunks[0]);
+                await this._writeBytes(ownedChunks[0], allowYield);
                 return;
             }
             if (total === 0) { return; }
@@ -164,7 +165,7 @@ export class SyncImportIndexWriter {
                 if (first.byteLength - sourceOffset >= length) {
                     // The queued chunks own these bytes until the batch finishes.
                     // Keep each OPFS request the same size as a coalesced write.
-                    await this._writeBytes(first.subarray(sourceOffset, sourceOffset + length));
+                    await this._writeBytes(first.subarray(sourceOffset, sourceOffset + length), allowYield);
                     sourceOffset += length;
                 } else {
                     scratch ??= new Uint8Array(Math.min(MAX_WRITE_BYTES, total));
@@ -180,12 +181,63 @@ export class SyncImportIndexWriter {
                             sourceOffset = 0;
                         }
                     }
-                    await this._writeBytes(scratch.subarray(0, length));
+                    await this._writeBytes(scratch.subarray(0, length), allowYield);
                 }
                 completed += length;
-                if (completed < total) { await this._yieldIfNeeded(); }
+                if (allowYield && completed < total) { await this._yieldIfNeeded(); }
             }
-        });
+        }, allowYield);
+    }
+
+    /**
+     * Writes the finalized header at offset 0, flushes, and closes the handle in
+     * a single queued step to avoid redundant async handoffs during finalization.
+     * @param {Uint8Array} header
+     * @returns {Promise<void>}
+     */
+    async finalizeWithHeader(header) {
+        if (!(header instanceof Uint8Array)) { throw new TypeError('Import index header requires Uint8Array'); }
+        if (this._closePromise !== null) {
+            await this._closePromise;
+            if (this._aborted) {
+                const error = new Error('Import index writer was aborted');
+                error.name = 'AbortError';
+                throw error;
+            }
+            throw new Error('Import index writer is closed');
+        }
+        this._closing = true;
+        this._closePromise = (async () => {
+            await this._queue;
+            this._closeYieldChannel();
+            const errors = this._failure === null ? [] : [this._failure];
+            if (!this._aborted && errors.length === 0) {
+                try {
+                    this._position = 0;
+                    await this._writeBytes(header, false);
+                    this._access.flush();
+                } catch (error) {
+                    errors.push(toError(error));
+                }
+            }
+            try {
+                this._access.close();
+            } catch (error) {
+                errors.push(toError(error));
+            }
+            if (errors.length > 0) {
+                this._failure = errors.length === 1 ?
+                    errors[0] :
+                    new AggregateError(errors, 'Failed to finalize import index writer');
+                throw this._failure;
+            }
+        })();
+        await this._closePromise;
+        if (this._aborted) {
+            const error = new Error('Import index writer was aborted');
+            error.name = 'AbortError';
+            throw error;
+        }
     }
 
     /** Flushes any buffered bytes written so far without closing the handle. */
@@ -265,9 +317,10 @@ export class SyncImportIndexWriter {
 
     /**
      * @param {() => void|Promise<void>} operation
+     * @param {boolean} [allowYield=true]
      * @returns {Promise<void>}
      */
-    _enqueue(operation) {
+    _enqueue(operation, allowYield = true) {
         if (this._failure !== null) { return Promise.reject(this._failure); }
         if (this._closing) { return Promise.reject(new Error('Import index writer is closed')); }
         const promise = this._queue.then(async () => {
@@ -279,7 +332,7 @@ export class SyncImportIndexWriter {
                 // short writes still yields instead of starving other tasks.
                 this._workStartedAt = safePerformance.now();
                 await operation();
-                await this._yieldIfNeeded();
+                if (allowYield) { await this._yieldIfNeeded(); }
             } catch (error) {
                 this._failure = toError(error);
                 throw this._failure;
@@ -289,8 +342,11 @@ export class SyncImportIndexWriter {
         return promise;
     }
 
-    /** @param {Uint8Array} bytes */
-    async _writeBytes(bytes) {
+    /**
+     * @param {Uint8Array} bytes
+     * @param {boolean} [allowYield=true]
+     */
+    async _writeBytes(bytes, allowYield = true) {
         this._validateWriteLength(bytes.byteLength);
         for (let offset = 0; offset < bytes.byteLength;) {
             const view = bytes.subarray(offset, Math.min(bytes.byteLength, offset + MAX_WRITE_BYTES));
@@ -307,7 +363,7 @@ export class SyncImportIndexWriter {
                 this._access.flush();
                 this._unflushedBytes = 0;
             }
-            if (offset < bytes.byteLength) { await this._yieldIfNeeded(); }
+            if (allowYield && offset < bytes.byteLength) { await this._yieldIfNeeded(); }
         }
     }
 

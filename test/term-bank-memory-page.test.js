@@ -62,7 +62,7 @@ uint32_t growth_pages(void) { return mock_growth_pages; }
     const module = await WebAssembly.compile(readFileSync(outputPath));
     expect(WebAssembly.Module.imports(module)).toEqual([]);
     wasm = /** @type {Exports} */ (/** @type {unknown} */ ((await WebAssembly.instantiate(module)).exports));
-});
+}, 60_000);
 
 afterAll(() => {
     if (!outputDirectory || !existsSync(outputDirectory)) { return; }
