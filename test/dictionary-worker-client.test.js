@@ -65,6 +65,7 @@ describe('dictionary runtime action policies', () => {
         expect([...dictionaryRuntimeActionNames].sort()).toEqual([
             'cancelDictionaryImportOffscreen',
             'clearDatabaseCachesOffscreen',
+            'connectDirectLookupPort',
             'connectToDatabaseWorker',
             'databaseGetMediaOffscreen',
             'databasePrepareOffscreen',
@@ -585,5 +586,51 @@ describe('DictionaryWorkerClient', () => {
         FakeWorker.instances[0].emit('message', {data: {id: 1, result: undefined}});
 
         expect(reportDiagnostics).not.toHaveBeenCalledWith('dictionary-worker-unmatched-response', expect.anything());
+    });
+
+    test('does not terminate worker on 30s timeout while a one-way streamed import is active', async () => {
+        vi.useFakeTimers();
+        const client = new DictionaryWorkerClient('/dictionary-worker.js');
+        const worker = FakeWorker.instances[0];
+        client.post('importDictionaryOffscreen', {archiveContent: null}, []);
+        const lookupPromise = client.invoke('cancelDictionaryImportOffscreen', {operationId: '1', lookupOnly: true});
+        const rejection = expect(lookupPromise).rejects.toThrow('Timed out waiting for Dictionary worker response to cancelDictionaryImportOffscreen');
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        await rejection;
+        expect(worker.terminate).not.toHaveBeenCalled();
+        expect(FakeWorker.instances).toHaveLength(1);
+    });
+
+    test('connectDirectLookupPort restarts a crashed worker while maintenance status observation does not', async () => {
+        const client = new DictionaryWorkerClient('/dictionary-worker.js');
+        FakeWorker.instances[0].emit('error', {message: 'crashed'});
+
+        await expect(client.invoke('getDictionaryMaintenanceStatusOffscreen', {})).rejects.toThrow('crashed');
+        expect(FakeWorker.instances).toHaveLength(1);
+
+        const connectPromise = client.invoke('connectDirectLookupPort', {});
+        expect(FakeWorker.instances).toHaveLength(2);
+        FakeWorker.instances[1].emit('message', {data: {id: 1, result: undefined}});
+        await expect(connectPromise).resolves.toBeUndefined();
+    });
+
+    test('does not retry an interactive lookup or spawn a replacement worker after timeout with sub-ms remainder', async () => {
+        vi.useFakeTimers();
+        let now = 100;
+        const perfSpy = vi.spyOn(globalThis.performance, 'now').mockImplementation(() => now);
+        try {
+            const client = new DictionaryWorkerClient('/dictionary-worker.js');
+            const promise = client.invoke('findTermsOffscreen', {text: '日本'});
+            const rejection = expect(promise).rejects.toThrow(/Timed out waiting for Dictionary worker response to findTermsOffscreen/);
+            // Simulate HTML setTimeout flooring firing 0.5ms before deadline.
+            now = 30_099.5;
+            await vi.advanceTimersByTimeAsync(30_000);
+            await rejection;
+            expect(FakeWorker.instances).toHaveLength(1);
+            expect(FakeWorker.instances[0].terminate).toHaveBeenCalledOnce();
+        } finally {
+            perfSpy.mockRestore();
+        }
     });
 });

@@ -15,11 +15,18 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+export type IndexedRule = {
+    ruleIndex: number;
+    rule: Rule;
+};
+
 export type Transform = {
     id: string;
     name: string;
     rules: Rule[];
-    heuristic: RegExp;
+    heuristic: RegExp | null;
+    rulesByLastChar: Map<number, IndexedRule[]> | null;
+    hasSpaceOnlyRules: boolean;
     description?: string;
 };
 
@@ -29,6 +36,8 @@ export type Rule = {
     deinflect: (inflectedWord: string) => string;
     conditionsIn: number;
     conditionsOut: number;
+    matchKind: 0 | 1 | 2 | 3;
+    literalText: string;
 };
 
 export type TransformedText = {

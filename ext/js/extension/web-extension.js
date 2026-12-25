@@ -82,12 +82,16 @@ export class WebExtension extends EventDispatcher {
 
     /**
      * @param {unknown} message
+     * @param {number} [timeoutMs]
      * @returns {Promise<unknown>}
      */
-    sendMessagePromise(message) {
+    sendMessagePromise(message, timeoutMs = extensionMessageTimeoutMs) {
         if (this._unloaded) {
             return Promise.reject(new Error('Lost connection to the extension runtime. Refresh this page to reconnect.'));
         }
+        const effectiveTimeoutMs = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ?
+            timeoutMs :
+            extensionMessageTimeoutMs;
         return new Promise((resolve, reject) => {
             let settled = false;
             /** @type {() => void} */
@@ -102,8 +106,8 @@ export class WebExtension extends EventDispatcher {
                 if (settled) { return; }
                 settled = true;
                 this.off('unloaded', onUnloaded);
-                reject(new Error(`Timed out waiting for extension response after ${String(extensionMessageTimeoutMs)}ms.`));
-            }, extensionMessageTimeoutMs);
+                reject(new Error(`Timed out waiting for extension response after ${String(effectiveTimeoutMs)}ms.`));
+            }, effectiveTimeoutMs);
             this.on('unloaded', onUnloaded);
             try {
                 this.sendMessage(message, (response) => {

@@ -521,10 +521,12 @@ export class Translator {
         if (deinflections.length === 0) { return []; }
 
         const {matchType, language, enabledDictionaryMap} = options;
+        /** @type {Map<string, import('dictionary-database').TermEntry[]>} */
+        const rawEntriesByTerm = new Map();
 
-        await this._addEntriesToDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability);
+        await this._addEntriesToDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability, rawEntriesByTerm);
 
-        const dictionaryDeinflections = await this._getDictionaryDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability);
+        const dictionaryDeinflections = await this._getDictionaryDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability, rawEntriesByTerm);
         deinflections.push(...dictionaryDeinflections);
 
         for (const deinflection of deinflections) {
@@ -546,9 +548,10 @@ export class Translator {
      * @param {Map<string, import('translation').FindTermDictionary>} enabledDictionaryMap
      * @param {import('dictionary').TermSourceMatchType} matchType
      * @param {import('translator').DictionaryAvailability[]} [observedAvailability]
+     * @param {Map<string, import('dictionary-database').TermEntry[]>|null} [rawEntriesByTerm]
      * @returns {Promise<import('translation-internal').DatabaseDeinflection[]>}
      */
-    async _getDictionaryDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability = []) {
+    async _getDictionaryDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability = [], rawEntriesByTerm = null) {
         safePerformance.mark('translator:getDictionaryDeinflections:start');
         /** @type {import('translation-internal').DatabaseDeinflection[]} */
         const dictionaryDeinflections = [];
@@ -578,7 +581,7 @@ export class Translator {
             }
         }
 
-        await this._addEntriesToDeinflections(language, dictionaryDeinflections, enabledDictionaryMap, matchType, observedAvailability);
+        await this._addEntriesToDeinflections(language, dictionaryDeinflections, enabledDictionaryMap, matchType, observedAvailability, rawEntriesByTerm);
 
         safePerformance.mark('translator:getDictionaryDeinflections:end');
         safePerformance.measure('translator:getDictionaryDeinflections', 'translator:getDictionaryDeinflections:start', 'translator:getDictionaryDeinflections:end');
@@ -591,15 +594,59 @@ export class Translator {
      * @param {Map<string, import('translation').FindTermDictionary>} enabledDictionaryMap
      * @param {import('dictionary').TermSourceMatchType} matchType
      * @param {import('translator').DictionaryAvailability[]} [observedAvailability]
+     * @param {Map<string, import('dictionary-database').TermEntry[]>|null} [rawEntriesByTerm]
      */
-    async _addEntriesToDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability = []) {
+    async _addEntriesToDeinflections(language, deinflections, enabledDictionaryMap, matchType, observedAvailability = [], rawEntriesByTerm = null) {
         if (deinflections.length === 0) { return; }
 
         const uniqueDeinflectionsMap = this._groupDeinflectionsByTerm(deinflections);
         const uniqueDeinflectionArrays = [...uniqueDeinflectionsMap.values()];
         const uniqueDeinflectionTerms = [...uniqueDeinflectionsMap.keys()];
 
-        const databaseEntries = await this._database.findTermsBulk(uniqueDeinflectionTerms, enabledDictionaryMap, matchType, observedAvailability);
+        /** @type {import('dictionary-database').TermEntry[]} */
+        let databaseEntries;
+        if (rawEntriesByTerm === null) {
+            databaseEntries = await this._database.findTermsBulk(uniqueDeinflectionTerms, enabledDictionaryMap, matchType, observedAvailability);
+        } else {
+            /** @type {string[]} */
+            const uncachedTerms = [];
+            /** @type {number[]} */
+            const uncachedTargetIndexes = [];
+            /** @type {import('dictionary-database').TermEntry[]} */
+            const mergedEntries = [];
+            for (let i = 0; i < uniqueDeinflectionTerms.length; ++i) {
+                const term = uniqueDeinflectionTerms[i];
+                const cached = rawEntriesByTerm.get(term);
+                if (typeof cached !== 'undefined') {
+                    for (const entry of cached) {
+                        mergedEntries.push({...entry, index: i});
+                    }
+                } else {
+                    uncachedTerms.push(term);
+                    uncachedTargetIndexes.push(i);
+                }
+            }
+            if (uncachedTerms.length > 0) {
+                const fetchedEntries = await this._database.findTermsBulk(uncachedTerms, enabledDictionaryMap, matchType, observedAvailability);
+                for (const term of uncachedTerms) {
+                    rawEntriesByTerm.set(term, []);
+                }
+                for (const entry of fetchedEntries) {
+                    const targetIndex = uncachedTargetIndexes[entry.index];
+                    const term = uncachedTerms[entry.index];
+                    const bucket = rawEntriesByTerm.get(term);
+                    if (typeof bucket !== 'undefined') {
+                        bucket.push(entry);
+                    }
+                    if (entry.index === targetIndex) {
+                        mergedEntries.push(entry);
+                    } else {
+                        mergedEntries.push({...entry, index: targetIndex});
+                    }
+                }
+            }
+            databaseEntries = mergedEntries;
+        }
         reportDiagnosticsLazy('dictionary-lookup-translator-stage', () => ({
             stage: 'findTermsBulk',
             language,
