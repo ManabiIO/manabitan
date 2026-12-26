@@ -966,6 +966,9 @@ function computeGenerationMediaV3RowCrc(index, row, pathStart, pathEnd) {
     return (~crc) >>> 0;
 }
 
+const V4_BLOCK_CRC_META = new Uint8Array(8);
+const V4_BLOCK_CRC_META_VIEW = new DataView(V4_BLOCK_CRC_META.buffer);
+
 /**
  * Computes CRC32 over `[blockFirstId, blockSlots, baseOffset, reserved, slotRecords]`.
  * @param {Uint8Array} index
@@ -975,11 +978,9 @@ function computeGenerationMediaV3RowCrc(index, row, pathStart, pathEnd) {
  * @returns {number}
  */
 function computeGenerationMediaV4BlockCrc(index, blockByteStart, blockFirstId, blockSlots) {
-    const meta = new Uint8Array(8);
-    const metaView = new DataView(meta.buffer);
-    metaView.setUint32(0, blockFirstId >>> 0, true);
-    metaView.setUint32(4, blockSlots >>> 0, true);
-    let crc = updateGenerationMediaCrc(0xffffffff, meta, 0, 8);
+    V4_BLOCK_CRC_META_VIEW.setUint32(0, blockFirstId >>> 0, true);
+    V4_BLOCK_CRC_META_VIEW.setUint32(4, blockSlots >>> 0, true);
+    let crc = updateGenerationMediaCrc(0xffffffff, V4_BLOCK_CRC_META, 0, 8);
     crc = updateGenerationMediaCrc(crc, index, blockByteStart, blockByteStart + 8);
     const recordsStart = blockByteStart + V4_BLOCK_HEADER_BYTES;
     crc = updateGenerationMediaCrc(crc, index, recordsStart, recordsStart + (blockSlots * V4_ROW_BYTES));

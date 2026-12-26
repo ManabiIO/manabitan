@@ -48,6 +48,7 @@ import {
     getPersistedTermKeyBytes,
     getPersistedTermSequence,
     getNativeTermLookupEncoding,
+    hasPersistedTermLookupWriterProof,
     hashTermLookupKeyBytes,
     inspectPersistedTermLookupSortedFcZstdJobs,
     inspectPersistedTermLookupZstdSections,
@@ -6444,11 +6445,11 @@ EMPTY_BYTES;
                     validateCompact = checks?.validate ?? null;
                     checksum = checks?.checksum ?? hashLookupIndexBytes;
                 }
-                /** @type {Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array>, baseHash: number, baseVerified: true}>|null} */
+                /** @type {Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array>, baseHash: number, baseVerified: true, recordFieldsBytes?: Uint8Array, recordFieldsHash?: number, recordFieldsVerified?: true}>|null} */
                 let predecodedZstdByChunkIndex = null;
                 if (
                     exactQueryKeys !== null &&
-                    readChunkCount >= 2 &&
+                    readChunkCount >= 1 &&
                     (hasPartialCachedSelection || prefetchedUncachedRanges !== null) &&
                     isTermContentZstdInitialized() &&
                     Object.hasOwn(zstdTermContent, 'getReadyTermContentDecodeWorkerCount') &&
@@ -6486,7 +6487,7 @@ EMPTY_BYTES;
                         await Promise.all(pendingRangeReads);
                         if (!isCurrent()) { return null; }
                     }
-                    /** @type {Array<{chunkIndex: number, kind: 'keyBytes'|'baseColumns'|'sortedFcBucket', bucketIndex?: number, baseHash: number, content: Uint8Array, dictName: null, verifyEnvelope: false, maxOutputSize: number}>} */
+                    /** @type {Array<{chunkIndex: number, kind: 'keyBytes'|'baseColumns'|'sortedFcBucket'|'recordFields', bucketIndex?: number, baseHash: number, recordFieldsHash?: number, content: Uint8Array, dictName: null, verifyEnvelope: false, maxOutputSize: number}>} */
                     const jobs = [];
                     let totalCompressedBytes = 0;
                     for (let i = 0; i < readChunkCount; ++i) {
@@ -6501,6 +6502,7 @@ EMPTY_BYTES;
                             continue;
                         }
                         const view = new DataView(chunkBytes.buffer, chunkBytes.byteOffset, LOOKUP_INDEX_CHUNK_HEADER_BYTES);
+                        const chunkRowCount = view.getUint32(4, true);
                         const payloadLength = view.getUint32(16, true);
                         const payloadEnd = LOOKUP_INDEX_CHUNK_HEADER_BYTES + payloadLength;
                         if (payloadEnd > chunkBytes.byteLength) { continue; }
@@ -6513,8 +6515,62 @@ EMPTY_BYTES;
                         }
                         const baseLength = view.getUint32(20, true);
                         const baseHash = view.getUint32(24, true);
+                        const derivedHash = view.getUint32(28, true);
+                        const recordFieldsHash = view.getUint32(32, true);
+                        const formatFlags = view.getUint32(36, true);
                         if (sections.base.byteLength !== baseLength || checksum(sections.base) !== baseHash) {
                             continue;
+                        }
+                        const hasChunkWriterProof = (
+                            chunk.bytes instanceof Uint8Array &&
+                            hasPersistedTermLookupWriterProof(payloadSlice, chunk.bytes, baseHash, derivedHash)
+                        );
+                        if (
+                            readChunkCount <= 4 &&
+                            formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD &&
+                            payloadEnd + PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES <= chunkBytes.byteLength
+                        ) {
+                            const rfSlice = chunkBytes.subarray(payloadEnd);
+                            if (
+                                (rfSlice.byteOffset & 3) === 0 &&
+                                checksum(rfSlice) === recordFieldsHash
+                            ) {
+                                const rfHdr = new Uint32Array(rfSlice.buffer, rfSlice.byteOffset, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
+                                const rawRfLen = rfHdr[2];
+                                const compRfLen = rfHdr[4];
+                                const compRfEnd = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + compRfLen;
+                                if (
+                                    rfHdr[0] === PACKED_ZSTD_RECORD_FIELDS_MAGIC &&
+                                    rfHdr[1] === chunkRowCount &&
+                                    rawRfLen > PACKED_RECORD_FIELDS_HEADER_BYTES &&
+                                    rawRfLen < chunkRowCount * LOOKUP_INDEX_RECORD_FIELDS_BYTES &&
+                                    rfHdr[3] === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD &&
+                                    compRfLen > 0 &&
+                                    compRfLen < rawRfLen &&
+                                    PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compRfLen) === rfSlice.byteLength
+                                ) {
+                                    let rfZeroPadded = true;
+                                    for (let p = compRfEnd; p < rfSlice.byteLength; ++p) {
+                                        if (rfSlice[p] !== 0) {
+                                            rfZeroPadded = false;
+                                            break;
+                                        }
+                                    }
+                                    if (rfZeroPadded) {
+                                        totalCompressedBytes += compRfLen;
+                                        jobs.push({
+                                            chunkIndex: i,
+                                            kind: 'recordFields',
+                                            baseHash,
+                                            recordFieldsHash,
+                                            content: rfSlice.subarray(PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES, compRfEnd),
+                                            dictName: null,
+                                            verifyEnvelope: false,
+                                            maxOutputSize: rawRfLen,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         const zstdInfo = inspectPersistedTermLookupZstdSections(payloadSlice);
                         if (zstdInfo !== null) {
@@ -6546,7 +6602,7 @@ EMPTY_BYTES;
                                 continue;
                             }
                         }
-                        const sortedFcInfo = inspectPersistedTermLookupSortedFcZstdJobs(payloadSlice, exactQueryKeys);
+                        const sortedFcInfo = inspectPersistedTermLookupSortedFcZstdJobs(payloadSlice, exactQueryKeys, hasChunkWriterProof);
                         if (sortedFcInfo !== null) {
                             for (const bucketJob of sortedFcInfo.buckets) {
                                 totalCompressedBytes += bucketJob.src.byteLength;
@@ -6597,6 +6653,14 @@ EMPTY_BYTES;
                             } else if (job.kind === 'sortedFcBucket' && typeof job.bucketIndex === 'number') {
                                 entry.sortedFcBuckets ??= new Map();
                                 entry.sortedFcBuckets.set(job.bucketIndex, res.value);
+                            } else if (
+                                job.kind === 'recordFields' &&
+                                typeof job.recordFieldsHash === 'number' &&
+                                res.value.byteLength === job.maxOutputSize
+                            ) {
+                                entry.recordFieldsBytes = res.value;
+                                entry.recordFieldsHash = job.recordFieldsHash;
+                                entry.recordFieldsVerified = true;
                             }
                         }
                     }
@@ -6732,6 +6796,10 @@ EMPTY_BYTES;
                         throw new PersistentLookupIndexError('invalid', `Lookup index derived checksum failed for ${state.fileName}`);
                     }
                     const recordFields = chunkBody.subarray(payloadLength);
+                    const predecodedRecordFieldsVerified = (
+                        predecodedZstd?.recordFieldsVerified === true &&
+                        predecodedZstd.recordFieldsHash === recordFieldsHash
+                    );
                     const nativeLz4Validate = resolvedNativeLookupChecks?.validatePackedLz4RecordFields ?? null;
                     const canFuseLz4RecordFieldsChecksum = (
                         formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 &&
@@ -6739,7 +6807,7 @@ EMPTY_BYTES;
                         !hasDecodedCacheEntry &&
                         contentOffsetBase <= Number.MAX_SAFE_INTEGER - MAX_CONTENT_OFFSET_DELTA
                     );
-                    if (!canFuseLz4RecordFieldsChecksum && checksum(recordFields) !== recordFieldsHash) {
+                    if (!canFuseLz4RecordFieldsChecksum && !predecodedRecordFieldsVerified && checksum(recordFields) !== recordFieldsHash) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index record fields checksum failed for ${state.fileName}`);
                     }
                     if (decodedCacheKey !== null && decodedExactCache !== null && exactQueryKeys !== null) {
@@ -6838,7 +6906,7 @@ EMPTY_BYTES;
                         ) &&
                         contentOffsetBase <= Number.MAX_SAFE_INTEGER - MAX_CONTENT_OFFSET_DELTA
                     ) {
-                        if ((retained === null || canFuseLz4RecordFieldsChecksum) && checksum(recordFields) !== recordFieldsHash) {
+                        if (!predecodedRecordFieldsVerified && (retained === null || canFuseLz4RecordFieldsChecksum) && checksum(recordFields) !== recordFieldsHash) {
                             throw new PersistentLookupIndexError('invalid', `Lookup index record fields checksum failed for ${state.fileName}`);
                         }
                         if (
@@ -6891,19 +6959,49 @@ EMPTY_BYTES;
                             }
                         }
                     } else {
-                        if (formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD && !isTermContentZstdInitialized()) {
-                            await initializeTermContentZstd(void 0, {prewarmWorkers: false});
-                            if (!isCurrent()) { return null; }
+                        const predecodedMrf5 = (
+                            formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD &&
+                            predecodedRecordFieldsVerified &&
+                            predecodedZstd?.recordFieldsBytes instanceof Uint8Array
+                        ) ?
+                            predecodedZstd.recordFieldsBytes :
+                            null;
+                        let usedPredecodedMrf5 = false;
+                        if (predecodedMrf5 !== null && predecodedMrf5.byteLength >= PACKED_RECORD_FIELDS_HEADER_BYTES && (predecodedMrf5.byteOffset & 3) === 0) {
+                            const mrf5Hdr = new Uint32Array(predecodedMrf5.buffer, predecodedMrf5.byteOffset, PACKED_RECORD_FIELDS_HEADER_BYTES / 4);
+                            if (
+                                mrf5Hdr[0] === PACKED_RECORD_FIELDS_MAGIC &&
+                                mrf5Hdr[1] === count &&
+                                mrf5Hdr[3] === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED
+                            ) {
+                                try {
+                                    compactRecordFields = validateRecordFields(
+                                        predecodedMrf5,
+                                        count,
+                                        LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED,
+                                        contentOffsetBase,
+                                    );
+                                    usedPredecodedMrf5 = true;
+                                } catch (_) {
+                                    usedPredecodedMrf5 = false;
+                                }
+                            }
                         }
-                        try {
-                            compactRecordFields = validateRecordFields(
-                                recordFields,
-                                count,
-                                formatFlags,
-                                contentOffsetBase,
-                            );
-                        } catch (error) {
-                            throw new PersistentLookupIndexError('invalid', `Lookup index record fields are invalid for ${state.fileName}`, error);
+                        if (!usedPredecodedMrf5) {
+                            if (formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD && !isTermContentZstdInitialized()) {
+                                await initializeTermContentZstd(void 0, {prewarmWorkers: false});
+                                if (!isCurrent()) { return null; }
+                            }
+                            try {
+                                compactRecordFields = validateRecordFields(
+                                    recordFields,
+                                    count,
+                                    formatFlags,
+                                    contentOffsetBase,
+                                );
+                            } catch (error) {
+                                throw new PersistentLookupIndexError('invalid', `Lookup index record fields are invalid for ${state.fileName}`, error);
+                            }
                         }
                     }
                     const recordChunk = {

@@ -10423,6 +10423,7 @@ int32_t pack_columnar_content_blocks(
         uint32_t unique_meta_count = 0u;
         uint64_t meta_table_bytes = 0ull;
         uint64_t gloss_bytes_total = 0ull;
+        uint64_t backref_saved_bytes = 0ull;
         uint64_t est_block_bytes = MBC5_HEADER_BYTES;
         uint32_t has_literal_0x07 = 0u;
         uint32_t backref_hit_count = 0u;
@@ -10553,6 +10554,7 @@ int32_t pack_columnar_content_blocks(
                             const uint32_t ref_bytes = 2u + mbc5_leb128_size(delta);
                             if (ref_bytes < gloss_len + 1u) {
                                 backref_delta = delta;
+                                backref_saved_bytes += (uint64_t)(gloss_len + 1u - ref_bytes);
                             }
                             break;
                         }
@@ -10586,16 +10588,7 @@ int32_t pack_columnar_content_blocks(
 
         const uint32_t use_gloss_backrefs = (enable_compact_dedup != 0u && has_literal_0x07 == 0u && backref_hit_count > 0u) ? 1u : 0u;
         if (use_gloss_backrefs != 0u) {
-            uint64_t actual_gloss_bytes = 0ull;
-            for (uint32_t e = 0u; e < block_entries; ++e) {
-                const uint32_t delta = entry_gloss_backref[e];
-                if (delta != 0u) {
-                    actual_gloss_bytes += (uint64_t)(2u + mbc5_leb128_size(delta));
-                } else {
-                    actual_gloss_bytes += (uint64_t)entry_gloss_lens[e] + 1ull;
-                }
-            }
-            gloss_bytes_total = actual_gloss_bytes;
+            gloss_bytes_total -= backref_saved_bytes;
         }
 
         const uint32_t checkpoint_stride = block_entries > MBC5_CHECKPOINT_STRIDE ? MBC5_CHECKPOINT_STRIDE : 0u;
@@ -10676,8 +10669,8 @@ int32_t pack_columnar_content_blocks(
                     m_ids[m] = (uint16_t)comp_remap[m_ids[m]];
                 }
                 uint32_t ids_bytes = 0u;
-                for (uint32_t e = 0u; e < block_entries; ++e) {
-                    ids_bytes += mbc5_leb128_size(m_ids[entry_meta_ids[e]]);
+                for (uint32_t nw = 0u; nw < count; ++nw) {
+                    ids_bytes += comp_freq[comp_order[nw]] * mbc5_leb128_size(nw);
                 }
                 comp_counts[c] = count;
                 comp_tbl_bytes[c] = (uint32_t)tbl_bytes;
@@ -10727,10 +10720,6 @@ int32_t pack_columnar_content_blocks(
                 const uint32_t count = comp_counts[c];
                 const uint16_t* const m_ids = m_comp_ids + (c * MBC5_MAX_UNIQUE_META);
                 const uint16_t* const first_m = comp_first_m + (c * MBC5_MAX_UNIQUE_META);
-                memset(comp_freq, 0, count * sizeof(uint32_t));
-                for (uint32_t m = 0u; m < unique_meta_count; ++m) {
-                    comp_freq[m_ids[m]] += meta_freqs[m];
-                }
                 /* Recover exact sorted representative index using remapped m_ids -> old_first_m via comp_remap. */
                 for (uint32_t old_cid = 0u; old_cid < count; ++old_cid) {
                     /* Compute old_cid's new id from its representative combined meta tuple. */
@@ -10771,14 +10760,26 @@ int32_t pack_columnar_content_blocks(
                 }
                 const uint32_t em = entry_meta_ids[e];
                 uint32_t vr = mr[em];
-                while (vr >= 128u) { r_dst[r_pos++] = (uint8_t)((vr & 127u) | 128u); vr >>= 7u; }
-                r_dst[r_pos++] = (uint8_t)vr;
+                if (vr < 128u) {
+                    r_dst[r_pos++] = (uint8_t)vr;
+                } else {
+                    while (vr >= 128u) { r_dst[r_pos++] = (uint8_t)((vr & 127u) | 128u); vr >>= 7u; }
+                    r_dst[r_pos++] = (uint8_t)vr;
+                }
                 uint32_t vd = md[em];
-                while (vd >= 128u) { d_dst[d_pos++] = (uint8_t)((vd & 127u) | 128u); vd >>= 7u; }
-                d_dst[d_pos++] = (uint8_t)vd;
+                if (vd < 128u) {
+                    d_dst[d_pos++] = (uint8_t)vd;
+                } else {
+                    while (vd >= 128u) { d_dst[d_pos++] = (uint8_t)((vd & 127u) | 128u); vd >>= 7u; }
+                    d_dst[d_pos++] = (uint8_t)vd;
+                }
                 uint32_t vt = mt[em];
-                while (vt >= 128u) { t_dst[t_pos++] = (uint8_t)((vt & 127u) | 128u); vt >>= 7u; }
-                t_dst[t_pos++] = (uint8_t)vt;
+                if (vt < 128u) {
+                    t_dst[t_pos++] = (uint8_t)vt;
+                } else {
+                    while (vt >= 128u) { t_dst[t_pos++] = (uint8_t)((vt & 127u) | 128u); vt >>= 7u; }
+                    t_dst[t_pos++] = (uint8_t)vt;
+                }
 
                 if (use_gloss_backrefs != 0u && entry_gloss_backref[e] != 0u) {
                     gloss_rel_pos += 2u + mbc5_leb128_size(entry_gloss_backref[e]);
@@ -10834,8 +10835,8 @@ int32_t pack_columnar_content_blocks(
         /* Compute exact LEB128 varint metaIds byte length and 256-entry checkpoints. */
         checkpoint_bytes = checkpoint_count * 8u;
         uint32_t meta_ids_bytes = 0u;
-        for (uint32_t e = 0u; e < block_entries; ++e) {
-            meta_ids_bytes += mbc5_leb128_size(meta_remap[entry_meta_ids[e]]);
+        for (uint32_t nw = 0u; nw < unique_meta_count; ++nw) {
+            meta_ids_bytes += meta_freqs[meta_order[nw]] * mbc5_leb128_size(nw);
         }
 
         const uint64_t total_block_bytes_64 =
@@ -10883,11 +10884,15 @@ int32_t pack_columnar_content_blocks(
                 __builtin_memcpy(checkpoints_dst + (cp_idx * 8u), pair, 8u);
             }
             uint32_t v = meta_remap[entry_meta_ids[e]];
-            while (v >= 128u) {
-                dst[meta_id_pos++] = (uint8_t)((v & 127u) | 128u);
-                v >>= 7u;
+            if (v < 128u) {
+                dst[meta_id_pos++] = (uint8_t)v;
+            } else {
+                while (v >= 128u) {
+                    dst[meta_id_pos++] = (uint8_t)((v & 127u) | 128u);
+                    v >>= 7u;
+                }
+                dst[meta_id_pos++] = (uint8_t)v;
             }
-            dst[meta_id_pos++] = (uint8_t)v;
             if (use_gloss_backrefs != 0u && entry_gloss_backref[e] != 0u) {
                 gloss_rel_pos += 2u + mbc5_leb128_size(entry_gloss_backref[e]);
             } else {

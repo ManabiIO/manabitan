@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "ade3e5d09be86c0a7e098c8511e8a9f728a73cc59e22d684333c274f6492d33a",
+    "sourceDigest": "07fe016767347cdf090414ae0690388ab777cdfb70e8df16125a9d760b3233c5",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -82,7 +82,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "fdf1a4f7a2da80188f5eb66c21aa420e244b24f34d5157ab1742ab383055a977"
+            "sha256": "872780967b6b782a4e775b4478ddc3a01e0a2e44eb3c6d729d05ebee9b636d29"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
@@ -113,11 +113,12 @@
                 "-Wl,--export=validatePackedRecordFields",
                 "-Wl,--export=validatePackedLz4RecordFields",
                 "-Wl,--export=decodeSortedFcBucket",
+                "-Wl,--export=querySortedFcColumns",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "ea2e869a7dd1060bfe92c0989d5641c2db7519236f1f176456690019443b78d2"
+            "sha256": "3b5abf1f2e2ee38cf37d83fac0da365b00b0673f7f389163dca427e2706f5b92"
         }
     ]
 }

@@ -148,7 +148,25 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     maxTotalKeyBytes: number,
  *     expectedFirstKey: Uint8Array,
  *     nextFirstKey: Uint8Array|null,
- *   }) => {keyBytes: Uint8Array, keyOffsets: Uint32Array}|null
+ *   }) => {keyBytes: Uint8Array, keyOffsets: Uint32Array}|null,
+ *   querySortedFcColumns?: (params: {
+ *     rawDeltaBaseColumns: Uint8Array,
+ *     rowCount: number,
+ *     keyCount: number,
+ *     readingPostingCount: number,
+ *     noReadings: boolean,
+ *     sequenceKeyCount: number,
+ *     useUniformSequence: boolean,
+ *     deltaSequenceKeys?: boolean,
+ *     matchedKeys: Array<{keyId: number, queryIndex: number}>,
+ *     skipRowValidation: boolean,
+ *     compactMatchedRowsOnly?: boolean,
+ *   }) => {
+ *     exprRows: number[][],
+ *     readRows: number[][],
+ *     matchedRowMeta: Map<number, {expressionKey: number, readingKey: number, sequence: number|null}>|null,
+ *     decodedBaseColumns: Uint8Array|null,
+ *   }|null
  * }} NativeLookupIndexAccelerators
  */
 /** @type {NativeLookupIndexAccelerators|null} */
@@ -1145,6 +1163,27 @@ export function parsePersistedTermLookupIndex(bytes) {
 }
 
 /**
+ * Returns true when `bytes` is the exact retained writer payload range whose
+ * base and derived checksums match the native encoding proof.
+ * @param {Uint8Array} bytes
+ * @param {Uint8Array} chunk
+ * @param {number} baseHash
+ * @param {number} derivedHash
+ * @returns {boolean}
+ */
+export function hasPersistedTermLookupWriterProof(bytes, chunk, baseHash, derivedHash) {
+    const writerRange = nativeTermLookupWriterPayloads.get(chunk);
+    return (
+        typeof writerRange !== 'undefined' &&
+        bytes.buffer === chunk.buffer &&
+        bytes.byteOffset === chunk.byteOffset + writerRange.offset &&
+        bytes.byteLength === writerRange.length &&
+        baseHash === writerRange.proof.baseHash &&
+        derivedHash === writerRange.proof.derivedHash
+    );
+}
+
+/**
  * Parses an index whose complete byte payload has already passed its persisted
  * checksum. Structural validation remains strict, but recalculating every key
  * hash would duplicate the immediately preceding full-payload integrity pass.
@@ -1157,14 +1196,11 @@ export function parsePersistedTermLookupIndex(bytes) {
  * @throws {Error} If the persisted index is malformed.
  */
 export function parseChecksummedPersistedTermLookupIndex(bytes, validateCompact = null, writerEvidence = null, exactQueryKeys = null, exactOptions = null) {
-    const writerRange = writerEvidence === null ? void 0 : nativeTermLookupWriterPayloads.get(writerEvidence.chunk);
-    const hasNativeWriterProof = (
-        typeof writerRange !== 'undefined' && writerEvidence !== null &&
-        bytes.buffer === writerEvidence.chunk.buffer &&
-        bytes.byteOffset === writerEvidence.chunk.byteOffset + writerRange.offset &&
-        bytes.byteLength === writerRange.length &&
-        writerEvidence.baseHash === writerRange.proof.baseHash &&
-        writerEvidence.derivedHash === writerRange.proof.derivedHash
+    const hasNativeWriterProof = writerEvidence !== null && hasPersistedTermLookupWriterProof(
+        bytes,
+        writerEvidence.chunk,
+        writerEvidence.baseHash,
+        writerEvidence.derivedHash,
     );
     return parsePersistedTermLookupIndexInternal(bytes, false, validateCompact, hasNativeWriterProof, exactQueryKeys, exactOptions);
 }
@@ -3352,9 +3388,10 @@ function lz4DecompressLookupKeysJs(src, uncompressedLength) {
  * decompress them in parallel across decode workers.
  * @param {Uint8Array} bytes
  * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
+ * @param {boolean} [skipBaseColumnsIfNoBuckets=false]
  * @returns {{buckets: Array<{bucketIndex: number, src: Uint8Array, maxOutputSize: number}>, baseColumns: {src: Uint8Array, maxOutputSize: number}|null}|null}
  */
-export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys) {
+export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys, skipBaseColumnsIfNoBuckets = false) {
     if (
         exactQueryKeys.length === 0 ||
         bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES ||
@@ -3418,6 +3455,9 @@ export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys
             src: container.compPayload.subarray(container.bucketCompOffsets[b], container.bucketCompOffsets[b + 1]),
             maxOutputSize: container.bucketRawLengths[b],
         });
+    }
+    if (skipBaseColumnsIfNoBuckets && buckets.length === 0) {
+        return null;
     }
     /** @type {{src: Uint8Array, maxOutputSize: number}|null} */
     let baseColumns = null;
@@ -4791,9 +4831,66 @@ function querySortedFcBaseExact({
         return {hasMatch: false, exactOnlyMatches, exactMatchedRows: null, cols: null};
     }
 
-    const colsBuf = predecodedBaseColumns !== null ?
+    const rawDeltaBaseColumns = predecodedBaseColumns !== null ?
         predecodedBaseColumns :
         decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true);
+    if (typeof nativeLookupAccelerators?.querySortedFcColumns === 'function') {
+        const matchedKeys = [];
+        let queryIndex = 0;
+        for (const keyId of matchedKeyMap.keys()) {
+            matchedKeys.push({keyId, queryIndex: queryIndex++});
+        }
+        const nativeResult = nativeLookupAccelerators.querySortedFcColumns({
+            rawDeltaBaseColumns,
+            rowCount,
+            keyCount,
+            readingPostingCount,
+            noReadings,
+            sequenceKeyCount,
+            useUniformSequence,
+            deltaSequenceKeys,
+            matchedKeys,
+            skipRowValidation,
+            compactMatchedRowsOnly,
+        });
+        if (nativeResult !== null) {
+            for (let m = 0; m < exactOnlyMatches.length; ++m) {
+                const match = exactOnlyMatches[m];
+                const er = nativeResult.exprRows[m];
+                const rr = nativeResult.readRows[m];
+                if (typeof er !== 'undefined') { match.expressionRows.push(...er); }
+                if (typeof rr !== 'undefined') { match.readingRows.push(...rr); }
+            }
+            if (exactOnlyMatches.length === 0) {
+                return {hasMatch: false, exactOnlyMatches, exactMatchedRows: null, cols: null};
+            }
+            /** @type {Map<number, {expressionBytes: Uint8Array, readingBytes: Uint8Array|null, sequence: number|null}>|null} */
+            let exactMatchedRows = null;
+            if (compactMatchedRowsOnly && nativeResult.matchedRowMeta !== null) {
+                exactMatchedRows = new Map();
+                for (const [row, meta] of nativeResult.matchedRowMeta) {
+                    exactMatchedRows.set(row, {
+                        expressionBytes: getKeyBytesById(meta.expressionKey),
+                        readingBytes: meta.readingKey === U16_NULL ? null : getKeyBytesById(meta.readingKey),
+                        sequence: meta.sequence,
+                    });
+                }
+            }
+            return {
+                hasMatch: true,
+                exactOnlyMatches,
+                exactMatchedRows,
+                cols: compactMatchedRowsOnly ?
+                    null :
+                    (nativeResult.decodedBaseColumns !== null ? sliceBaseColumns(nativeResult.decodedBaseColumns) : null),
+            };
+        }
+    }
+
+    // Always copy a caller-supplied predecoded buffer before undoing deltas in place.
+    const colsBuf = predecodedBaseColumns !== null ?
+        new Uint8Array(predecodedBaseColumns) :
+        rawDeltaBaseColumns;
     const cols = sliceBaseColumns(colsBuf);
     const {expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = cols;
     undoV9BaseColumnDeltas(
