@@ -271,6 +271,13 @@ const SPACED_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
     /* 0x40 */ '{"tag": "span", "style": {"background": "#FF9800", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "',
     /* 0x41 */ '{"tag": "span", "style": {"background": "#4CAF50", "color": "white", "padding": "2px 6px", "borderRadius": "3px", "fontSize": "0.85em", "marginTop": "4px"}, "content": "',
     /* 0x42 */ '", "width": 80, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}',
+    /* 0x43 */ '", "content": "',
+    /* 0x44 */ '", "content": [',
+    /* 0x45 */ '", "data": {"class": "tag", "code": "',
+    /* 0x46 */ '", "content": "part-of-speech-info"}, "content": "',
+    /* 0x47 */ '", "content": "misc-info"}, "content": "',
+    /* 0x48 */ '", "content": "field-info"}, "content": "',
+    /* 0x49 */ '", "content": "dialect-info"}, "content": "',
 ]);
 
 const COMPACT_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([

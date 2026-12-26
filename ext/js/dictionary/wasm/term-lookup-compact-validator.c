@@ -1966,9 +1966,20 @@ static inline void fc_copy_bytes(uint8_t* dst, const uint8_t* src, uint32_t len)
         __builtin_memcpy(dst + i, &word, sizeof(word));
         i += 8u;
     }
-    while (i < len) {
+    if (i + 4u <= len) {
+        uint32_t word;
+        __builtin_memcpy(&word, src + i, sizeof(word));
+        __builtin_memcpy(dst + i, &word, sizeof(word));
+        i += 4u;
+    }
+    if (i + 2u <= len) {
+        uint16_t word;
+        __builtin_memcpy(&word, src + i, sizeof(word));
+        __builtin_memcpy(dst + i, &word, sizeof(word));
+        i += 2u;
+    }
+    if (i < len) {
         dst[i] = src[i];
-        ++i;
     }
 }
 
@@ -2026,14 +2037,18 @@ int32_t decodeSortedFcBucket(
         if (fc_pos >= fc_len) { return -1; }
         const uint32_t shared = fc[fc_pos++];
         if (i == 0u ? shared != 0u : shared > prev_len) { return -1; }
-        uint32_t suffix_len = 0u;
-        uint32_t shift = 0u;
-        for (;;) {
-            if (fc_pos >= fc_len || shift > 21u) { return -1; }
-            const uint32_t byte = fc[fc_pos++];
-            suffix_len |= (byte & 0x7fu) << shift;
-            if ((byte & 0x80u) == 0u) { break; }
-            shift += 7u;
+        if (fc_pos >= fc_len) { return -1; }
+        uint32_t suffix_len = fc[fc_pos++];
+        if (__builtin_expect(suffix_len >= 0x80u, 0)) {
+            suffix_len &= 0x7fu;
+            uint32_t shift = 7u;
+            for (;;) {
+                if (fc_pos >= fc_len || shift > 21u) { return -1; }
+                const uint32_t byte = fc[fc_pos++];
+                suffix_len |= (byte & 0x7fu) << shift;
+                if ((byte & 0x80u) == 0u) { break; }
+                shift += 7u;
+            }
         }
         const uint32_t key_len = shared + suffix_len;
         if (key_len < shared || key_len == 0u || key_len > max_key_len || suffix_len > fc_len - fc_pos) {
@@ -2146,6 +2161,19 @@ int32_t decodeCompactKana(
             continue;
         }
         if (b0 == 0xc0u || b0 == 0xc1u) {
+            while (i + 4u <= src_len && expected_dst_len - out >= 6u) {
+                uint32_t w;
+                __builtin_memcpy(&w, src + i, 4u);
+                if ((w & 0xc0fec0feu) != 0x80c080c0u) { break; }
+                dst[out] = 0xe3u;
+                dst[out + 1u] = (uint8_t)(0x82u | (w & 1u));
+                dst[out + 2u] = (uint8_t)(w >> 8u);
+                dst[out + 3u] = 0xe3u;
+                dst[out + 4u] = (uint8_t)(0x82u | ((w >> 16u) & 1u));
+                dst[out + 5u] = (uint8_t)(w >> 24u);
+                i += 4u;
+                out += 6u;
+            }
             while (i < src_len) {
                 const uint8_t k0 = src[i];
                 if (k0 != 0xc0u && k0 != 0xc1u) { break; }
@@ -2160,6 +2188,34 @@ int32_t decodeCompactKana(
             continue;
         }
         if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
+            while (src_len - i >= 6u && expected_dst_len - out >= 6u) {
+                const uint8_t c0 = src[i];
+                const uint8_t c3 = src[i + 3u];
+                if (
+                    c0 < 0xe1u || c0 > 0xefu || c0 == 0xedu ||
+                    c3 < 0xe1u || c3 > 0xefu || c3 == 0xedu
+                ) {
+                    break;
+                }
+                const uint8_t c1 = src[i + 1u];
+                const uint8_t c2 = src[i + 2u];
+                const uint8_t c4 = src[i + 4u];
+                const uint8_t c5 = src[i + 5u];
+                if (
+                    (((c1 & 0xc0u) ^ 0x80u) | ((c2 & 0xc0u) ^ 0x80u) |
+                     ((c4 & 0xc0u) ^ 0x80u) | ((c5 & 0xc0u) ^ 0x80u)) != 0u
+                ) {
+                    return 0;
+                }
+                dst[out] = c0;
+                dst[out + 1u] = c1;
+                dst[out + 2u] = c2;
+                dst[out + 3u] = c3;
+                dst[out + 4u] = c4;
+                dst[out + 5u] = c5;
+                i += 6u;
+                out += 6u;
+            }
             while (i < src_len) {
                 const uint8_t c0 = src[i];
                 if (c0 < 0xe1u || c0 > 0xefu || c0 == 0xedu) { break; }
@@ -2278,14 +2334,18 @@ int32_t querySortedFcBucketExact(const QuerySortedFcBucketExactRequest* req) {
         if (fc_pos >= fc_len) { return -1; }
         const uint32_t shared = fc[fc_pos++];
         if (i == 0u ? shared != 0u : shared > prev_len) { return -1; }
-        uint32_t suffix_len = 0u;
-        uint32_t shift = 0u;
-        for (;;) {
-            if (fc_pos >= fc_len || shift > 21u) { return -1; }
-            const uint32_t byte = fc[fc_pos++];
-            suffix_len |= (byte & 0x7fu) << shift;
-            if ((byte & 0x80u) == 0u) { break; }
-            shift += 7u;
+        if (fc_pos >= fc_len) { return -1; }
+        uint32_t suffix_len = fc[fc_pos++];
+        if (__builtin_expect(suffix_len >= 0x80u, 0)) {
+            suffix_len &= 0x7fu;
+            uint32_t shift = 7u;
+            for (;;) {
+                if (fc_pos >= fc_len || shift > 21u) { return -1; }
+                const uint32_t byte = fc[fc_pos++];
+                suffix_len |= (byte & 0x7fu) << shift;
+                if ((byte & 0x80u) == 0u) { break; }
+                shift += 7u;
+            }
         }
         const uint32_t key_len = shared + suffix_len;
         if (key_len < shared || key_len == 0u || key_len > max_key_len || suffix_len > fc_len - fc_pos) {
@@ -2494,14 +2554,18 @@ int32_t extractSortedFcKeysByLocalIds(const ExtractSortedFcKeysRequest* req) {
         if (fc_pos >= fc_len) { return -1; }
         const uint32_t shared = fc[fc_pos++];
         if (i == 0u ? shared != 0u : shared > prev_len) { return -1; }
-        uint32_t suffix_len = 0u;
-        uint32_t shift = 0u;
-        for (;;) {
-            if (fc_pos >= fc_len || shift > 21u) { return -1; }
-            const uint32_t byte = fc[fc_pos++];
-            suffix_len |= (byte & 0x7fu) << shift;
-            if ((byte & 0x80u) == 0u) { break; }
-            shift += 7u;
+        if (fc_pos >= fc_len) { return -1; }
+        uint32_t suffix_len = fc[fc_pos++];
+        if (__builtin_expect(suffix_len >= 0x80u, 0)) {
+            suffix_len &= 0x7fu;
+            uint32_t shift = 7u;
+            for (;;) {
+                if (fc_pos >= fc_len || shift > 21u) { return -1; }
+                const uint32_t byte = fc[fc_pos++];
+                suffix_len |= (byte & 0x7fu) << shift;
+                if ((byte & 0x80u) == 0u) { break; }
+                shift += 7u;
+            }
         }
         const uint32_t key_len = shared + suffix_len;
         if (key_len < shared || key_len == 0u || key_len > max_key_len || suffix_len > fc_len - fc_pos) {
