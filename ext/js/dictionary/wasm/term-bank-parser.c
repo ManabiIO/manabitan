@@ -68,11 +68,12 @@ static inline uint32_t crc32_read_u32_le(const uint8_t* data) {
 
 /* Apply a polynomial operator in the reflected IEEE CRC representation. The
  * identity is bit 31; one step multiplies by x modulo the CRC polynomial. */
-static uint32_t crc32_multiply_mod(uint32_t a, uint32_t b) {
+static __attribute__((noinline)) uint32_t crc32_multiply_mod(uint32_t a, uint32_t b) {
     uint32_t result = 0u;
-    for (uint32_t bit = 0x80000000u; bit != 0u; bit >>= 1u) {
-        if ((a & bit) != 0u) { result ^= b; }
-        b = (b >> 1u) ^ ((b & 1u) != 0u ? 0xedb88320u : 0u);
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        result ^= b & (uint32_t)((int32_t)a >> 31);
+        a <<= 1u;
+        b = (b >> 1u) ^ ((uint32_t)(-(int32_t)(b & 1u)) & 0xedb88320u);
     }
     return result;
 }
@@ -82,12 +83,61 @@ typedef struct {
     uint32_t table[4][256];
 } Crc32Shift;
 
+typedef struct {
+    uint32_t length;
+    uint32_t table[8][16];
+} Crc32NibbleShift;
+
+static void crc32_prepare_nibble_shift(Crc32NibbleShift* shift, uint32_t length, uint32_t factor) {
+    uint32_t basis[32];
+    basis[31] = factor;
+    for (uint32_t i = 31u; i > 0u; --i) {
+        const uint32_t prev = basis[i];
+        basis[i - 1u] = (prev >> 1u) ^ ((uint32_t)(-(int32_t)(prev & 1u)) & 0xedb88320u);
+    }
+    for (uint32_t nib = 0u; nib < 8u; ++nib) {
+        const uint32_t b0 = basis[nib * 4u];
+        const uint32_t b1 = basis[nib * 4u + 1u];
+        const uint32_t b2 = basis[nib * 4u + 2u];
+        const uint32_t b3 = basis[nib * 4u + 3u];
+        uint32_t* const t = shift->table[nib];
+        t[0] = 0u;
+        t[1] = b0;
+        t[2] = b1;
+        t[3] = b0 ^ b1;
+        t[4] = b2;
+        t[5] = b2 ^ b0;
+        t[6] = b2 ^ b1;
+        t[7] = b2 ^ b0 ^ b1;
+        t[8] = b3;
+        t[9] = b3 ^ b0;
+        t[10] = b3 ^ b1;
+        t[11] = b3 ^ b0 ^ b1;
+        t[12] = b3 ^ b2;
+        t[13] = b3 ^ b2 ^ b0;
+        t[14] = b3 ^ b2 ^ b1;
+        t[15] = b3 ^ b2 ^ b0 ^ b1;
+    }
+    shift->length = length;
+}
+
+static inline uint32_t crc32_nibble_shift(const Crc32NibbleShift* shift, uint32_t crc) {
+    return shift->table[0][crc & 15u] ^
+        shift->table[1][(crc >> 4u) & 15u] ^
+        shift->table[2][(crc >> 8u) & 15u] ^
+        shift->table[3][(crc >> 12u) & 15u] ^
+        shift->table[4][(crc >> 16u) & 15u] ^
+        shift->table[5][(crc >> 20u) & 15u] ^
+        shift->table[6][(crc >> 24u) & 15u] ^
+        shift->table[7][(crc >> 28u) & 15u];
+}
+
 // These powers depend only on the CRC polynomial, not on imported content.
 // Build them once instead of repeating the same squarings for every length.
 static uint32_t crc32_shift_powers[32];
 static uint32_t crc32_shift_powers_initialized;
 
-static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
+static uint32_t crc32_shift_factor(uint32_t length) {
     if (crc32_shift_powers_initialized == 0u) {
         crc32_shift_powers[0] = 0x00800000u; /* x^8: advance one byte. */
         for (uint32_t i = 1u; i < 32u; ++i) {
@@ -99,6 +149,11 @@ static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
     for (uint32_t remaining = length, bit = 0u; remaining != 0u; remaining >>= 1u, ++bit) {
         if ((remaining & 1u) != 0u) { factor = crc32_multiply_mod(factor, crc32_shift_powers[bit]); }
     }
+    return factor;
+}
+
+static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
+    const uint32_t factor = crc32_shift_factor(length);
     uint32_t basis[32];
     basis[31] = factor;
     for (uint32_t i = 31u; i > 0u; --i) {
@@ -323,8 +378,8 @@ static uint32_t crc32_simd_fold_long(
         crc32_simd_transpose16(pb + off, lane_len, 4u, crc32_simd_tile_b);
         crc32_simd_step32(st, crc32_simd_tile_a, crc32_simd_tile_b, 64u);
     }
-    Crc32Shift shift;
-    crc32_prepare_shift(&shift, lane_len);
+    Crc32NibbleShift nib;
+    crc32_prepare_nibble_shift(&nib, lane_len, crc32_shift_factor(lane_len));
     uint8_t out[8][16];
     for (uint32_t i = 0u; i < 8u; ++i) { wasm_v128_store(out[i], st[i]); }
     for (uint32_t g = 0u; g < 2u; ++g) {
@@ -335,7 +390,7 @@ static uint32_t crc32_simd_fold_long(
                 ((uint32_t)out[g * 4u + 2u][j] << 16u) |
                 ((uint32_t)out[g * 4u + 3u][j] << 24u)
             );
-            crc = crc32_shift(&shift, crc) ^ lane_crc;
+            crc = crc32_nibble_shift(&nib, crc) ^ lane_crc;
         }
     }
     return crc;
@@ -1773,13 +1828,45 @@ typedef struct {
 
 /* Both source verifiers combine nonempty glossary spans with the same
  * polynomial. Only lengths participate in this instance-local cache. */
-static Crc32Shift source_crc_shifts[32];
+static uint32_t source_crc_factor_lengths[512];
+static uint32_t source_crc_factor_values[512];
+static Crc32NibbleShift source_crc_hot_shift;
 
-static Crc32Shift* source_crc_shift_for_length(Crc32Shift* previous, uint32_t length) {
-    if (previous->length == length) { return previous; }
-    Crc32Shift* slot = &source_crc_shifts[length & 31u];
-    if (slot->length != length) { crc32_prepare_shift(slot, length); }
-    return slot;
+static inline uint32_t source_crc_factor_for_length(uint32_t* prev_length, uint32_t* prev_factor, uint32_t length) {
+    if (*prev_length == length) { return *prev_factor; }
+    uint32_t factor;
+    if (length == 0u) {
+        factor = 0x80000000u;
+    } else {
+        const uint32_t slot = (length ^ (length >> 9u)) & 511u;
+        if (source_crc_factor_lengths[slot] == length) {
+            factor = source_crc_factor_values[slot];
+        } else {
+            factor = crc32_shift_factor(length);
+            source_crc_factor_lengths[slot] = length;
+            source_crc_factor_values[slot] = factor;
+        }
+    }
+    *prev_length = length;
+    *prev_factor = factor;
+    return factor;
+}
+
+static inline uint32_t source_crc_shift_combine(
+    uint32_t* prev_length, uint32_t* prev_factor, uint32_t crc, uint32_t length
+) {
+    if (length != 0u && source_crc_hot_shift.length == length) {
+        return crc32_nibble_shift(&source_crc_hot_shift, crc);
+    }
+    if (*prev_length == length) {
+        if (length != 0u) {
+            crc32_prepare_nibble_shift(&source_crc_hot_shift, length, *prev_factor);
+            return crc32_nibble_shift(&source_crc_hot_shift, crc);
+        }
+        return crc;
+    }
+    const uint32_t factor = source_crc_factor_for_length(prev_length, prev_factor, length);
+    return crc32_multiply_mod(crc, factor);
 }
 
 /* These gaps are usually short row fields, separators, or array wrappers.
@@ -1818,7 +1905,8 @@ typedef struct {
     uint32_t crc;
     uint32_t reused_bytes;
     uint32_t reused_glossaries;
-    Crc32Shift* shift;
+    uint32_t shift_length;
+    uint32_t shift_factor;
     SourceCrcRingEntry ring[SOURCE_CRC_RING_SIZE];
 } SourceCrcAccumulator;
 
@@ -1866,7 +1954,8 @@ static void source_crc_begin(
     state->crc = 0u;
     state->reused_bytes = 0u;
     state->reused_glossaries = 0u;
-    state->shift = &source_crc_shifts[0];
+    state->shift_length = 0u;
+    state->shift_factor = 0x80000000u;
     for (uint32_t i = 0u; i < SOURCE_CRC_RING_SIZE; ++i) { state->ring[i].row = 0xffffffffu; }
     (void)crc32_bytes(src, 0u);
     state->active = 1u;
@@ -1913,8 +2002,7 @@ static void source_crc_add_row(
         ++state->reused_glossaries;
     }
     state->crc = crc32_update_gap(state->crc, state->src + state->cursor, start - state->cursor);
-    state->shift = source_crc_shift_for_length(state->shift, length);
-    state->crc = crc32_shift(state->shift, state->crc) ^ glossary_crc;
+    state->crc = source_crc_shift_combine(&state->shift_length, &state->shift_factor, state->crc, length) ^ glossary_crc;
     state->cursor = start + length;
     /* Read a distance-window witness before replacing the same modulo slot. */
     state->ring[index % SOURCE_CRC_RING_SIZE] = (SourceCrcRingEntry){index, length, glossary_crc};
@@ -1993,9 +2081,7 @@ static __attribute__((noinline)) int source_crc_compute_post_parse(
 #if defined(TERM_BANK_CRC_TEST)
 __attribute__((visibility("default")))
 uint32_t term_bank_crc32_combine_test(uint32_t first, uint32_t second, uint32_t second_length) {
-    Crc32Shift shift;
-    crc32_prepare_shift(&shift, second_length);
-    return crc32_shift(&shift, first) ^ second;
+    return crc32_multiply_mod(first, crc32_shift_factor(second_length)) ^ second;
 }
 #endif
 
@@ -2061,7 +2147,8 @@ int32_t verify_term_bank_source_crcs(
     uint32_t bank_end = 0u;
     uint32_t reused_bytes = 0u;
     uint32_t reused_glossaries = 0u;
-    Crc32Shift* shift = &source_crc_shifts[0];
+    uint32_t shift_length = 0u;
+    uint32_t shift_factor = 0x80000000u;
     /* Initialize the shared, input-independent slicing tables before gaps. */
     (void)crc32_bytes(src, 0u);
     for (uint32_t bank = 0u; bank < bank_count; ++bank) {
@@ -2091,8 +2178,7 @@ int32_t verify_term_bank_source_crcs(
                     ++reused_glossaries;
                 }
                 witnesses[next_row] = glossary_crc;
-                shift = source_crc_shift_for_length(shift, glossary_length);
-                crc = crc32_shift(shift, crc) ^ glossary_crc;
+                crc = source_crc_shift_combine(&shift_length, &shift_factor, crc, glossary_length) ^ glossary_crc;
                 cursor = glossary_start + glossary_length;
                 ++next_row;
             }
@@ -9824,6 +9910,8 @@ static void term_lookup_sort_packed_range(
     uint32_t lo,
     uint32_t hi,
     uint32_t offset,
+    uint32_t start_shift,
+    uint64_t prefix_diff,
     const uint8_t* strings,
     uint32_t strings_length,
     const uint32_t* string_offsets,
@@ -9836,12 +9924,16 @@ static void term_lookup_sort_packed_range(
         if (len == 1u) { order[lo] = (uint16_t)(packed[lo] & 0xffffu); }
         return;
     }
-    if (len >= 256u) {
-        term_lookup_u64_radix_sort(packed, lo, hi, 56u, scratch, scratch_cap);
-    } else {
-        uint32_t depth = 0u;
-        for (uint32_t n = len; n > 1u; n >>= 1u) { ++depth; }
-        term_lookup_u64_introsort(packed, lo, hi, depth * 2u + 2u);
+    if (prefix_diff != 0ull) {
+        if (len <= 16u) {
+            term_lookup_u64_insertion_sort(packed, lo, hi);
+        } else if (len >= 256u) {
+            term_lookup_u64_radix_sort(packed, lo, hi, start_shift, scratch, scratch_cap);
+        } else {
+            uint32_t depth = 0u;
+            for (uint32_t n = len; n > 1u; n >>= 1u) { ++depth; }
+            term_lookup_u64_introsort(packed, lo, hi, depth * 2u + 2u);
+        }
     }
 
     uint32_t i = lo;
@@ -9855,12 +9947,20 @@ static void term_lookup_sort_packed_range(
         } else {
             const int has_zero = (((prefix - 0x010101010101ull) & ~prefix & 0x808080808080ull) != 0ull);
             const uint32_t next_offset = has_zero ? offset : (offset + 6u);
-            if (!has_zero && run_len > 16u && next_offset < 96u) {
-                for (uint32_t k = i; k < j; ++k) {
+            if (!has_zero && run_len >= 4u && next_offset < 96u) {
+                const uint32_t first_id = (uint32_t)(packed[i] & 0xffffu);
+                const uint64_t first_p = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, first_id, next_offset);
+                packed[i] = first_p;
+                uint64_t sub_diff = 0ull;
+                for (uint32_t k = i + 1u; k < j; ++k) {
                     const uint32_t key_id = (uint32_t)(packed[k] & 0xffffu);
-                    packed[k] = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, key_id, next_offset);
+                    const uint64_t pk = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, key_id, next_offset);
+                    packed[k] = pk;
+                    sub_diff |= pk ^ first_p;
                 }
-                term_lookup_sort_packed_range(packed, order, i, j, next_offset, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
+                const uint64_t pdiff = sub_diff >> 16u;
+                const uint32_t sub_shift = pdiff == 0ull ? 56u : (56u - ((((uint32_t)__builtin_clzll(pdiff) - 16u) >> 3u) * 8u));
+                term_lookup_sort_packed_range(packed, order, i, j, next_offset, sub_shift, pdiff, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
             } else {
                 for (uint32_t k = i; k < j; ++k) {
                     order[k] = (uint16_t)(packed[k] & 0xffffu);
@@ -9889,10 +9989,18 @@ static void term_lookup_sort_keys(
     uint64_t* scratch,
     uint32_t scratch_cap
 ) {
-    for (uint32_t k = 0u; k < key_count; ++k) {
-        packed[k] = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, k, 0u);
+    if (key_count == 0u) { return; }
+    const uint64_t first_p = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, 0u, 0u);
+    packed[0] = first_p;
+    uint64_t diff_or = 0ull;
+    for (uint32_t k = 1u; k < key_count; ++k) {
+        const uint64_t pk = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, k, 0u);
+        packed[k] = pk;
+        diff_or |= pk ^ first_p;
     }
-    term_lookup_sort_packed_range(packed, order, 0u, key_count, 0u, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
+    const uint64_t pdiff = diff_or >> 16u;
+    const uint32_t start_shift = pdiff == 0ull ? 56u : (56u - ((((uint32_t)__builtin_clzll(pdiff) - 16u) >> 3u) * 8u));
+    term_lookup_sort_packed_range(packed, order, 0u, key_count, 0u, start_shift, pdiff, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
 }
 
 /**
