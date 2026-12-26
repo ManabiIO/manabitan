@@ -4176,9 +4176,6 @@ null :
                         let diagSpans = null;
                         if (
                             typeof parsed.wasm.pack_media_diagnostic_keys === 'function' &&
-                            typeof parsed.wasm.wasm_get_heap_ptr === 'function' &&
-                            typeof parsed.wasm.wasm_set_heap_ptr === 'function' &&
-                            typeof parsed.wasm.wasm_alloc_no_grow === 'function' &&
                             fStrings.buffer === parsed.wasm.memory.buffer &&
                             fOffsets.buffer === parsed.wasm.memory.buffer &&
                             fLengths.buffer === parsed.wasm.memory.buffer &&
@@ -4186,11 +4183,39 @@ null :
                             fReadIdx.buffer === parsed.wasm.memory.buffer &&
                             fReadEq.buffer === parsed.wasm.memory.buffer
                         ) {
-                            const savedHeap = parsed.wasm.wasm_get_heap_ptr();
+                            const rowIdxBytesAligned = ((projectedCount * 4) + 7) & ~7;
+                            const outBytesAligned = (Math.max(1, diagByteLen) + 7) & ~7;
+                            const outSpansBytes = projectedCount * 16;
+                            const jsonBaseAligned = ((parsed.jsonPtr + 7) & ~7) >>> 0;
+                            const jsonPad = jsonBaseAligned - parsed.jsonPtr;
+                            const totalScratchBytes = jsonPad + rowIdxBytesAligned + outBytesAligned + outSpansBytes;
+                            const canReuseDeadJson = (
+                                parsed.jsonPtr !== 0 &&
+                                totalScratchBytes <= parsed.jsonLength &&
+                                (jsonBaseAligned + rowIdxBytesAligned + outBytesAligned + outSpansBytes) <= parsed.wasm.memory.buffer.byteLength
+                            );
+                            const canUseHeapAlloc = (
+                                !canReuseDeadJson &&
+                                typeof parsed.wasm.wasm_get_heap_ptr === 'function' &&
+                                typeof parsed.wasm.wasm_set_heap_ptr === 'function' &&
+                                typeof parsed.wasm.wasm_alloc_no_grow === 'function'
+                            );
+                            const savedHeap = canUseHeapAlloc && typeof parsed.wasm.wasm_get_heap_ptr === 'function' ?
+                                parsed.wasm.wasm_get_heap_ptr() :
+                                null;
                             try {
-                                const rowIdxPtr = parsed.wasm.wasm_alloc_no_grow(projectedCount * 4);
-                                const outBytesPtr = parsed.wasm.wasm_alloc_no_grow(Math.max(1, diagByteLen));
-                                const outSpansPtr = parsed.wasm.wasm_alloc_no_grow(projectedCount * 16);
+                                let rowIdxPtr = 0;
+                                let outBytesPtr = 0;
+                                let outSpansPtr = 0;
+                                if (canReuseDeadJson) {
+                                    rowIdxPtr = jsonBaseAligned;
+                                    outBytesPtr = rowIdxPtr + rowIdxBytesAligned;
+                                    outSpansPtr = outBytesPtr + outBytesAligned;
+                                } else if (canUseHeapAlloc && typeof parsed.wasm.wasm_alloc_no_grow === 'function') {
+                                    rowIdxPtr = parsed.wasm.wasm_alloc_no_grow(projectedCount * 4);
+                                    outBytesPtr = parsed.wasm.wasm_alloc_no_grow(Math.max(1, diagByteLen));
+                                    outSpansPtr = parsed.wasm.wasm_alloc_no_grow(outSpansBytes);
+                                }
                                 if (rowIdxPtr !== 0 && outBytesPtr !== 0 && outSpansPtr !== 0) {
                                     new Uint32Array(parsed.wasm.memory.buffer, rowIdxPtr, projectedCount).set(projectedRowIndexes.subarray(0, projectedCount));
                                     const written = parsed.wasm.pack_media_diagnostic_keys(
@@ -4217,7 +4242,9 @@ null :
                                     }
                                 }
                             } finally {
-                                parsed.wasm.wasm_set_heap_ptr(savedHeap);
+                                if (savedHeap !== null && typeof parsed.wasm.wasm_set_heap_ptr === 'function') {
+                                    parsed.wasm.wasm_set_heap_ptr(savedHeap);
+                                }
                             }
                         }
                         if (diagBytes === null || diagSpans === null) {

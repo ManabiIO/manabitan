@@ -2093,39 +2093,77 @@ int32_t decodeCompactKana(
     uint32_t i = 0u;
     uint32_t out = 0u;
     while (i < src_len) {
-#if defined(__wasm_simd128__)
-        while (i + 16u <= src_len && out + 16u <= expected_dst_len) {
-            const v128_t v = wasm_v128_load(src + i);
-            if (wasm_i8x16_bitmask(v) != 0) { break; }
-            wasm_v128_store(dst + out, v);
-            i += 16u;
-            out += 16u;
-        }
-        if (i >= src_len) { break; }
-#endif
         const uint8_t b0 = src[i];
         if (b0 < 0x80u) {
-            if (out >= expected_dst_len) { return 0; }
-            dst[out++] = b0;
-            ++i;
+#if defined(__wasm_simd128__)
+            while (i + 16u <= src_len && out + 16u <= expected_dst_len) {
+                const v128_t v = wasm_v128_load(src + i);
+                if (wasm_i8x16_bitmask(v) != 0) { break; }
+                wasm_v128_store(dst + out, v);
+                i += 16u;
+                out += 16u;
+            }
+#endif
+            while (i < src_len && src[i] < 0x80u) {
+                if (out >= expected_dst_len) { return 0; }
+                dst[out++] = src[i++];
+            }
             continue;
         }
         if (b0 < 0xc0u) {
-            if (expected_dst_len - out < 3u) { return 0; }
-            dst[out++] = 0xe3u;
-            dst[out++] = 0x81u;
-            dst[out++] = b0;
-            ++i;
+            while (i + 4u <= src_len && expected_dst_len - out >= 12u) {
+                uint32_t w;
+                __builtin_memcpy(&w, src + i, 4u);
+                if ((w & 0xc0c0c0c0u) != 0x80808080u) { break; }
+                const uint64_t lo = UINT64_C(0x81e30081e30081e3) |
+                    ((uint64_t)(w & 0xffu) << 16u) |
+                    ((uint64_t)((w >> 8u) & 0xffu) << 40u);
+                const uint32_t hi = UINT32_C(0x0081e300) |
+                    ((w >> 16u) & 0xffu) |
+                    ((w >> 24u) << 24u);
+                __builtin_memcpy(dst + out, &lo, 8u);
+                __builtin_memcpy(dst + out + 8u, &hi, 4u);
+                i += 4u;
+                out += 12u;
+            }
+            while (i < src_len) {
+                const uint8_t h = src[i];
+                if (h < 0x80u || h >= 0xc0u) { break; }
+                if (expected_dst_len - out < 3u) { return 0; }
+                dst[out++] = 0xe3u;
+                dst[out++] = 0x81u;
+                dst[out++] = h;
+                ++i;
+            }
             continue;
         }
         if (b0 == 0xc0u || b0 == 0xc1u) {
-            if (src_len - i < 2u || expected_dst_len - out < 3u) { return 0; }
-            const uint8_t b1 = src[i + 1u];
-            if ((b1 & 0xc0u) != 0x80u) { return 0; }
-            dst[out++] = 0xe3u;
-            dst[out++] = b0 == 0xc0u ? 0x82u : 0x83u;
-            dst[out++] = b1;
-            i += 2u;
+            while (i < src_len) {
+                const uint8_t k0 = src[i];
+                if (k0 != 0xc0u && k0 != 0xc1u) { break; }
+                if (src_len - i < 2u || expected_dst_len - out < 3u) { return 0; }
+                const uint8_t b1 = src[i + 1u];
+                if ((b1 & 0xc0u) != 0x80u) { return 0; }
+                dst[out++] = 0xe3u;
+                dst[out++] = k0 == 0xc0u ? 0x82u : 0x83u;
+                dst[out++] = b1;
+                i += 2u;
+            }
+            continue;
+        }
+        if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
+            while (i < src_len) {
+                const uint8_t c0 = src[i];
+                if (c0 < 0xe1u || c0 > 0xefu || c0 == 0xedu) { break; }
+                if (src_len - i < 3u || expected_dst_len - out < 3u) { return 0; }
+                const uint8_t c1 = src[i + 1u];
+                const uint8_t c2 = src[i + 2u];
+                if ((((c1 & 0xc0u) ^ 0x80u) | ((c2 & 0xc0u) ^ 0x80u)) != 0u) { return 0; }
+                dst[out++] = c0;
+                dst[out++] = c1;
+                dst[out++] = c2;
+                i += 3u;
+            }
             continue;
         }
         if (b0 >= 0xc2u && b0 <= 0xdfu) {

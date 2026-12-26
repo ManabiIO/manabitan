@@ -1299,4 +1299,137 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
             expect(parsed.sequenceKeys[parsed.sequenceRowKeys[rowCount - 1]]).toBe(rows[rowCount - 1][6])
         }
     })
+
+    test('wave4c copy_valid_utf8_cjk_fast validates 12/6/3-byte CJK lanes and rejects bad continuation bytes', async () => {
+        const wasmBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url))
+        const module = await WebAssembly.compile(wasmBytes)
+        const instance = await WebAssembly.instantiate(module, {env: {}})
+        const exp = /** @type {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (n: number) => number, parse_term_bank: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number}} */ (instance.exports)
+
+        /**
+         * @param {Uint8Array} payload
+         * @param {number} rowCount
+         * @returns {number}
+         */
+        const runStringPlan = (payload, rowCount) => {
+            exp.wasm_reset_heap()
+            const jsonPtr = exp.wasm_alloc(payload.byteLength)
+            new Uint8Array(exp.memory.buffer, jsonPtr, payload.byteLength).set(payload)
+            const metasPtr = exp.wasm_alloc(rowCount * 64)
+            const parsedCount = exp.parse_term_bank(jsonPtr, payload.byteLength, metasPtr, rowCount)
+            expect(parsedCount).toBe(rowCount)
+            const strCap = Math.max(64, payload.byteLength)
+            const stringsPtr = exp.wasm_alloc(strCap)
+            const lengthsPtr = exp.wasm_alloc(rowCount * 4)
+            const offsetsPtr = exp.wasm_alloc(rowCount * 8)
+            const hashesPtr = exp.wasm_alloc(rowCount * 8)
+            const exprIdxPtr = exp.wasm_alloc(rowCount * 4)
+            const readIdxPtr = exp.wasm_alloc(rowCount * 4)
+            const hashTblPtr = exp.wasm_alloc(64 * 4)
+            new Uint8Array(exp.memory.buffer, hashTblPtr, 64 * 4).fill(0)
+            const uniqueCountPtr = exp.wasm_alloc(4)
+            return exp.build_term_string_plan(
+                jsonPtr,
+                metasPtr,
+                0,
+                rowCount,
+                stringsPtr,
+                strCap,
+                lengthsPtr,
+                offsetsPtr,
+                hashesPtr,
+                exprIdxPtr,
+                readIdxPtr,
+                hashTblPtr,
+                64,
+                uniqueCountPtr,
+            )
+        }
+
+        const validRows = [
+            ['漢字', 'かんじ', '', '', 0, ['g1'], 1, ''],
+            ['日本語辞典', 'にほんごじてん', '', '', 0, ['g2'], 2, ''],
+            ['東京大学自然言語処理', 'とうきょうだいがく', '', '', 0, ['g3'], 3, ''],
+            ['一二三四五六七八九十', 'いちにさん', '', '', 0, ['g4'], 4, ''],
+        ]
+        expect(runStringPlan(encoder.encode(JSON.stringify(validRows)), validRows.length)).toBeGreaterThan(0)
+
+        // Corrupt each continuation byte lane of a 12-byte (4-CJK-char) key: b1, b2, b4, b5, b7, b8, b10, b11.
+        const baseKey = encoder.encode('日本語辞')
+        expect(baseKey.byteLength).toBe(12)
+        const contLanes = [1, 2, 4, 5, 7, 8, 10, 11]
+        for (const lane of contLanes) {
+            const prefix = encoder.encode('[["')
+            const suffix = encoder.encode('","","","",0,["g"],1,""]]')
+            const badKey = new Uint8Array(baseKey)
+            badKey[lane] = 0x41
+            const payload = new Uint8Array(prefix.byteLength + badKey.byteLength + suffix.byteLength)
+            payload.set(prefix, 0)
+            payload.set(badKey, prefix.byteLength)
+            payload.set(suffix, prefix.byteLength + badKey.byteLength)
+            expect(runStringPlan(payload, 1)).toBe(-4)
+        }
+    })
+
+    test('wave4c pack_media_diagnostic_keys reuses dead jsonPtr on fresh workers with batchProjectFusedMedia', async () => {
+        const rows = Array.from({length: 64}, (_, i) => [
+            `漢字${i}`,
+            `かな${i}`,
+            'name',
+            '',
+            75,
+            [{
+                type: 'structured-content',
+                content: [
+                    {tag: 'div', style: {fontWeight: 'bold', fontSize: '1.2em'}, content: `Character ${i}`},
+                    {tag: 'img', path: `img/c${i}.webp`, width: 80, height: 100, sizeUnits: 'px', collapsible: false, collapsed: false, background: false},
+                ],
+            }],
+            i + 1,
+            '',
+        ])
+        /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').ProjectedMediaReferences|undefined} */
+        let projected
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                if (chunk.batchProjectedMedia) {
+                    projected = chunk.batchProjectedMedia
+                }
+            },
+            rows.length,
+            {
+                singleChunk: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                validateGlossaryTypes: true,
+                mediaHintFastScan: true,
+                projectImagePaths: true,
+                deduplicateProjectedMedia: true,
+                batchProjectFusedMedia: true,
+                experimentalFusedSingleBank: true,
+                experimentalGroupLocalContentDedup: true,
+                experimentalLookupScratchReuse: true,
+            },
+        )
+        expect(projected).toBeDefined()
+        if (typeof projected !== 'undefined') {
+            expect(projected.paths.length).toBe(rows.length)
+            expect(projected.paths[0]).toBe('img/c0.webp')
+            expect(projected.paths[63]).toBe('img/c63.webp')
+            const diag = projected.diagnosticKeys
+            expect(diag).not.toBeNull()
+            if (diag !== null) {
+                const dec = new TextDecoder()
+                const s0 = diag.spans
+                expect(dec.decode(diag.bytes.subarray(s0[0], s0[0] + s0[1]))).toBe('漢字0')
+                expect(dec.decode(diag.bytes.subarray(s0[2], s0[2] + s0[3]))).toBe('かな0')
+                const last = (rows.length - 1) * 4
+                expect(dec.decode(diag.bytes.subarray(s0[last], s0[last] + s0[last + 1]))).toBe('漢字63')
+                expect(dec.decode(diag.bytes.subarray(s0[last + 2], s0[last + 2] + s0[last + 3]))).toBe('かな63')
+            }
+        }
+    })
 })

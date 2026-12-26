@@ -1734,4 +1734,124 @@ describe('compact v9 persisted term lookup index', () => {
         expect(buildTermLookupLeadByteMask(new Uint8Array(0), new Uint32Array(0), new Uint16Array(0))).toBeNull();
         expect(buildTermLookupLeadByteMask(new Uint8Array(0), new Uint32Array([0]), new Uint16Array([0]))).toBeNull();
     });
+
+    test('wave4c decodeCompactKana and encode_compact_kana_utf8 handle SWAR/SIMD boundaries and malformed UTF-8', async () => {
+        const {readFile} = await import('node:fs/promises');
+        const {
+            decodeCompactKanaLookupKeys,
+            encodeCompactKanaUtf8,
+            anyExactQueryKeyBytesPresent,
+            registerNativeLookupIndexAccelerators,
+        } = await import('../ext/js/dictionary/term-lookup-index.js');
+        const {createNativeCompactKanaDecoder} = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+
+        const parserBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const valBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const {instance: pInst} = await WebAssembly.instantiate(parserBytes, {});
+        const {instance: vInst} = await WebAssembly.instantiate(valBytes, {});
+        const pExp = /** @type {Record<string, Function>} */ (pInst.exports);
+        const pMem = /** @type {WebAssembly.Memory} */ (pInst.exports.memory);
+        const decodeCompactKana = createNativeCompactKanaDecoder(vInst);
+        expect(decodeCompactKana).not.toBeNull();
+        registerNativeLookupIndexAccelerators(decodeCompactKana !== null ? {decodeCompactKana} : null);
+
+        /**
+         * @param {Uint8Array} src
+         * @returns {number}
+         */
+        const wasmEncode = (src) => {
+            pExp.wasm_reset_heap();
+            const srcPtr = Number(pExp.wasm_alloc(Math.max(1, src.byteLength)));
+            const dstPtr = Number(pExp.wasm_alloc(Math.max(1, src.byteLength)));
+            if (src.byteLength > 0) {
+                new Uint8Array(pMem.buffer, srcPtr, src.byteLength).set(src);
+            }
+            const len = Number(pExp.encode_compact_kana_utf8(srcPtr, src.byteLength, dstPtr));
+            if (len < 0) { return len; }
+            expect(new Uint8Array(pMem.buffer.slice(dstPtr, dstPtr + len))).toStrictEqual(encodeCompactKanaUtf8(src));
+            return len;
+        };
+
+        try {
+            const enc = new TextEncoder();
+            const cases = [
+                'a',
+                '0123456789abcdef',
+                '0123456789abcdef0123456789abcdefX',
+                'あ',
+                'あい',
+                'あいう',
+                'あいうえ',
+                'あいうえお',
+                'あいうえおかきくけこさしすせそ'.repeat(7),
+                'アイウエオカキクケコヴヵヶ',
+                '日本語漢字東京大阪京都北海道',
+                'éñλЖ',
+                '🎉🚀𠀋',
+                'ascii_1234567890123456_ひらがな12345_カタカナ_漢字_é_🎉',
+                '\u0800\u0fff\ud7ff\ue000\uffff',
+            ];
+            for (const text of cases) {
+                const utf8 = enc.encode(text);
+                const jsEncoded = encodeCompactKanaUtf8(utf8);
+                expect(jsEncoded).not.toBeNull();
+                const ckLen = wasmEncode(utf8);
+                expect(ckLen).toBe(jsEncoded?.byteLength);
+                if (jsEncoded !== null) {
+                    expect(decodeCompactKanaLookupKeys(jsEncoded, utf8.byteLength)).toStrictEqual(utf8);
+                    expect(anyExactQueryKeyBytesPresent(jsEncoded, [{bytes: jsEncoded, hash: 0}])).toBe(true);
+                }
+            }
+
+            // Large mixed buffer (>= 1024 B) triggers the WASM SIMD128/SWAR decodeCompactKana path.
+            const bigStr = [
+                '0123456789abcdef0123456789abcdef',
+                'あいうえおかきくけこさしすせそたちつてとなにぬねの',
+                'アイウエオカキクケコサシスセソ',
+                '日本語辞典東京大学自然言語処理',
+                'éλЖ',
+                '🎉𠀋',
+                'あ',
+            ].join('').repeat(12);
+            const bigUtf8 = enc.encode(bigStr);
+            const bigCk = encodeCompactKanaUtf8(bigUtf8);
+            expect(bigCk).not.toBeNull();
+            if (bigCk !== null) {
+                expect(bigCk.byteLength).toBeGreaterThanOrEqual(1024);
+                expect(wasmEncode(bigUtf8)).toBe(bigCk.byteLength);
+                expect(decodeCompactKanaLookupKeys(bigCk, bigUtf8.byteLength)).toStrictEqual(bigUtf8);
+                // Mismatched expectedUtf8Length must reject.
+                expect(() => decodeCompactKanaLookupKeys(bigCk, bigUtf8.byteLength + 1)).toThrow(/Invalid Zstd lookup key block/);
+                // Corrupt 1-byte / surrogate / invalid continuation inside WASM path.
+                const badSurrogate = new Uint8Array(bigCk.byteLength + 3);
+                badSurrogate.set(bigCk, 0);
+                badSurrogate.set([0xed, 0xa0, 0x80], bigCk.byteLength);
+                expect(() => decodeCompactKanaLookupKeys(badSurrogate, bigUtf8.byteLength + 3)).toThrow(/Invalid Zstd lookup key block/);
+                const badOverlong = new Uint8Array(bigCk.byteLength + 3);
+                badOverlong.set(bigCk, 0);
+                badOverlong.set([0xe0, 0x9f, 0x80], bigCk.byteLength);
+                expect(() => decodeCompactKanaLookupKeys(badOverlong, bigUtf8.byteLength + 3)).toThrow(/Invalid Zstd lookup key block/);
+                const badKata = new Uint8Array(bigCk.byteLength + 2);
+                badKata.set(bigCk, 0);
+                badKata.set([0xc0, 0x41], bigCk.byteLength);
+                expect(() => decodeCompactKanaLookupKeys(badKata, bigUtf8.byteLength + 3)).toThrow(/Invalid Zstd lookup key block/);
+                const badKanji = new Uint8Array(bigCk.byteLength + 3);
+                badKanji.set(bigCk, 0);
+                badKanji.set([0xe6, 0x41, 0xa5], bigCk.byteLength);
+                expect(() => decodeCompactKanaLookupKeys(badKanji, bigUtf8.byteLength + 3)).toThrow(/Invalid Zstd lookup key block/);
+            }
+
+            // Invalid/truncated encoder inputs (including trailing 0xe3 and invalid 2-hiragana continuation).
+            expect(wasmEncode(new Uint8Array([0xe3]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xe3, 0x81]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xe3, 0x81, 0x82, 0xe3]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xe3, 0x81, 0x82, 0xe3, 0x81, 0x41]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xe6, 0x97]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xe6, 0x97, 0x41]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xed, 0xa0, 0x80]))).toBe(-1);
+            expect(wasmEncode(new Uint8Array([0xe0, 0x9f, 0x80]))).toBe(-1);
+        } finally {
+            registerNativeLookupIndexAccelerators(null);
+        }
+    });
 });
