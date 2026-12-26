@@ -18,6 +18,7 @@
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {SyncImportIndexWriter} from './term-record-import-index-writer.js';
+import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
 import {toError} from '../core/to-error.js';
 import {createDictionaryImportSessionId} from './dictionary-import-journal.js';
 
@@ -28,6 +29,7 @@ const FILE_NAME = 'manabitan-term-content.bin';
 const FILE_NAME_SEGMENT_SEPARATOR = '^';
 const MAX_FILE_SEGMENT_BYTES = 128 * 1024 * 1024;
 const BLOB_SYNC_WRITE_CHUNK_BYTES = 16 * 1024 * 1024;
+const CONTENT_SYNC_WRITER_MAX_WRITE_BYTES = 16 * 1024 * 1024;
 const READ_PAGE_SIZE_BYTES = 64 * 1024;
 const DEFAULT_READ_PAGE_CACHE_MAX_PAGES = 128;
 const LOW_MEMORY_READ_PAGE_CACHE_MAX_PAGES = 48;
@@ -83,7 +85,7 @@ export class TermContentIntegrityError extends Error {
     }
 }
 
-/** @typedef {{access: FileSystemSyncAccessHandle, writer: SyncImportIndexWriter|null, fileHandle: FileSystemFileHandle, active: boolean, released: boolean, releaseError: Error|null}} FirstLegacySyncWriter */
+/** @typedef {{access: FileSystemSyncAccessHandle|null, writer: SyncImportIndexWriter|WorkerImportIndexWriter|null, fileHandle: FileSystemFileHandle, active: boolean, released: boolean, releaseError: Error|null}} FirstLegacySyncWriter */
 
 export class TermContentOpfsStore {
     constructor() {
@@ -93,6 +95,10 @@ export class TermContentOpfsStore {
         this._writable = null;
         /** @type {FirstLegacySyncWriter|null} */
         this._firstLegacySyncWriter = null;
+        /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
+        this._ioWorkerClientPromise = null;
+        /** @type {import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null} */
+        this._ioWorkerClient = null;
         /** @type {Array<{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}>} */
         this._segmentStates = [];
         /** @type {Uint8Array[]} */
@@ -331,7 +337,9 @@ export class TermContentOpfsStore {
                 if (staleSyncReservation !== null) {
                     try {
                         if (staleSyncReservation.writer === null) {
-                            this._releaseFirstLegacySyncHandle(staleSyncReservation);
+                            if (staleSyncReservation.access !== null) {
+                                this._releaseFirstLegacySyncHandle(staleSyncReservation);
+                            }
                         } else {
                             await staleSyncReservation.writer.abort();
                         }
@@ -344,8 +352,11 @@ export class TermContentOpfsStore {
                         try { await staleWritable.close(); } catch { /* Best-effort release on detach. */ }
                     }
                 }
+                this._disposeImportIoWorker();
             };
             this._mutationQueue = this._mutationQueue.then(releaseDetachedWriters, releaseDetachedWriters);
+        } else {
+            this._disposeImportIoWorker();
         }
     }
 
@@ -612,7 +623,52 @@ export class TermContentOpfsStore {
             this._importSessionActive = false;
             this._lastEndImportSessionMetrics = null;
             this._writeDrainMetrics = this._createEmptyWriteDrainMetrics();
+            this._disposeImportIoWorker();
+            if (this._committedRoot === null && this._length === 0) {
+                this._prewarmImportIoWorker();
+            }
         });
+    }
+
+    /** Starts the dedicated OPFS sync-writer worker ahead of a fresh import. */
+    _prewarmImportIoWorker() {
+        if (typeof Worker !== 'function' || !this._hasStorageDirectoryApi() || this._ioWorkerClientPromise !== null) {
+            return;
+        }
+        const promise = createImportIndexWorkerClient().then((client) => {
+            if (this._ioWorkerClientPromise === promise) {
+                this._ioWorkerClient = client;
+            } else {
+                client?.dispose();
+            }
+            return client;
+        }).catch(() => null);
+        this._ioWorkerClientPromise = promise;
+        void promise.catch(() => {});
+    }
+
+    /** @returns {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>} */
+    async _getImportIoWorkerClient() {
+        if (typeof Worker !== 'function') { return null; }
+        this._prewarmImportIoWorker();
+        const promise = this._ioWorkerClientPromise;
+        if (promise === null) { return null; }
+        const client = await promise;
+        if (this._ioWorkerClientPromise !== promise || client === null) { return null; }
+        return client;
+    }
+
+    /** Disposes the dedicated OPFS sync-writer worker after all writers settle. */
+    _disposeImportIoWorker() {
+        const client = this._ioWorkerClient;
+        const promise = this._ioWorkerClientPromise;
+        this._ioWorkerClient = null;
+        this._ioWorkerClientPromise = null;
+        if (client !== null) {
+            client.dispose();
+        } else if (promise !== null) {
+            void promise.then((lateClient) => { lateClient?.dispose(); }).catch(() => {});
+        }
     }
 
     /**
@@ -639,6 +695,24 @@ export class TermContentOpfsStore {
             if (!this._loadedForRead) { await this._ensureLoadedForRead(); }
             if (state !== this._getActiveSegmentState() || state.fileLength !== 0 || this._length !== 0) {
                 throw new Error('Fresh term-content segment changed during admission');
+            }
+
+            const workerClient = await this._getImportIoWorkerClient();
+            if (workerClient !== null) {
+                const workerWriter = await workerClient.openStrictEmpty(state.fileHandle, {
+                    throwIfNonEmpty: true,
+                    maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
+                });
+                if (workerWriter === null) { return false; }
+                this._firstLegacySyncWriter = {
+                    access: null,
+                    writer: workerWriter,
+                    fileHandle: state.fileHandle,
+                    active: false,
+                    released: false,
+                    releaseError: null,
+                };
+                return true;
             }
 
             let access;
@@ -688,7 +762,7 @@ export class TermContentOpfsStore {
                     access.flush();
                 },
                 close: () => this._releaseFirstLegacySyncHandle(reservation),
-            });
+            }, false, void 0, CONTENT_SYNC_WRITER_MAX_WRITE_BYTES);
             reservation.writer = writer;
         } catch (error) {
             try {
@@ -707,6 +781,10 @@ export class TermContentOpfsStore {
      */
     _releaseFirstLegacySyncHandle(reservation) {
         if (reservation.releaseError !== null) { throw reservation.releaseError; }
+        if (reservation.access === null) {
+            reservation.released = true;
+            return;
+        }
         try {
             reservation.access.close();
             reservation.released = true;
@@ -723,6 +801,24 @@ export class TermContentOpfsStore {
         const reservation = this._firstLegacySyncWriter;
         if (reservation === null) { return; }
         if (reservation.releaseError !== null) { throw reservation.releaseError; }
+        if (reservation.access === null && reservation.writer instanceof WorkerImportIndexWriter) {
+            try {
+                await (abort ? reservation.writer.abort() : reservation.writer.close());
+                reservation.released = true;
+            } catch (error) {
+                if (reservation.writer.handleReleased) {
+                    reservation.released = true;
+                } else {
+                    reservation.releaseError = error instanceof Error ? error : new Error(String(error));
+                }
+                if (!abort || !reservation.released) { throw error; }
+            } finally {
+                if (reservation.released && this._firstLegacySyncWriter === reservation) {
+                    this._firstLegacySyncWriter = null;
+                }
+            }
+            return;
+        }
         try {
             if (reservation.writer === null) {
                 this._releaseFirstLegacySyncHandle(reservation);
@@ -759,6 +855,27 @@ export class TermContentOpfsStore {
             return false;
         }
         const generation = this._detachGeneration;
+        const workerClient = this._ioWorkerClient;
+        if (workerClient !== null) {
+            const workerWriter = await workerClient.openStrictEmpty(state.fileHandle, {
+                throwIfNonEmpty: false,
+                maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
+            });
+            if (workerWriter === null) { return false; }
+            if (this._detachGeneration !== generation || !this._importSessionActive) {
+                try { await workerWriter.abort(); } catch { /* Best-effort release on detach. */ }
+                return false;
+            }
+            this._firstLegacySyncWriter = {
+                access: null,
+                writer: workerWriter,
+                fileHandle: state.fileHandle,
+                active: true,
+                released: false,
+                releaseError: null,
+            };
+            return true;
+        }
         let access;
         try {
             access = await state.fileHandle.createSyncAccessHandle();
@@ -776,9 +893,10 @@ export class TermContentOpfsStore {
     /**
      * @param {Uint8Array[]} chunks
      * @param {number} size
+     * @param {boolean} [transferOwnedSingleChunk=false]
      * @returns {Promise<boolean>}
      */
-    async _tryWriteFirstLegacySyncChunks(chunks, size) {
+    async _tryWriteFirstLegacySyncChunks(chunks, size, transferOwnedSingleChunk = false) {
         const reservation = this._firstLegacySyncWriter;
         if (reservation === null) { return false; }
         const segment = this._getActiveSegmentState();
@@ -791,7 +909,27 @@ export class TermContentOpfsStore {
             await this._closeWritable();
             return false;
         }
-        await writer.writeChunks(chunks);
+        if (writer instanceof WorkerImportIndexWriter) {
+            if (transferOwnedSingleChunk && chunks.length === 1) {
+                await writer.writeOwnedChunks(chunks, false);
+            } else if (chunks.length === 1) {
+                await writer.writeOwnedChunks([Uint8Array.from(chunks[0])], false);
+            } else {
+                // Coalesce into one owned buffer so _importReadOverlayChunks
+                // never holds detached ArrayBuffers and the worker executes
+                // a single transfer + write call.
+                const merged = new Uint8Array(size);
+                let offset = 0;
+                for (const chunk of chunks) {
+                    if (chunk.byteLength <= 0) { continue; }
+                    merged.set(chunk, offset);
+                    offset += chunk.byteLength;
+                }
+                await writer.writeOwnedChunks([merged], false);
+            }
+        } else {
+            await writer.writeChunks(chunks);
+        }
         if (this._firstLegacySyncWriter !== reservation || this._getActiveSegmentState() !== segment ||
         writer.position !== segment.fileLength + size) {
             throw new Error('First content sync writer did not append the expected span');
@@ -1103,6 +1241,9 @@ export class TermContentOpfsStore {
         // A direct handle must be released before rollback attempts any
         // physical restore. An uncertain close deliberately retains the journal.
         await this._finishFirstLegacySyncWriter(true);
+        if (this._firstLegacySyncWriter === null) {
+            this._disposeImportIoWorker();
+        }
         this._queuedWritePromise = null;
         this._queuedWriteError = null;
         this._inFlightWriteBytes = 0;
@@ -1147,6 +1288,7 @@ export class TermContentOpfsStore {
                 const tCloseWritableStart = safePerformance.now();
                 await this._closeWritable();
                 const closeWritableMs = safePerformance.now() - tCloseWritableStart;
+                this._disposeImportIoWorker();
                 /** @type {File|null} */
                 let persistedFile = null;
                 let persistedLengthAfterClose = -1;
@@ -1357,6 +1499,7 @@ export class TermContentOpfsStore {
             this._arenaDirectory = null;
             this._arenaSealed = false;
             this._publishedArenas.clear();
+            this._disposeImportIoWorker();
         });
         await this.reset();
     }
@@ -3701,7 +3844,7 @@ export class TermContentOpfsStore {
                 if (buffer.byteLength !== chunkSize) {
                     throw new Error('Short Blob slice read during sync content write');
                 }
-                if (!await this._tryWriteFirstLegacySyncChunks([new Uint8Array(buffer)], chunkSize)) {
+                if (!await this._tryWriteFirstLegacySyncChunks([new Uint8Array(buffer)], chunkSize, true)) {
                     break;
                 }
                 if (recordMetrics) { this._recordSingleChunkWriteMetric(chunkSize); }

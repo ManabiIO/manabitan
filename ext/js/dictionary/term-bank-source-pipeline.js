@@ -43,6 +43,8 @@ const ORDERED_TERM_WINDOW_MAX_BYTES = 9 * 1024 * 1024;
 const ORDERED_TERM_WINDOW_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const ORDERED_TERM_WINDOW_HIGH_CAPABILITY_MAX_IN_FLIGHT = 8;
 const ORDERED_TERM_WINDOW_LOW_CAPABILITY_MAX_IN_FLIGHT = 2;
+const WORKER_DIRECT_BLOB_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const WORKER_DIRECT_BLOB_MIN_AVG_BANK_BYTES = 512 * 1024;
 
 /** @returns {boolean} */
 function isLowCapabilityHost() {
@@ -59,6 +61,29 @@ export const RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 
 /** @typedef {import('@zip.js/zip.js').Entry|{filename: string}} TermBankSourceFile */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string}} CompressedTermBankSource */
+/** @typedef {{offset: number, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string, rawFilename: Uint8Array|null}} DirectTermBankBlobEntry */
+/** @typedef {{archive: Blob, entries: DirectTermBankBlobEntry[]}} DirectTermBankBlobSource */
+
+/**
+ * Returns true when `value` is a native, unpatched Blob/File safe for
+ * structured-cloned worker-direct range reads.
+ * @param {unknown} value
+ * @returns {value is Blob}
+ */
+export function isNativeReadableBlob(value) {
+    return (
+        value instanceof Blob &&
+        (
+            Object.getPrototypeOf(value) === Blob.prototype ||
+            (typeof File === 'function' && Object.getPrototypeOf(value) === File.prototype)
+        ) &&
+        !Object.hasOwn(value, 'arrayBuffer') &&
+        !Object.hasOwn(value, 'slice') &&
+        !Object.hasOwn(value, 'size') &&
+        Number.isSafeInteger(value.size) &&
+        value.size >= ZIP_LOCAL_FILE_HEADER_LENGTH
+    );
+}
 
 /** @typedef {{promises: Promise<Uint8Array>[], estimatedByteLengths: number[], readAll: () => Promise<Uint8Array[]>}} DeferredTermBankSourceBatch */
 /** @typedef {{bytes: Uint8Array, shared: boolean}} ZipRangeRead */
@@ -1339,13 +1364,16 @@ export class TermBankSourcePipeline {
      *   read: (file: TermBankSourceFile, signal: AbortSignal) => Promise<Uint8Array>,
      *   readCompressed?: (file: TermBankSourceFile, signal: AbortSignal) => Promise<Uint8Array>,
      *   deviceMemory?: number,
+     *   directArchive?: ArrayBuffer|Blob,
      * }} options
      */
-    constructor({termFiles, enabled, read, readCompressed = void 0, deviceMemory = TermBankSourcePipeline.getDeviceMemory()}) {
+    constructor({termFiles, enabled, read, readCompressed = void 0, deviceMemory = TermBankSourcePipeline.getDeviceMemory(), directArchive = void 0}) {
         /** @type {TermBankSourceFile[]} */
         this._termFiles = termFiles;
         /** @type {boolean} */
         this._enabled = enabled;
+        /** @type {Blob|null} */
+        this._directArchive = isNativeReadableBlob(directArchive) ? directArchive : null;
         /** @type {AbortableZipReadPool<Uint8Array>} */
         this._readPool = new AbortableZipReadPool(read);
         /** @type {AbortableZipReadPool<Uint8Array>|null} */
@@ -1587,7 +1615,7 @@ export class TermBankSourcePipeline {
      * low-memory device, preserve ordinary single-batch imports and admit only
      * the current batch of multi-batch imports. The parser's independent source-size guard still applies.
      * @param {number} startIndex
-     * @returns {{files: TermBankSourceFile[], loaders: Array<() => Promise<CompressedTermBankSource>>, estimatedByteLengths: number[]}|null}
+     * @returns {{files: TermBankSourceFile[], loaders: Array<() => Promise<CompressedTermBankSource>>, estimatedByteLengths: number[], directBlobSource?: DirectTermBankBlobSource}|null}
      */
     createCompressedImportRunPlan(startIndex) {
         if (!this._enabled || this._compressedReadPool === null) { return null; }
@@ -1604,6 +1632,8 @@ export class TermBankSourcePipeline {
         if (files.length < 4) { return null; }
         /** @type {Array<{compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number}>} */
         const metadata = [];
+        /** @type {DirectTermBankBlobEntry[]|null} */
+        let directEntries = this._directArchive !== null ? [] : null;
         let compressedBytes = 0;
         for (const file of files) {
             const value = this._getCompressedSourceMetadata(file);
@@ -1615,6 +1645,26 @@ export class TermBankSourcePipeline {
             if (value.compressedSize > compressedBudget - compressedBytes) { return null; }
             compressedBytes += value.compressedSize;
             metadata.push(value);
+            if (directEntries !== null && this._directArchive !== null) {
+                const rawOffset = /** @type {unknown} */ (Reflect.get(file, 'offset'));
+                const offset = typeof rawOffset === 'number' ? rawOffset : -1;
+                const rawFilenameValue = /** @type {unknown} */ (Reflect.get(file, 'rawFilename'));
+                const rawFilename = rawFilenameValue instanceof Uint8Array ? rawFilenameValue : null;
+                if (
+                    offset <= this._directArchive.size - ZIP_LOCAL_FILE_HEADER_LENGTH &&
+                    value.compressedSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES &&
+                    (rawFilename === null || rawFilename.byteLength <= 0xffff)
+                ) {
+                    directEntries.push({
+                        offset,
+                        ...value,
+                        filename: file.filename,
+                        rawFilename,
+                    });
+                } else {
+                    directEntries = null;
+                }
+            }
         }
         const estimatedByteLengths = metadata.map(({uncompressedSize}) => uncompressedSize);
         const loaders = files.map((file, index) => async () => {
@@ -1625,6 +1675,19 @@ export class TermBankSourcePipeline {
             }
             return {bytes, ...sourceMetadata, filename: file.filename};
         });
+        if (
+            directEntries !== null &&
+            this._directArchive !== null &&
+            this._directArchive.size >= WORKER_DIRECT_BLOB_MIN_ARCHIVE_BYTES &&
+            compressedBytes >= files.length * WORKER_DIRECT_BLOB_MIN_AVG_BANK_BYTES
+        ) {
+            return {
+                files,
+                loaders,
+                estimatedByteLengths,
+                directBlobSource: {archive: this._directArchive, entries: directEntries},
+            };
+        }
         return {files, loaders, estimatedByteLengths};
     }
 

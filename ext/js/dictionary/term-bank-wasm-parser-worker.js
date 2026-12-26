@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
 import {buildTermLookupFilter} from './term-lookup-route.js';
 import {
     consumeLastTermBankWasmParseProfile,
@@ -56,12 +57,20 @@ const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
 const PRECOMPRESS_MAX_GROUP_ROWS = 262_144;
 const MAX_COALESCED_CONTENT_RUNS = 4096;
 const MIN_CONTENT_SPANS_PER_COALESCED_RUN = 4;
+const ZIP_LOCAL_FILE_HEADER_LENGTH = 30;
+const ZIP_LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
+const RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES = 128 * 1024 * 1024;
+const DIRECT_BLOB_COALESCE_MAX_GAP_BYTES = 256 * 1024;
+const DIRECT_BLOB_COALESCE_MAX_SPAN_BYTES = 16 * 1024 * 1024;
+const DIRECT_BLOB_EXTRA_SLACK_BYTES = 256;
 
 /** @typedef {import('./term-bank-wasm-parser.js').TermBankColumnParserOptions} ParserOptions */
 /** @typedef {{compressionMethod: unknown, compressedSize: unknown, uncompressedSize: unknown, signature: unknown, filename?: unknown}} CompressedSourceMetadata */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {{type: 'initialize', module: unknown, zstdModule?: unknown, zstdDictionary?: unknown}} InitializeRequest */
-/** @typedef {{type: 'parse', id: unknown, sourceBuffers: unknown, sourceMetadata?: unknown, zstdModule?: unknown, zstdDictionary?: unknown, sourceSentEpochMs?: unknown, version: unknown, chunkSize?: unknown, options?: unknown}} ParseRequest */
+/** @typedef {{type: 'begin-run', runId: unknown, archive: unknown}} BeginRunRequest */
+/** @typedef {{type: 'end-run', runId: unknown}} EndRunRequest */
+/** @typedef {{type: 'parse', id: unknown, directRunId?: unknown, directEntries?: unknown, sourceBuffers?: unknown, sourceMetadata?: unknown, zstdModule?: unknown, zstdDictionary?: unknown, sourceSentEpochMs?: unknown, version: unknown, chunkSize?: unknown, options?: unknown}} ParseRequest */
 
 Reflect.set(globalThis, '__manabitanTermBankParserWorker', true);
 
@@ -72,6 +81,8 @@ let zstdInitialization = null;
 let zstdReady = false;
 /** @type {Promise<void>} */
 let parseQueue = Promise.resolve();
+/** @type {Map<number, Blob>} */
+const activeRunArchives = new Map();
 
 /**
  * @param {unknown} zstdModule
@@ -504,15 +515,202 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
 
 self.addEventListener('message', onMessage);
 
+/**
+ * Reads and verifies a group of raw ZIP term-bank payloads directly from a
+ * structured-cloned Blob handle inside the parser worker, coalescing adjacent
+ * entries into bounded range reads while preserving original bank order.
+ * @param {Blob|null} archive
+ * @param {unknown[]} rawEntries
+ * @returns {Promise<CompressedTermBankSource[]>}
+ */
+async function readDirectTermBankEntries(archive, rawEntries) {
+    if (!(archive instanceof Blob)) {
+        throw new DictionarySourceIntegrityError('Worker-direct ZIP archive handle is unavailable');
+    }
+    if (rawEntries.length === 0) {
+        throw new DictionarySourceIntegrityError('Worker-direct ZIP entry list is empty');
+    }
+    const archiveSize = archive.size;
+    if (!Number.isSafeInteger(archiveSize) || archiveSize < ZIP_LOCAL_FILE_HEADER_LENGTH) {
+        throw new DictionarySourceIntegrityError('Worker-direct ZIP archive size is invalid');
+    }
+    /** @type {Array<{offset: number, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string, rawFilename: Uint8Array|null, readLength: number, spanIndex: number}>} */
+    const entries = new Array(rawEntries.length);
+    for (let i = 0; i < rawEntries.length; ++i) {
+        const raw = /** @type {Record<string, unknown>|null} */ (
+            typeof rawEntries[i] === 'object' ? rawEntries[i] : null
+        );
+        if (raw === null) {
+            throw new DictionarySourceIntegrityError('Worker-direct ZIP entry metadata is invalid');
+        }
+        const offset = raw.offset;
+        const compressionMethod = raw.compressionMethod;
+        const compressedSize = raw.compressedSize;
+        const uncompressedSize = raw.uncompressedSize;
+        const signature = raw.signature;
+        const filename = raw.filename;
+        const rawFilename = raw.rawFilename;
+        if (
+            typeof filename !== 'string' ||
+            (compressionMethod !== 0 && compressionMethod !== 8) ||
+            typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
+            typeof compressedSize !== 'number' || !Number.isSafeInteger(compressedSize) || compressedSize < 0 ||
+            compressedSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES ||
+            typeof uncompressedSize !== 'number' || !Number.isSafeInteger(uncompressedSize) || uncompressedSize < 0 ||
+            typeof signature !== 'number' || !Number.isInteger(signature) || signature < 0 || signature > 0xffffffff ||
+            (rawFilename !== null && typeof rawFilename !== 'undefined' && !(rawFilename instanceof Uint8Array)) ||
+            (compressionMethod === 0 && compressedSize !== uncompressedSize) ||
+            offset > archiveSize - ZIP_LOCAL_FILE_HEADER_LENGTH
+        ) {
+            throw new DictionarySourceIntegrityError(`Raw ZIP metadata is invalid for '${typeof filename === 'string' ? filename : 'unknown'}'`);
+        }
+        const validRawFilename = rawFilename instanceof Uint8Array ? rawFilename : null;
+        if (validRawFilename !== null && validRawFilename.byteLength > 0xffff) {
+            throw new DictionarySourceIntegrityError(`Raw ZIP filename length is invalid for '${filename}'`);
+        }
+        const expectedFilenameLength = validRawFilename !== null ? validRawFilename.byteLength : 0;
+        const readLength = Math.min(
+            archiveSize - offset,
+            ZIP_LOCAL_FILE_HEADER_LENGTH + expectedFilenameLength + compressedSize + DIRECT_BLOB_EXTRA_SLACK_BYTES,
+        );
+        entries[i] = {
+            offset,
+            compressionMethod,
+            compressedSize,
+            uncompressedSize,
+            signature,
+            filename,
+            rawFilename: validRawFilename,
+            readLength,
+            spanIndex: -1,
+        };
+    }
+    const order = entries.map((_, index) => index);
+    order.sort((a, b) => entries[a].offset - entries[b].offset);
+    /** @type {Array<{start: number, end: number}>} */
+    const spans = [];
+    for (const index of order) {
+        const entry = entries[index];
+        const entryStart = entry.offset;
+        const entryEnd = entry.offset + entry.readLength;
+        const previous = spans.length > 0 ? spans[spans.length - 1] : null;
+        if (previous !== null && entryStart <= previous.end + DIRECT_BLOB_COALESCE_MAX_GAP_BYTES) {
+            const mergedEnd = Math.max(previous.end, entryEnd);
+            if (mergedEnd - previous.start <= DIRECT_BLOB_COALESCE_MAX_SPAN_BYTES) {
+                previous.end = mergedEnd;
+                entry.spanIndex = spans.length - 1;
+                continue;
+            }
+        }
+        entry.spanIndex = spans.length;
+        spans.push({start: entryStart, end: entryEnd});
+    }
+    const spanBuffers = await Promise.all(spans.map(async (span) => {
+        const buf = await archive.slice(span.start, span.end).arrayBuffer();
+        if (buf.byteLength !== span.end - span.start) {
+            throw new DictionarySourceIntegrityError('Raw ZIP range read is incomplete');
+        }
+        return new Uint8Array(buf);
+    }));
+    /** @type {CompressedTermBankSource[]} */
+    const results = new Array(entries.length);
+    for (let i = 0; i < entries.length; ++i) {
+        const entry = entries[i];
+        const span = spans[entry.spanIndex];
+        const spanBytes = spanBuffers[entry.spanIndex];
+        const headerOffset = entry.offset - span.start;
+        if (headerOffset < 0 || headerOffset > spanBytes.byteLength - ZIP_LOCAL_FILE_HEADER_LENGTH) {
+            throw new DictionarySourceIntegrityError(`Raw ZIP local header is invalid for '${entry.filename}'`);
+        }
+        const view = new DataView(spanBytes.buffer, spanBytes.byteOffset + headerOffset, spanBytes.byteLength - headerOffset);
+        if (view.getUint32(0, true) !== ZIP_LOCAL_FILE_HEADER_SIGNATURE) {
+            throw new DictionarySourceIntegrityError(`Raw ZIP local header is invalid for '${entry.filename}'`);
+        }
+        const localFlags = view.getUint16(6, true);
+        const localCompressionMethod = view.getUint16(8, true);
+        if ((localFlags & 0x1) !== 0 || localCompressionMethod !== entry.compressionMethod) {
+            throw new DictionarySourceIntegrityError(`Raw ZIP local header disagrees with central metadata for '${entry.filename}'`);
+        }
+        const filenameLength = view.getUint16(26, true);
+        const extraFieldLength = view.getUint16(28, true);
+        const dataOffset = entry.offset + ZIP_LOCAL_FILE_HEADER_LENGTH + filenameLength + extraFieldLength;
+        if (!Number.isSafeInteger(dataOffset) || dataOffset > archiveSize || entry.compressedSize > archiveSize - dataOffset) {
+            throw new DictionarySourceIntegrityError(`Raw ZIP payload is out of bounds for '${entry.filename}'`);
+        }
+        if (entry.rawFilename !== null) {
+            if (filenameLength !== entry.rawFilename.byteLength) {
+                throw new DictionarySourceIntegrityError(`Raw ZIP local filename disagrees with central metadata for '${entry.filename}'`);
+            }
+            const localFilenameOffset = headerOffset + ZIP_LOCAL_FILE_HEADER_LENGTH;
+            if (localFilenameOffset + filenameLength > spanBytes.byteLength) {
+                throw new DictionarySourceIntegrityError(`Raw ZIP local header is invalid for '${entry.filename}'`);
+            }
+            for (let j = 0; j < filenameLength; ++j) {
+                if (spanBytes[localFilenameOffset + j] !== entry.rawFilename[j]) {
+                    throw new DictionarySourceIntegrityError(`Raw ZIP local filename disagrees with central metadata for '${entry.filename}'`);
+                }
+            }
+        }
+        const relativeDataOffset = dataOffset - span.start;
+        /** @type {Uint8Array} */
+        let payload;
+        if (relativeDataOffset >= 0 && relativeDataOffset <= spanBytes.byteLength - entry.compressedSize) {
+            payload = spanBytes.subarray(relativeDataOffset, relativeDataOffset + entry.compressedSize);
+        } else {
+            const exactBuf = await archive.slice(dataOffset, dataOffset + entry.compressedSize).arrayBuffer();
+            if (exactBuf.byteLength !== entry.compressedSize) {
+                throw new DictionarySourceIntegrityError('Raw ZIP range read is incomplete');
+            }
+            payload = new Uint8Array(exactBuf);
+        }
+        results[i] = {
+            bytes: payload,
+            compressionMethod: entry.compressionMethod,
+            compressedSize: entry.compressedSize,
+            uncompressedSize: entry.uncompressedSize,
+            signature: entry.signature,
+            filename: entry.filename,
+        };
+    }
+    return results;
+}
+
 /** @param {MessageEvent<unknown>} event */
 function onMessage(event) {
-    const data = /** @type {InitializeRequest|ParseRequest|null} */ (
+    const data = /** @type {InitializeRequest|BeginRunRequest|EndRunRequest|ParseRequest|null} */ (
         typeof event.data === 'object' ? event.data : null
     );
-    if (data?.type === 'initialize') {
-        void initialize(data);
-    } else if (data?.type === 'parse') {
-        parseQueue = parseQueue.then(() => parse(data), () => parse(data));
+    switch (data?.type) {
+        case 'initialize':
+            void initialize(data);
+            break;
+        case 'begin-run':
+            if (typeof data.runId === 'number' && Number.isSafeInteger(data.runId) && data.runId > 0 && data.archive instanceof Blob) {
+                activeRunArchives.set(data.runId, data.archive);
+            }
+            break;
+        case 'end-run':
+            if (typeof data.runId === 'number') {
+                activeRunArchives.delete(data.runId);
+            }
+            break;
+        case 'parse': {
+            const receivedEpochMs = Date.now();
+            /** @type {Promise<CompressedTermBankSource[]>|null} */
+            let directReadPromise = null;
+            if (typeof data.directRunId === 'number' && data.directRunId > 0 && Array.isArray(data.directEntries)) {
+                const archive = activeRunArchives.get(data.directRunId) ?? null;
+                directReadPromise = readDirectTermBankEntries(archive, data.directEntries);
+                void directReadPromise.catch(() => {});
+            }
+            parseQueue = parseQueue.then(
+                () => parse(data, receivedEpochMs, directReadPromise),
+                () => parse(data, receivedEpochMs, directReadPromise),
+            );
+            break;
+        }
+        default:
+            break;
     }
 }
 
@@ -551,15 +749,20 @@ async function initialize(data) {
     }
 }
 
-/** @param {ParseRequest} data */
-async function parse(data) {
+/**
+ * @param {ParseRequest} data
+ * @param {number} receivedEpochMs
+ * @param {Promise<CompressedTermBankSource[]>|null} directReadPromise
+ */
+async function parse(data, receivedEpochMs, directReadPromise) {
     const id = typeof data.id === 'number' && Number.isSafeInteger(data.id) ? data.id : -1;
     const sourceDeliveryMs = Number.isSafeInteger(data.sourceSentEpochMs) && /** @type {number} */ (data.sourceSentEpochMs) >= 0 ?
-        Math.max(0, Date.now() - /** @type {number} */ (data.sourceSentEpochMs)) :
+        Math.max(0, receivedEpochMs - /** @type {number} */ (data.sourceSentEpochMs)) :
         null;
+    const hasDirectBlob = directReadPromise !== null;
     /** @type {ArrayBuffer[]} */
     const sourceBuffers = [];
-    if (Array.isArray(data.sourceBuffers)) {
+    if (!hasDirectBlob && Array.isArray(data.sourceBuffers)) {
         for (const value of /** @type {unknown[]} */ (data.sourceBuffers)) {
             if (value instanceof ArrayBuffer) { sourceBuffers.push(value); }
         }
@@ -568,9 +771,15 @@ async function parse(data) {
         if (initialization === null) {
             throw new Error('Term-bank parser worker is not initialized');
         }
-        await initialization;
-        if (!Array.isArray(data.sourceBuffers) || sourceBuffers.length !== data.sourceBuffers.length) {
-            throw new TypeError('Term-bank parser worker source buffers are invalid');
+        /** @type {CompressedTermBankSource[]|undefined} */
+        let directSources;
+        if (directReadPromise !== null) {
+            [, directSources] = await Promise.all([initialization, directReadPromise]);
+        } else {
+            await initialization;
+            if (!Array.isArray(data.sourceBuffers) || sourceBuffers.length !== data.sourceBuffers.length) {
+                throw new TypeError('Term-bank parser worker source buffers are invalid');
+            }
         }
         if (data.version !== 1 && data.version !== 3) {
             throw new TypeError('Term-bank parser worker dictionary version is invalid');
@@ -593,7 +802,7 @@ async function parse(data) {
             options.emitTokenBinaryContent === true &&
             options.emitContentSlab === true
         );
-        const sourceBytes = sourceBuffers.map((buffer) => new Uint8Array(buffer));
+        const sourceBytes = hasDirectBlob ? [] : sourceBuffers.map((buffer) => new Uint8Array(buffer));
         sourceBuffers.length = 0;
         data.sourceBuffers = [];
         /** @type {Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>|undefined} */
@@ -602,22 +811,26 @@ async function parse(data) {
         let compressedSources;
         let denseFormMetaCapacity = 0;
         let compressedRetryInputBytes = 0;
-        if (typeof data.sourceMetadata !== 'undefined') {
-            if (!Array.isArray(data.sourceMetadata) || data.sourceMetadata.length !== sourceBytes.length) {
-                throw new TypeError('Term-bank parser worker compressed source metadata is invalid');
+        if (typeof directSources !== 'undefined' || typeof data.sourceMetadata !== 'undefined') {
+            if (typeof directSources !== 'undefined') {
+                compressedSources = directSources;
+            } else {
+                if (!Array.isArray(data.sourceMetadata) || data.sourceMetadata.length !== sourceBytes.length) {
+                    throw new TypeError('Term-bank parser worker compressed source metadata is invalid');
+                }
+                const sourceMetadata = /** @type {CompressedSourceMetadata[]} */ (data.sourceMetadata);
+                compressedSources = sourceBytes.map((bytes, index) => {
+                    const metadata = sourceMetadata[index];
+                    return {
+                        bytes,
+                        compressionMethod: /** @type {0|8} */ (metadata.compressionMethod),
+                        compressedSize: /** @type {number} */ (metadata.compressedSize),
+                        uncompressedSize: /** @type {number} */ (metadata.uncompressedSize),
+                        signature: /** @type {number} */ (metadata.signature),
+                        filename: typeof metadata.filename === 'string' ? metadata.filename : void 0,
+                    };
+                });
             }
-            const sourceMetadata = /** @type {CompressedSourceMetadata[]} */ (data.sourceMetadata);
-            compressedSources = sourceBytes.map((bytes, index) => {
-                const metadata = sourceMetadata[index];
-                return {
-                    bytes,
-                    compressionMethod: /** @type {0|8} */ (metadata.compressionMethod),
-                    compressedSize: /** @type {number} */ (metadata.compressedSize),
-                    uncompressedSize: /** @type {number} */ (metadata.uncompressedSize),
-                    signature: /** @type {number} */ (metadata.signature),
-                    filename: typeof metadata.filename === 'string' ? metadata.filename : void 0,
-                };
-            });
             preloadedSource = await inflateCompressedTermBankSourcesWasm(
                 compressedSources,
                 experiments,

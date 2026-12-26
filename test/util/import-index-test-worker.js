@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-import {closeSync, fsyncSync, ftruncateSync, openSync, writeSync} from 'node:fs';
+import {closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, writeSync} from 'node:fs';
 import {parentPort, workerData} from 'node:worker_threads';
 
 // This adapter supplies OPFS-shaped synchronous file handles to the unchanged
@@ -9,7 +9,7 @@ const port = parentPort;
 if (port === null) { throw new Error('Expected an import index test worker thread'); }
 
 /**
- * @typedef {{shortWrite?: number, blockWriteAt?: number, blockFlushAt?: number, writeErrorAt?: number, flushErrorAt?: number, closeError?: boolean, crashWriteAt?: number}} FileOptions
+ * @typedef {{shortWrite?: number, blockWriteAt?: number, blockFlushAt?: number, writeErrorAt?: number, flushErrorAt?: number, closeError?: boolean, crashWriteAt?: number, extentMismatch?: boolean}} FileOptions
  * @typedef {{path: string, counters: SharedArrayBuffer, options: FileOptions}} FileToken
  */
 
@@ -42,6 +42,10 @@ function fileHandle(token) {
                 },
                 /** @param {number} size */
                 truncate(size) { ftruncateSync(fd, size); },
+                getSize() {
+                    const size = fstatSync(fd).size;
+                    return options.extentMismatch ? Math.max(0, size - 1) : size;
+                },
                 flush() {
                     const count = Atomics.add(counters, 2, 1) + 1;
                     if (options.blockFlushAt === count) { block(counters, 2); }
@@ -76,7 +80,7 @@ Reflect.set(globalThis, 'self', {
     addEventListener(type, listener) {
         if (type !== 'message') { throw new Error('Unexpected worker listener'); }
         port.on('message', (data) => {
-            if (data.action === 'open') { data.fileHandle = fileHandle(data.fileHandle); }
+            if (data.action === 'open' || data.action === 'openStrictEmpty') { data.fileHandle = fileHandle(data.fileHandle); }
             listener({data});
         });
     },

@@ -150,6 +150,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
  * onPipelineStarted?: () => Promise<void>|void,
+ * directBlobSource?: import('./term-bank-source-pipeline.js').DirectTermBankBlobSource|null,
  * forbidBorrowedMemory?: boolean,
  * deduplicateProjectedMedia?: boolean,
  * }} TermBankColumnParserOptions
@@ -4249,7 +4250,7 @@ class ParallelTermBankPipelineRun {
         /** @type {((chunk: TermBankColumnChunk, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void)|null} */
         this._onChunk = onChunk;
         const largeProjectedImport = options.projectImagePaths === true && totalBytes >= OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES;
-        const {shouldPrecompressTermContent, onPipelineStarted, ...cloneableOptions} = options;
+        const {shouldPrecompressTermContent, onPipelineStarted, directBlobSource, ...cloneableOptions} = options;
         /** @type {(() => boolean)|null} */
         this._shouldPrecompressTermContent = typeof shouldPrecompressTermContent === 'function' ?
             /** @type {() => boolean} */ (shouldPrecompressTermContent) :
@@ -4258,6 +4259,18 @@ class ParallelTermBankPipelineRun {
         this._onPipelineStarted = typeof onPipelineStarted === 'function' ?
             /** @type {() => Promise<void>|void} */ (onPipelineStarted) :
             null;
+        const candidateDirectBlobSource = /** @type {import('./term-bank-source-pipeline.js').DirectTermBankBlobSource|null|undefined} */ (directBlobSource);
+        const canUseDirectBlobSource = (
+            candidateDirectBlobSource !== null &&
+            typeof candidateDirectBlobSource === 'object' &&
+            candidateDirectBlobSource.archive instanceof Blob &&
+            sources.length > 0 &&
+            sources.every((source) => typeof source.directEntry === 'object' && source.directEntry !== null)
+        );
+        /** @type {Blob|null} */
+        this._directBlobArchive = canUseDirectBlobSource ? candidateDirectBlobSource.archive : null;
+        /** @type {number} */
+        this._directRunId = canUseDirectBlobSource ? nextDirectBlobRunId++ : 0;
         const pipelineDoubleBuffer = cloneableOptions.precompressTermContentBlocks === true;
         /** @type {boolean} */
         this._pipelineDoubleBuffer = pipelineDoubleBuffer;
@@ -4497,13 +4510,20 @@ class ParallelTermBankPipelineRun {
         ) ?
             new Promise((resolve) => { this._resolveInitialDispatch = resolve; }) :
             null;
+        /** @type {Promise<void>|null} */
+        let pipelineStartedPromise = null;
         try {
             if (this._onPipelineStarted !== null) {
-                // Wait until the first wave of parser workers has actually
-                // posted jobs before running DB-side overlap work (e.g. tagMeta)
-                // so the offscreen thread never delays initial worker dispatch.
-                if (initialDispatchReady !== null) { await initialDispatchReady; }
-                await this._onPipelineStarted();
+                // Launch DB-side overlap work (e.g. tagMeta) concurrently once
+                // the first wave of parser workers has posted jobs, without
+                // blocking group zero from entering the ordered sink.
+                const onPipelineStarted = this._onPipelineStarted;
+                pipelineStartedPromise = (async () => {
+                    if (initialDispatchReady !== null) { await initialDispatchReady; }
+                    if (this._pipelineShouldCancel()) { return; }
+                    await onPipelineStarted();
+                })();
+                void pipelineStartedPromise.catch(() => {});
             }
             // Start the ordered sink as soon as group zero is available. Waiting
             // for every worker's first group creates a full parse/storage
@@ -4567,6 +4587,7 @@ class ParallelTermBankPipelineRun {
                 this._wakeLeadWaiters();
             }
             await Promise.all(this._workerLoops);
+            if (pipelineStartedPromise !== null) { await pipelineStartedPromise; }
             if (this._error !== null) { throw this._error; }
             // The final sink can outlive every worker job. Cancellation during
             // that await must not be reported as successful parsing.
@@ -4588,7 +4609,10 @@ class ParallelTermBankPipelineRun {
             };
         } catch (error) {
             this._fail(error);
-            await Promise.allSettled(this._workerLoops);
+            await Promise.allSettled([
+                ...this._workerLoops,
+                ...(pipelineStartedPromise !== null ? [pipelineStartedPromise] : []),
+            ]);
             throw this._error ?? new Error('Parallel term-bank pipeline failed');
         }
     }
@@ -4610,7 +4634,22 @@ class ParallelTermBankPipelineRun {
         const pipelineDepth = this._pipelineDoubleBuffer ? 2 : 1;
         /** @type {Array<{done: Promise<void>}>} */
         const inFlight = [];
+        let sentBeginRun = false;
+        let sentEndRun = false;
+        const sendEndRun = () => {
+            if (!sentBeginRun || sentEndRun) { return; }
+            sentEndRun = true;
+            try {
+                worker.postMessage({type: 'end-run', runId: this._directRunId});
+            } catch (_) {
+                // Worker may already be terminated.
+            }
+        };
         try {
+            if (this._directBlobArchive !== null) {
+                worker.postMessage({type: 'begin-run', runId: this._directRunId, archive: this._directBlobArchive});
+                sentBeginRun = true;
+            }
             while (this._nextWorkerGroupIndex < this._groups.length) {
                 while (inFlight.length >= pipelineDepth) {
                     const oldest = inFlight.shift();
@@ -4634,21 +4673,34 @@ class ParallelTermBankPipelineRun {
                 if (this._pipelineShouldCancel()) { throw createParallelParserCancellationError(); }
                 await this._waitForLead(groupIndex);
                 const sourceGroup = this._groups[groupIndex];
-                const group = await waitForParallelWork(
-                    sourceGroup.map((source) => loadParallelTermBankSource(source)),
-                    () => this._pipelineShouldCancel(),
-                );
-                if (!group.every((source) => (
-                    source instanceof Uint8Array ?
-                        getJsonArrayContentSpan(source) !== null :
-                        isCompressedTermBankSource(source)
-                ))) {
-                    throw new Error('Expected every deferred term-bank source to contain a JSON array');
+                /** @type {ParallelTermBankSourceValue[]|import('./term-bank-source-pipeline.js').DirectTermBankBlobEntry[]} */
+                let jobSources;
+                let sourceBytes = 0;
+                if (this._directBlobArchive !== null) {
+                    const directEntries = [];
+                    for (const source of sourceGroup) {
+                        directEntries.push(/** @type {import('./term-bank-source-pipeline.js').DirectTermBankBlobEntry} */ (source.directEntry));
+                        sourceBytes += source.estimatedBytes;
+                    }
+                    jobSources = directEntries;
+                } else {
+                    const group = await waitForParallelWork(
+                        sourceGroup.map((source) => loadParallelTermBankSource(source)),
+                        () => this._pipelineShouldCancel(),
+                    );
+                    if (!group.every((source) => (
+                        source instanceof Uint8Array ?
+                            getJsonArrayContentSpan(source) !== null :
+                            isCompressedTermBankSource(source)
+                    ))) {
+                        throw new Error('Expected every deferred term-bank source to contain a JSON array');
+                    }
+                    // Capture this before postMessage transfers and detaches the
+                    // source buffers. The byte ratio estimates total rows until
+                    // every parallel group has reported its exact row count.
+                    sourceBytes = sumParallelSourceByteLengths(group);
+                    jobSources = group;
                 }
-                // Capture this before postMessage transfers and detaches the
-                // source buffers. The byte ratio estimates total rows until
-                // every parallel group has reported its exact row count.
-                const sourceBytes = sumParallelSourceByteLengths(group);
                 const jobOptions = (
                     this._options.precompressTermContentBlocks === true &&
                     this._shouldPrecompressTermContent !== null &&
@@ -4662,10 +4714,11 @@ class ParallelTermBankPipelineRun {
                 const jobPromise = runParallelParserJob(
                     worker,
                     groupIndex + 1,
-                    group,
+                    jobSources,
                     this._version,
                     jobOptions,
                     () => this._pipelineShouldCancel(),
+                    this._directRunId,
                 );
                 ++this._initialDispatchCount;
                 if (this._resolveInitialDispatch !== null && this._initialDispatchCount >= this._initialDispatchTarget) {
@@ -4750,6 +4803,7 @@ class ParallelTermBankPipelineRun {
                 const oldest = inFlight.shift();
                 if (typeof oldest !== 'undefined') { await oldest.done; }
             }
+            sendEndRun();
             // This is the same lifetime boundary that permits a following job
             // to reset the heap. A final import plan has no following source
             // run, so release this worker without waiting for other sinks.
@@ -4762,6 +4816,7 @@ class ParallelTermBankPipelineRun {
                 await Promise.allSettled(inFlight.map(({done}) => done));
             }
         } finally {
+            sendEndRun();
             if (this._resolveInitialDispatch !== null && this._nextWorkerGroupIndex >= Math.min(this._groups.length, this._maxLeadGroups)) {
                 const resolveReady = this._resolveInitialDispatch;
                 this._resolveInitialDispatch = null;
@@ -4835,6 +4890,10 @@ class ParallelTermBankPipelineRun {
             this._groups.length,
             this._nextSinkGroupIndex + this._maxLeadGroups,
         );
+        if (this._directBlobArchive !== null) {
+            this._nextSourceActivationGroupIndex = Math.max(this._nextSourceActivationGroupIndex, end);
+            return;
+        }
         const start = this._nextSourceActivationGroupIndex;
         // Batch incremental activations in multi-group waves on large compressed
         // archives so the raw ZIP range reader coalesces sequential banks into fewer large reads.
@@ -4949,6 +5008,34 @@ export async function parseTermBankWithWasmColumnChunksParallelLazy(contentByteL
 
 /** @type {WeakMap<Array<() => Promise<CompressedTermBankSource>>, {run: ParallelTermBankPipelineRun, estimatedByteLengths: number[], version: number}>} */
 const prestartedParallelRuns = new WeakMap();
+let nextDirectBlobRunId = 1;
+
+/**
+ * Attaches optional worker-direct Blob entry metadata to parallel source descriptors.
+ * @param {Array<() => Promise<CompressedTermBankSource>>} sourceLoaders
+ * @param {number[]} estimatedByteLengths
+ * @param {TermBankColumnParserOptions} options
+ * @returns {ParallelTermBankSource[]}
+ */
+function createCompressedParallelSources(sourceLoaders, estimatedByteLengths, options) {
+    const directBlobSource = options.directBlobSource;
+    const directEntries = (
+        directBlobSource !== null &&
+        typeof directBlobSource === 'object' &&
+        directBlobSource.archive instanceof Blob &&
+        Array.isArray(directBlobSource.entries) &&
+        directBlobSource.entries.length === sourceLoaders.length
+    ) ?
+        directBlobSource.entries :
+        null;
+    return sourceLoaders.map((load, index) => ({
+        promise: null,
+        load,
+        estimatedBytes: estimatedByteLengths[index],
+        resolvedAt: 0,
+        ...(directEntries !== null ? {directEntry: directEntries[index]} : {}),
+    }));
+}
 
 /**
  * Starts compressed parallel term-bank parsing in the background before DB
@@ -4964,12 +5051,7 @@ const prestartedParallelRuns = new WeakMap();
 export function prestartParallelTermBankCompressedLazy(sourceLoaders, estimatedByteLengths, version, options = {}, shouldCancel = () => false, retireWorkers = false) {
     if (sourceLoaders.length !== estimatedByteLengths.length) { return false; }
     if (prestartedParallelRuns.has(sourceLoaders)) { return true; }
-    const sources = sourceLoaders.map((load, index) => ({
-        promise: null,
-        load,
-        estimatedBytes: estimatedByteLengths[index],
-        resolvedAt: 0,
-    }));
+    const sources = createCompressedParallelSources(sourceLoaders, estimatedByteLengths, options);
     const run = createParallelTermBankPipelineRun(sources, version, null, options, shouldCancel, true, true, retireWorkers);
     if (run === null) { return false; }
     run.startBackground();
@@ -5035,12 +5117,7 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
         }
         await prestarted.run.abortPrestarted();
     }
-    const sources = sourceLoaders.map((load, index) => ({
-        promise: null,
-        load,
-        estimatedBytes: estimatedByteLengths[index],
-        resolvedAt: 0,
-    }));
+    const sources = createCompressedParallelSources(sourceLoaders, estimatedByteLengths, options);
     return await parseTermBankWithWasmColumnChunksParallelSources(sources, version, onChunk, options, shouldCancel, true, true, retireWorkers);
 }
 
@@ -5203,7 +5280,7 @@ async function parseTermBankWithWasmColumnChunksParallelSources(sources, version
     return await run.run();
 }
 
-/** @typedef {{promise: Promise<ParallelTermBankSourceValue>|null, load: (() => Promise<ParallelTermBankSourceValue>)|null, estimatedBytes: number, resolvedAt: number}} ParallelTermBankSource */
+/** @typedef {{promise: Promise<ParallelTermBankSourceValue>|null, load: (() => Promise<ParallelTermBankSourceValue>)|null, estimatedBytes: number, resolvedAt: number, directEntry?: import('./term-bank-source-pipeline.js').DirectTermBankBlobEntry|null}} ParallelTermBankSource */
 
 /**
  * @param {ParallelTermBankSource} source
@@ -5240,7 +5317,7 @@ function loadParallelTermBankSource(source) {
 }
 
 /** @returns {boolean} */
-function canUseParallelTermBankParser() {
+export function canUseParallelTermBankParser() {
     return (
         getParallelTermBankParserWorkerCount() > 1 &&
         typeof Worker !== 'undefined' &&
@@ -5456,54 +5533,59 @@ function waitForParallelParserWorkerReady(worker, module, signal) {
 /**
  * @param {Worker} worker
  * @param {number} id
- * @param {ParallelTermBankSourceValue[]} sources
+ * @param {ParallelTermBankSourceValue[]|import('./term-bank-source-pipeline.js').DirectTermBankBlobEntry[]} sources
  * @param {number} version
  * @param {Record<string, unknown>} options
  * @param {() => boolean} shouldCancel
+ * @param {number} [directRunId=0]
  * @returns {Promise<{chunk: TermBankColumnChunk|null, profile: NonNullable<typeof lastTermBankWasmParseProfile>|null, error: unknown, finishedAt: number, rowCount: number, borrowsWorkerMemory: boolean}>}
  */
-function runParallelParserJob(worker, id, sources, version, options, shouldCancel) {
+function runParallelParserJob(worker, id, sources, version, options, shouldCancel, directRunId = 0) {
     return new Promise((resolve, reject) => {
+        const useDirectBlob = directRunId > 0;
         const sourcePreparationStart = safePerformance.now();
+        /** @type {ArrayBuffer[]} */
         const sourceBuffers = [];
         /** @type {Array<{compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}>} */
         const sourceMetadata = [];
         const seenBuffers = new Set();
         let sourceTransferredBytes = 0;
         let hasCompressedSources = false;
-        for (const source of sources) {
-            const bytes = source instanceof Uint8Array ? source : source.bytes;
-            let buffer = bytes.buffer;
-            if (
-                !(buffer instanceof ArrayBuffer) ||
-                bytes.byteOffset !== 0 ||
-                bytes.byteLength !== buffer.byteLength ||
-                seenBuffers.has(buffer)
-            ) {
-                buffer = Uint8Array.from(bytes).buffer;
-            }
-            seenBuffers.add(buffer);
-            sourceBuffers.push(buffer);
-            sourceTransferredBytes += buffer.byteLength;
-            if (source instanceof Uint8Array) {
-                if (hasCompressedSources) {
-                    throw new Error('Parallel parser cannot mix compressed and inflated term-bank sources');
+        if (!useDirectBlob) {
+            for (const source of /** @type {ParallelTermBankSourceValue[]} */ (sources)) {
+                const bytes = source instanceof Uint8Array ? source : source.bytes;
+                let buffer = bytes.buffer;
+                if (
+                    !(buffer instanceof ArrayBuffer) ||
+                    bytes.byteOffset !== 0 ||
+                    bytes.byteLength !== buffer.byteLength ||
+                    seenBuffers.has(buffer)
+                ) {
+                    buffer = Uint8Array.from(bytes).buffer;
                 }
-            } else {
-                if (sourceMetadata.length !== sourceBuffers.length - 1) {
-                    throw new Error('Parallel parser cannot mix inflated and compressed term-bank sources');
+                seenBuffers.add(buffer);
+                sourceBuffers.push(buffer);
+                sourceTransferredBytes += buffer.byteLength;
+                if (source instanceof Uint8Array) {
+                    if (hasCompressedSources) {
+                        throw new Error('Parallel parser cannot mix compressed and inflated term-bank sources');
+                    }
+                } else {
+                    if (sourceMetadata.length !== sourceBuffers.length - 1) {
+                        throw new Error('Parallel parser cannot mix inflated and compressed term-bank sources');
+                    }
+                    hasCompressedSources = true;
+                    sourceMetadata.push({
+                        compressionMethod: source.compressionMethod,
+                        compressedSize: source.compressedSize,
+                        uncompressedSize: source.uncompressedSize,
+                        signature: source.signature,
+                        filename: source.filename,
+                    });
                 }
-                hasCompressedSources = true;
-                sourceMetadata.push({
-                    compressionMethod: source.compressionMethod,
-                    compressedSize: source.compressedSize,
-                    uncompressedSize: source.uncompressedSize,
-                    signature: source.signature,
-                    filename: source.filename,
-                });
             }
         }
-        const sourcePreparationMs = Math.max(0, safePerformance.now() - sourcePreparationStart);
+        const sourcePreparationMs = useDirectBlob ? 0 : Math.max(0, safePerformance.now() - sourcePreparationStart);
         const timeoutId = setTimeout(() => {
             cleanup();
             worker.terminate();
@@ -5620,16 +5702,29 @@ function runParallelParserJob(worker, id, sources, version, options, shouldCance
             if (lateZstdAssets !== null) {
                 zstdAssetsSentToWorkers.add(worker);
             }
-            worker.postMessage({
-                type: 'parse',
-                id,
-                sourceBuffers,
-                ...(hasCompressedSources ? {sourceMetadata} : {}),
-                ...(lateZstdAssets !== null ? {zstdModule: lateZstdAssets.module, zstdDictionary: lateZstdAssets.dictionary} : {}),
-                sourceSentEpochMs: Date.now(),
-                version,
-                options,
-            }, sourceBuffers);
+            if (useDirectBlob) {
+                worker.postMessage({
+                    type: 'parse',
+                    id,
+                    directRunId,
+                    directEntries: sources,
+                    ...(lateZstdAssets !== null ? {zstdModule: lateZstdAssets.module, zstdDictionary: lateZstdAssets.dictionary} : {}),
+                    sourceSentEpochMs: Date.now(),
+                    version,
+                    options,
+                });
+            } else {
+                worker.postMessage({
+                    type: 'parse',
+                    id,
+                    sourceBuffers,
+                    ...(hasCompressedSources ? {sourceMetadata} : {}),
+                    ...(lateZstdAssets !== null ? {zstdModule: lateZstdAssets.module, zstdDictionary: lateZstdAssets.dictionary} : {}),
+                    sourceSentEpochMs: Date.now(),
+                    version,
+                    options,
+                }, sourceBuffers);
+            }
         } catch (error) {
             cleanup();
             worker.terminate();

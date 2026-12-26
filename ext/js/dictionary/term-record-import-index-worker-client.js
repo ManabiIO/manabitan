@@ -122,7 +122,7 @@ export class ImportIndexWorkerClient {
         this._failure = null;
         /** @type {Map<number, Error>} */
         this._errors = new Map();
-        /** @type {Map<number, {resolve: (value: unknown) => void, reject: (error: Error) => void, timeout: ReturnType<typeof setTimeout>}>} */
+        /** @type {Map<number, {resolve: (value: unknown) => void, reject: (error: Error) => void, timeout: ReturnType<typeof setTimeout>, onReleased?: () => void}>} */
         this._pending = new Map();
         /** @type {() => void} */
         this._resolveReady = () => {};
@@ -169,20 +169,41 @@ export class ImportIndexWorkerClient {
     }
 
     /**
+     * Opens a strictly empty fresh file handle inside the worker without
+     * truncating any existing bytes.
+     * @param {FileSystemFileHandle} fileHandle
+     * @param {{throwIfNonEmpty?: boolean, maxWriteBytes?: number}} [options]
+     * @returns {Promise<WorkerImportIndexWriter|null>}
+     */
+    async openStrictEmpty(fileHandle, {throwIfNonEmpty = true, maxWriteBytes = 16 * 1024 * 1024} = {}) {
+        await this.ready;
+        const writerId = this._nextWriterId++;
+        const status = await this.request(writerId, 'openStrictEmpty', {fileHandle, throwIfNonEmpty, maxWriteBytes});
+        if (status === 'unsupported' || status === 'non-empty') { return null; }
+        if (status !== 'opened') {
+            const error = new Error('Import index worker returned invalid acquisition status');
+            this._fail(error);
+            throw error;
+        }
+        return new WorkerImportIndexWriter(this, writerId);
+    }
+
+    /**
      * @param {number} writerId
      * @param {string} action
      * @param {Record<string, unknown>} [params]
      * @param {Transferable[]} [transfer]
+     * @param {() => void} [onReleased]
      * @returns {Promise<unknown>}
      */
-    request(writerId, action, params = {}, transfer = []) {
+    request(writerId, action, params = {}, transfer = [], onReleased = void 0) {
         if (this._failure !== null) { return Promise.reject(this._failure); }
         const id = this._nextRequestId++;
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
                 this._fail(new Error(`Import index worker request timed out: ${action}`));
             }, REQUEST_TIMEOUT_MS);
-            this._pending.set(id, {resolve, reject, timeout});
+            this._pending.set(id, {resolve, reject, timeout, ...(typeof onReleased === 'function' ? {onReleased} : {})});
             try {
                 this._worker.postMessage({id, writerId, action, ...params}, transfer);
             } catch (error) {
@@ -203,7 +224,7 @@ export class ImportIndexWorkerClient {
     /** @param {MessageEvent<unknown>} event */
     _onMessage(event) {
         if (this._failure !== null) { return; }
-        const data = /** @type {{type?: unknown, id?: unknown, result?: unknown, error?: unknown}} */ (event.data);
+        const data = /** @type {{type?: unknown, id?: unknown, result?: unknown, error?: unknown, released?: unknown}} */ (event.data);
         if (typeof data !== 'object' || data === null) {
             this._fail(new Error('Import index worker returned an invalid message'));
             return;
@@ -220,6 +241,9 @@ export class ImportIndexWorkerClient {
         }
         this._pending.delete(/** @type {number} */ (data.id));
         clearTimeout(pending.timeout);
+        if (data.released === true) {
+            pending.onReleased?.();
+        }
         if (typeof data.error !== 'undefined') {
             try {
                 pending.reject(deserializeImportIndexWorkerError(data.error, this._errors));
@@ -284,18 +308,32 @@ export class WorkerImportIndexWriter {
         this._aborted = false;
         /** @type {Promise<void>|null} */
         this._closePromise = null;
+        /** @type {number} */
+        this._position = 0;
+        /** @type {boolean} */
+        this._handleReleased = false;
+    }
+
+    /** @returns {number} */
+    get position() {
+        return this._position;
+    }
+
+    /** @returns {boolean} */
+    get handleReleased() {
+        return this._handleReleased;
     }
 
     /** @param {number} offset */
     async seek(offset) {
         this._validatePosition(offset);
-        await this._enqueue('seek', {offset});
+        await this._enqueue('seek', {offset}, [], () => { this._position = offset; });
     }
 
     /** @param {number} size */
     async truncate(size) {
         this._validatePosition(size);
-        await this._enqueue('truncate', {size});
+        await this._enqueue('truncate', {size}, [], () => { this._position = Math.min(this._position, size); });
     }
 
     /** @param {Uint8Array} bytes */
@@ -335,7 +373,7 @@ export class WorkerImportIndexWriter {
             length += chunk.byteLength;
             if (!Number.isSafeInteger(length)) { throw new RangeError('Import index chunk length overflow'); }
         }
-        await this._enqueue('writeChunks', {chunks: owned, allowYield}, [...buffers]);
+        await this._enqueue('writeChunks', {chunks: owned, allowYield}, [...buffers], () => { this._position += length; });
     }
 
     /**
@@ -493,12 +531,19 @@ export class WorkerImportIndexWriter {
         // Messages already admitted above precede this one on the same port.
         // Send abort before joining acknowledgements so the worker can suppress
         // later periodic flushes while its existing queue drains.
-        const closing = this._client.request(this._writerId, abort ? 'abort' : 'close');
+        const closing = this._client.request(
+            this._writerId,
+            abort ? 'abort' : 'close',
+            {},
+            [],
+            () => { this._handleReleased = true; },
+        );
         void closing.catch(() => {});
         this._closePromise = (async () => {
             await this._queue;
             try {
                 await closing;
+                this._handleReleased = true;
                 if (this._failure !== null) { throw this._failure; }
             } catch (error) {
                 const failure = toError(error);
@@ -525,13 +570,14 @@ export class WorkerImportIndexWriter {
      * @param {string} action
      * @param {Record<string, unknown>} params
      * @param {Transferable[]} [transfer]
+     * @param {() => void} [onSuccess]
      * @returns {Promise<void>}
      */
-    _enqueue(action, params, transfer = []) {
+    _enqueue(action, params, transfer = [], onSuccess = void 0) {
         if (this._failure !== null) { return Promise.reject(this._failure); }
         if (this._closing) { return Promise.reject(new Error('Import index writer is closed')); }
         const promise = this._client.request(this._writerId, action, params, transfer)
-            .then(() => {}, (error) => {
+            .then(() => { onSuccess?.(); }, (error) => {
                 this._failure = toError(error);
                 throw this._failure;
             });

@@ -53,6 +53,7 @@ import {decompress as zstdDecompress} from '../../lib/zstd-wasm.js';
 import {isBelowMinimumVersion, isDictionaryUpdateUrl} from './dictionary-data-util.js';
 import {
     cancelPrestartedParallelTermBankRun,
+    canUseParallelTermBankParser,
     consumeLastParallelParserSkipReason,
     consumeLastTermBankWasmParseProfile,
     disposeParallelTermBankParser,
@@ -1640,6 +1641,7 @@ export class DictionaryImporter {
             ...(rawZipPayloadReader === null ?
                 {} :
                 {readCompressed: async (termFile, signal) => await rawZipPayloadReader.read(termFile, signal, true)}),
+            ...(rawZipPayloadReader !== null && archiveContent !== null ? {directArchive: archiveContent} : {}),
         });
         const uncompressedImportRunPlan = termBankSourcePipeline.createImportRunPlan(0);
         const compressedImportRunPlan = termBankSourcePipeline.createCompressedImportRunPlan(0);
@@ -1726,16 +1728,27 @@ export class DictionaryImporter {
                 activeTermFiles.length >= 4
             ) {
                 void prewarmParallelTermBankParser(this._termBankExperiments);
-                admittedOrderedWindows = (
+                const usesWorkerDirectBlobSource = (
                     compressedImportRunPlan !== null &&
-                    compressedImportRunPlan.files.length === termFiles.length &&
-                    !isStagedDictionaryUpdate &&
-                    !earlyUseMediaPipeline && !earlyHasArchiveImageMediaFiles
-                ) && rawZipPayloadReader?.admitOrderedTermZipWindows(compressedImportRunPlan.files) === true;
-                if (!admittedOrderedWindows && compressedImportRunPlan !== null) {
-                    rawZipPayloadReader?.prewarmWholeArchiveBytes();
-                    if (compressedImportRunPlan.files.length === termFiles.length && !isStagedDictionaryUpdate) {
-                        rawZipPayloadReader?.admitContiguousTermBankPrefetch(compressedImportRunPlan.files);
+                    typeof compressedImportRunPlan.directBlobSource !== 'undefined' &&
+                    canUseParallelTermBankParser()
+                );
+                if (usesWorkerDirectBlobSource) {
+                    if (earlyUseMediaPipeline && archiveContent instanceof Blob && archiveContent.size <= 128 * 1024 * 1024) {
+                        rawZipPayloadReader?.prewarmWholeArchiveBytes();
+                    }
+                } else {
+                    admittedOrderedWindows = (
+                        compressedImportRunPlan !== null &&
+                        compressedImportRunPlan.files.length === termFiles.length &&
+                        !isStagedDictionaryUpdate &&
+                        !earlyUseMediaPipeline && !earlyHasArchiveImageMediaFiles
+                    ) && rawZipPayloadReader?.admitOrderedTermZipWindows(compressedImportRunPlan.files) === true;
+                    if (!admittedOrderedWindows && compressedImportRunPlan !== null) {
+                        rawZipPayloadReader?.prewarmWholeArchiveBytes();
+                        if (compressedImportRunPlan.files.length === termFiles.length && !isStagedDictionaryUpdate) {
+                            rawZipPayloadReader?.admitContiguousTermBankPrefetch(compressedImportRunPlan.files);
+                        }
                     }
                 }
                 const earlyUseMediaDirectArtifact = (
@@ -1777,6 +1790,7 @@ export class DictionaryImporter {
                                 prepareLookupRoute: this._prepareExactLookupRoute,
                                 omitPreparedPlanStrings: this._prepareExactLookupRoute,
                                 precompressTermContentBlocks: true,
+                                ...(prestartPlan.directBlobSource ? {directBlobSource: prestartPlan.directBlobSource} : {}),
                                 maxPendingChunks: 2,
                             },
                             () => this._isCancelled(),
@@ -3018,6 +3032,7 @@ export class DictionaryImporter {
                                 loaders: importRunPlan.loaders,
                                 estimatedByteLengths: importRunPlan.estimatedByteLengths,
                                 compressed: importRunPlan === compressedSourcePlan,
+                                ...(importRunPlan === compressedSourcePlan && compressedSourcePlan?.directBlobSource ? {directBlobSource: compressedSourcePlan.directBlobSource} : {}),
                             };
                         sourceArchiveReadMs += Math.max(0, Date.now() - tSourceArchiveReadStart);
                         if (preloadedTermFileBytes === null) {
@@ -6189,7 +6204,7 @@ export class DictionaryImporter {
         this._lastFastTermBankReadProfile = null;
         /** @type {import('./term-bank-source-pipeline.js').DeferredTermBankSourceBatch|null} */
         let deferredSourceBatch = null;
-        /** @type {{loaders: Array<() => Promise<Uint8Array|{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string}>>, estimatedByteLengths: number[], compressed?: boolean}|null} */
+        /** @type {{loaders: Array<() => Promise<Uint8Array|{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string}>>, estimatedByteLengths: number[], compressed?: boolean, directBlobSource?: import('./term-bank-source-pipeline.js').DirectTermBankBlobSource}|null} */
         let lazySourceBatch = null;
         if (
             typeof preloadedBytes === 'object' &&
@@ -6598,6 +6613,7 @@ export class DictionaryImporter {
                 ),
                 ...(typeof shouldPrecompressTermContent === 'function' ? {shouldPrecompressTermContent} : {}),
                 ...(typeof onPipelineStarted === 'function' ? {onPipelineStarted} : {}),
+                ...(lazySourceBatch?.compressed === true && lazySourceBatch.directBlobSource ? {directBlobSource: lazySourceBatch.directBlobSource} : {}),
                 maxPendingChunks: useDirectArtifactChunkImport ? 2 : 1,
             };
             const parseTermBankChunks = useDirectArtifactChunkImport ? parseTermBankWithWasmColumnChunks : parseTermBankWithWasmChunks;
