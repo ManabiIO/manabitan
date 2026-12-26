@@ -306,6 +306,8 @@ export function loadNativeLookupChecks() {
         const validatePackedRecordFields = createNativePackedRecordFieldsValidator(instance);
         const validatePackedLz4RecordFields = createNativePackedLz4RecordFieldsValidator(instance);
         const decodeSortedFcBucket = createNativeSortedFcBucketDecoder(instance);
+        const querySortedFcBucketExact = createNativeSortedFcBucketExactQuerier(instance);
+        const decodeCompactKana = createNativeCompactKanaDecoder(instance);
         const querySortedFcColumns = createNativeSortedFcColumnsQuerier(instance);
         if (
             decompressLz4 !== null ||
@@ -313,6 +315,8 @@ export function loadNativeLookupChecks() {
             buildDerived !== null ||
             queryBaseExact !== null ||
             decodeSortedFcBucket !== null ||
+            querySortedFcBucketExact !== null ||
+            decodeCompactKana !== null ||
             querySortedFcColumns !== null
         ) {
             registerNativeLookupIndexAccelerators({
@@ -321,6 +325,8 @@ export function loadNativeLookupChecks() {
                 ...(buildDerived !== null ? {buildDerived} : {}),
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
                 ...(decodeSortedFcBucket !== null ? {decodeSortedFcBucket} : {}),
+                ...(querySortedFcBucketExact !== null ? {querySortedFcBucketExact} : {}),
+                ...(decodeCompactKana !== null ? {decodeCompactKana} : {}),
                 ...(querySortedFcColumns !== null ? {querySortedFcColumns} : {}),
             });
         }
@@ -1470,6 +1476,137 @@ export function createNativePackedLz4RecordFieldsValidator(instance) {
 }
 
 /**
+ * Strictly expands Compact UTF-8 Kana into canonical UTF-8 in WASM memory.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['decodeCompactKana']>|null}
+ */
+export function createNativeCompactKanaDecoder(instance) {
+    const {memory, __heap_base: heapBase, decodeCompactKana} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof decodeCompactKana !== 'function'
+    ) {
+        return null;
+    }
+    const baseStart = Math.ceil(heapBase.value / 8) * 8;
+    return (src, expectedUtf8Length) => {
+        const srcLen = src.byteLength;
+        if (srcLen <= 0 || expectedUtf8Length <= 0 || srcLen > expectedUtf8Length) { return null; }
+        const dstPtr = align4(baseStart + srcLen);
+        const needed = dstPtr + expectedUtf8Length;
+        if (needed > MAX_LZ4_WORK_BYTES) { return null; }
+        try {
+            const missing = needed - memory.buffer.byteLength;
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            new Uint8Array(memory.buffer, baseStart, srcLen).set(src);
+            if (Number(decodeCompactKana(baseStart, srcLen, dstPtr, expectedUtf8Length)) !== 1) {
+                return null;
+            }
+            return new Uint8Array(memory.buffer.slice(dstPtr, dstPtr + expectedUtf8Length));
+        } catch (_) {
+            return null;
+        }
+    };
+}
+
+/**
+ * Streaming exact lookup inside one front-coded sorted key bucket using a
+ * single prev_key buffer in WASM memory (zero full-bucket alloc, zero retries).
+ * @param {WebAssembly.Instance} instance
+ * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['querySortedFcBucketExact']>|null}
+ */
+export function createNativeSortedFcBucketExactQuerier(instance) {
+    const {memory, __heap_base: heapBase, querySortedFcBucketExact} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof querySortedFcBucketExact !== 'function'
+    ) {
+        return null;
+    }
+    const requestStart = Math.ceil(heapBase.value / 8) * 8;
+    const dataStart = Math.ceil((requestStart + 16 * 4) / 16) * 16;
+    return (params) => {
+        const {
+            fc,
+            bucketKeyCount,
+            maxKeyLen,
+            expectedFirstKey,
+            nextFirstKey,
+            sortedQueries,
+            skipValidation,
+        } = params;
+        const fcLen = fc.byteLength;
+        const expLen = expectedFirstKey.byteLength;
+        const hasNext = nextFirstKey !== null;
+        const nextLen = hasNext ? nextFirstKey.byteLength : 0;
+        const queryCount = sortedQueries.length;
+        if (bucketKeyCount <= 0 || maxKeyLen <= 0 || fcLen <= 0 || queryCount <= 0) { return null; }
+        let totalQueryBytes = 0;
+        for (let i = 0; i < queryCount; ++i) { totalQueryBytes += sortedQueries[i].byteLength; }
+        let cursor = dataStart;
+        const fcPtr = cursor; cursor = align4(cursor + fcLen);
+        const expPtr = cursor; cursor = align4(cursor + expLen);
+        const nextPtr = cursor; cursor = align4(cursor + nextLen);
+        const queryBytesPtr = cursor; cursor = align4(cursor + Math.max(4, totalQueryBytes));
+        const queryOffsetsPtr = cursor; cursor += (queryCount + 1) * 4;
+        const outIdsPtr = cursor; cursor += queryCount * 4;
+        const prevKeyPtr = cursor; cursor = align4(cursor + maxKeyLen);
+        if (cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
+        try {
+            const missing = cursor - memory.buffer.byteLength;
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            const buf = memory.buffer;
+            const u8 = new Uint8Array(buf);
+            u8.set(fc, fcPtr);
+            u8.set(expectedFirstKey, expPtr);
+            if (hasNext) { u8.set(nextFirstKey, nextPtr); }
+            const qOffsets = new Uint32Array(buf, queryOffsetsPtr, queryCount + 1);
+            let qPos = 0;
+            for (let i = 0; i < queryCount; ++i) {
+                qOffsets[i] = qPos;
+                u8.set(sortedQueries[i], queryBytesPtr + qPos);
+                qPos += sortedQueries[i].byteLength;
+            }
+            qOffsets[queryCount] = qPos;
+            new Uint32Array(buf, requestStart, 16).set([
+                fcPtr,
+                fcLen,
+                bucketKeyCount,
+                maxKeyLen,
+                expPtr,
+                expLen,
+                nextPtr,
+                nextLen,
+                hasNext ? 1 : 0,
+                queryBytesPtr,
+                queryOffsetsPtr,
+                queryCount,
+                outIdsPtr,
+                prevKeyPtr,
+                maxKeyLen,
+                skipValidation ? 1 : 0,
+            ]);
+            const matched = Number(querySortedFcBucketExact(requestStart));
+            if (matched < 0) { return null; }
+            return {
+                matched,
+                localIds: new Uint32Array(memory.buffer.slice(outIdsPtr, outIdsPtr + queryCount * 4)),
+            };
+        } catch (_) {
+            return null;
+        }
+    };
+}
+
+/**
  * Decodes and strictly validates one front-coded sorted key bucket in WASM.
  * Returns null if unavailable, malformed, or exceeding workspace budget so the
  * caller falls back to the JS path (preserving exact error messages).
@@ -1624,6 +1761,9 @@ export function createNativeSortedFcColumnsQuerier(instance) {
                 while (seqSlots < Math.floor((sequenceKeyCount + 3) / 4)) { seqSlots <<= 1; }
                 const headsOff = align4(sequenceKeyCount);
                 cursor += headsOff + align4((seqSlots + sequenceKeyCount) * 2);
+            } else if (skipRowValidation && matchedCount >= 3 && matchedCount <= 254 && keyCount <= 65535) {
+                seqScratchPtr = cursor;
+                cursor += align4(keyCount);
             }
             if (cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
             const missing = cursor - memory.buffer.byteLength;

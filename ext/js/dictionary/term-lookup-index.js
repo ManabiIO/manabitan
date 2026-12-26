@@ -50,7 +50,9 @@ export const V9_FLAG_SORTED_FC_KEYS = 512;
 
 export const V9_FLAG_DELTA_SEQUENCE_KEYS = 1024;
 
-const V9_VALID_FLAGS_MASK = V9_FLAG_UNIFORM_SEQUENCE | V9_FLAG_NO_READINGS | V9_FLAG_U8_KEY_LENGTHS | V9_FLAG_LZ4_KEYS | V9_FLAG_OMIT_DERIVED | V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_SORTED_FC_KEYS | V9_FLAG_DELTA_SEQUENCE_KEYS;
+export const V9_FLAG_COMPACT_KANA_KEYS = 2048;
+
+const V9_VALID_FLAGS_MASK = V9_FLAG_UNIFORM_SEQUENCE | V9_FLAG_NO_READINGS | V9_FLAG_U8_KEY_LENGTHS | V9_FLAG_LZ4_KEYS | V9_FLAG_OMIT_DERIVED | V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_SORTED_FC_KEYS | V9_FLAG_DELTA_SEQUENCE_KEYS | V9_FLAG_COMPACT_KANA_KEYS;
 const MAX_SORTED_FC_KEY_BUCKETS = 4096;
 const MAX_SORTED_FC_BUCKET_RAW_BYTES = 524288;
 const MIN_V9_COMPACT_ROWS = 64;
@@ -149,6 +151,16 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     expectedFirstKey: Uint8Array,
  *     nextFirstKey: Uint8Array|null,
  *   }) => {keyBytes: Uint8Array, keyOffsets: Uint32Array}|null,
+ *   querySortedFcBucketExact?: (params: {
+ *     fc: Uint8Array,
+ *     bucketKeyCount: number,
+ *     maxKeyLen: number,
+ *     expectedFirstKey: Uint8Array,
+ *     nextFirstKey: Uint8Array|null,
+ *     sortedQueries: Uint8Array[],
+ *     skipValidation: boolean,
+ *   }) => {matched: number, localIds: Uint32Array}|null,
+ *   decodeCompactKana?: (src: Uint8Array, expectedUtf8Length: number) => Uint8Array|null,
  *   querySortedFcColumns?: (params: {
  *     rawDeltaBaseColumns: Uint8Array,
  *     rowCount: number,
@@ -987,6 +999,7 @@ function parsePersistedTermLookupBase(base) {
     const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
     const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
     const useSortedFcKeys = (v9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const useCompressedKeys = useLz4Keys || useZstdKeys;
     const omitDerived = (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0;
     const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
@@ -1026,6 +1039,7 @@ function parsePersistedTermLookupBase(base) {
         (useUniformSequence && sequenceKeyCount > 1) ||
         (noReadings && readingPostingCount !== 0) ||
         (useLz4Keys && useZstdKeys) ||
+        (useCompactKanaKeys && !useZstdKeys) ||
         (useLz4BaseColumns && useZstdBaseColumns) ||
         (useSortedFcKeys && (!omitDerived || !useZstdKeys || !useZstdBaseColumns || useLz4Keys || useLz4BaseColumns)) ||
         (deltaSequenceKeys && (!useCompressedBaseColumns || useUniformSequence)) ||
@@ -1038,11 +1052,11 @@ function parsePersistedTermLookupBase(base) {
     }
     const storedKeyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedKeyBytesLength);
     const decodedSortedFc = useSortedFcKeys ?
-        decodeAllSortedFcBuckets(storedKeyBytes, keyCount, keyBytesLength, useU8KeyLengths) :
+        decodeAllSortedFcBuckets(storedKeyBytes, keyCount, keyBytesLength, useU8KeyLengths, useCompactKanaKeys) :
         null;
     const keyBytes = decodedSortedFc !== null ?
         decodedSortedFc.keyBytes :
-        (useCompressedKeys ? decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, useZstdKeys) : storedKeyBytes);
+        (useCompressedKeys ? decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, useZstdKeys, useCompactKanaKeys) : storedKeyBytes);
     const colsSource = useCompressedBaseColumns ?
         decodeV9BaseColumns(
             base.subarray(colsStartInBase + 4, colsStartInBase + 4 + compressedColsLength),
@@ -1348,6 +1362,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
     const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
     const useSortedFcKeys = (v9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const useCompressedKeys = useLz4Keys || useZstdKeys;
     const omitDerived = (v9Flags & V9_FLAG_OMIT_DERIVED) !== 0;
     const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
@@ -1374,6 +1389,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         (useUniformSequence && sequenceKeyCount > 1) ||
         (noReadings && readingPostingCount !== 0) ||
         (useLz4Keys && useZstdKeys) ||
+        (useCompactKanaKeys && !useZstdKeys) ||
         (useLz4BaseColumns && useZstdBaseColumns) ||
         (useSortedFcKeys && (!omitDerived || !useZstdKeys || !useZstdBaseColumns || useLz4Keys || useLz4BaseColumns)) ||
         (deltaSequenceKeys && (!useCompressedBaseColumns || useUniformSequence)) ||
@@ -1482,7 +1498,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         null;
     const getNativeKeyBytes = () => {
         if (!useZstdKeys) { return storedKeyBytes; }
-        decodedZstdKeyBytes ??= decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true);
+        decodedZstdKeyBytes ??= decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true, useCompactKanaKeys);
         return decodedZstdKeyBytes;
     };
     if (useSortedFcKeys && exactQueryKeys !== null && compressedBaseColumns !== null) {
@@ -1498,6 +1514,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             keyCount,
             keyBytesLength,
             useU8KeyLengths,
+            useCompactKanaKeys,
             compressedBaseColumns,
             rawColsByteLength,
             rowCount,
@@ -1688,7 +1705,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             });
         }
         const decodedSortedFcFull = useSortedFcKeys ?
-            decodeAllSortedFcBuckets(storedKeyBytes, keyCount, keyBytesLength, useU8KeyLengths) :
+            decodeAllSortedFcBuckets(storedKeyBytes, keyCount, keyBytesLength, useU8KeyLengths, useCompactKanaKeys) :
             null;
         let keyBytes;
         if (decodedSortedFcFull !== null) {
@@ -1906,6 +1923,7 @@ export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) 
     const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
     const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
     const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const useCompressedKeys = useLz4Keys || useZstdKeys;
     const storedKeyBytesLength = useCompressedKeys ? baseHeader[7] : keyBytesLength;
     const keySlotCount = derivedHeader[2];
@@ -1915,6 +1933,7 @@ export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) 
         keyCount === 0 || keyCount >= U16_NULL || derivedHeader[1] !== keyCount ||
         !isPowerOfTwo(keySlotCount) || lengthsStart + lengthsBytes > base.byteLength ||
         (useLz4Keys && useZstdKeys) ||
+        (useCompactKanaKeys && !useZstdKeys) ||
         (useCompressedKeys && (storedKeyBytesLength === 0 || storedKeyBytesLength >= keyBytesLength)) ||
         DERIVED_HEADER_BYTES + (keySlotCount + keyCount) * 2 > derived.byteLength
     ) {
@@ -1953,7 +1972,7 @@ export function ownedTermLookupIndexHasAnyKey(bytes, queries, keyOffsetScratch) 
     }
     if (maxCandidateKey < 0) { return false; }
     const storedKeyBytes = base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedKeyBytesLength);
-    const keyBytes = useCompressedKeys ? decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, useZstdKeys) : storedKeyBytes;
+    const keyBytes = useCompressedKeys ? decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, useZstdKeys, useCompactKanaKeys) : storedKeyBytes;
     let offset = 0;
     for (let k = 0; k <= maxCandidateKey; ++k) {
         keyOffsetScratch[k] = offset;
@@ -3429,6 +3448,7 @@ export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys
     const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
     const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
     const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const storedKeyBytesLength = baseHeader[7];
     const alignedKeyBytesLength = align4(storedKeyBytesLength);
     if (BASE_HEADER_BYTES + alignedKeyBytesLength > baseLength) { return null; }
@@ -3446,8 +3466,10 @@ export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys
     /** @type {Array<{bucketIndex: number, src: Uint8Array, maxOutputSize: number}>} */
     const buckets = [];
     for (let q = 0; q < exactQueryKeys.length; ++q) {
-        const qBytes = exactQueryKeys[q].bytes;
-        if (qBytes.byteLength === 0 || qBytes.byteLength > maxKeyLen) { continue; }
+        const rawBytes = exactQueryKeys[q].bytes;
+        if (rawBytes.byteLength === 0 || rawBytes.byteLength > maxKeyLen) { continue; }
+        const qBytes = useCompactKanaKeys ? encodeCompactKanaUtf8(rawBytes) : rawBytes;
+        if (qBytes === null) { continue; }
         const b = findSortedFcBucketForQuery(container, qBytes);
         if (b < 0 || neededBuckets.has(b)) { continue; }
         neededBuckets.add(b);
@@ -3489,7 +3511,7 @@ export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys
  * validated non-`SORTED_FC` v9 persisted lookup index payload so callers can
  * decompress multiple cached chunks in parallel across decode workers.
  * @param {Uint8Array} bytes
- * @returns {{keyBytes: {src: Uint8Array, maxOutputSize: number}|null, baseColumns: {src: Uint8Array, maxOutputSize: number}|null}|null}
+ * @returns {{keyBytes: {src: Uint8Array, maxOutputSize: number, isCompactKana?: boolean}|null, baseColumns: {src: Uint8Array, maxOutputSize: number}|null}|null}
  */
 export function inspectPersistedTermLookupZstdSections(bytes) {
     if (bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES || (bytes.byteOffset & 3) !== 0) {
@@ -3528,16 +3550,18 @@ export function inspectPersistedTermLookupZstdSections(bytes) {
     const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
     const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
     const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
     const storedKeyBytesLength = (useLz4Keys || useZstdKeys) ? baseHeader[7] : keyBytesLength;
     const alignedKeyBytesLength = align4(storedKeyBytesLength);
     if (BASE_HEADER_BYTES + alignedKeyBytesLength > baseLength) { return null; }
-    /** @type {{src: Uint8Array, maxOutputSize: number}|null} */
+    /** @type {{src: Uint8Array, maxOutputSize: number, isCompactKana?: boolean}|null} */
     let keyBytes = null;
     if (useZstdKeys && storedKeyBytesLength > 0 && storedKeyBytesLength < keyBytesLength) {
         keyBytes = {
             src: bytes.subarray(baseOffset + BASE_HEADER_BYTES, baseOffset + BASE_HEADER_BYTES + storedKeyBytesLength),
             maxOutputSize: keyBytesLength,
+            ...(useCompactKanaKeys ? {isCompactKana: true} : {}),
         };
     }
     /** @type {{src: Uint8Array, maxOutputSize: number}|null} */
@@ -3583,18 +3607,217 @@ export function persistedTermLookupBaseUsesZstdKeys(base) {
 }
 
 /**
+ * Encodes canonical UTF-8 bytes into lossless Compact UTF-8 Kana.
+ * Returns null if `bytes` contains invalid or truncated UTF-8.
+ * @param {Uint8Array} bytes
+ * @returns {Uint8Array|null}
+ */
+function encodeCompactKanaUtf8(bytes) {
+    const len = bytes.byteLength;
+    let outLen = 0;
+    for (let i = 0; i < len;) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            ++outLen;
+            ++i;
+        } else if (b0 === 0xe3) {
+            if (len - i < 3) { return null; }
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            if ((b2 & 0xc0) !== 0x80) { return null; }
+            if (b1 === 0x81) {
+                ++outLen;
+            } else if (b1 === 0x82 || b1 === 0x83) {
+                outLen += 2;
+            } else if ((b1 & 0xc0) === 0x80) {
+                outLen += 3;
+            } else {
+                return null;
+            }
+            i += 3;
+        } else if (b0 >= 0xe0 && b0 <= 0xef) {
+            if (len - i < 3) { return null; }
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 > 0x9f)) { return null; }
+            outLen += 3;
+            i += 3;
+        } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+            if (len - i < 2 || (bytes[i + 1] & 0xc0) !== 0x80) { return null; }
+            outLen += 2;
+            i += 2;
+        } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+            if (len - i < 4) { return null; }
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            const b3 = bytes[i + 3];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80 || (b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 > 0x8f)) { return null; }
+            outLen += 4;
+            i += 4;
+        } else {
+            return null;
+        }
+    }
+    if (outLen === len) { return bytes; }
+    const out = new Uint8Array(outLen);
+    let wp = 0;
+    for (let i = 0; i < len;) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            out[wp++] = b0;
+            ++i;
+        } else if (b0 === 0xe3 && bytes[i + 1] === 0x81) {
+            out[wp++] = bytes[i + 2];
+            i += 3;
+        } else if (b0 === 0xe3 && (bytes[i + 1] === 0x82 || bytes[i + 1] === 0x83)) {
+            out[wp++] = bytes[i + 1] === 0x82 ? 0xc0 : 0xc1;
+            out[wp++] = bytes[i + 2];
+            i += 3;
+        } else if (b0 <= 0xdf) {
+            out[wp++] = b0;
+            out[wp++] = bytes[i + 1];
+            i += 2;
+        } else if (b0 <= 0xef) {
+            out[wp++] = b0;
+            out[wp++] = bytes[i + 1];
+            out[wp++] = bytes[i + 2];
+            i += 3;
+        } else {
+            out[wp++] = b0;
+            out[wp++] = bytes[i + 1];
+            out[wp++] = bytes[i + 2];
+            out[wp++] = bytes[i + 3];
+            i += 4;
+        }
+    }
+    return out;
+}
+
+/**
+ * Strictly expands Compact UTF-8 Kana bytes back into canonical UTF-8.
+ * @param {Uint8Array} src
+ * @param {number|null} [expectedUtf8Length=null]
+ * @returns {Uint8Array|null}
+ */
+function decodeCompactKanaUtf8(src, expectedUtf8Length = null) {
+    if (
+        expectedUtf8Length !== null &&
+        src.byteLength >= 1024 &&
+        typeof nativeLookupAccelerators?.decodeCompactKana === 'function'
+    ) {
+        return nativeLookupAccelerators.decodeCompactKana(src, expectedUtf8Length);
+    }
+    const len = src.byteLength;
+    let outLen = 0;
+    for (let i = 0; i < len;) {
+        const b0 = src[i];
+        if (b0 < 0x80) {
+            ++outLen;
+            ++i;
+        } else if (b0 < 0xc0) {
+            outLen += 3;
+            ++i;
+        } else if (b0 === 0xc0 || b0 === 0xc1) {
+            if (len - i < 2 || (src[i + 1] & 0xc0) !== 0x80) { return null; }
+            outLen += 3;
+            i += 2;
+        } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+            if (len - i < 2 || (src[i + 1] & 0xc0) !== 0x80) { return null; }
+            outLen += 2;
+            i += 2;
+        } else if (b0 >= 0xe0 && b0 <= 0xef) {
+            if (len - i < 3) { return null; }
+            const b1 = src[i + 1];
+            const b2 = src[i + 2];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 > 0x9f)) { return null; }
+            outLen += 3;
+            i += 3;
+        } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+            if (len - i < 4) { return null; }
+            const b1 = src[i + 1];
+            const b2 = src[i + 2];
+            const b3 = src[i + 3];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80 || (b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 > 0x8f)) { return null; }
+            outLen += 4;
+            i += 4;
+        } else {
+            return null;
+        }
+    }
+    if (expectedUtf8Length !== null && outLen !== expectedUtf8Length) { return null; }
+    if (outLen === len) { return src; }
+    const out = new Uint8Array(outLen);
+    let wp = 0;
+    for (let i = 0; i < len;) {
+        const b0 = src[i];
+        if (b0 < 0x80) {
+            out[wp++] = b0;
+            ++i;
+        } else if (b0 < 0xc0) {
+            out[wp++] = 0xe3;
+            out[wp++] = 0x81;
+            out[wp++] = b0;
+            ++i;
+        } else if (b0 === 0xc0 || b0 === 0xc1) {
+            out[wp++] = 0xe3;
+            out[wp++] = b0 === 0xc0 ? 0x82 : 0x83;
+            out[wp++] = src[i + 1];
+            i += 2;
+        } else if (b0 <= 0xdf) {
+            out[wp++] = b0;
+            out[wp++] = src[i + 1];
+            i += 2;
+        } else if (b0 <= 0xef) {
+            out[wp++] = b0;
+            out[wp++] = src[i + 1];
+            out[wp++] = src[i + 2];
+            i += 3;
+        } else {
+            out[wp++] = b0;
+            out[wp++] = src[i + 1];
+            out[wp++] = src[i + 2];
+            out[wp++] = src[i + 3];
+            i += 4;
+        }
+    }
+    return out;
+}
+
+/**
+ * Expands Zstd-decompressed Compact UTF-8 Kana lookup keys back to canonical UTF-8.
+ * @param {Uint8Array} src
+ * @param {number} expectedUtf8Length
+ * @returns {Uint8Array}
+ * @throws {Error} If decoding or exact length verification fails.
+ */
+export function decodeCompactKanaLookupKeys(src, expectedUtf8Length) {
+    const decoded = decodeCompactKanaUtf8(src, expectedUtf8Length);
+    if (decoded === null || decoded.byteLength !== expectedUtf8Length) {
+        throw new Error('Invalid Zstd lookup key block');
+    }
+    return decoded;
+}
+
+/**
  * Decodes LZ4- or Zstd-compressed key bytes stored in a v9 lookup index.
  * @param {Uint8Array} src
  * @param {number} uncompressedLength
  * @param {boolean} useZstd
+ * @param {boolean} [isCompactKana=false]
  * @returns {Uint8Array}
  * @throws {Error}
  */
-export function decodeCompressedLookupKeys(src, uncompressedLength, useZstd) {
+export function decodeCompressedLookupKeys(src, uncompressedLength, useZstd, isCompactKana = false) {
     if (!useZstd) {
         return decodeLz4LookupKeys(src, uncompressedLength);
     }
     const decoded = decompressTermContentZstd(src, null, {maxOutputSize: uncompressedLength});
+    if (isCompactKana) {
+        if (decoded.byteLength === 0 || decoded.byteLength > uncompressedLength) {
+            throw new Error('Invalid Zstd lookup key block');
+        }
+        return decodeCompactKanaLookupKeys(decoded, uncompressedLength);
+    }
     if (decoded.byteLength !== uncompressedLength) {
         throw new Error('Invalid Zstd lookup key block');
     }
@@ -3628,7 +3851,7 @@ export function recompressTermLookupIndexKeysWithZstd(bytes, rawKeyBytes, compre
     const keyBytesLength = headerView.getUint32(CONTAINER_HEADER_BYTES + 8, true);
     if (keyBytesLength !== rawKeyBytes.byteLength) { return null; }
     const oldV9Flags = headerView.getUint32(CONTAINER_HEADER_BYTES + 24, true);
-    if ((oldV9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0) { return null; }
+    if ((oldV9Flags & (V9_FLAG_SORTED_FC_KEYS | V9_FLAG_COMPACT_KANA_KEYS)) !== 0) { return null; }
     const oldUseLz4Keys = (oldV9Flags & V9_FLAG_LZ4_KEYS) !== 0;
     const oldUseZstdKeys = (oldV9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
     const oldStoredKeyBytesLength = (oldUseLz4Keys || oldUseZstdKeys) ? headerView.getUint32(CONTAINER_HEADER_BYTES + 28, true) : keyBytesLength;
@@ -4487,6 +4710,7 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
         return true;
     }
     const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const storedKeyBytesLength = baseHeader[7];
     const alignedKeyBytesLength = align4(storedKeyBytesLength);
     if (BASE_HEADER_BYTES + alignedKeyBytesLength > baseLength) { return true; }
@@ -4499,13 +4723,56 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
         return true;
     }
     const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
+    /** @type {Map<number, Uint8Array[]>} */
+    const bucketQueries = new Map();
     for (let q = 0; q < exactQueryKeys.length; ++q) {
-        const qBytes = exactQueryKeys[q].bytes;
-        if (qBytes.byteLength === 0 || qBytes.byteLength > maxKeyLen) { continue; }
+        const rawBytes = exactQueryKeys[q].bytes;
+        if (rawBytes.byteLength === 0 || rawBytes.byteLength > maxKeyLen) { continue; }
+        const qBytes = useCompactKanaKeys ? encodeCompactKanaUtf8(rawBytes) : rawBytes;
+        if (qBytes === null) { continue; }
         const b = findSortedFcBucketForQuery(container, qBytes);
         if (b < 0) { continue; }
+        let list = bucketQueries.get(b);
+        if (typeof list === 'undefined') {
+            list = [];
+            bucketQueries.set(b, list);
+        }
+        list.push(qBytes);
+    }
+    for (const [b, qList] of bucketQueries) {
         const cached = predecodedBuckets.get(b);
         if (typeof cached === 'undefined') { return true; }
+        if (cached instanceof Uint8Array && typeof nativeLookupAccelerators?.querySortedFcBucketExact === 'function') {
+            const rawLen = container.bucketRawLengths[b];
+            if (cached.byteLength === rawLen) {
+                const sorted = [...qList].sort((a, c) => compareByteRanges(a, 0, a.byteLength, c, 0, c.byteLength));
+                /** @type {Uint8Array[]} */
+                const deduped = [];
+                for (let i = 0; i < sorted.length; ++i) {
+                    if (i === 0 || compareByteRanges(sorted[i - 1], 0, sorted[i - 1].byteLength, sorted[i], 0, sorted[i].byteLength) !== 0) {
+                        deduped.push(sorted[i]);
+                    }
+                }
+                const expectedFkStart = container.bucketFirstKeyByteOffsets[b];
+                const expectedFkEnd = container.bucketFirstKeyByteOffsets[b + 1];
+                const hasNext = b + 1 < container.bucketCount;
+                const nextFkStart = hasNext ? container.bucketFirstKeyByteOffsets[b + 1] : 0;
+                const nextFkEnd = hasNext ? container.bucketFirstKeyByteOffsets[b + 2] : 0;
+                const streamed = nativeLookupAccelerators.querySortedFcBucketExact({
+                    fc: cached,
+                    bucketKeyCount: container.bucketFirstKeyIds[b + 1] - container.bucketFirstKeyIds[b],
+                    maxKeyLen,
+                    expectedFirstKey: container.firstKeysBytes.subarray(expectedFkStart, expectedFkEnd),
+                    nextFirstKey: hasNext ? container.firstKeysBytes.subarray(nextFkStart, nextFkEnd) : null,
+                    sortedQueries: deduped,
+                    skipValidation: true,
+                });
+                if (streamed !== null) {
+                    if (streamed.matched > 0) { return true; }
+                    continue;
+                }
+            }
+        }
         /** @type {DecodedSortedFcBucket} */
         let decoded;
         if (cached instanceof Uint8Array) {
@@ -4518,8 +4785,10 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
         } else {
             decoded = cached;
         }
-        if (findKeyInDecodedSortedBucket(decoded.keyBytes, decoded.keyOffsets, qBytes) >= 0) {
-            return true;
+        for (let i = 0; i < qList.length; ++i) {
+            if (findKeyInDecodedSortedBucket(decoded.keyBytes, decoded.keyOffsets, qList[i]) >= 0) {
+                return true;
+            }
         }
     }
     return false;
@@ -4676,42 +4945,57 @@ function decodeSortedFcBucket(container, bucketIndex, maxKeyLen, maxTotalKeyByte
  * @param {number} keyCount
  * @param {number} keyBytesLength
  * @param {boolean} useU8KeyLengths
+ * @param {boolean} [useCompactKanaKeys=false]
  * @returns {{keyBytes: Uint8Array, keyOffsets: Uint32Array, keyLengths: Uint8Array|Uint16Array}}
  * @throws {Error} If any bucket or cross-bucket boundary is malformed.
  */
-function decodeAllSortedFcBuckets(storedKeyBytes, keyCount, keyBytesLength, useU8KeyLengths) {
+function decodeAllSortedFcBuckets(storedKeyBytes, keyCount, keyBytesLength, useU8KeyLengths, useCompactKanaKeys = false) {
     const container = parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength);
     const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
     const keyBytes = new Uint8Array(keyBytesLength);
     const keyOffsets = new Uint32Array(keyCount + 1);
     const keyLengths = useU8KeyLengths ? new Uint8Array(keyCount) : new Uint16Array(keyCount);
     let totalPos = 0;
-    let prevLastStart = 0;
-    let prevLastEnd = 0;
+    /** @type {Uint8Array|null} */
+    let prevLastCompact = null;
     for (let b = 0; b < container.bucketCount; ++b) {
-        const decoded = decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength - totalPos);
+        const decoded = decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength);
         const bKeyCount = decoded.keyOffsets.length - 1;
         const bBytes = decoded.keyBytes;
-        if (bBytes.byteLength > keyBytesLength - totalPos) {
-            throw new Error('Sorted front-coded lookup keys exceed declared byte length');
-        }
         if (
-            b > 0 &&
-            compareByteRanges(keyBytes, prevLastStart, prevLastEnd, bBytes, 0, decoded.keyOffsets[1]) >= 0
+            prevLastCompact !== null &&
+            compareByteRanges(prevLastCompact, 0, prevLastCompact.byteLength, bBytes, 0, decoded.keyOffsets[1]) >= 0
         ) {
             throw new Error('Unsorted boundary between front-coded lookup key buckets');
         }
-        keyBytes.set(bBytes, totalPos);
+        prevLastCompact = bBytes.subarray(decoded.keyOffsets[bKeyCount - 1], bBytes.byteLength);
         const firstKeyId = decoded.firstKeyId;
-        for (let i = 0; i < bKeyCount; ++i) {
-            const start = decoded.keyOffsets[i];
-            const len = decoded.keyOffsets[i + 1] - start;
-            keyOffsets[firstKeyId + i] = totalPos + start;
-            keyLengths[firstKeyId + i] = len;
+        if (!useCompactKanaKeys) {
+            if (bBytes.byteLength > keyBytesLength - totalPos) {
+                throw new Error('Sorted front-coded lookup keys exceed declared byte length');
+            }
+            keyBytes.set(bBytes, totalPos);
+            for (let i = 0; i < bKeyCount; ++i) {
+                const start = decoded.keyOffsets[i];
+                const len = decoded.keyOffsets[i + 1] - start;
+                keyOffsets[firstKeyId + i] = totalPos + start;
+                keyLengths[firstKeyId + i] = len;
+            }
+            totalPos += bBytes.byteLength;
+        } else {
+            for (let i = 0; i < bKeyCount; ++i) {
+                const start = decoded.keyOffsets[i];
+                const end = decoded.keyOffsets[i + 1];
+                const expanded = decodeCompactKanaUtf8(bBytes.subarray(start, end));
+                if (expanded === null || expanded.byteLength === 0 || expanded.byteLength > maxKeyLen || expanded.byteLength > keyBytesLength - totalPos) {
+                    throw new Error('Sorted front-coded compact kana lookup key is invalid');
+                }
+                keyBytes.set(expanded, totalPos);
+                keyOffsets[firstKeyId + i] = totalPos;
+                keyLengths[firstKeyId + i] = expanded.byteLength;
+                totalPos += expanded.byteLength;
+            }
         }
-        prevLastStart = totalPos + decoded.keyOffsets[bKeyCount - 1];
-        prevLastEnd = totalPos + bBytes.byteLength;
-        totalPos += bBytes.byteLength;
     }
     if (totalPos !== keyBytesLength) {
         throw new Error('Sorted front-coded lookup key byte length mismatch');
@@ -4805,6 +5089,7 @@ function findSortedFcBucketForKeyId(bucketFirstKeyIds, bucketCount, keyId) {
  *   keyCount: number,
  *   keyBytesLength: number,
  *   useU8KeyLengths: boolean,
+ *   useCompactKanaKeys?: boolean,
  *   compressedBaseColumns: Uint8Array,
  *   rawColsByteLength: number,
  *   rowCount: number,
@@ -4833,6 +5118,7 @@ function querySortedFcBaseExact({
     keyCount,
     keyBytesLength,
     useU8KeyLengths,
+    useCompactKanaKeys = false,
     compressedBaseColumns,
     rawColsByteLength,
     rowCount,
@@ -4870,27 +5156,36 @@ function querySortedFcBaseExact({
     /**
      * @param {number} keyId
      * @returns {Uint8Array}
+     * @throws {Error} If a compact kana key fails validation.
      */
     const getKeyBytesById = (keyId) => {
         const b = findSortedFcBucketForKeyId(container.bucketFirstKeyIds, container.bucketCount, keyId);
         const bucket = getBucket(b);
         const local = keyId - bucket.firstKeyId;
-        return bucket.keyBytes.subarray(bucket.keyOffsets[local], bucket.keyOffsets[local + 1]);
+        const slice = bucket.keyBytes.subarray(bucket.keyOffsets[local], bucket.keyOffsets[local + 1]);
+        if (!useCompactKanaKeys) { return slice; }
+        const expanded = decodeCompactKanaUtf8(slice);
+        if (expanded === null) {
+            throw new Error('Invalid compact kana sorted front-coded lookup key');
+        }
+        return expanded;
     };
 
-    /** @type {Map<number, number[]>} */
+    /** @type {Map<number, Array<{q: {bytes: Uint8Array, hash: number}, keyBytes: Uint8Array}>>} */
     const queriesByBucket = new Map();
     for (let q = 0; q < exactQueryKeys.length; ++q) {
-        const qBytes = exactQueryKeys[q].bytes;
-        if (qBytes.byteLength === 0 || qBytes.byteLength > maxKeyLen) { continue; }
-        const b = findSortedFcBucketForQuery(container, qBytes);
+        const rawBytes = exactQueryKeys[q].bytes;
+        if (rawBytes.byteLength === 0 || rawBytes.byteLength > maxKeyLen) { continue; }
+        const qKeyBytes = useCompactKanaKeys ? encodeCompactKanaUtf8(rawBytes) : rawBytes;
+        if (qKeyBytes === null) { continue; }
+        const b = findSortedFcBucketForQuery(container, qKeyBytes);
         if (b < 0) { continue; }
         let list = queriesByBucket.get(b);
         if (typeof list === 'undefined') {
             list = [];
             queriesByBucket.set(b, list);
         }
-        list.push(q);
+        list.push({q: exactQueryKeys[q], keyBytes: qKeyBytes});
     }
 
     /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
@@ -4900,11 +5195,83 @@ function querySortedFcBaseExact({
     let minMatchedKey = U16_NULL;
     let maxMatchedKey = -1;
 
-    for (const [b, qIndexes] of queriesByBucket) {
+    for (const [b, qItems] of queriesByBucket) {
+        const predecoded = predecodedBuckets?.get(b) ?? null;
+        if (
+            (predecoded === null || predecoded instanceof Uint8Array) &&
+            !decodedBuckets.has(b) &&
+            typeof nativeLookupAccelerators?.querySortedFcBucketExact === 'function'
+        ) {
+            const rawLen = container.bucketRawLengths[b];
+            const fc = (predecoded instanceof Uint8Array && predecoded.byteLength === rawLen) ?
+                predecoded :
+                decodeCompressedLookupKeys(
+                    container.compPayload.subarray(
+                        container.bucketCompOffsets[b],
+                        container.bucketCompOffsets[b + 1],
+                    ),
+                    rawLen,
+                    true,
+                );
+            const sortedItems = [...qItems].sort((a, c) => compareByteRanges(a.keyBytes, 0, a.keyBytes.byteLength, c.keyBytes, 0, c.keyBytes.byteLength));
+            /** @type {Uint8Array[]} */
+            const uniqueSortedQueries = [];
+            /** @type {number[]} */
+            const itemToUnique = new Array(sortedItems.length);
+            for (let i = 0; i < sortedItems.length; ++i) {
+                if (
+                    i === 0 ||
+                    compareByteRanges(
+                        sortedItems[i - 1].keyBytes,
+                        0,
+                        sortedItems[i - 1].keyBytes.byteLength,
+                        sortedItems[i].keyBytes,
+                        0,
+                        sortedItems[i].keyBytes.byteLength,
+                    ) !== 0
+                ) {
+                    uniqueSortedQueries.push(sortedItems[i].keyBytes);
+                }
+                itemToUnique[i] = uniqueSortedQueries.length - 1;
+            }
+            const firstKeyId = container.bucketFirstKeyIds[b];
+            const bucketKeyCount = container.bucketFirstKeyIds[b + 1] - firstKeyId;
+            const expectedFkStart = container.bucketFirstKeyByteOffsets[b];
+            const expectedFkEnd = container.bucketFirstKeyByteOffsets[b + 1];
+            const hasNext = b + 1 < container.bucketCount;
+            const nextFkStart = hasNext ? container.bucketFirstKeyByteOffsets[b + 1] : 0;
+            const nextFkEnd = hasNext ? container.bucketFirstKeyByteOffsets[b + 2] : 0;
+            const streamed = nativeLookupAccelerators.querySortedFcBucketExact({
+                fc,
+                bucketKeyCount,
+                maxKeyLen,
+                expectedFirstKey: container.firstKeysBytes.subarray(expectedFkStart, expectedFkEnd),
+                nextFirstKey: hasNext ? container.firstKeysBytes.subarray(nextFkStart, nextFkEnd) : null,
+                sortedQueries: uniqueSortedQueries,
+                skipValidation: skipRowValidation,
+            });
+            if (streamed !== null) {
+                for (let i = 0; i < sortedItems.length; ++i) {
+                    const local = streamed.localIds[itemToUnique[i]];
+                    if (local === 0xffffffff) { continue; }
+                    const keyId = firstKeyId + local;
+                    if (!matchedKeyMap.has(keyId)) {
+                        const {q} = sortedItems[i];
+                        const entry = {bytes: q.bytes, hash: q.hash, expressionRows: [], readingRows: []};
+                        matchedKeyMap.set(keyId, entry);
+                        exactOnlyMatches.push(entry);
+                        if (keyId < minMatchedKey) { minMatchedKey = keyId; }
+                        if (keyId > maxMatchedKey) { maxMatchedKey = keyId; }
+                    }
+                }
+                continue;
+            }
+            // Fall through using the already-decompressed fc slice on native bailout.
+            predecodedBuckets?.set(b, fc);
+        }
         const bucket = getBucket(b);
-        for (const qi of qIndexes) {
-            const q = exactQueryKeys[qi];
-            const local = findKeyInDecodedSortedBucket(bucket.keyBytes, bucket.keyOffsets, q.bytes);
+        for (const {q, keyBytes} of qItems) {
+            const local = findKeyInDecodedSortedBucket(bucket.keyBytes, bucket.keyOffsets, keyBytes);
             if (local < 0) { continue; }
             const keyId = bucket.firstKeyId + local;
             if (!matchedKeyMap.has(keyId)) {

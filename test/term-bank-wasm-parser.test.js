@@ -5662,4 +5662,60 @@ describe('term bank wide sequence parity', () => {
             expect((flags & V9_FLAG_SORTED_FC_KEYS) !== 0).toBe(true);
         }
     });
+
+    test('round-trips Jitendex spaced-ext structured-content tags including div/span/a/attribution/xref', async () => {
+        const glossary = [{
+            type: 'structured-content',
+            content: [{
+                tag: 'div',
+                data: {content: 'sense-group'},
+                content: [{
+                    tag: 'div',
+                    data: {content: 'sense'},
+                    content: [
+                        {tag: 'span', title: 'noun (common) (futsuumeishi)', data: {class: 'tag', code: 'n', content: 'part-of-speech-info'}, content: 'noun'},
+                        {tag: 'div', data: {content: 'extra-info'}, content: 'note'},
+                        {tag: 'div', data: {content: 'example-sentence-a'}, content: {tag: 'span', data: {content: 'example-keyword'}, content: '日本'}},
+                        {tag: 'div', data: {content: 'example-sentence-b'}, content: 'Japan'},
+                        {tag: 'div', data: {content: 'forms'}, content: [{tag: 'div', content: ['form']}]},
+                        {tag: 'div', data: {content: 'attribution'}, content: 'attr'},
+                        {tag: 'div', data: {content: 'xref-glossary'}, content: 'see'},
+                        {tag: 'span', content: 'plain'},
+                        {tag: 'span', data: {content: 'attribution-footnote'}, content: 'fn'},
+                        {tag: 'a', href: '?query=日本', content: 'link'},
+                        {tag: 'a', href: 'https://www.edrdg.org/jmwsgi/entr.py?svc=jmdict&q=123', content: 'jm'},
+                    ],
+                }],
+            }],
+        }];
+        const spacedJson = JSON.stringify(glossary)
+            .replace(/:/g, ': ')
+            .replace(/,/g, ', ');
+        const bankBytes = textEncoder.encode(`[["日本","にほん","n","n",10,${spacedJson},1,""]]`);
+        /** @type {Uint8Array|null} */
+        let rowBytes = null;
+        await parseTermBankWithWasmColumnChunks(
+            [bankBytes],
+            3,
+            (chunk) => {
+                const meta = chunk.contentMetaList;
+                const slab = chunk.contentBytesBuffer;
+                if (meta instanceof Uint32Array && slab instanceof Uint8Array) {
+                    const base = chunk.contentBytesBaseOffset ?? 0;
+                    rowBytes = Uint8Array.from(slab.subarray(base + meta[0], base + meta[0] + meta[1]));
+                }
+            },
+            1,
+            {
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                singleChunk: true,
+            },
+        );
+        expect(rowBytes).not.toBeNull();
+        if (rowBytes === null) { return; }
+        const decoded = decodeRawTermContentTokenBinary(rowBytes, textDecoder);
+        expect(decoded).not.toBeNull();
+        expect(decoded?.glossaryJson).toBe(spacedJson);
+    });
 });

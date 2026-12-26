@@ -2061,6 +2061,301 @@ int32_t decodeSortedFcBucket(
     return (int32_t)out_pos;
 }
 
+/* Strictly decodes Compact UTF-8 Kana back into canonical UTF-8.
+ * Returns 1 on exact match (including expected_dst_len), 0 on malformed input. */
+int32_t decodeCompactKana(
+    const uint8_t* src,
+    uint32_t src_len,
+    uint8_t* dst,
+    uint32_t expected_dst_len
+) {
+    uint32_t i = 0u;
+    uint32_t out = 0u;
+    while (i < src_len) {
+        const uint8_t b0 = src[i];
+        if (b0 < 0x80u) {
+            if (out >= expected_dst_len) { return 0; }
+            dst[out++] = b0;
+            ++i;
+            continue;
+        }
+        if (b0 < 0xc0u) {
+            if (expected_dst_len - out < 3u) { return 0; }
+            dst[out++] = 0xe3u;
+            dst[out++] = 0x81u;
+            dst[out++] = b0;
+            ++i;
+            continue;
+        }
+        if (b0 == 0xc0u || b0 == 0xc1u) {
+            if (src_len - i < 2u || expected_dst_len - out < 3u) { return 0; }
+            const uint8_t b1 = src[i + 1u];
+            if ((b1 & 0xc0u) != 0x80u) { return 0; }
+            dst[out++] = 0xe3u;
+            dst[out++] = b0 == 0xc0u ? 0x82u : 0x83u;
+            dst[out++] = b1;
+            i += 2u;
+            continue;
+        }
+        if (b0 >= 0xc2u && b0 <= 0xdfu) {
+            if (src_len - i < 2u || expected_dst_len - out < 2u) { return 0; }
+            const uint8_t b1 = src[i + 1u];
+            if ((b1 & 0xc0u) != 0x80u) { return 0; }
+            dst[out++] = b0;
+            dst[out++] = b1;
+            i += 2u;
+            continue;
+        }
+        if (b0 >= 0xe0u && b0 <= 0xefu) {
+            if (src_len - i < 3u || expected_dst_len - out < 3u) { return 0; }
+            const uint8_t b1 = src[i + 1u];
+            const uint8_t b2 = src[i + 2u];
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u ||
+                (b0 == 0xe0u && b1 < 0xa0u) ||
+                (b0 == 0xedu && b1 > 0x9fu)) { return 0; }
+            dst[out++] = b0;
+            dst[out++] = b1;
+            dst[out++] = b2;
+            i += 3u;
+            continue;
+        }
+        if (b0 >= 0xf0u && b0 <= 0xf4u) {
+            if (src_len - i < 4u || expected_dst_len - out < 4u) { return 0; }
+            const uint8_t b1 = src[i + 1u];
+            const uint8_t b2 = src[i + 2u];
+            const uint8_t b3 = src[i + 3u];
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u || (b3 & 0xc0u) != 0x80u ||
+                (b0 == 0xf0u && b1 < 0x90u) || (b0 == 0xf4u && b1 > 0x8fu)) { return 0; }
+            dst[out++] = b0;
+            dst[out++] = b1;
+            dst[out++] = b2;
+            dst[out++] = b3;
+            i += 4u;
+            continue;
+        }
+        return 0;
+    }
+    return out == expected_dst_len ? 1 : 0;
+}
+
+typedef struct {
+    uint32_t fc;
+    uint32_t fc_len;
+    uint32_t bucket_key_count;
+    uint32_t max_key_len;
+    uint32_t expected_first_key;
+    uint32_t expected_first_key_len;
+    uint32_t next_first_key;
+    uint32_t next_first_key_len;
+    uint32_t has_next_bucket;
+    uint32_t query_bytes;
+    uint32_t query_offsets;
+    uint32_t query_count;
+    uint32_t out_local_ids;
+    uint32_t prev_key_buf;
+    uint32_t prev_key_cap;
+    uint32_t skip_validation;
+} QuerySortedFcBucketExactRequest;
+
+_Static_assert(sizeof(QuerySortedFcBucketExactRequest) == 16 * sizeof(uint32_t), "QuerySortedFcBucketExactRequest ABI");
+
+/* Streaming exact lookup inside one front-coded sorted key bucket using only a
+ * single prev_key buffer (zero full-bucket allocation, zero -2 retry).
+ * query_count queries MUST be strictly ascending unsigned byte order.
+ * out_local_ids[q] receives local index [0..bucket_key_count-1] or 0xffffffffu.
+ * Returns number of matched queries (>= 0), or -1 on malformed bucket input. */
+int32_t querySortedFcBucketExact(const QuerySortedFcBucketExactRequest* req) {
+    const uint8_t* const fc = (const uint8_t*)(uintptr_t)req->fc;
+    const uint32_t fc_len = req->fc_len;
+    const uint32_t bucket_key_count = req->bucket_key_count;
+    const uint32_t max_key_len = req->max_key_len;
+    const uint8_t* const expected_first_key = (const uint8_t*)(uintptr_t)req->expected_first_key;
+    const uint32_t expected_first_key_len = req->expected_first_key_len;
+    const uint8_t* const next_first_key = (const uint8_t*)(uintptr_t)req->next_first_key;
+    const uint32_t next_first_key_len = req->next_first_key_len;
+    const uint32_t has_next_bucket = req->has_next_bucket;
+    const uint8_t* const query_bytes = (const uint8_t*)(uintptr_t)req->query_bytes;
+    const uint32_t* const query_offsets = (const uint32_t*)(uintptr_t)req->query_offsets;
+    const uint32_t query_count = req->query_count;
+    uint32_t* const out_local_ids = (uint32_t*)(uintptr_t)req->out_local_ids;
+    uint8_t* const prev_key = (uint8_t*)(uintptr_t)req->prev_key_buf;
+    const uint32_t prev_key_cap = req->prev_key_cap;
+    const int skip_validation = req->skip_validation != 0u;
+
+    if (bucket_key_count == 0u || max_key_len == 0u || query_count == 0u || max_key_len > prev_key_cap) {
+        return -1;
+    }
+    for (uint32_t q = 0u; q < query_count; ++q) {
+        out_local_ids[q] = 0xffffffffu;
+    }
+
+    uint32_t q_idx = 0u;
+    const uint8_t* cur_q = query_bytes + query_offsets[0];
+    uint32_t cur_q_len = query_offsets[1] - query_offsets[0];
+    int32_t matched = 0;
+
+    uint32_t fc_pos = 0u;
+    uint32_t prev_len = 0u;
+    uint32_t cur_lcp = 0u;
+    for (uint32_t i = 0u; i < bucket_key_count; ++i) {
+        if (fc_pos >= fc_len) { return -1; }
+        const uint32_t shared = fc[fc_pos++];
+        if (i == 0u ? shared != 0u : shared > prev_len) { return -1; }
+        uint32_t suffix_len = 0u;
+        uint32_t shift = 0u;
+        for (;;) {
+            if (fc_pos >= fc_len || shift > 21u) { return -1; }
+            const uint32_t byte = fc[fc_pos++];
+            suffix_len |= (byte & 0x7fu) << shift;
+            if ((byte & 0x80u) == 0u) { break; }
+            shift += 7u;
+        }
+        const uint32_t key_len = shared + suffix_len;
+        if (key_len < shared || key_len == 0u || key_len > max_key_len || suffix_len > fc_len - fc_pos) {
+            return -1;
+        }
+        if (i == 0u) {
+            if (suffix_len > 0u) {
+                fc_copy_bytes(prev_key, fc + fc_pos, suffix_len);
+                fc_pos += suffix_len;
+            }
+            if (
+                key_len != expected_first_key_len ||
+                fc_compare_bytes(prev_key, key_len, expected_first_key, expected_first_key_len) != 0
+            ) {
+                return -1;
+            }
+            prev_len = key_len;
+            uint32_t lcp = 0u;
+            while (q_idx < query_count) {
+                const uint32_t min_l = prev_len < cur_q_len ? prev_len : cur_q_len;
+                while (lcp < min_l && prev_key[lcp] == cur_q[lcp]) { ++lcp; }
+                if (lcp == prev_len && lcp == cur_q_len) {
+                    out_local_ids[q_idx++] = 0u;
+                    ++matched;
+                    if (q_idx >= query_count) {
+                        if (skip_validation) { return matched; }
+                        break;
+                    }
+                    cur_q = query_bytes + query_offsets[q_idx];
+                    cur_q_len = query_offsets[q_idx + 1u] - query_offsets[q_idx];
+                    lcp = 0u;
+                    continue;
+                }
+                const int key_gt_q = (lcp == min_l) ? (prev_len > cur_q_len) : (prev_key[lcp] > cur_q[lcp]);
+                if (key_gt_q) {
+                    ++q_idx;
+                    if (q_idx >= query_count) {
+                        if (skip_validation) { return matched; }
+                        break;
+                    }
+                    cur_q = query_bytes + query_offsets[q_idx];
+                    cur_q_len = query_offsets[q_idx + 1u] - query_offsets[q_idx];
+                    lcp = 0u;
+                    continue;
+                }
+                cur_lcp = lcp;
+                break;
+            }
+            continue;
+        }
+        if (!skip_validation) {
+            const uint8_t prev_at_shared = prev_key[shared];
+            if (suffix_len == 0u) {
+                return -1;
+            }
+            if (shared != 255u && shared != prev_len && fc[fc_pos] <= prev_at_shared) {
+                return -1;
+            }
+        }
+        if (q_idx >= query_count) {
+            if (shared == 255u && !skip_validation) {
+                const uint32_t cmp_len = prev_len < key_len ? prev_len : key_len;
+                uint32_t d = 255u;
+                int ok = 0;
+                while (d < cmp_len) {
+                    const uint8_t nb = fc[fc_pos + (d - 255u)];
+                    if (nb != prev_key[d]) {
+                        ok = nb > prev_key[d];
+                        break;
+                    }
+                    ++d;
+                }
+                if (d == cmp_len) { ok = key_len > prev_len; }
+                if (!ok) { return -1; }
+            }
+            if (suffix_len > 0u) {
+                fc_copy_bytes(prev_key + shared, fc + fc_pos, suffix_len);
+                fc_pos += suffix_len;
+            }
+            prev_len = key_len;
+            continue;
+        }
+        if (shared == 255u && !skip_validation) {
+            const uint32_t cmp_len = prev_len < key_len ? prev_len : key_len;
+            uint32_t d = 255u;
+            int ok = 0;
+            while (d < cmp_len) {
+                const uint8_t nb = fc[fc_pos + (d - 255u)];
+                if (nb != prev_key[d]) {
+                    ok = nb > prev_key[d];
+                    break;
+                }
+                ++d;
+            }
+            if (d == cmp_len) { ok = key_len > prev_len; }
+            if (!ok) { return -1; }
+        }
+        if (suffix_len > 0u) {
+            fc_copy_bytes(prev_key + shared, fc + fc_pos, suffix_len);
+            fc_pos += suffix_len;
+        }
+        prev_len = key_len;
+
+        if (shared > cur_lcp) {
+            continue;
+        }
+        uint32_t lcp = shared < cur_lcp ? shared : cur_lcp;
+        while (q_idx < query_count) {
+            const uint32_t min_l = prev_len < cur_q_len ? prev_len : cur_q_len;
+            while (lcp < min_l && prev_key[lcp] == cur_q[lcp]) { ++lcp; }
+            if (lcp == prev_len && lcp == cur_q_len) {
+                out_local_ids[q_idx++] = i;
+                ++matched;
+                if (q_idx >= query_count) {
+                    if (skip_validation) { return matched; }
+                    break;
+                }
+                cur_q = query_bytes + query_offsets[q_idx];
+                cur_q_len = query_offsets[q_idx + 1u] - query_offsets[q_idx];
+                lcp = 0u;
+                continue;
+            }
+            const int key_gt_q = (lcp == min_l) ? (prev_len > cur_q_len) : (prev_key[lcp] > cur_q[lcp]);
+            if (key_gt_q) {
+                ++q_idx;
+                if (q_idx >= query_count) {
+                    if (skip_validation) { return matched; }
+                    break;
+                }
+                cur_q = query_bytes + query_offsets[q_idx];
+                cur_q_len = query_offsets[q_idx + 1u] - query_offsets[q_idx];
+                lcp = 0u;
+                continue;
+            }
+            cur_lcp = lcp;
+            break;
+        }
+    }
+    if (fc_pos != fc_len) { return -1; }
+    if (has_next_bucket != 0u) {
+        if (fc_compare_bytes(prev_key, prev_len, next_first_key, next_first_key_len) >= 0) {
+            return -1;
+        }
+    }
+    return matched;
+}
+
 typedef struct {
     uint32_t cols_buf;
     uint32_t cols_len;
@@ -2335,6 +2630,27 @@ int32_t querySortedFcColumns(const QuerySortedFcColumnsRequest* req) {
                 }
             } else if (!uniform_sequence) {
                 if (sequence_row_keys[row] != MISSING) { return 0; }
+            }
+        }
+    } else if (matched_count >= 3u && matched_count <= 254u && skip_validation && key_count <= 65535u && req->seq_scratch != 0u) {
+        uint8_t* const lut = (uint8_t*)(uintptr_t)req->seq_scratch;
+        for (uint32_t k = 0u; k < key_count; ++k) { lut[k] = 0xffu; }
+        for (uint32_t m = 0u; m < matched_count; ++m) { lut[matched_keys[m]] = (uint8_t)m; }
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint8_t em = lut[expression_keys[row]];
+            if (em != 0xffu) {
+                out_expr_rows[expr_matches++] = (((uint32_t)matched_qidx[em]) << 16u) | row;
+            }
+        }
+        if (!no_readings) {
+            for (uint32_t row = 0u; row < row_count; ++row) {
+                const uint32_t rk = reading_keys[row];
+                if (rk != MISSING) {
+                    const uint8_t rm = lut[rk];
+                    if (rm != 0xffu) {
+                        out_read_rows[read_matches++] = (((uint32_t)matched_qidx[rm]) << 16u) | row;
+                    }
+                }
             }
         }
     } else {

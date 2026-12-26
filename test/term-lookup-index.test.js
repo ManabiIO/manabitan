@@ -1582,4 +1582,83 @@ describe('compact v9 persisted term lookup index', () => {
         expect(() => encodePersistedTermLookupIndexFromValidatedPreinternedPlan(validPlan, [false], new Int32Array([-1]), 1, 0))
             .toThrow(/Invalid term lookup index reading posting count/);
     });
+
+    test('round-trips V9_FLAG_COMPACT_KANA_KEYS via decodeCompactKanaLookupKeys and native querySortedFcBucketExact', async () => {
+        const {readFile} = await import('node:fs/promises');
+        const {decodeCompactKanaLookupKeys, registerNativeLookupIndexAccelerators, V9_FLAG_COMPACT_KANA_KEYS} = await import('../ext/js/dictionary/term-lookup-index.js');
+        const {createNativeCompactKanaDecoder, createNativeSortedFcBucketExactQuerier} = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+        expect(V9_FLAG_COMPACT_KANA_KEYS).toBe(2048);
+
+        const parserBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const valBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const {instance: pInst} = await WebAssembly.instantiate(parserBytes, {});
+        const {instance: vInst} = await WebAssembly.instantiate(valBytes, {});
+        const pExp = /** @type {Record<string, Function>} */ (pInst.exports);
+        const pMem = /** @type {WebAssembly.Memory} */ (pInst.exports.memory);
+        const enc = new TextEncoder();
+        const sample = enc.encode('にほんご・カタカナ・漢字・🎉'.repeat(120));
+        const srcPtr = Number(pExp.wasm_alloc(sample.byteLength));
+        const dstPtr = Number(pExp.wasm_alloc(sample.byteLength));
+        new Uint8Array(pMem.buffer, srcPtr, sample.byteLength).set(sample);
+        const ckLen = Number(pExp.encode_compact_kana_utf8(srcPtr, sample.byteLength, dstPtr));
+        expect(ckLen).toBeGreaterThan(0);
+        expect(ckLen).toBeLessThan(sample.byteLength);
+        const compact = new Uint8Array(pMem.buffer.slice(dstPtr, dstPtr + ckLen));
+
+        const decodeCompactKana = createNativeCompactKanaDecoder(vInst);
+        const querySortedFcBucketExact = createNativeSortedFcBucketExactQuerier(vInst);
+        expect(decodeCompactKana).not.toBeNull();
+        expect(querySortedFcBucketExact).not.toBeNull();
+        registerNativeLookupIndexAccelerators({
+            ...(decodeCompactKana !== null ? {decodeCompactKana} : {}),
+            ...(querySortedFcBucketExact !== null ? {querySortedFcBucketExact} : {}),
+        });
+        try {
+            expect(decodeCompactKanaLookupKeys(compact, sample.byteLength)).toStrictEqual(sample);
+            const bad = new Uint8Array(compact);
+            bad[bad.byteLength - 1] = 0xf8;
+            expect(() => decodeCompactKanaLookupKeys(bad, sample.byteLength)).toThrow(/Invalid Zstd lookup key block/);
+
+            // Test streaming querySortedFcBucketExact on sorted front-coded keys.
+            const keys = ['alpha', 'alpine', 'alphabet', 'beta', 'delta', 'gamma'].sort().map((s) => enc.encode(s));
+            /** @type {number[]} */
+            const fcArr = [];
+            for (let i = 0; i < keys.length; ++i) {
+                let shared = 0;
+                if (i > 0) {
+                    const prev = keys[i - 1];
+                    const lim = Math.min(255, prev.byteLength, keys[i].byteLength);
+                    while (shared < lim && prev[shared] === keys[i][shared]) { ++shared; }
+                }
+                const suf = keys[i].subarray(shared);
+                fcArr.push(shared, suf.byteLength, ...suf);
+            }
+            const fc = new Uint8Array(fcArr);
+            const res = querySortedFcBucketExact?.({
+                fc,
+                bucketKeyCount: keys.length,
+                maxKeyLen: 64,
+                expectedFirstKey: keys[0],
+                nextFirstKey: enc.encode('zeta'),
+                sortedQueries: [enc.encode('aardvark'), enc.encode('alpine'), enc.encode('charlie'), enc.encode('gamma'), enc.encode('omega')],
+                skipValidation: false,
+            });
+            expect(res?.matched).toBe(2);
+            expect([...(res?.localIds ?? [])]).toStrictEqual([0xffffffff, 2, 0xffffffff, 5, 0xffffffff]);
+
+            // Validation must reject wrong nextFirstKey boundary when skipValidation=false.
+            const badBoundary = querySortedFcBucketExact?.({
+                fc,
+                bucketKeyCount: keys.length,
+                maxKeyLen: 64,
+                expectedFirstKey: keys[0],
+                nextFirstKey: enc.encode('alpha'),
+                sortedQueries: [enc.encode('alpha')],
+                skipValidation: false,
+            });
+            expect(badBoundary).toBeNull();
+        } finally {
+            registerNativeLookupIndexAccelerators(null);
+        }
+    });
 });

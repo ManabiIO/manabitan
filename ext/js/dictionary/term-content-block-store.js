@@ -115,7 +115,8 @@ const COLUMNAR_BLOCK_HEADER_BYTES = 24;
 const COLUMNAR_BLOCK_CHECKPOINT_STRIDE = 256;
 const COLUMNAR_BLOCK_FLAG_GLOSS_BACKREFS = 0x80000000;
 const COLUMNAR_BLOCK_FLAG_SPLIT_META = 0x40000000;
-const COLUMNAR_BLOCK_FLAGS_MASK = 0xc0000000;
+const COLUMNAR_BLOCK_FLAG_COMPACT_KANA = 0x20000000;
+const COLUMNAR_BLOCK_FLAGS_MASK = 0xe0000000;
 
 /**
  * @typedef {{
@@ -130,6 +131,7 @@ const COLUMNAR_BLOCK_FLAGS_MASK = 0xc0000000;
  *   checkpointCount: number,
  *   glossPlaneStart: number,
  *   hasGlossBackrefs: boolean,
+ *   compactKana: boolean,
  *   splitMeta: boolean,
  *   rCount: number,
  *   dCount: number,
@@ -201,8 +203,9 @@ function parseColumnarContentBlock(block) {
     const metaIdsBytes = view.getUint32(16, true);
     const rawStride = view.getUint32(20, true);
     const flags = (rawStride & COLUMNAR_BLOCK_FLAGS_MASK) >>> 0;
-    const checkpointStride = rawStride & 0x3fffffff;
+    const checkpointStride = rawStride & 0x1fffffff;
     const hasGlossBackrefs = (flags & COLUMNAR_BLOCK_FLAG_GLOSS_BACKREFS) !== 0;
+    const compactKana = (flags & COLUMNAR_BLOCK_FLAG_COMPACT_KANA) !== 0;
     const splitMeta = (flags & COLUMNAR_BLOCK_FLAG_SPLIT_META) !== 0;
     if (
         entryCount === 0 || entryCount > 65536 ||
@@ -253,6 +256,7 @@ function parseColumnarContentBlock(block) {
             checkpointCount,
             glossPlaneStart,
             hasGlossBackrefs,
+            compactKana,
             splitMeta: true,
             rCount,
             dCount,
@@ -297,6 +301,7 @@ function parseColumnarContentBlock(block) {
         checkpointCount,
         glossPlaneStart,
         hasGlossBackrefs,
+        compactKana,
         splitMeta: false,
         rCount: 0,
         dCount: 0,
@@ -362,6 +367,98 @@ function resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd) {
     const tEnd = block.indexOf(0, tPos);
     if (tEnd < 0 || tEnd === tPos || block[tPos] === 0x07) { return null; }
     return {start: tPos, end: tEnd};
+}
+
+/**
+ * Strictly expands a Compact UTF-8 Kana slice back to canonical UTF-8 bytes.
+ * Returns null if any byte sequence is malformed or truncated.
+ * @param {Uint8Array} block
+ * @param {number} start
+ * @param {number} end
+ * @returns {Uint8Array|null}
+ */
+function decodeCompactKanaGlossarySlice(block, start, end) {
+    let outLen = 0;
+    for (let i = start; i < end;) {
+        const b0 = block[i];
+        if (b0 < 0x80) {
+            ++outLen;
+            ++i;
+        } else if (b0 < 0xc0) {
+            outLen += 3;
+            ++i;
+        } else if (b0 === 0xc0 || b0 === 0xc1) {
+            if (end - i < 2 || (block[i + 1] & 0xc0) !== 0x80) { return null; }
+            outLen += 3;
+            i += 2;
+        } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+            if (end - i < 2 || (block[i + 1] & 0xc0) !== 0x80) { return null; }
+            outLen += 2;
+            i += 2;
+        } else if (b0 >= 0xe0 && b0 <= 0xef) {
+            if (end - i < 3) { return null; }
+            const b1 = block[i + 1];
+            const b2 = block[i + 2];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 > 0x9f)) {
+                return null;
+            }
+            outLen += 3;
+            i += 3;
+        } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+            if (end - i < 4) { return null; }
+            const b1 = block[i + 1];
+            const b2 = block[i + 2];
+            const b3 = block[i + 3];
+            if (
+                (b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80 ||
+                (b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 > 0x8f)
+            ) {
+                return null;
+            }
+            outLen += 4;
+            i += 4;
+        } else {
+            return null;
+        }
+    }
+    if (outLen === end - start) {
+        return block.subarray(start, end);
+    }
+    const out = new Uint8Array(outLen);
+    let wp = 0;
+    for (let i = start; i < end;) {
+        const b0 = block[i];
+        if (b0 < 0x80) {
+            out[wp++] = b0;
+            ++i;
+        } else if (b0 < 0xc0) {
+            out[wp++] = 0xe3;
+            out[wp++] = 0x81;
+            out[wp++] = b0;
+            ++i;
+        } else if (b0 === 0xc0 || b0 === 0xc1) {
+            out[wp++] = 0xe3;
+            out[wp++] = b0 === 0xc0 ? 0x82 : 0x83;
+            out[wp++] = block[i + 1];
+            i += 2;
+        } else if (b0 <= 0xdf) {
+            out[wp++] = b0;
+            out[wp++] = block[i + 1];
+            i += 2;
+        } else if (b0 <= 0xef) {
+            out[wp++] = b0;
+            out[wp++] = block[i + 1];
+            out[wp++] = block[i + 2];
+            i += 3;
+        } else {
+            out[wp++] = b0;
+            out[wp++] = block[i + 1];
+            out[wp++] = block[i + 2];
+            out[wp++] = block[i + 3];
+            i += 4;
+        }
+    }
+    return out;
 }
 
 /**
@@ -465,10 +562,14 @@ function extractColumnarContentBlockEntry(block, entryIndex) {
         if (gEnd < 0 || gEnd === gPos) { return null; }
         const gloss = resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd);
         if (gloss === null) { return null; }
+        const glossBytes = parsed.compactKana ?
+            decodeCompactKanaGlossarySlice(block, gloss.start, gloss.end) :
+            block.subarray(gloss.start, gloss.end);
+        if (glossBytes === null) { return null; }
         const rLen = rEnds[rId] - rStarts[rId];
         const dLen = dEnds[dId] - dStarts[dId];
         const tLen = tEnds[tId] - tStarts[tId];
-        const gLen = gloss.end - gloss.start;
+        const gLen = glossBytes.byteLength;
         const out = new Uint8Array(4 + rLen + dLen + tLen + gLen);
         out[0] = 0x4d;
         out[1] = 0x42;
@@ -478,7 +579,7 @@ function extractColumnarContentBlockEntry(block, entryIndex) {
         out.set(block.subarray(rStarts[rId], rEnds[rId]), wp); wp += rLen;
         out.set(block.subarray(dStarts[dId], dEnds[dId]), wp); wp += dLen;
         out.set(block.subarray(tStarts[tId], tEnds[tId]), wp); wp += tLen;
-        out.set(block.subarray(gloss.start, gloss.end), wp);
+        out.set(glossBytes, wp);
         return out;
     }
     let mPos = metaIdsStart;
@@ -523,17 +624,21 @@ function extractColumnarContentBlockEntry(block, entryIndex) {
     if (gEnd < 0 || gEnd === gPos) { return null; }
     const gloss = resolveColumnarGlossarySlice(block, parsed, entryIndex, gPos, gEnd);
     if (gloss === null) { return null; }
+    const glossBytes = parsed.compactKana ?
+        decodeCompactKanaGlossarySlice(block, gloss.start, gloss.end) :
+        block.subarray(gloss.start, gloss.end);
+    if (glossBytes === null) { return null; }
 
     const mStart = metaStarts[metaId];
     const mLen = metaEnds[metaId] - mStart;
-    const gLen = gloss.end - gloss.start;
+    const gLen = glossBytes.byteLength;
     const out = new Uint8Array(4 + mLen + gLen);
     out[0] = 0x4d;
     out[1] = 0x42;
     out[2] = 0x52;
     out[3] = 0x36;
     out.set(block.subarray(mStart, mStart + mLen), 4);
-    out.set(block.subarray(gloss.start, gloss.end), 4 + mLen);
+    out.set(glossBytes, 4 + mLen);
     return out;
 }
 
@@ -727,10 +832,18 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
                 currentIdx = -1;
                 continue;
             }
+            const glossBytes = parsed.compactKana ?
+                decodeCompactKanaGlossarySlice(block, gloss.start, gloss.end) :
+                block.subarray(gloss.start, gloss.end);
+            if (glossBytes === null) {
+                currentCp = -1;
+                currentIdx = -1;
+                continue;
+            }
             const rLen = rEnds[rId] - rStarts[rId];
             const dLen = dEnds[dId] - dStarts[dId];
             const tLen = tEnds[tId] - tStarts[tId];
-            const gLen = gloss.end - gloss.start;
+            const gLen = glossBytes.byteLength;
             const entry = new Uint8Array(4 + rLen + dLen + tLen + gLen);
             entry[0] = 0x4d;
             entry[1] = 0x42;
@@ -743,7 +856,7 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
             wp += dLen;
             entry.set(block.subarray(tStarts[tId], tEnds[tId]), wp);
             wp += tLen;
-            entry.set(block.subarray(gloss.start, gloss.end), wp);
+            entry.set(glossBytes, wp);
             out[reqPos] = entry;
             prevEntryIndex = entryIndex;
             prevBytes = entry;
@@ -856,16 +969,24 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
             currentIdx = -1;
             continue;
         }
+        const glossBytes = parsed.compactKana ?
+            decodeCompactKanaGlossarySlice(block, gloss.start, gloss.end) :
+            block.subarray(gloss.start, gloss.end);
+        if (glossBytes === null) {
+            currentCp = -1;
+            currentIdx = -1;
+            continue;
+        }
         const mStart = metaStarts[metaId];
         const mLen = metaEnds[metaId] - mStart;
-        const gLen = gloss.end - gloss.start;
+        const gLen = glossBytes.byteLength;
         const entry = new Uint8Array(4 + mLen + gLen);
         entry[0] = 0x4d;
         entry[1] = 0x42;
         entry[2] = 0x52;
         entry[3] = 0x36;
         entry.set(block.subarray(mStart, mStart + mLen), 4);
-        entry.set(block.subarray(gloss.start, gloss.end), 4 + mLen);
+        entry.set(glossBytes, 4 + mLen);
         out[reqPos] = entry;
         prevEntryIndex = entryIndex;
         prevBytes = entry;
@@ -889,7 +1010,7 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
     if (blockStartIndexes.length !== blockCount + 1 || blockStartIndexes[0] !== 0 || blockStartIndexes[blockCount] !== uniqueCount) {
         throw new RangeError('Precompressed columnar term content block index mismatch');
     }
-    /** @type {Array<{parsed: ParsedColumnarContentBlock, metaIds: Uint16Array|null, rIds: Uint16Array|null, dIds: Uint16Array|null, tIds: Uint16Array|null, glossStarts: Uint32Array, glossEnds: Uint32Array}>} */
+    /** @type {Array<{parsed: ParsedColumnarContentBlock, metaIds: Uint16Array|null, rIds: Uint16Array|null, dIds: Uint16Array|null, tIds: Uint16Array|null, glossStarts: Uint32Array, glossEnds: Uint32Array, expandedGlossaries: Array<Uint8Array|null>|null}>} */
     const unpackedBlocks = new Array(blockCount);
     let totalRawBytes = 0;
     for (let b = 0; b < blockCount; ++b) {
@@ -978,6 +1099,8 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
         }
         const glossStarts = new Uint32Array(expectedEntries);
         const glossEnds = new Uint32Array(expectedEntries);
+        /** @type {Array<Uint8Array|null>|null} */
+        const expandedGlossaries = parsed.compactKana ? new Array(expectedEntries).fill(null) : null;
         let gPos = parsed.glossPlaneStart;
         const rStarts = parsed.rStarts;
         const rEnds = parsed.rEnds;
@@ -992,6 +1115,7 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
             }
             let gs = gPos;
             let ge = nulPos;
+            let targetIndex = -1;
             if (parsed.hasGlossBackrefs && block[gs] === 0x07) {
                 let bp = gs + 1;
                 let delta = 0;
@@ -1008,30 +1132,41 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
                 if (bp !== ge || delta <= 0 || delta > e) {
                     throw new RangeError(`Precompressed columnar term content block ${b} backref out of bounds`);
                 }
-                const target = e - delta;
-                gs = glossStarts[target];
-                ge = glossEnds[target];
+                targetIndex = e - delta;
+                gs = glossStarts[targetIndex];
+                ge = glossEnds[targetIndex];
                 if (block[gs] === 0x07) {
                     throw new RangeError(`Precompressed columnar term content block ${b} chained backref`);
                 }
             }
             glossStarts[e] = gs;
             glossEnds[e] = ge;
+            let glossByteLength = ge - gs;
+            if (expandedGlossaries !== null) {
+                const expanded = targetIndex >= 0 ?
+                    expandedGlossaries[targetIndex] :
+                    decodeCompactKanaGlossarySlice(block, gs, ge);
+                if (expanded === null) {
+                    throw new RangeError(`Precompressed columnar term content block ${b} compact kana is invalid`);
+                }
+                expandedGlossaries[e] = expanded;
+                glossByteLength = expanded.byteLength;
+            }
             gPos = nulPos + 1;
             if (parsed.splitMeta && rIds !== null && dIds !== null && tIds !== null && rStarts !== null && rEnds !== null && dStarts !== null && dEnds !== null && tStarts !== null && tEnds !== null) {
                 const rLen = rEnds[rIds[e]] - rStarts[rIds[e]];
                 const dLen = dEnds[dIds[e]] - dStarts[dIds[e]];
                 const tLen = tEnds[tIds[e]] - tStarts[tIds[e]];
-                totalRawBytes += 4 + rLen + dLen + tLen + (ge - gs);
+                totalRawBytes += 4 + rLen + dLen + tLen + glossByteLength;
             } else if (metaIds !== null) {
                 const metaId = metaIds[e];
-                totalRawBytes += 4 + (parsed.metaEnds[metaId] - parsed.metaStarts[metaId]) + (ge - gs);
+                totalRawBytes += 4 + (parsed.metaEnds[metaId] - parsed.metaStarts[metaId]) + glossByteLength;
             }
         }
         if (gPos !== block.byteLength) {
             throw new RangeError(`Precompressed columnar term content block ${b} trailing glossary bytes`);
         }
-        unpackedBlocks[b] = {parsed, metaIds, rIds, dIds, tIds, glossStarts, glossEnds};
+        unpackedBlocks[b] = {parsed, metaIds, rIds, dIds, tIds, glossStarts, glossEnds, expandedGlossaries};
     }
     if (!Number.isSafeInteger(totalRawBytes) || totalRawBytes > 0x7fffffff) {
         throw new RangeError('Precompressed columnar term content unpacked size exceeds limit');
@@ -1043,7 +1178,7 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
     let u = 0;
     for (let b = 0; b < blockCount; ++b) {
         const block = decodedBlocks[b];
-        const {parsed, metaIds, rIds, dIds, tIds, glossStarts, glossEnds} = unpackedBlocks[b];
+        const {parsed, metaIds, rIds, dIds, tIds, glossStarts, glossEnds, expandedGlossaries} = unpackedBlocks[b];
         const entryCount = parsed.entryCount;
         if (parsed.splitMeta && rIds !== null && dIds !== null && tIds !== null) {
             const rStarts = /** @type {Uint32Array} */ (parsed.rStarts);
@@ -1059,9 +1194,10 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
                 const dEnd = dEnds[dIds[e]];
                 const tStart = tStarts[tIds[e]];
                 const tEnd = tEnds[tIds[e]];
-                const gStart = glossStarts[e];
-                const gEnd = glossEnds[e];
-                const entryLen = 4 + (rEnd - rStart) + (dEnd - dStart) + (tEnd - tStart) + (gEnd - gStart);
+                const glossBytes = expandedGlossaries !== null ?
+                    /** @type {Uint8Array} */ (expandedGlossaries[e]) :
+                    block.subarray(glossStarts[e], glossEnds[e]);
+                const entryLen = 4 + (rEnd - rStart) + (dEnd - dStart) + (tEnd - tStart) + glossBytes.byteLength;
                 offsets[u] = writeOffset;
                 lengths[u] = entryLen;
                 buffer[writeOffset] = 0x4d;
@@ -1075,7 +1211,7 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
                 wp += dEnd - dStart;
                 buffer.set(block.subarray(tStart, tEnd), wp);
                 wp += tEnd - tStart;
-                buffer.set(block.subarray(gStart, gEnd), wp);
+                buffer.set(glossBytes, wp);
                 writeOffset += entryLen;
             }
             continue;
@@ -1085,10 +1221,11 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
             const metaId = safeMetaIds[e];
             const mStart = parsed.metaStarts[metaId];
             const mEnd = parsed.metaEnds[metaId];
-            const gStart = glossStarts[e];
-            const gEnd = glossEnds[e];
+            const glossBytes = expandedGlossaries !== null ?
+                /** @type {Uint8Array} */ (expandedGlossaries[e]) :
+                block.subarray(glossStarts[e], glossEnds[e]);
             const mLen = mEnd - mStart;
-            const gLen = gEnd - gStart;
+            const gLen = glossBytes.byteLength;
             const entryLen = 4 + mLen + gLen;
             offsets[u] = writeOffset;
             lengths[u] = entryLen;
@@ -1097,7 +1234,7 @@ export function unpackColumnarContentBlocksToEntries(decodedBlocks, blockStartIn
             buffer[writeOffset + 2] = 0x52;
             buffer[writeOffset + 3] = 0x36;
             buffer.set(block.subarray(mStart, mEnd), writeOffset + 4);
-            buffer.set(block.subarray(gStart, gEnd), writeOffset + 4 + mLen);
+            buffer.set(glossBytes, writeOffset + 4 + mLen);
             writeOffset += entryLen;
         }
     }

@@ -16,7 +16,7 @@
  */
 
 import {hashTermKeyByteRange} from './term-key-hash.js';
-import {decodeCompressedLookupKeys, V9_FLAG_SORTED_FC_KEYS, V9_FLAG_ZSTD_BASE_COLUMNS, V9_FLAG_ZSTD_KEYS} from './term-lookup-index.js';
+import {decodeCompressedLookupKeys, V9_FLAG_COMPACT_KANA_KEYS, V9_FLAG_SORTED_FC_KEYS, V9_FLAG_ZSTD_BASE_COLUMNS, V9_FLAG_ZSTD_KEYS} from './term-lookup-index.js';
 
 export const MIN_EXACT_LOOKUP_SOURCE_BYTES = 128 * 1024 * 1024;
 
@@ -107,6 +107,7 @@ export function buildTermLookupFilterFromBase(base, prepared = null) {
     const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
     const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
     const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
     const useCompressedKeys = useLz4Keys || useZstdKeys;
     const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
     const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
@@ -117,6 +118,7 @@ export function buildTermLookupFilterFromBase(base, prepared = null) {
     if (
         keyCount === 0 || keyCount >= 0xffff ||
         (useLz4Keys && useZstdKeys) ||
+        (useCompactKanaKeys && !useZstdKeys) ||
         (useLz4BaseColumns && useZstdBaseColumns) ||
         (useCompressedKeys && (storedByteLength === 0 || storedByteLength >= byteLength)) ||
         (!useCompressedBaseColumns && lengthStart + lengthsByteLength > base.byteLength) ||
@@ -128,7 +130,7 @@ export function buildTermLookupFilterFromBase(base, prepared = null) {
     let keyBytes;
     if (useCompressedKeys) {
         try {
-            keyBytes = decodeCompressedLookupKeys(base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedByteLength), byteLength, useZstdKeys);
+            keyBytes = decodeCompressedLookupKeys(base.subarray(BASE_HEADER_BYTES, BASE_HEADER_BYTES + storedByteLength), byteLength, useZstdKeys, useCompactKanaKeys);
         } catch (_) {
             return null;
         }
