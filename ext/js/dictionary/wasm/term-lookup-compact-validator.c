@@ -819,6 +819,35 @@ enum {
     BASE_SEQ_FLAG_DELTA_KEYS = 2u,
 };
 
+// The caller stages the Zstd result in a separate, equally sized source
+// span. Write canonical deltas straight to the existing query/decode buffer.
+int32_t restoreDeltaPlanes(
+    const uint8_t* restrict src, uint8_t* restrict dst,
+    uint32_t len, uint32_t start, uint32_t row_words
+) {
+    if ((len & 3u) || (start & 1u) || start > len || row_words > (len - start) / 2u) { return 0; }
+    const uint32_t end = start + row_words * 2u;
+    const uint32_t seq_start = (end + 3u) & ~3u;
+    __builtin_memcpy(dst, src, start);
+    uint16_t* rows = (uint16_t*)(dst + start);
+    const uint8_t* low = src + start;
+    const uint8_t* high = low + row_words;
+    for (uint32_t i = 0; i < row_words; ++i) {
+        const uint32_t v = low[i] | ((uint32_t)high[i] << 8);
+        rows[i] = (uint16_t)((v >> 1) ^ (0u - (v & 1u)));
+    }
+    if (seq_start != end) { rows[row_words] = 0; }
+    const uint32_t count = (len - seq_start) / 4u;
+    const uint8_t* p = src + seq_start;
+    uint32_t* sequences = (uint32_t*)(dst + seq_start);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t v = p[i] | ((uint32_t)p[i + count] << 8) |
+            ((uint32_t)p[i + 2u * count] << 16) | ((uint32_t)p[i + 3u * count] << 24);
+        sequences[i] = (v >> 1) ^ (0u - (v & 1u));
+    }
+    return 1;
+}
+
 static inline int decode_base_column_deltas(
     uint8_t* const dst,
     const uint32_t dst_len,

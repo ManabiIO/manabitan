@@ -52,7 +52,9 @@ export const V9_FLAG_DELTA_SEQUENCE_KEYS = 1024;
 
 export const V9_FLAG_COMPACT_KANA_KEYS = 2048;
 
-const V9_VALID_FLAGS_MASK = V9_FLAG_UNIFORM_SEQUENCE | V9_FLAG_NO_READINGS | V9_FLAG_U8_KEY_LENGTHS | V9_FLAG_LZ4_KEYS | V9_FLAG_OMIT_DERIVED | V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_SORTED_FC_KEYS | V9_FLAG_DELTA_SEQUENCE_KEYS | V9_FLAG_COMPACT_KANA_KEYS;
+export const V9_FLAG_DELTA_PLANES = 4096;
+
+const V9_VALID_FLAGS_MASK = V9_FLAG_UNIFORM_SEQUENCE | V9_FLAG_NO_READINGS | V9_FLAG_U8_KEY_LENGTHS | V9_FLAG_LZ4_KEYS | V9_FLAG_OMIT_DERIVED | V9_FLAG_LZ4_BASE_COLUMNS | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_SORTED_FC_KEYS | V9_FLAG_DELTA_SEQUENCE_KEYS | V9_FLAG_COMPACT_KANA_KEYS | V9_FLAG_DELTA_PLANES;
 const MAX_SORTED_FC_KEY_BUCKETS = 4096;
 const MAX_SORTED_FC_BUCKET_RAW_BYTES = 524288;
 const MIN_V9_COMPACT_ROWS = 64;
@@ -76,6 +78,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     useUniformSequence: boolean,
  *     rawDelta?: boolean,
  *     deltaSequenceKeys?: boolean,
+ *     deltaPlanes?: boolean,
  *   ) => Uint8Array|null,
  *   buildDerived?: (params: {
  *     keyBytes: Uint8Array,
@@ -113,6 +116,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     useCompactKanaKeys?: boolean,
  *     compressedBaseColumns?: Uint8Array|null,
  *     rawDeltaBaseColumns?: boolean,
+ *     deltaPlanes?: boolean,
  *     rawBaseColumnsLength?: number,
  *     keyLengthsBytes?: number,
  *     keyLengths: Uint8Array|Uint16Array,
@@ -173,6 +177,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *   decodeCompactKana?: (src: Uint8Array, expectedUtf8Length: number) => Uint8Array|null,
  *   querySortedFcColumns?: (params: {
  *     rawDeltaBaseColumns: Uint8Array,
+ *     deltaPlanes?: boolean,
  *     rowCount: number,
  *     keyCount: number,
  *     readingPostingCount: number,
@@ -1015,6 +1020,7 @@ function parsePersistedTermLookupBase(base) {
     const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
     const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
     const deltaSequenceKeys = (v9Flags & V9_FLAG_DELTA_SEQUENCE_KEYS) !== 0;
+    const deltaPlanes = (v9Flags & V9_FLAG_DELTA_PLANES) !== 0;
     const useCompressedBaseColumns = useLz4BaseColumns || useZstdBaseColumns;
     const storedKeyBytesLength = useCompressedKeys ? header[7] : keyBytesLength;
     const alignedKeyBytesLength = align4(storedKeyBytesLength);
@@ -1053,6 +1059,7 @@ function parsePersistedTermLookupBase(base) {
         (useLz4BaseColumns && useZstdBaseColumns) ||
         (useSortedFcKeys && (!omitDerived || !useZstdKeys || !useZstdBaseColumns || useLz4Keys || useLz4BaseColumns)) ||
         (deltaSequenceKeys && (!useCompressedBaseColumns || useUniformSequence)) ||
+        (deltaPlanes && (!deltaSequenceKeys || !useZstdBaseColumns)) ||
         (useCompressedKeys && (storedKeyBytesLength === 0 || storedKeyBytesLength >= keyBytesLength)) ||
         (!useCompressedKeys && formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION && header[7] !== 0) ||
         (useCompressedBaseColumns && (compressedColsLength === 0 || compressedColsLength >= rawColsByteLength)) ||
@@ -1078,6 +1085,7 @@ function parsePersistedTermLookupBase(base) {
             useZstdBaseColumns,
             false,
             deltaSequenceKeys,
+            deltaPlanes,
         ) :
         base.subarray(colsStartInBase, base.byteLength);
     let cursor = 0;
@@ -1388,6 +1396,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     const useLz4BaseColumns = (v9Flags & V9_FLAG_LZ4_BASE_COLUMNS) !== 0;
     const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
     const deltaSequenceKeys = (v9Flags & V9_FLAG_DELTA_SEQUENCE_KEYS) !== 0;
+    const deltaPlanes = (v9Flags & V9_FLAG_DELTA_PLANES) !== 0;
     const useCompressedBaseColumns = useLz4BaseColumns || useZstdBaseColumns;
     const storedKeyBytesLength = useCompressedKeys ? baseHeader[7] : keyBytesLength;
     if (omitDerived !== (derivedLength === 0)) {
@@ -1413,6 +1422,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         (useLz4BaseColumns && useZstdBaseColumns) ||
         (useSortedFcKeys && (!omitDerived || !useZstdKeys || !useZstdBaseColumns || useLz4Keys || useLz4BaseColumns)) ||
         (deltaSequenceKeys && (!useCompressedBaseColumns || useUniformSequence)) ||
+        (deltaPlanes && (!deltaSequenceKeys || !useZstdBaseColumns)) ||
         (useCompressedKeys && (storedKeyBytesLength === 0 || storedKeyBytesLength >= keyBytesLength)) ||
         (!useCompressedKeys && formatVersion === COMPACT_V9_INDEX_FORMAT_VERSION && baseHeader[7] !== 0) ||
         (useCompressedBaseColumns && !omitDerived) ||
@@ -1556,6 +1566,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             sequenceKeyCount,
             useUniformSequence,
             deltaSequenceKeys,
+            deltaPlanes,
             exactQueryKeys,
             skipRowValidation: hasNativeWriterProof,
             compactMatchedRowsOnly: true,
@@ -1639,6 +1650,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             useCompactKanaKeys: nativeCompactKanaKeys !== null,
             compressedBaseColumns: nativeBaseColumns,
             rawDeltaBaseColumns: useZstdBaseColumns,
+            deltaPlanes,
             rawBaseColumnsLength: rawColsByteLength,
             keyLengthsBytes,
             keyLengths: EMPTY_U8,
@@ -1702,6 +1714,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             useZstdBaseColumns,
             decodedZstdBaseColumns !== null,
             deltaSequenceKeys,
+            deltaPlanes,
         ) :
         bytes.subarray(baseOffset + colsStartRelative, baseOffset + baseLength);
     const {keyLengths, expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = sliceBaseColumns(colsBuf);
@@ -4051,6 +4064,71 @@ export function decodeLz4LookupKeys(src, uncompressedLength) {
 }
 
 /**
+ * Zigzag the signed row and sequence deltas, keeping like-significance
+ * bytes together for Zstd. The key-length prefix stays directly readable
+ * by the import route. The native writer's scratch remains untouched.
+ * @param {Uint8Array} src
+ * @param {number} flags
+ * @param {number} rowCount
+ * @param {number} keyCount Zero for sorted keys, which omit key lengths.
+ * @returns {Uint8Array}
+ */
+export function encodeV9DeltaPlanes(src, flags, rowCount, keyCount) {
+    const start = (flags & V9_FLAG_U8_KEY_LENGTHS) !== 0 ? align4(keyCount) : keyCount * 2;
+    const n = rowCount * ((flags & V9_FLAG_NO_READINGS) !== 0 ? 2 : 3);
+    const seqStart = align4(start + n * 2);
+    const out = new Uint8Array(src.byteLength);
+    out.set(src.subarray(0, start));
+    const rows = new Int16Array(src.buffer, src.byteOffset + start, n);
+    for (let i = 0; i < n; ++i) {
+        const v = (rows[i] << 1) ^ (rows[i] >> 15);
+        out[start + i] = v;
+        out[start + n + i] = v >>> 8;
+    }
+    const m = (src.byteLength - seqStart) / 4;
+    const sequences = new Int32Array(src.buffer, src.byteOffset + seqStart, m);
+    for (let i = 0; i < m; ++i) {
+        const v = (sequences[i] << 1) ^ (sequences[i] >> 31);
+        out[seqStart + i] = v;
+        out[seqStart + m + i] = v >>> 8;
+        out[seqStart + 2 * m + i] = v >>> 16;
+        out[seqStart + 3 * m + i] = v >>> 24;
+    }
+    return out;
+}
+
+/**
+ * JS fallback when the native decoder cannot restore planes in its scratch.
+ * A predecoded frame may be shared by a planner and several exact queries.
+ * @param {Uint8Array} src
+ * @param {number} start
+ * @param {number} rowCount
+ * @param {boolean} noReadings
+ * @returns {Uint8Array}
+ */
+function restoreV9DeltaPlanes(src, start, rowCount, noReadings) {
+    const n = rowCount * (noReadings ? 2 : 3);
+    const seqStart = align4(start + n * 2);
+    const out = new Uint8Array(src.byteLength);
+    out.set(src.subarray(0, start));
+    const rows = new Int16Array(out.buffer, start, n);
+    for (let i = 0; i < n; ++i) {
+        const v = src[start + i] | (src[start + n + i] << 8);
+        rows[i] = (v >>> 1) ^ -(v & 1);
+    }
+    const m = (src.byteLength - seqStart) / 4;
+    const sequences = new Int32Array(out.buffer, seqStart, m);
+    for (let i = 0; i < m; ++i) {
+        const v = (
+            src[seqStart + i] | (src[seqStart + m + i] << 8) |
+            (src[seqStart + 2 * m + i] << 16) | (src[seqStart + 3 * m + i] << 24)
+        );
+        sequences[i] = (v >>> 1) ^ -(v & 1);
+    }
+    return out;
+}
+
+/**
  * Decodes LZ4- or Zstd-delta compressed v9 base columns using native WASM
  * when loaded (for LZ4), falling back to pure JavaScript delta reconstruction.
  * @param {Uint8Array} src
@@ -4062,6 +4140,7 @@ export function decodeLz4LookupKeys(src, uncompressedLength) {
  * @param {boolean} [useZstd=false]
  * @param {boolean} [alreadyDecompressed=false]
  * @param {boolean} [deltaSequenceKeys=false]
+ * @param {boolean} [deltaPlanes=false]
  * @returns {Uint8Array}
  * @throws {Error} If the compressed columns block is invalid or truncated.
  */
@@ -4075,6 +4154,7 @@ export function decodeV9BaseColumns(
     useZstd = false,
     alreadyDecompressed = false,
     deltaSequenceKeys = false,
+    deltaPlanes = false,
 ) {
     if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
         throw new Error('Invalid persisted term lookup compressed base columns length');
@@ -4092,11 +4172,12 @@ export function decodeV9BaseColumns(
             useUniformSequence,
             useZstd,
             deltaSequenceKeys,
+            deltaPlanes,
         );
         if (nativeResult !== null) { return nativeResult; }
     }
     const decoded = zstdDecoded !== null ?
-        new Uint8Array(zstdDecoded) :
+        (deltaPlanes ? restoreV9DeltaPlanes(zstdDecoded, keyLengthsBytes, rowCount, noReadings) : new Uint8Array(zstdDecoded)) :
         lz4DecompressLookupKeysJs(src, uncompressedLength);
     if (decoded === null) {
         throw new Error('Invalid persisted term lookup compressed base columns block');
@@ -5232,6 +5313,8 @@ export function planSortedFcPairedBucketJobs({
     const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
     const deltaSequenceKeys = (v9Flags & V9_FLAG_DELTA_SEQUENCE_KEYS) !== 0;
     const useCompactKanaKeys = (v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0;
+    const deltaPlanes = (v9Flags & V9_FLAG_DELTA_PLANES) !== 0;
+    if (deltaPlanes && (useUniformSequence || !deltaSequenceKeys || (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) === 0)) { return null; }
     const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
     const rawColsByteLength = align4(rowCount * baseRowColumns * 2) + (sequenceKeyCount * 4);
     if (predecodedBaseColumns.byteLength !== rawColsByteLength) { return null; }
@@ -5355,6 +5438,7 @@ export function planSortedFcPairedBucketJobs({
     }
     const nativeResult = nativeLookupAccelerators.querySortedFcColumns({
         rawDeltaBaseColumns: predecodedBaseColumns,
+        deltaPlanes,
         rowCount,
         keyCount,
         readingPostingCount,
@@ -5418,6 +5502,7 @@ export function planSortedFcPairedBucketJobs({
  *   sequenceKeyCount: number,
  *   useUniformSequence: boolean,
  *   deltaSequenceKeys?: boolean,
+ *   deltaPlanes: boolean,
  *   exactQueryKeys: Array<{bytes: Uint8Array, hash: number}>,
  *   skipRowValidation: boolean,
  *   compactMatchedRowsOnly: boolean,
@@ -5449,6 +5534,7 @@ function querySortedFcBaseExact({
     sequenceKeyCount,
     useUniformSequence,
     deltaSequenceKeys = false,
+    deltaPlanes,
     exactQueryKeys,
     skipRowValidation,
     compactMatchedRowsOnly,
@@ -5654,6 +5740,7 @@ function querySortedFcBaseExact({
             precomputedSortedFcColumns.nativeResult :
             (nativeLookupAccelerators?.querySortedFcColumns?.({
                 rawDeltaBaseColumns,
+                deltaPlanes,
                 rowCount,
                 keyCount,
                 readingPostingCount,
@@ -5767,10 +5854,10 @@ function querySortedFcBaseExact({
         }
     }
 
-    // Always copy a caller-supplied predecoded buffer before undoing deltas in place.
-    const colsBuf = predecodedBaseColumns !== null ?
-        new Uint8Array(predecodedBaseColumns) :
-        rawDeltaBaseColumns;
+    // Never undo deltas in a caller-supplied predecoded buffer.
+    const colsBuf = deltaPlanes ?
+        restoreV9DeltaPlanes(rawDeltaBaseColumns, 0, rowCount, noReadings) :
+        (predecodedBaseColumns !== null ? new Uint8Array(predecodedBaseColumns) : rawDeltaBaseColumns);
     const cols = sliceBaseColumns(colsBuf);
     const {expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = cols;
     undoV9BaseColumnDeltas(

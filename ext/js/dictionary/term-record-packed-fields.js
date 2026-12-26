@@ -596,10 +596,15 @@ function preparePackedRecordFieldDeltas(packed) {
         const distance = next - offset;
         const modeLength = (run << 1) | (run >>> 31);
         next = Math.max(next, offset + ((run >>> 31) === 0 ? 1 : (run & 0x7fffffff) + 1));
-        for (let j = 0; j < 4; ++j) {
-            planes[i + j * n] = distance >>> (8 * j);
-            planes[i + (j + 4) * n] = modeLength >>> (8 * j);
-        }
+        // Keep each plane at a fixed stride in the hot loop.
+        planes[i] = distance;
+        planes[i + n] = distance >>> 8;
+        planes[i + 2 * n] = distance >>> 16;
+        planes[i + 3 * n] = distance >>> 24;
+        planes[i + 4 * n] = modeLength;
+        planes[i + 5 * n] = modeLength >>> 8;
+        planes[i + 6 * n] = modeLength >>> 16;
+        planes[i + 7 * n] = modeLength >>> 24;
     }
     return output;
 }
@@ -626,12 +631,11 @@ export function restorePackedRecordFieldDeltas(bytes) {
     const planes = new Uint8Array(bytes.subarray(start * 4, start * 4 + n * 8));
     let next = 0;
     for (let i = 0; i < n; ++i) {
-        let distance = 0;
-        let modeLength = 0;
-        for (let j = 0; j < 4; ++j) {
-            distance |= planes[i + j * n] << (8 * j);
-            modeLength |= planes[i + (j + 4) * n] << (8 * j);
-        }
+        const distance = planes[i] | (planes[i + n] << 8) | (planes[i + 2 * n] << 16) | (planes[i + 3 * n] << 24);
+        const modeLength = (
+            planes[i + 4 * n] | (planes[i + 5 * n] << 8) |
+            (planes[i + 6 * n] << 16) | (planes[i + 7 * n] << 24)
+        );
         const offset = (next - distance) >>> 0;
         words[start + 2 * i] = offset;
         words[start + 2 * i + 1] = (modeLength >>> 1) | (modeLength << 31);

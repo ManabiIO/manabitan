@@ -29,11 +29,14 @@ import {createTermRecordPreinternedPlanBuilder} from './term-record-preinterned-
 import {createRetiredLookupScratchAllocator} from './term-lookup-scratch.js';
 import {
     V9_FLAG_COMPACT_KANA_KEYS,
+    V9_FLAG_DELTA_PLANES,
+    V9_FLAG_DELTA_SEQUENCE_KEYS,
     V9_FLAG_LZ4_BASE_COLUMNS,
     V9_FLAG_LZ4_KEYS,
     V9_FLAG_OMIT_DERIVED,
     V9_FLAG_ZSTD_BASE_COLUMNS,
     V9_FLAG_ZSTD_KEYS,
+    encodeV9DeltaPlanes,
     getNativeTermLookupEncoding,
     recompressTermLookupIndexKeysWithZstd,
     rememberNativeTermLookupEncoding,
@@ -1980,6 +1983,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 const fcBytesOff = info[9];
                 const deltaColsOff = info[11];
                 const deltaColsLen = info[12];
+                const deltaPlanes = (v9Flags & V9_FLAG_DELTA_SEQUENCE_KEYS) !== 0;
                 /** @type {Uint8Array[]|null} */
                 let compBuckets = new Array(bucketCount);
                 /** @type {Uint8Array|null} */
@@ -1989,17 +1993,13 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
                     const compactKeyLevel = keyBytesLength <= 1280 * 1024 ? 5 : 3;
-                    const compactColsLevel = deltaColsLen <= 1280 * 1024 ? 5 : 3;
-                    let nonUniformKeyLevel = balancedStorageTarget ? 3 : 1;
-                    let nonUniformColsLevel = balancedStorageTarget ? 3 : 1;
-                    if (compactStorageTarget) {
-                        nonUniformKeyLevel = compactKeyLevel;
-                        nonUniformColsLevel = compactColsLevel;
-                    }
+                    const nonUniformKeyLevel = compactStorageTarget ? compactKeyLevel : (balancedStorageTarget ? 3 : 1);
                     const sortedFcKeyZstdLevel = isUniformSequence ?
                         (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) :
                         nonUniformKeyLevel;
-                    const sortedFcColsZstdLevel = isUniformSequence ? 1 : nonUniformColsLevel;
+                    // Zigzag planes make small deltas cheap even at low levels.
+                    // Uniform chunks retain interleaved words and benefit from level 3.
+                    const sortedFcColsZstdLevel = isUniformSequence || compactStorageTarget || (!deltaPlanes && balancedStorageTarget) ? 3 : 1;
                     if (
                         !isUniformSequence &&
                         compactStorageTarget &&
@@ -2025,7 +2025,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     }
                     if (compBuckets !== null) {
                         const deltaColsView = new Uint8Array(mem, scratch.outputPtr + deltaColsOff, deltaColsLen);
-                        const compressedCols = compressFn(deltaColsView, null, sortedFcColsZstdLevel);
+                        const columns = deltaPlanes ? encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, 0) : deltaColsView;
+                        const compressedCols = compressFn(columns, null, sortedFcColsZstdLevel);
                         if (
                             compressedCols.byteLength > 0 &&
                             compressedCols.byteLength + 68 < deltaColsLen &&
@@ -2075,6 +2076,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         const finalSortedFcFlags = (
                             (hasCanonicalKeyOver255 ? (v9Flags & ~8) : v9Flags) |
                             128 | 256 | 512 |
+                            (deltaPlanes ? V9_FLAG_DELTA_PLANES : 0) |
                             (useCompactKanaSortedFc ? V9_FLAG_COMPACT_KANA_KEYS : 0)
                         );
                         outDv.setUint32(16 + 24, finalSortedFcFlags, true);
@@ -2180,6 +2182,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             16 + declaredBaseLength > length
         );
         if (isCompactZstdPrepack) {
+            const deltaPlanes = (v9Flags & V9_FLAG_DELTA_SEQUENCE_KEYS) !== 0;
             const compressFn = /** @type {(content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array} */ (compressLookupKeys);
             /** @type {Uint8Array|null} */
             let zstdKeyBytes = null;
@@ -2216,10 +2219,9 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     zstdKeyBytes = compressedKeys;
                 }
                 const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
-                const colsLevel = compactStorageTarget ?
-                    (expectedCompactColsLen <= 1280 * 1024 ? 5 : 3) :
-                    (balancedStorageTarget ? 3 : 1);
-                const compressedCols = compressFn(deltaColsView, null, colsLevel);
+                const columns = deltaPlanes ? encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, plan.stringLengths.length) : deltaColsView;
+                const colsLevel = compactStorageTarget || (!deltaPlanes && balancedStorageTarget) ? 3 : 1;
+                const compressedCols = compressFn(columns, null, colsLevel);
                 if (
                     compressedCols.byteLength > 0 &&
                     compressedCols.byteLength + 68 < expectedCompactColsLen &&
@@ -2241,7 +2243,11 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     const outView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, totalLength);
                     const outDv = new DataView(wasm.memory.buffer, scratch.outputPtr, totalLength);
                     outDv.setUint32(8, newBaseLength, true);
-                    outDv.setUint32(16 + 24, v9Flags | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | (useCompactKanaKeys ? V9_FLAG_COMPACT_KANA_KEYS : 0), true);
+                    const finalFlags = (
+                        v9Flags | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS |
+                        (deltaPlanes ? V9_FLAG_DELTA_PLANES : 0) | (useCompactKanaKeys ? V9_FLAG_COMPACT_KANA_KEYS : 0)
+                    );
+                    outDv.setUint32(16 + 24, finalFlags, true);
                     outDv.setUint32(16 + 28, zstdKeyBytes.byteLength, true);
                     outView.set(zstdKeyBytes, 48);
                     if (alignedZstdKeys > zstdKeyBytes.byteLength) {

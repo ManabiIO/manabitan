@@ -19,6 +19,7 @@ import {
     V9_FLAG_ZSTD_BASE_COLUMNS,
     V9_FLAG_ZSTD_KEYS,
     appendExactRowMatches,
+    encodeV9DeltaPlanes,
     encodePersistedTermLookupIndexFromPreinternedPlan,
     copyTermLookupWriterPayload,
     encodePersistedTermLookupIndexFromValidatedPreinternedPlan,
@@ -1586,6 +1587,57 @@ describe('compact v9 persisted term lookup index', () => {
 
         expect(() => encodePersistedTermLookupIndexFromValidatedPreinternedPlan(validPlan, [false], new Int32Array([-1]), 1, 0))
             .toThrow(/Invalid term lookup index reading posting count/);
+    });
+
+    test('restores native ZigZag delta planes with odd row and key counts', async () => {
+        const wasm = await readFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasm);
+        const {memory, __heap_base: heapBase, restoreDeltaPlanes} = instance.exports;
+        if (
+            !(memory instanceof WebAssembly.Memory) || !(heapBase instanceof WebAssembly.Global) ||
+            typeof heapBase.value !== 'number' || typeof restoreDeltaPlanes !== 'function'
+        ) {
+            throw new Error('Expected native delta plane restoration');
+        }
+        const srcPtr = (heapBase.value + 3) & ~3;
+        const keyLengths = new Uint16Array([1, 257, 65534]);
+        const rowDeltas = [-32768, -257, -1, 0, 1, 32767, 256, -255, 127];
+        const sequenceDeltas = [-2147483648, 2147483647, 0, -1, 1, 0x12345678];
+        const rowCount = 3;
+        const start = keyLengths.byteLength;
+        for (const noReadings of [true, false]) {
+            const rowWords = rowCount * (noReadings ? 2 : 3);
+            const seqStart = (start + rowWords * 2 + 3) & ~3;
+            const length = seqStart + sequenceDeltas.length * 4;
+            const canonical = new Uint8Array(length);
+            new Uint16Array(canonical.buffer, 0, keyLengths.length).set(keyLengths);
+            new Int16Array(canonical.buffer, start, rowWords).set(rowDeltas.slice(0, rowWords));
+            new Int32Array(canonical.buffer, seqStart).set(sequenceDeltas);
+            // V9 flag 4 omits the reading column, leaving two bytes of padding here.
+            const flags = V9_FLAG_DELTA_SEQUENCE_KEYS | (noReadings ? 4 : 0);
+            const encoded = encodeV9DeltaPlanes(canonical, flags, rowCount, keyLengths.length);
+            const dstPtr = srcPtr + length;
+            const missing = dstPtr + length - memory.buffer.byteLength;
+            if (missing > 0) { memory.grow(Math.ceil(missing / 65536)); }
+            const source = new Uint8Array(memory.buffer, srcPtr, length);
+            const restored = new Uint8Array(memory.buffer, dstPtr, length);
+            source.set(encoded);
+            restored.fill(0xff);
+            expect(restoreDeltaPlanes(srcPtr, dstPtr, length, start, rowWords)).toBe(1);
+            expect(restored).toEqual(canonical);
+            expect(source).toEqual(encoded);
+
+            for (const [badLength, badStart, badRowWords] of [
+                [length - 1, start, rowWords],
+                [length, start + 1, rowWords],
+                [length, length + 2, rowWords],
+                [length, start, (length - start) / 2 + 1],
+            ]) {
+                expect(restoreDeltaPlanes(srcPtr, dstPtr, badLength, badStart, badRowWords)).toBe(0);
+            }
+            expect(restored).toEqual(canonical);
+            expect(source).toEqual(encoded);
+        }
     });
 
     test('queries checksummed compact kana keys in native scratch and falls back on native failure', async () => {
