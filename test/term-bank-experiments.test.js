@@ -988,3 +988,139 @@ describe('compression experiment admission', () => {
         expect(snapshotTermBankExperiments({[name]: true})[name]).toBe(true)
     })
 })
+
+describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
+    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 6 keys / level 3 cols', async () => {
+        const wasmBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url))
+        const module = await WebAssembly.compile(wasmBytes)
+        const instance = await WebAssembly.instantiate(module, {env: {}})
+        const exp = /** @type {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (n: number) => number, pack_media_diagnostic_keys: (...args: number[]) => number}} */ (instance.exports)
+        exp.wasm_reset_heap()
+        const keys = ['猫', 'ねこ', '犬']
+        const keyBytes = keys.map((k) => encoder.encode(k))
+        const totalKeyBytes = keyBytes.reduce((s, b) => s + b.byteLength, 0)
+        const rowIdxPtr = exp.wasm_alloc(8)
+        const exprIdxPtr = exp.wasm_alloc(12)
+        const readIdxPtr = exp.wasm_alloc(12)
+        const readEqPtr = exp.wasm_alloc(4)
+        const strOffPtr = exp.wasm_alloc(12)
+        const strLenPtr = exp.wasm_alloc(6)
+        const strPtr = exp.wasm_alloc(totalKeyBytes)
+        const outBytesPtr = exp.wasm_alloc(64)
+        const outSpansPtr = exp.wasm_alloc(32)
+        new Uint32Array(exp.memory.buffer, rowIdxPtr, 2).set([0, 2])
+        new Uint32Array(exp.memory.buffer, exprIdxPtr, 3).set([0, 1, 2])
+        new Uint32Array(exp.memory.buffer, readIdxPtr, 3).set([1, 1, 2])
+        new Uint8Array(exp.memory.buffer, readEqPtr, 3).set([0, 1, 1])
+        const strOff = new Uint32Array(exp.memory.buffer, strOffPtr, 3)
+        const strLen = new Uint16Array(exp.memory.buffer, strLenPtr, 3)
+        const strMem = new Uint8Array(exp.memory.buffer, strPtr, totalKeyBytes)
+        let cursor = 0
+        for (let i = 0; i < keyBytes.length; ++i) {
+            strOff[i] = cursor
+            strLen[i] = keyBytes[i].byteLength
+            strMem.set(keyBytes[i], cursor)
+            cursor += keyBytes[i].byteLength
+        }
+        const written = exp.pack_media_diagnostic_keys(
+            rowIdxPtr,
+            2,
+            3,
+            exprIdxPtr,
+            readIdxPtr,
+            readEqPtr,
+            strOffPtr,
+            strLenPtr,
+            3,
+            strPtr,
+            totalKeyBytes,
+            outBytesPtr,
+            64,
+            outSpansPtr,
+        )
+        const expectedLen = keyBytes[0].byteLength + keyBytes[1].byteLength + keyBytes[2].byteLength
+        expect(written).toBe(expectedLen)
+        const gotBytes = new Uint8Array(exp.memory.buffer, outBytesPtr, written)
+        const expectedBytes = new Uint8Array(expectedLen)
+        expectedBytes.set(keyBytes[0], 0)
+        expectedBytes.set(keyBytes[1], keyBytes[0].byteLength)
+        expectedBytes.set(keyBytes[2], keyBytes[0].byteLength + keyBytes[1].byteLength)
+        expect(new Uint8Array(gotBytes)).toStrictEqual(expectedBytes)
+        expect([...new Uint32Array(exp.memory.buffer, outSpansPtr, 8)]).toStrictEqual([
+            0,
+            keyBytes[0].byteLength,
+            keyBytes[0].byteLength,
+            keyBytes[1].byteLength,
+            keyBytes[0].byteLength + keyBytes[1].byteLength,
+            keyBytes[2].byteLength,
+            keyBytes[0].byteLength + keyBytes[1].byteLength,
+            keyBytes[2].byteLength,
+        ])
+
+        // Uniform-sequence SORTED_FC with high shared-prefix ratio compresses
+        // key buckets at Zstd level 6 and delta columns at level 3.
+        const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
+        const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        const sharedPrefix = 'very-long-shared-character-prefix-for-sorted-fc-bucket-compression-0123456789abcdef-'
+        const rowCount = 2400
+        const rows = Array.from({length: rowCount}, (_, i) => [
+            `${sharedPrefix}${String(i).padStart(4, '0')}`,
+            `${sharedPrefix}r-${String(i).padStart(4, '0')}`,
+            '',
+            '',
+            i % 10,
+            ['gloss'],
+            0,
+            '',
+        ])
+        /** @type {number[]} */
+        const seenLevels = []
+        /** @type {Uint8Array|null} */
+        let preparedBytes = null
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                if (chunk.preparedLookupIndexes && chunk.preparedLookupIndexes.size > 0) {
+                    const first = [...chunk.preparedLookupIndexes.values()][0]
+                    preparedBytes = first.bytes
+                }
+            },
+            rowCount,
+            {
+                singleChunk: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                prepareLookupIndexes: true,
+                compactStorageTarget: false,
+                compressLookupKeys: (content, dictName, level) => {
+                    seenLevels.push(level ?? 1)
+                    return compressTermContentZstd(content, dictName, level)
+                },
+            },
+        )
+        expect(preparedBytes).not.toBeNull()
+        expect(seenLevels.length).toBeGreaterThanOrEqual(2)
+        expect(seenLevels[0]).toBe(6)
+        expect(seenLevels.at(-1)).toBe(3)
+        const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
+        if (resolvedBytes !== null) {
+            const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
+            const v9Flags = dv.getUint32(40, true)
+            expect(v9Flags & (128 | 256 | 512)).toBe(128 | 256 | 512)
+            const parsed = parseChecksummedPersistedTermLookupIndex(resolvedBytes)
+            const decoder = new TextDecoder()
+            /**
+             * @param {number} keyId
+             * @returns {string}
+             */
+            const decodeKey = (keyId) => decoder.decode(parsed.keyBytes.subarray(parsed.keyOffsets[keyId], parsed.keyOffsets[keyId + 1]))
+            expect(parsed.expressionKeys.length).toBe(rowCount)
+            expect(decodeKey(parsed.expressionKeys[0])).toBe(`${sharedPrefix}0000`)
+            expect(decodeKey(parsed.expressionKeys[rowCount - 1])).toBe(`${sharedPrefix}${String(rowCount - 1).padStart(4, '0')}`)
+            expect(decodeKey(parsed.readingKeys[0])).toBe(`${sharedPrefix}r-0000`)
+            expect(decodeKey(parsed.readingKeys[rowCount - 1])).toBe(`${sharedPrefix}r-${String(rowCount - 1).padStart(4, '0')}`)
+        }
+    })
+})

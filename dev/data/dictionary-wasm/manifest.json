@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "07fe016767347cdf090414ae0690388ab777cdfb70e8df16125a9d760b3233c5",
+    "sourceDigest": "bda2773c634941724698e1b54f8ebe4e4db3aa42d6e56df2d7edcbb8ec10d910",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -59,10 +59,13 @@
                 "-Wl,--export=inflate_zip_media_batch",
                 "-Wl,--export=pack_zip_media_batch",
                 "-Wl,--export=pack_zip_media_batch_webp_compact",
+                "-Wl,--export=pack_raw_zip_media_batch",
+                "-Wl,--export=pack_raw_zip_media_batch_webp_compact",
                 "-Wl,--export=project_single_glossary_image_path",
                 "-Wl,--export=get_media_batch_rows_ptr",
                 "-Wl,--export=get_media_batch_spans_ptr",
                 "-Wl,--export=project_glossary_image_paths_batch",
+                "-Wl,--export=pack_media_diagnostic_keys",
                 "-Wl,--export=parse_term_bank",
                 "-Wl,--export=parse_term_bank_with_media_hints",
                 "-Wl,--export=parse_and_encode_term_bank_token_binary_dedup",
@@ -82,7 +85,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "872780967b6b782a4e775b4478ddc3a01e0a2e44eb3c6d729d05ebee9b636d29"
+            "sha256": "6a44bbce234b2433f6e4bd7977f46a3c736737db8911efc01e19c48c3483dade"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
