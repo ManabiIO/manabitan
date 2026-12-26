@@ -158,7 +158,7 @@ const OMITTED_NATIVE_PREINTERNED_PLAN = {
 };
 const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {{expression: string, reading: string, expressionBytes?: Uint8Array, readingBytes?: Uint8Array, readingEqualsExpression?: boolean, definitionTags: string, rules: string, score: number, glossaryJson: string, glossaryJsonBytes?: Uint8Array, glossaryMayContainMedia?: boolean, sequence: number|null, termTags: string, termEntryContentHash1?: number, termEntryContentHash2?: number, termEntryContentBytes: Uint8Array}} ParsedTermBankRow */
-/** @typedef {{rowCount: number, contentRowStart?: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: Uint8Array, scoreList: Int32Array|Float64Array, sequenceList: Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List: Uint32Array, contentHash2List: Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentBytesLength?: number, contentMetaList?: Uint32Array, contentMetaByUniqueIndex?: boolean, contentUniqueIndexList: Uint32Array|null, contentDedupPlan: import('core').SafeAny|null, precompressedTermContent?: import('./zstd-term-content.js').PrecompressedTermContentBlocks, useResolvedContentReferences?: boolean, releaseBorrowedContent?: () => void, termRecordPreinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, preparedLookupIndexEncodeMs?: number, batchProjectedMedia?: ProjectedMediaReferences, mediaRows: Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>, imagePaths?: string[]}>}} TermBankColumnChunk */
+/** @typedef {{rowCount: number, contentRowStart?: number, expressionBytesList: Uint8Array[], readingBytesList: Uint8Array[], readingEqualsExpressionList: Uint8Array, scoreList: Int32Array|Float64Array, sequenceList: Int32Array|Float64Array, contentBytesList: Uint8Array[], contentHash1List: Uint32Array, contentHash2List: Uint32Array, contentBytesBuffer?: Uint8Array, contentBytesBaseOffset?: number, contentBytesLength?: number, contentMetaList?: Uint32Array, contentMetaByUniqueIndex?: boolean, contentUniqueIndexList: Uint32Array|null, contentDedupPlan: import('core').SafeAny|null, precompressedTermContent?: import('./zstd-term-content.js').PrecompressedTermContentBlocks, useResolvedContentReferences?: boolean, releaseBorrowedContent?: () => void, retiredScratchRegions?: Array<{pointer: number, byteLength: number}>, termRecordPreinternedPlan: import('./term-record-preinterned-plan.js').PreinternedTermRecordPlan, preparedLookupIndexes?: Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>, preparedLookupIndexEncodeMs?: number, batchProjectedMedia?: ProjectedMediaReferences, mediaRows: Array<{index: number, row: ReturnType<typeof decodeParsedTermRowMinimal>, imagePaths?: string[]}>}} TermBankColumnChunk */
 /** @typedef {{rowIndexes: Uint32Array, pathEnds: Uint32Array, paths: string[], diagnosticKeys: import('dictionary-importer').MediaImportDiagnosticKeys}} ProjectedMediaReferences */
 /** @typedef {TermBankColumnChunk & {projectedMedia?: ProjectedMediaReferences}} ProjectedTermBankColumnChunk */
 /** @typedef {{type?: unknown, id?: unknown, rowCount?: unknown, resultSentEpochMs?: unknown, borrowsWorkerMemory?: unknown, ownsContentBytes?: unknown, chunk?: unknown, profile?: unknown, error?: unknown}} ParallelParserWorkerMessage */
@@ -2962,6 +2962,7 @@ export async function parseTermBankWithWasmColumnChunks(contentBytes, version, o
     let nativeLookupScratchReusedBytes = 0;
     let nativeLookupScratchReuseGroups = 0;
     let nativeLookupScratchReuseMisses = 0;
+    let nativeLookupKeyCapacity = 0;
     const nativeLookupRowCapacity = segmentedLookup ? MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS : Math.min(normalizedChunkSize, rowCount);
     if (
         prepareLookupIndexes &&
@@ -2986,7 +2987,7 @@ export async function parseTermBankWithWasmColumnChunks(contentBytes, version, o
                 scoreOffset: fusedStringPlan.scoreList.byteOffset,
                 sequenceOffset: fusedStringPlan.sequenceList.byteOffset,
             };
-        const nativeLookupKeyCapacity = Math.min(
+        nativeLookupKeyCapacity = Math.min(
             0xffff - 1,
             segmentedLookup ? nativeLookupRowCapacity * 2 : fusedStringPlan?.stringLengths.length ?? nativeLookupRowCapacity * 2,
         );
@@ -3730,6 +3731,29 @@ null :
                 mediaRows,
             };
             if (
+                fusedStringPlan !== null &&
+                start === 0 &&
+                end === rowCount &&
+                parsed.wasm !== null &&
+                mediaRows.length === 0
+            ) {
+                /** @type {Array<{pointer: number, byteLength: number}>} */
+                const deadRegions = [];
+                if (parsed.jsonPtr > 0 && parsed.jsonLength > 0) {
+                    deadRegions.push({pointer: parsed.jsonPtr, byteLength: parsed.jsonLength});
+                }
+                if (Array.isArray(parsed.retiredLookupScratch)) {
+                    for (const region of parsed.retiredLookupScratch) {
+                        if (region.pointer > 0 && region.byteLength > 0) {
+                            deadRegions.push(region);
+                        }
+                    }
+                }
+                if (deadRegions.length > 0) {
+                    chunk.retiredScratchRegions = deadRegions;
+                }
+            }
+            if (
                 options.compactContentMetadata === true && emitContentSlab &&
                 start === 0 && end === rowCount && contentDedupPlan !== null &&
                 contentDedupPlan.uniqueCount * 2 < rowCount
@@ -3758,6 +3782,41 @@ null :
                 nativeStringPlan !== null &&
                 (fusedStringPlan === null || (start === 0 && end === rowCount))
             ) {
+                if (
+                    nativeLookupIndexScratch.compactKanaStringsPtr === 0 &&
+                    fusedStringPlan !== null &&
+                    mediaRows.length === 0 &&
+                    parsed.jsonPtr > 0 &&
+                    parsed.jsonLength > 0 &&
+                    typeof parsed.wasm.compact_kana_encode_string_plan === 'function'
+                ) {
+                    const ckStrBytes = nativeCompactionScratch === null ? nativeStringPlan.stringsBuffer.byteLength : maxNativeChunkStringBytes;
+                    const ckKeyCap = nativeCompactionScratch === null ? nativeStringPlan.stringLengths.length : nativeLookupKeyCapacity;
+                    if (ckStrBytes > 0 && ckKeyCap > 0) {
+                        const ckBaseAligned = ((parsed.jsonPtr + 7) & ~7) >>> 0;
+                        const ckStrAligned = ((ckStrBytes + 7) & ~7) >>> 0;
+                        const ckLenAligned = (((ckKeyCap * 2) + 7) & ~7) >>> 0;
+                        const ckOffBytes = ckKeyCap * 4;
+                        const ckEnd = ckBaseAligned + ckStrAligned + ckLenAligned + ckOffBytes;
+                        const memBuf = parsed.wasm.memory.buffer;
+                        const stringsDisjoint = (
+                            nativeStringPlan.stringsBuffer.buffer !== memBuf ||
+                            ckEnd <= nativeStringPlan.stringsBuffer.byteOffset ||
+                            ckBaseAligned >= nativeStringPlan.stringsBuffer.byteOffset + nativeStringPlan.stringsBuffer.byteLength
+                        );
+                        if (
+                            stringsDisjoint &&
+                            ckEnd <= parsed.jsonPtr + parsed.jsonLength &&
+                            ckEnd <= memBuf.byteLength
+                        ) {
+                            nativeLookupIndexScratch.compactKanaStringsPtr = ckBaseAligned;
+                            nativeLookupIndexScratch.compactKanaStringsCapacity = ckStrBytes;
+                            nativeLookupIndexScratch.compactKanaLengthsPtr = ckBaseAligned + ckStrAligned;
+                            nativeLookupIndexScratch.compactKanaOffsetsPtr = ckBaseAligned + ckStrAligned + ckLenAligned;
+                            nativeLookupIndexScratch.compactKanaKeyCapacity = ckKeyCap;
+                        }
+                    }
+                }
                 const tLookupIndexStart = safePerformance.now();
                 const segments = nativeCompactionScratch === null ?
     null :
@@ -7019,6 +7078,7 @@ export function packPrecompressedContentSpansNative(wasm, params) {
  *   compactDedup?: boolean,
  *   noNulGuaranteed?: boolean,
  *   compactKana?: boolean,
+ *   deadScratchRegions?: Array<{pointer: number, byteLength: number}>,
  * }} params
  * @param {(packed: {
  *   packedBuffer: Uint8Array,
@@ -7041,7 +7101,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
     ) {
         return null;
     }
-    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes, compactDedup = false, noNulGuaranteed = false, compactKana = false} = params;
+    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes, compactDedup = false, noNulGuaranteed = false, compactKana = false, deadScratchRegions} = params;
     if (
         uniqueCount <= 0 ||
         source.byteLength <= 0 ||
@@ -7087,6 +7147,60 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
                 new Uint32Array(wasm.memory.buffer, uniqueRowIndexesPtr, uniqueCount).set(uniqueRowIndexes.subarray(0, uniqueCount));
             }
         }
+        /** @type {Array<[number, number]>} */
+        const liveSpans = [
+            [sourcePtr, sourcePtr + source.byteLength],
+            [contentMetaPtr, contentMetaPtr + contentMeta.byteLength],
+        ];
+        if (!useUniqueMeta) {
+            liveSpans.push([uniqueRowIndexesPtr, uniqueRowIndexesPtr + (uniqueCount * 4)]);
+        }
+        /** @type {Array<{cursor: number, end: number}>} */
+        const deadArenas = [];
+        if (Array.isArray(deadScratchRegions) && deadScratchRegions.length > 0) {
+            const initialMemLength = initialMem.byteLength;
+            for (const region of deadScratchRegions) {
+                if (
+                    typeof region !== 'object' || region === null ||
+                    !Number.isSafeInteger(region.pointer) || !Number.isSafeInteger(region.byteLength) ||
+                    region.pointer <= 0 || region.byteLength <= 0
+                ) {
+                    continue;
+                }
+                const regionStart = region.pointer;
+                const regionEnd = regionStart + region.byteLength;
+                if (regionEnd > initialMemLength) { continue; }
+                let overlaps = false;
+                for (const [liveStart, liveEnd] of liveSpans) {
+                    if (!(regionEnd <= liveStart || regionStart >= liveEnd)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (overlaps) { continue; }
+                for (const existing of deadArenas) {
+                    if (!(regionEnd <= existing.cursor || regionStart >= existing.end)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) {
+                    deadArenas.push({cursor: regionStart, end: regionEnd});
+                }
+            }
+        }
+        const allocScratch = (/** @type {number} */ size) => {
+            const needed = Math.max(1, size);
+            for (let i = 0; i < deadArenas.length; ++i) {
+                const arena = deadArenas[i];
+                const aligned = ((arena.cursor + 7) & ~7) >>> 0;
+                if (aligned >= arena.cursor && aligned + needed <= arena.end) {
+                    arena.cursor = aligned + needed;
+                    return aligned;
+                }
+            }
+            return alloc(size);
+        };
         // Conservative output capacity: columnar blocks are smaller than raw MBR6
         // entries except for 24-byte block headers + checkpoints + varint metaIds.
         const outBufCapacity = source.byteLength + (uniqueCount * 4) + 65536;
@@ -7096,14 +7210,14 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
             baseScratchCapacity;
         const encodedTargetBytes = compactDedup ? ((targetBytes | 0x80000000) >>> 0) : (targetBytes >>> 0);
         const maxBlocks = Math.min(4096, uniqueCount + 1);
-        const outBufPtr = alloc(outBufCapacity);
-        const outUniqueHash1sPtr = alloc(uniqueCount * 4);
-        const outUniqueHash2sPtr = alloc(uniqueCount * 4);
-        const outBlockStartsPtr = alloc((maxBlocks + 1) * 4);
-        const outBlockOffsetsPtr = alloc(maxBlocks * 4);
-        const outBlockLengthsPtr = alloc(maxBlocks * 4);
-        const scratchPtr = alloc(scratchCapacity);
-        const outSummaryPtr = alloc(4 * 4);
+        const outBufPtr = allocScratch(outBufCapacity);
+        const scratchPtr = allocScratch(scratchCapacity);
+        const outUniqueHash1sPtr = allocScratch(uniqueCount * 4);
+        const outUniqueHash2sPtr = allocScratch(uniqueCount * 4);
+        const outBlockStartsPtr = allocScratch((maxBlocks + 1) * 4);
+        const outBlockOffsetsPtr = allocScratch(maxBlocks * 4);
+        const outBlockLengthsPtr = allocScratch(maxBlocks * 4);
+        const outSummaryPtr = allocScratch(4 * 4);
         if (
             outBufPtr === 0 || outUniqueHash1sPtr === 0 || outUniqueHash2sPtr === 0 ||
             outBlockStartsPtr === 0 || outBlockOffsetsPtr === 0 || outBlockLengthsPtr === 0 ||
@@ -7181,6 +7295,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
  *   compactDedup?: boolean,
  *   noNulGuaranteed?: boolean,
  *   compactKana?: boolean,
+ *   deadScratchRegions?: Array<{pointer: number, byteLength: number}>,
  * }} params
  * @returns {{
  *   packedBuffer: Uint8Array,

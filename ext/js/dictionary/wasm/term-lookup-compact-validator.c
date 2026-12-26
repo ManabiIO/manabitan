@@ -2104,6 +2104,14 @@ int32_t decodeCompactKana(
                 out += 16u;
             }
 #endif
+            while (i + 8u <= src_len && out + 8u <= expected_dst_len) {
+                uint64_t w;
+                __builtin_memcpy(&w, src + i, 8u);
+                if ((w & UINT64_C(0x8080808080808080)) != 0ull) { break; }
+                __builtin_memcpy(dst + out, &w, 8u);
+                i += 8u;
+                out += 8u;
+            }
             while (i < src_len && src[i] < 0x80u) {
                 if (out >= expected_dst_len) { return 0; }
                 dst[out++] = src[i++];
