@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {compressPackedRecordFields, restorePackedRecordFieldDeltas} from './term-record-packed-fields.js';
 import {MAX_CHECKPOINT_SHARD_NAME_LENGTH} from './dictionary-import-journal.js';
 import {openSyncImportIndexWriter, SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
@@ -52,7 +53,6 @@ import {
     hasPersistedTermLookupWriterProof,
     hashTermLookupKeyBytes,
     checkPredecodedSortedFcBucketMatch,
-    decodeCompactKanaLookupKeys,
     inspectPersistedTermLookupSortedFcZstdJobs,
     inspectPersistedTermLookupZstdSections,
     ownedTermLookupIndexHasAnyKey,
@@ -69,7 +69,6 @@ import * as zstdTermContent from './zstd-term-content.js';
 import {
     ZSTD_DECODER_WARMUP_FRAME,
     ZSTD_JMDICT_DECODER_WARMUP_FRAME,
-    compressTermContentZstd,
     decompressEnvelopedTermContentZstd,
     decompressTermContentZstd,
     initializeTermContentZstd,
@@ -147,7 +146,6 @@ const PACKED_RECORD_FIELDS_MIN_ROWS = 512;
 const PACKED_ZSTD_RECORD_FIELDS_MAGIC = 0x3646524d;
 const PACKED_LZ4_RECORD_FIELDS_MAGIC = 0x3746524d;
 const PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES = 20;
-const PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES = 1024;
 // Keep whole-chunk packed record-field frames bounded (compressed MRF6/MRF7
 // frames stay well below the default 256 KiB content-reference iteration budget).
 const MAX_PACKED_RECORD_FIELDS_BYTES = 512 * 1024;
@@ -555,6 +553,7 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         if (decoded.byteLength !== rawByteLength) {
             throw new Error('Compressed packed term-record fields decoded length mismatch');
         }
+        restorePackedRecordFieldDeltas(decoded);
         return parseCompactRecordFields(decoded, count, LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED);
     }
     if (format === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED) {
@@ -1594,36 +1593,7 @@ function encodePackedOffsetRecordFieldsFromReferences(
  * @returns {Uint8Array}
  */
 function tryCompressPackedRecordFieldsWithZstd(packedFields, count, cloneOnFallback = false) {
-    if (
-        packedFields.byteLength < PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES ||
-        !isTermContentZstdInitialized()
-    ) {
-        return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
-    }
-    let compressed;
-    try {
-        compressed = compressTermContentZstd(packedFields, null, 3);
-    } catch (_) {
-        return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
-    }
-    const compressedByteLength = compressed.byteLength;
-    const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressedByteLength);
-    if (
-        compressedByteLength === 0 ||
-        compressedByteLength >= packedFields.byteLength ||
-        totalLength + 64 >= packedFields.byteLength
-    ) {
-        return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
-    }
-    const output = new Uint8Array(totalLength);
-    const header = new Uint32Array(output.buffer, 0, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
-    header[0] = PACKED_ZSTD_RECORD_FIELDS_MAGIC;
-    header[1] = count;
-    header[2] = packedFields.byteLength;
-    header[3] = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
-    header[4] = compressedByteLength;
-    output.set(compressed, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES);
-    return output;
+    return compressPackedRecordFields(packedFields, count, 3) ?? (cloneOnFallback ? Uint8Array.from(packedFields) : packedFields);
 }
 
 /**
@@ -6765,14 +6735,9 @@ EMPTY_BYTES;
                      * @param {Uint8Array} value
                      */
                     const recordPredecoded = (job, value) => {
-                        let resolvedValue = value;
                         if (job.kind === 'keyBytes' && job.isCompactKana === true) {
+                            // Retain the compact bytes for the exact query's WASM scratch.
                             if (value.byteLength === 0 || value.byteLength > job.maxOutputSize) { return; }
-                            try {
-                                resolvedValue = decodeCompactKanaLookupKeys(value, job.maxOutputSize);
-                            } catch {
-                                return;
-                            }
                         } else if (value.byteLength !== job.maxOutputSize) {
                             return;
                         }
@@ -6783,17 +6748,17 @@ EMPTY_BYTES;
                             predecodedZstdState.map.set(job.chunkIndex, entry);
                         }
                         if (job.kind === 'keyBytes') {
-                            entry.keyBytes = resolvedValue;
+                            entry.keyBytes = value;
                         } else if (job.kind === 'baseColumns') {
-                            entry.baseColumns = resolvedValue;
+                            entry.baseColumns = value;
                         } else if (job.kind === 'sortedFcBucket' && typeof job.bucketIndex === 'number') {
                             entry.sortedFcBuckets ??= new Map();
-                            entry.sortedFcBuckets.set(job.bucketIndex, resolvedValue);
+                            entry.sortedFcBuckets.set(job.bucketIndex, value);
                         } else if (
                             job.kind === 'recordFields' &&
                             typeof job.recordFieldsHash === 'number'
                         ) {
-                            entry.recordFieldsBytes = resolvedValue;
+                            entry.recordFieldsBytes = value;
                             entry.recordFieldsHash = job.recordFieldsHash;
                             entry.recordFieldsVerified = true;
                         }
@@ -7306,6 +7271,7 @@ EMPTY_BYTES;
                                 mrf5Hdr[3] === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED
                             ) {
                                 try {
+                                    restorePackedRecordFieldDeltas(predecodedMrf5);
                                     compactRecordFields = validateRecordFields(
                                         predecodedMrf5,
                                         count,

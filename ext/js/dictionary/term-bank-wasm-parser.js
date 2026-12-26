@@ -16,7 +16,7 @@
  */
 
 import {buildTermLookupFilter, buildTermLookupLeadByteMask} from './term-lookup-route.js';
-import {canUsePackedBlockReferences} from './term-record-packed-fields.js';
+import {canUsePackedBlockReferences, compressPackedRecordFields} from './term-record-packed-fields.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
 import {verifyTermBankSourceCrc} from './term-bank-source-crc.js';
 import {parseJson} from '../core/json.js';
@@ -49,7 +49,7 @@ import {
 } from './zip-media-wasm-validator.js';
 import {registerOwnedTermContent} from './term-content-ownership.js';
 import {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
-import {compressTermContentZstd, getCompiledTermContentZstdAssets, isTermContentZstdInitialized} from './zstd-term-content.js';
+import {getCompiledTermContentZstdAssets, isTermContentZstdInitialized} from './zstd-term-content.js';
 
 export {
     TermBankWasmResourceError,
@@ -6706,9 +6706,6 @@ function buildTermLookupFilterNative(wasm, hashes, scratchPtr = 0, scratchBytes 
 
 const NATIVE_PACKED_RECORD_FIELDS_MIN_ROWS = 512;
 const NATIVE_MAX_PACKED_RECORD_FIELDS_BYTES = 512 * 1024;
-const NATIVE_PACKED_ZSTD_RECORD_FIELDS_MAGIC = 0x3646524d;
-const NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES = 20;
-const NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES = 1024;
 const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED = 5;
 const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD = 6;
 const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 = 7;
@@ -6853,34 +6850,8 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
             return null;
         }
         const mrf5View = new Uint8Array(wasm.memory.buffer, outPtr, mrf5ByteLength);
-        /** @type {Uint8Array|null} */
-        let output = null;
-        let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
-        if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
-            try {
-                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
-                const compressedByteLength = compressed.byteLength;
-                const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
-                if (
-                    compressedByteLength > 0 &&
-                    compressedByteLength < mrf5ByteLength &&
-                    totalLength + 64 < mrf5ByteLength
-                ) {
-                    const mrf6 = new Uint8Array(totalLength);
-                    const zstdHeader = new Uint32Array(mrf6.buffer, 0, NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
-                    zstdHeader[0] = NATIVE_PACKED_ZSTD_RECORD_FIELDS_MAGIC;
-                    zstdHeader[1] = rowCount;
-                    zstdHeader[2] = mrf5ByteLength;
-                    zstdHeader[3] = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
-                    zstdHeader[4] = compressedByteLength;
-                    mrf6.set(compressed, NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES);
-                    output = mrf6;
-                    format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
-                }
-            } catch (_) {
-                // Keep uncompressed MRF5 output on Zstd fallback.
-            }
-        }
+        let output = compressPackedRecordFields(mrf5View, rowCount, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
+        const format = output === null ? NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
         /** @type {number} */
         let hash;
         if (output === null) {

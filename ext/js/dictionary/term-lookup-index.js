@@ -110,6 +110,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     storedKeyBytes: Uint8Array,
  *     keyBytesLength: number,
  *     useLz4Keys: boolean,
+ *     useCompactKanaKeys?: boolean,
  *     compressedBaseColumns?: Uint8Array|null,
  *     rawDeltaBaseColumns?: boolean,
  *     rawBaseColumnsLength?: number,
@@ -1134,14 +1135,14 @@ function parsePersistedTermLookupBase(base) {
 }
 
 /**
- * Fast sound superset pre-check for exact query keys against decoded UTF-8 key
- * bytes. Returns false only when no query key byte sequence appears anywhere
- * in `keyBytes`, guaranteeing zero exact matches.
+ * Reject exact misses when no query starts at a character boundary. Matches
+ * may still span keys, so the index must confirm them.
  * @param {Uint8Array} keyBytes
  * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
+ * @param {boolean} [compactKana=false]
  * @returns {boolean}
  */
-export function anyExactQueryKeyBytesPresent(keyBytes, exactQueryKeys) {
+export function anyExactQueryKeyBytesPresent(keyBytes, exactQueryKeys, compactKana = false) {
     const haystackLen = keyBytes.byteLength;
     for (let q = 0; q < exactQueryKeys.length; ++q) {
         const needle = exactQueryKeys[q].bytes;
@@ -1149,7 +1150,8 @@ export function anyExactQueryKeyBytesPresent(keyBytes, exactQueryKeys) {
         if (needleLen === 0) { return true; }
         if (needleLen > haystackLen) { continue; }
         const first = needle[0];
-        if (needleLen === 1) {
+        const checkStart = compactKana && (first & 0xc0) === 0x80;
+        if (needleLen === 1 && !checkStart) {
             if (keyBytes.includes(first)) { return true; }
             continue;
         }
@@ -1161,7 +1163,15 @@ export function anyExactQueryKeyBytesPresent(keyBytes, exactQueryKeys) {
         let endPos = keyBytes.indexOf(last, lastOffset);
         while (endPos !== -1) {
             const start = endPos - lastOffset;
-            if (keyBytes[start] === first) {
+            // A one-byte kana can also be a continuation byte. A preceding
+            // lead byte tells us how far its character extends, including
+            // the two-byte compact kana forms starting with 0xc0 and 0xc1.
+            const insideCharacter = checkStart && (
+                (start >= 1 && keyBytes[start - 1] >= 0xc0) ||
+                (start >= 2 && keyBytes[start - 2] >= 0xe0) ||
+                (start >= 3 && keyBytes[start - 3] >= 0xf0)
+            );
+            if (!insideCharacter && keyBytes[start] === first) {
                 let match = true;
                 for (let j = 1; j < lastOffset; ++j) {
                     if (keyBytes[start + j] !== needle[j]) {
@@ -1499,16 +1509,29 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         }
         baseChecksumVerified = true;
     };
-    /** @type {Uint8Array|null} */
+    // Predecode workers return the Zstd output before expanding compact kana.
+    const predecodedKeyBytes = exactOptions?.predecodedZstdKeyBytes;
     let decodedZstdKeyBytes = (
-        exactOptions?.predecodedZstdKeyBytes instanceof Uint8Array &&
-        exactOptions.predecodedZstdKeyBytes.byteLength === keyBytesLength
+        !useCompactKanaKeys &&
+        predecodedKeyBytes instanceof Uint8Array &&
+        predecodedKeyBytes.byteLength === keyBytesLength
     ) ?
-        exactOptions.predecodedZstdKeyBytes :
+        predecodedKeyBytes :
+        null;
+    let compactKanaKeyBytes = (
+        useCompactKanaKeys &&
+        !useSortedFcKeys &&
+        predecodedKeyBytes instanceof Uint8Array &&
+        predecodedKeyBytes.byteLength > 0 &&
+        predecodedKeyBytes.byteLength <= keyBytesLength
+    ) ?
+        predecodedKeyBytes :
         null;
     const getNativeKeyBytes = () => {
         if (!useZstdKeys) { return storedKeyBytes; }
-        decodedZstdKeyBytes ??= decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true, useCompactKanaKeys);
+        decodedZstdKeyBytes ??= compactKanaKeyBytes === null ?
+            decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true, useCompactKanaKeys) :
+            decodeCompactKanaLookupKeys(compactKanaKeyBytes, keyBytesLength);
         return decodedZstdKeyBytes;
     };
     if (useSortedFcKeys && exactQueryKeys !== null && compressedBaseColumns !== null) {
@@ -1558,6 +1581,8 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     if (!useSortedFcKeys && omitDerived && exactQueryKeys !== null && useCompressedBaseColumns && compressedBaseColumns !== null && typeof nativeLookupAccelerators?.queryBaseExact === 'function') {
         const canFuseBaseChecksum = !baseChecksumVerified && !useZstdKeys && !useZstdBaseColumns;
         if (!canFuseBaseChecksum) { ensureBaseChecksumVerified(); }
+        /** @type {Uint8Array|null} */
+        let nativeCompactKanaKeys = null;
         if (
             useZstdKeys &&
             useCompactKanaKeys &&
@@ -1567,7 +1592,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             exactQueryKeys.length <= 64 &&
             decodedZstdKeyBytes === null
         ) {
-            const rawCompactKanaBytes = decompressTermContentZstd(storedKeyBytes, null, {maxOutputSize: keyBytesLength});
+            const rawCompactKanaBytes = compactKanaKeyBytes ?? decompressTermContentZstd(storedKeyBytes, null, {maxOutputSize: keyBytesLength});
             if (rawCompactKanaBytes.byteLength === 0 || rawCompactKanaBytes.byteLength > keyBytesLength) {
                 throw new Error('Invalid Zstd lookup key block');
             }
@@ -1579,16 +1604,20 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
                     compactQueryKeys.push({bytes: enc, hash: exactQueryKeys[q].hash});
                 }
             }
-            if (!anyExactQueryKeyBytesPresent(rawCompactKanaBytes, compactQueryKeys)) {
+            if (!anyExactQueryKeyBytesPresent(rawCompactKanaBytes, compactQueryKeys, true)) {
                 return createExactOnlyPersistedTermLookupIndex({
                     noReadings,
                     exactOnlyMatches: [],
                 });
             }
-            decodedZstdKeyBytes = decodeCompactKanaLookupKeys(rawCompactKanaBytes, keyBytesLength);
+            compactKanaKeyBytes = rawCompactKanaBytes;
+            // Exact row queries only copy out matched keys, so expand into the
+            // query's WASM scratch. Its canonical-byte miss check still runs there.
+            nativeCompactKanaKeys = compactMatchedRowsOnly ? rawCompactKanaBytes : null;
         }
-        const nativeKeyBytes = getNativeKeyBytes();
+        const nativeKeyBytes = nativeCompactKanaKeys ?? getNativeKeyBytes();
         if (
+            nativeCompactKanaKeys === null &&
             useZstdBaseColumns &&
             !useLz4Keys &&
             hasNativeWriterProof &&
@@ -1607,6 +1636,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             storedKeyBytes: nativeKeyBytes,
             keyBytesLength,
             useLz4Keys,
+            useCompactKanaKeys: nativeCompactKanaKeys !== null,
             compressedBaseColumns: nativeBaseColumns,
             rawDeltaBaseColumns: useZstdBaseColumns,
             rawBaseColumnsLength: rawColsByteLength,

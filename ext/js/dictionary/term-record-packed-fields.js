@@ -47,6 +47,10 @@ const MRF5_FLAG_OFFSET_RUNS = 8;
 const MRF5_FLAG_U8_LENGTHS = 16;
 const MRF5_FLAG_INLINE_BLOCK_RUNS = 32;
 const MRF5_FLAG_UNIT_LENGTHS = 64;
+// Only inside an MRF6 frame. Restore absolute run starts before MRF5 validation.
+const MRF5_FLAG_DELTA_RUNS = 128;
+const DELTA_RUN_LAYOUT = MRF5_FLAG_OFFSET_RUNS | MRF5_FLAG_INLINE_BLOCK_RUNS | MRF5_FLAG_UNIT_LENGTHS;
+const MIN_DELTA_RUNS = 128;
 const MRF5_REF_RUN_MAX_LEN = 32768;
 const MRF5_INLINE_BLOCK_RUN_MAX_LEN = 256;
 const MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN = 65536;
@@ -555,34 +559,9 @@ export function encodePrecompressedPackedRecordFields(params) {
         }
     }
 
-    let output = mrf5;
-    let format = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
-    if (mrf5.byteLength >= PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
-        try {
-            const compressed = compressTermContentZstd(mrf5, null, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
-            const compressedByteLength = compressed.byteLength;
-            const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressedByteLength);
-            if (
-                compressedByteLength > 0 &&
-                compressedByteLength < mrf5.byteLength &&
-                totalLength + 64 < mrf5.byteLength
-            ) {
-                const mrf6 = new Uint8Array(totalLength);
-                const zstdHeader = new Uint32Array(mrf6.buffer, 0, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
-                zstdHeader[0] = PACKED_ZSTD_RECORD_FIELDS_MAGIC;
-                zstdHeader[1] = count;
-                zstdHeader[2] = mrf5.byteLength;
-                zstdHeader[3] = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
-                zstdHeader[4] = compressedByteLength;
-                mrf6.set(compressed, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES);
-                output = mrf6;
-                format = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
-            }
-        } catch (_) {
-            // Keep uncompressed MRF5 output on Zstd fallback.
-        }
-    }
-
+    const compressed = compressPackedRecordFields(mrf5, count, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
+    const output = compressed ?? mrf5;
+    const format = compressed === null ? LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
     return {
         bytes: output,
         format,
@@ -591,4 +570,102 @@ export function encodePrecompressedPackedRecordFields(params) {
         uniqueCount: refCount,
         ...(inlineBlockOffsets ? {inlineBlockOffsets: true} : {}),
     };
+}
+
+/**
+ * MBC5 assigns consecutive entry indices until a duplicate points backwards.
+ * Predict the next unused index, including across duplicate runs. Unsigned
+ * subtraction also makes a jump to the next block exact modulo 2^32. Store
+ * distance and (length - 1, mode) as eight little-endian byte planes so Zstd
+ * sees the common small values together. Scores and outer MRF6 stay unchanged.
+ * @param {Uint8Array} packed
+ * @returns {Uint8Array}
+ */
+function preparePackedRecordFieldDeltas(packed) {
+    const words = new Uint32Array(packed.buffer, packed.byteOffset, packed.byteLength / 4);
+    const n = words[6];
+    if ((words[4] & DELTA_RUN_LAYOUT) !== DELTA_RUN_LAYOUT || n < MIN_DELTA_RUNS) { return packed; }
+    const start = PACKED_RECORD_FIELDS_HEADER_BYTES / 4 + words[2];
+    const output = new Uint8Array(packed);
+    output[16] |= MRF5_FLAG_DELTA_RUNS;
+    const planes = output.subarray(start * 4);
+    let next = 0;
+    for (let i = 0; i < n; ++i) {
+        const offset = words[start + 2 * i];
+        const run = words[start + 2 * i + 1];
+        const distance = next - offset;
+        const modeLength = (run << 1) | (run >>> 31);
+        next = Math.max(next, offset + ((run >>> 31) === 0 ? 1 : (run & 0x7fffffff) + 1));
+        for (let j = 0; j < 4; ++j) {
+            planes[i + j * n] = distance >>> (8 * j);
+            planes[i + (j + 4) * n] = modeLength >>> (8 * j);
+        }
+    }
+    return output;
+}
+
+/**
+ * Restore an owned MRF6 decompression result before normal MRF5 validation.
+ * Older frames already contain canonical runs. Bound the scratch copy before
+ * trusting any decoded dimensions.
+ * @param {Uint8Array} bytes
+ * @throws {Error} If the encoded runs exceed the decoded frame.
+ */
+export function restorePackedRecordFieldDeltas(bytes) {
+    if (bytes.byteLength < PACKED_RECORD_FIELDS_HEADER_BYTES || (bytes[16] & MRF5_FLAG_DELTA_RUNS) === 0) { return; }
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
+    const n = words[6];
+    const start = PACKED_RECORD_FIELDS_HEADER_BYTES / 4 + words[2];
+    if (
+        (words[4] & DELTA_RUN_LAYOUT) !== DELTA_RUN_LAYOUT ||
+        bytes.byteLength > MAX_PACKED_RECORD_FIELDS_BYTES || n > words[1] ||
+        start + n * 2 > words.length
+    ) {
+        throw new Error('Invalid packed term-record delta runs');
+    }
+    const planes = new Uint8Array(bytes.subarray(start * 4, start * 4 + n * 8));
+    let next = 0;
+    for (let i = 0; i < n; ++i) {
+        let distance = 0;
+        let modeLength = 0;
+        for (let j = 0; j < 4; ++j) {
+            distance |= planes[i + j * n] << (8 * j);
+            modeLength |= planes[i + (j + 4) * n] << (8 * j);
+        }
+        const offset = (next - distance) >>> 0;
+        words[start + 2 * i] = offset;
+        words[start + 2 * i + 1] = (modeLength >>> 1) | (modeLength << 31);
+        next = Math.max(next, offset + ((modeLength & 1) === 0 ? 1 : (modeLength >>> 1) + 1));
+    }
+    words[4] &= ~MRF5_FLAG_DELTA_RUNS;
+}
+
+/**
+ * Compress a newly encoded MRF5 frame without modifying its fallback bytes.
+ * @param {Uint8Array} packed
+ * @param {number} count
+ * @param {number} level
+ * @returns {Uint8Array|null}
+ */
+export function compressPackedRecordFields(packed, count, level) {
+    if (packed.byteLength < PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES || !isTermContentZstdInitialized()) { return null; }
+    try {
+        const input = preparePackedRecordFieldDeltas(packed);
+        const compressed = compressTermContentZstd(input, null, input === packed ? level : 1);
+        const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressed.byteLength);
+        if (compressed.byteLength > 0 && totalLength + 64 < packed.byteLength) {
+            const output = new Uint8Array(totalLength);
+            const header = new Uint32Array(output.buffer, 0, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES / 4);
+            header[0] = PACKED_ZSTD_RECORD_FIELDS_MAGIC;
+            header[1] = count;
+            header[2] = packed.byteLength;
+            header[3] = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
+            header[4] = compressed.byteLength;
+            output.set(compressed, PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES);
+            return output;
+        }
+    } catch (_) {
+        // Keep the canonical MRF5 on compression failure.
+    }
+    return null;
 }

@@ -897,7 +897,7 @@ export function createNativeBaseColumnsDecoder(instance) {
  * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['queryBaseExact']>|null}
  */
 export function createNativeExactBaseQuerier(instance) {
-    const {memory, __heap_base: heapBase, queryBaseExact, updateTermKeyHashStripes} = instance.exports;
+    const {memory, __heap_base: heapBase, queryBaseExact, updateTermKeyHashStripes, decodeCompactKana} = instance.exports;
     if (
         !(memory instanceof WebAssembly.Memory) ||
         !(heapBase instanceof WebAssembly.Global) ||
@@ -913,6 +913,7 @@ export function createNativeExactBaseQuerier(instance) {
             storedKeyBytes,
             keyBytesLength,
             useLz4Keys,
+            useCompactKanaKeys = false,
             compressedBaseColumns = null,
             rawDeltaBaseColumns = false,
             rawBaseColumnsLength = 0,
@@ -938,6 +939,17 @@ export function createNativeExactBaseQuerier(instance) {
             expectedBaseHash = null,
             compactMatchedRowsOnly = false,
         } = params;
+        const expandCompactKana = useCompactKanaKeys && typeof decodeCompactKana === 'function' ? decodeCompactKana : null;
+        if (useCompactKanaKeys && (
+            expandCompactKana === null ||
+            useLz4Keys ||
+            !skipRowValidation ||
+            !compactMatchedRowsOnly ||
+            storedKeyBytes.byteLength === 0 ||
+            storedKeyBytes.byteLength > keyBytesLength
+        )) {
+            return null;
+        }
         const useCompressedCols = compressedBaseColumns !== null && rawBaseColumnsLength > 0;
         if (useCompressedCols) {
             if (rawDeltaBaseColumns) {
@@ -961,6 +973,7 @@ export function createNativeExactBaseQuerier(instance) {
             baseSection instanceof Uint8Array &&
             typeof expectedBaseHash === 'number' &&
             useCompressedCols &&
+            !useCompactKanaKeys &&
             !rawDeltaBaseColumns &&
             typeof updateTermKeyHashStripes === 'function' &&
             baseSectionKeysOffset >= 0 &&
@@ -997,8 +1010,9 @@ export function createNativeExactBaseQuerier(instance) {
                 storedKeyBytesPtr = cursor;
                 cursor += align4(storedKeyBytes.byteLength);
             }
-            const keyBytesOutPtr = useLz4Keys ? cursor : storedKeyBytesPtr;
-            if (useLz4Keys) { cursor += align4(keyBytesLength + 16); }
+            const decodeKeys = useLz4Keys || useCompactKanaKeys;
+            const keyBytesOutPtr = decodeKeys ? cursor : storedKeyBytesPtr;
+            if (decodeKeys) { cursor += align4(keyBytesLength + 16); }
             let compColsSrcPtr = 0;
             let decodedColsPtr = 0;
             let keyLengthsPtr;
@@ -1069,6 +1083,7 @@ export function createNativeExactBaseQuerier(instance) {
                 cursor += align4(sequenceKeyCount) + (seqSlots + sequenceKeyCount) * 2;
             }
 
+            if (useCompactKanaKeys && cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
             const missing = cursor - memory.buffer.byteLength;
             if (missing > 0) {
                 memory.grow(Math.ceil(missing / 65536));
@@ -1102,6 +1117,9 @@ export function createNativeExactBaseQuerier(instance) {
                 }
             } else {
                 new Uint8Array(buf, storedKeyBytesPtr, storedKeyBytes.byteLength).set(storedKeyBytes);
+            }
+            if (expandCompactKana !== null && Number(expandCompactKana(storedKeyBytesPtr, storedKeyBytes.byteLength, keyBytesOutPtr, keyBytesLength)) !== 1) {
+                return null;
             }
             const qBytesView = new Uint8Array(buf, queryBytesPtr, totalQueryBytes);
             const qOffsetsView = new Uint32Array(buf, queryOffsetsPtr, queryCount + 1);
@@ -1137,8 +1155,8 @@ export function createNativeExactBaseQuerier(instance) {
                 }
             }
             new Uint32Array(buf, requestStart, QUERY_BASE_EXACT_REQUEST_WORD_COUNT).set([
-                storedKeyBytesPtr,
-                storedKeyBytes.byteLength,
+                useCompactKanaKeys ? keyBytesOutPtr : storedKeyBytesPtr,
+                useCompactKanaKeys ? keyBytesLength : storedKeyBytes.byteLength,
                 keyBytesOutPtr,
                 keyBytesLength,
                 useLz4Keys ? 1 : 0,
