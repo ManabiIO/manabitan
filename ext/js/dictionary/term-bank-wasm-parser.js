@@ -2200,7 +2200,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         ) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
-            const bucketTargetBytes = isUniformSequence ? 262144 : 65536;
+            const bucketTargetBytes = isUniformSequence ? 524288 : 262144;
             const prepStatus = wasm.prepare_sorted_fc_term_lookup_keys(
                 plan.stringsBuffer.byteOffset,
                 keyBytesLength,
@@ -2244,7 +2244,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 4 : 1) : 1;
+                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
                     const sortedFcColsZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
                     for (let b = 0; b < bucketCount; ++b) {
                         const rStart = rawOffsets[b];

@@ -39,6 +39,8 @@ const ZSTD_RESET_SESSION_AND_PARAMETERS = 3;
 const ZSTD_C_COMPRESSION_LEVEL = 100;
 const ZSTD_C_HASH_LOG = 102;
 const ZSTD_C_MIN_MATCH = 105;
+const ZSTD_C_USE_ROW_MATCH_FINDER = 1011;
+const ZSTD_PS_DISABLE = 2;
 const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
 const LARGE_LEVEL1_HASH_LOG = 14;
 const FAST_BLOCK_HASH_LOG = 14;
@@ -227,8 +229,9 @@ function getOrCreateDDict(module, dictionary) {
  */
 function configureFastDictlessContext(module, context, buffers, level, sourceBytes = 0) {
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
+    const disableRowMatchFinder = level === 5 || level === 6;
     if (
-        (level > -1 && !capLargeLevel1) ||
+        (level > -1 && !capLargeLevel1 && !disableRowMatchFinder) ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
         typeof module._ZSTD_CCtx_setParameter !== 'function' ||
         typeof module._ZSTD_compress2 !== 'function'
@@ -236,15 +239,19 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
         buffers.configuredFastLevel = 0;
         return false;
     }
-    const configKey = capLargeLevel1 ? 1001 : level;
+    const configKey = disableRowMatchFinder ? 2000 + level : (capLargeLevel1 ? 1001 : level);
     if (buffers.configuredFastLevel === configKey) {
         return true;
     }
     if (
         module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) !== 0 ||
         module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) !== 0 ||
-        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) !== 0 ||
-        (!capLargeLevel1 && module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) !== 0)
+        (disableRowMatchFinder ?
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_USE_ROW_MATCH_FINDER, ZSTD_PS_DISABLE)) !== 0 :
+            (
+                module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) !== 0 ||
+                (!capLargeLevel1 && module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) !== 0)
+            ))
     ) {
         buffers.configuredFastLevel = 0;
         return false;

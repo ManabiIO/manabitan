@@ -540,7 +540,9 @@ async function initialize(data) {
                 prepareLookupIndexes: true,
             });
             compressTermContentZstd(warmupJson, null, 1);
-            compressTermContentZstd(warmupJson, null, 5);
+            compressTermContentZstd(warmupJson, null, 3);
+            compressTermContentZstd(warmupJson, null, 6);
+            compressTermContentZstd(warmupJson, null, 7);
         } catch (_) {
             // Best-effort warmup; real imports report errors normally.
         }
