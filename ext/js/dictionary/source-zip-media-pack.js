@@ -1849,7 +1849,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     const sliceBounds = new Array(activeSliceCount + 1);
     sliceBounds[0] = 0;
     sliceBounds[activeSliceCount] = fileCount;
-    if (activeSliceCount > 1 && indexFiles !== null) {
+    if (activeSliceCount > 1 && indexFiles !== null && parallelScaling === void 0) {
         const prefixBytes = new Float64Array(fileCount + 1);
         for (let i = 0; i < fileCount; ++i) {
             const entry = indexFiles[i];

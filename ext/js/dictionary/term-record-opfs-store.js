@@ -18,7 +18,7 @@
 import {MAX_CHECKPOINT_SHARD_NAME_LENGTH} from './dictionary-import-journal.js';
 import {openSyncImportIndexWriter, SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
-import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain} from './term-lookup-route.js';
+import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain, termLookupLeadByteMaskMayContain} from './term-lookup-route.js';
 import {createTermKeyHashState, finishTermKeyHashState, updateTermKeyHashState} from './term-key-hash.js';
 import {reportDiagnostics} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
@@ -207,7 +207,7 @@ let zstdDecoderWarmedUp = false;
 const MAX_EXACT_LOOKUP_ROUTE_BYTES = 32 * 1024 * 1024;
 const MAX_EXACT_LOOKUP_SELECTED_BYTES = 64 * 1024 * 1024;
 const MAX_EXACT_LOOKUP_CACHED_BYTES = 32 * 1024 * 1024;
-const MAX_FILE_SLICE_EXACT_SELECTION_CHUNKS = 16;
+const MAX_FILE_SLICE_EXACT_SELECTION_CHUNKS = 32;
 const MAX_EXACT_LOOKUP_SELECTED_FRACTION = 0.75;
 const MAX_EXACT_LOOKUP_DECODED_CACHE_CHUNKS = 16;
 const MAX_EXACT_LOOKUP_DECODED_CACHE_BYTES = 8 * 1024 * 1024;
@@ -2159,9 +2159,9 @@ class DenseIdRecordStore {
 
 /** @typedef {Pick<PersistentRecordChunk, 'firstId'|'count'>} PersistentRecordRange */
 /** @typedef {PersistentRecordRange & {start: number, end: number, header: Uint8Array}} ExactLookupChunkRange */
-/** @typedef {ExactLookupChunkRange & {bytes: Uint8Array|null}} ExactLookupCachedChunk */
+/** @typedef {ExactLookupChunkRange & {bytes: Uint8Array|null, queryKeys?: Array<{bytes: Uint8Array, hash: number}>}} ExactLookupCachedChunk */
 /** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunkCount: number, chunks: ExactLookupCachedChunk[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardSelection */
-/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array|null, payloadLength: number})[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardRoute */
+/** @typedef {{end: number, generationId: Uint8Array, recordCount: number, chunks: (ExactLookupCachedChunk & {filter: Uint32Array|null, leadByteMask: Uint32Array|null, payloadLength: number})[], indexFileHandle: FileSystemFileHandle|null}} ExactLookupShardRoute */
 /** @typedef {{dictionaryName: string, shards: Map<TermRecordShardState, ExactLookupShardRoute>, bytes: number, cachedBytes: number, chunkCount: number, published: boolean, decodedExactCache?: Map<string, {baseHash: number, derivedHash: number, recordFieldsHash: number, chunk: PersistentRecordChunk}>, decodedExactCacheBytes?: number, seenExactChunks?: Map<string, number>}} ExactLookupRoute */
 /** @typedef {{dictionaryName: string, chunks: PersistentRecordChunk[], terms: Set<string>, isCurrent: () => boolean}} ExactLookupView */
 
@@ -4177,6 +4177,7 @@ export class TermRecordOpfsStore {
                 true,
                 true,
                 encodedChunk.recordFieldsHash ?? null,
+                preparedLookupIndex?.leadByteMask ?? null,
             );
             appendWriteMs += safePerformance.now() - tAppendStart;
             runStart = runEnd;
@@ -6489,7 +6490,7 @@ EMPTY_BYTES;
                     validateCompact = checks?.validate ?? null;
                     checksum = checks?.checksum ?? hashLookupIndexBytes;
                 }
-                /** @type {{map: Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array|import('./term-lookup-index.js').DecodedSortedFcBucket>, baseHash: number, baseVerified: true, recordFieldsBytes?: Uint8Array, recordFieldsHash?: number, recordFieldsVerified?: true}>|null}} */
+                /** @type {{map: Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array|import('./term-lookup-index.js').DecodedSortedFcBucket>, sortedFcBucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>, baseHash: number, baseVerified: true, recordFieldsBytes?: Uint8Array, recordFieldsHash?: number, recordFieldsVerified?: true}>|null}} */
                 const predecodedZstdState = {map: null};
                 /** @type {Map<number, {baseHash: number, recordFieldsHash?: number}>|null} */
                 let verifiedChunkChecksums = null;
@@ -6538,7 +6539,7 @@ EMPTY_BYTES;
                     const sortedFcBucketJobs = [];
                     /** @type {PredecodeZstdJob[]} */
                     const phase2Candidates = [];
-                    /** @type {Array<{chunkIndex: number, payloadSlice: Uint8Array, hasChunkWriterProof: boolean}>} */
+                    /** @type {Array<{chunkIndex: number, payloadSlice: Uint8Array, hasChunkWriterProof: boolean, queryKeys: Array<{bytes: Uint8Array, hash: number}>}>} */
                     const sortedFcChunks = [];
                     verifiedChunkChecksums = new Map();
                     for (let i = 0; i < readChunkCount; ++i) {
@@ -6654,9 +6655,10 @@ EMPTY_BYTES;
                                 continue;
                             }
                         }
-                        const sortedFcInfo = inspectPersistedTermLookupSortedFcZstdJobs(payloadSlice, exactQueryKeys, hasChunkWriterProof);
+                        const chunkQueryKeys = selectedShard?.chunks[i]?.queryKeys ?? exactQueryKeys;
+                        const sortedFcInfo = inspectPersistedTermLookupSortedFcZstdJobs(payloadSlice, chunkQueryKeys, hasChunkWriterProof);
                         if (sortedFcInfo !== null) {
-                            sortedFcChunks.push({chunkIndex: i, payloadSlice, hasChunkWriterProof});
+                            sortedFcChunks.push({chunkIndex: i, payloadSlice, hasChunkWriterProof, queryKeys: chunkQueryKeys});
                             for (const bucketJob of sortedFcInfo.buckets) {
                                 sortedFcBucketJobs.push({
                                     chunkIndex: i,
@@ -6721,59 +6723,90 @@ EMPTY_BYTES;
                             entry.recordFieldsVerified = true;
                         }
                     };
-                    // Phase 1: Decode tiny SORTED_FC key buckets first so Bloom
-                    // false-positive retained chunks skip baseColumns and MRF6 Zstd.
-                    if (sortedFcBucketJobs.length >= 2) {
-                        const bucketSettled = await zstdTermContent.decompressTermContentZstdBatchParallel(sortedFcBucketJobs);
-                        if (!isCurrent()) { return null; }
-                        for (let j = 0; j < sortedFcBucketJobs.length; ++j) {
-                            const res = bucketSettled[j];
-                            if (res.status === 'fulfilled') {
-                                recordPredecoded(sortedFcBucketJobs[j], res.value);
+                    const coalesceIntoOneWave = (
+                        sortedFcChunks.length > 0 &&
+                        sortedFcChunks.length <= 4 &&
+                        exactQueryKeys.length <= 8
+                    );
+                    if (coalesceIntoOneWave) {
+                        const allJobs = [...sortedFcBucketJobs, ...phase2Candidates];
+                        let totalBytes = 0;
+                        for (const job of allJobs) { totalBytes += job.content.byteLength; }
+                        if (allJobs.length >= 2 && totalBytes >= 16 * 1024) {
+                            const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(allJobs);
+                            if (!isCurrent()) { return null; }
+                            for (let j = 0; j < allJobs.length; ++j) {
+                                const res = settled[j];
+                                if (res.status === 'fulfilled') {
+                                    recordPredecoded(allJobs[j], res.value);
+                                }
+                            }
+                        } else if (allJobs.length === 1) {
+                            const singleJob = allJobs[0];
+                            try {
+                                const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
+                                recordPredecoded(singleJob, decoded);
+                            } catch {
+                                // Fall back to standard path for this job.
                             }
                         }
-                    } else if (sortedFcBucketJobs.length === 1) {
-                        const singleJob = sortedFcBucketJobs[0];
-                        try {
-                            const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
-                            recordPredecoded(singleJob, decoded);
-                        } catch {
-                            // Fall back to standard path for this bucket.
-                        }
-                    }
-                    /** @type {Set<number>} */
-                    const skippedFalsePositiveChunks = new Set();
-                    /** @type {Set<number>} */
-                    const skippedFalsePositiveRecordFieldsChunks = new Set();
-                    for (const fcChunk of sortedFcChunks) {
-                        const buckets = predecodedZstdState.map?.get(fcChunk.chunkIndex)?.sortedFcBuckets;
-                        if (!(buckets instanceof Map)) { continue; }
-                        if (!checkPredecodedSortedFcBucketMatch(fcChunk.payloadSlice, exactQueryKeys, buckets)) {
-                            if (fcChunk.hasChunkWriterProof) {
-                                skippedFalsePositiveChunks.add(fcChunk.chunkIndex);
-                            } else {
-                                skippedFalsePositiveRecordFieldsChunks.add(fcChunk.chunkIndex);
+                    } else {
+                        // Phase 1: Decode tiny SORTED_FC key buckets first so Bloom
+                        // false-positive retained chunks skip baseColumns and MRF6 Zstd.
+                        if (sortedFcBucketJobs.length >= 2) {
+                            const bucketSettled = await zstdTermContent.decompressTermContentZstdBatchParallel(sortedFcBucketJobs);
+                            if (!isCurrent()) { return null; }
+                            for (let j = 0; j < sortedFcBucketJobs.length; ++j) {
+                                const res = bucketSettled[j];
+                                if (res.status === 'fulfilled') {
+                                    recordPredecoded(sortedFcBucketJobs[j], res.value);
+                                }
+                            }
+                        } else if (sortedFcBucketJobs.length === 1) {
+                            const singleJob = sortedFcBucketJobs[0];
+                            try {
+                                const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
+                                recordPredecoded(singleJob, decoded);
+                            } catch {
+                                // Fall back to standard path for this bucket.
                             }
                         }
-                    }
-                    // Phase 2: Batch all remaining baseColumns, keyBytes, and MRF6
-                    // recordFields across matching chunks (no readChunkCount cap).
-                    /** @type {PredecodeZstdJob[]} */
-                    const phase2Jobs = [];
-                    let phase2CompressedBytes = 0;
-                    for (const job of phase2Candidates) {
-                        if (skippedFalsePositiveChunks.has(job.chunkIndex)) { continue; }
-                        if (job.kind === 'recordFields' && skippedFalsePositiveRecordFieldsChunks.has(job.chunkIndex)) { continue; }
-                        phase2Jobs.push(job);
-                        phase2CompressedBytes += job.content.byteLength;
-                    }
-                    if (phase2Jobs.length >= 2 && phase2CompressedBytes >= 16 * 1024) {
-                        const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(phase2Jobs);
-                        if (!isCurrent()) { return null; }
-                        for (let j = 0; j < phase2Jobs.length; ++j) {
-                            const res = settled[j];
-                            if (res.status === 'fulfilled') {
-                                recordPredecoded(phase2Jobs[j], res.value);
+                        /** @type {Set<number>} */
+                        const skippedFalsePositiveChunks = new Set();
+                        /** @type {Set<number>} */
+                        const skippedFalsePositiveRecordFieldsChunks = new Set();
+                        for (const fcChunk of sortedFcChunks) {
+                            const entry = predecodedZstdState.map?.get(fcChunk.chunkIndex);
+                            const buckets = entry?.sortedFcBuckets;
+                            if (typeof entry === 'undefined' || !(buckets instanceof Map)) { continue; }
+                            entry.sortedFcBucketMatchCache ??= new Map();
+                            if (!checkPredecodedSortedFcBucketMatch(fcChunk.payloadSlice, fcChunk.queryKeys, buckets, entry.sortedFcBucketMatchCache)) {
+                                if (fcChunk.hasChunkWriterProof) {
+                                    skippedFalsePositiveChunks.add(fcChunk.chunkIndex);
+                                } else {
+                                    skippedFalsePositiveRecordFieldsChunks.add(fcChunk.chunkIndex);
+                                }
+                            }
+                        }
+                        // Phase 2: Batch all remaining baseColumns, keyBytes, and MRF6
+                        // recordFields across matching chunks (no readChunkCount cap).
+                        /** @type {PredecodeZstdJob[]} */
+                        const phase2Jobs = [];
+                        let phase2CompressedBytes = 0;
+                        for (const job of phase2Candidates) {
+                            if (skippedFalsePositiveChunks.has(job.chunkIndex)) { continue; }
+                            if (job.kind === 'recordFields' && skippedFalsePositiveRecordFieldsChunks.has(job.chunkIndex)) { continue; }
+                            phase2Jobs.push(job);
+                            phase2CompressedBytes += job.content.byteLength;
+                        }
+                        if (phase2Jobs.length >= 2 && phase2CompressedBytes >= 16 * 1024) {
+                            const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(phase2Jobs);
+                            if (!isCurrent()) { return null; }
+                            for (let j = 0; j < phase2Jobs.length; ++j) {
+                                const res = settled[j];
+                                if (res.status === 'fulfilled') {
+                                    recordPredecoded(phase2Jobs[j], res.value);
+                                }
                             }
                         }
                     }
@@ -6975,13 +7008,14 @@ EMPTY_BYTES;
                         (this._exactLookupRoute.decodedExactCacheBytes ?? 0) < MAX_EXACT_LOOKUP_DECODED_CACHE_BYTES
                     );
                     let lookupIndex;
+                    const chunkExactQueryKeys = selectedChunk?.queryKeys ?? exactQueryKeys;
                     try {
                         lookupIndex = parseChecksummedPersistedTermLookupIndex(
                             payload,
                             validateCompact,
                             retained === null ? null : {chunk: retained, baseHash, derivedHash},
-                            exactQueryKeys,
-                            exactQueryKeys === null ?
+                            chunkExactQueryKeys,
+                            chunkExactQueryKeys === null ?
                                 null :
                                 {
                                     compactMatchedRowsOnly: !canPopulateDecodedExactCache,
@@ -6989,6 +7023,7 @@ EMPTY_BYTES;
                                     ...(predecodedBaseVerified && predecodedZstd?.keyBytes instanceof Uint8Array ? {predecodedZstdKeyBytes: predecodedZstd.keyBytes} : {}),
                                     ...(predecodedBaseVerified && predecodedZstd?.baseColumns instanceof Uint8Array ? {predecodedZstdBaseColumns: predecodedZstd.baseColumns} : {}),
                                     ...(predecodedBaseVerified && predecodedZstd?.sortedFcBuckets instanceof Map ? {predecodedSortedFcBuckets: predecodedZstd.sortedFcBuckets} : {}),
+                                    ...(predecodedBaseVerified && predecodedZstd?.sortedFcBucketMatchCache instanceof Map ? {sortedFcBucketMatchCache: predecodedZstd.sortedFcBucketMatchCache} : {}),
                                 },
                         );
                     } catch (error) {
@@ -7368,24 +7403,32 @@ EMPTY_BYTES;
             /** @type {ExactLookupCachedChunk[]} */
             const chunks = [];
             for (const chunk of shard.chunks) {
-                const {firstId, count, start, end, header, filter, bytes, payloadLength} = chunk;
+                const {firstId, count, start, end, header, filter, leadByteMask, bytes, payloadLength} = chunk;
                 recordRanges.push({firstId, count});
+                const hasLeadMask = leadByteMask instanceof Uint32Array && leadByteMask.length === 8;
+                const chunkQueryKeys = hasLeadMask ?
+                    queryKeys.filter((q) => q.bytes.byteLength === 0 || termLookupLeadByteMaskMayContain(leadByteMask, q.bytes)) :
+                    queryKeys;
+                if (chunkQueryKeys.length === 0) { continue; }
                 if (filter === null) {
                     // Only this import's complete, immutable chunks can rule out a key.
                     if (bytes === null) { return null; }
                     try {
                         const payload = bytes.subarray(LOOKUP_INDEX_CHUNK_HEADER_BYTES, LOOKUP_INDEX_CHUNK_HEADER_BYTES + payloadLength);
                         keyOffsetScratch ??= (sharedExactLookupKeyOffsetScratch ??= new Uint32Array(U16_NULL));
-                        if (!ownedTermLookupIndexHasAnyKey(payload, queryKeys, keyOffsetScratch)) { continue; }
+                        if (!ownedTermLookupIndexHasAnyKey(payload, chunkQueryKeys, keyOffsetScratch)) { continue; }
                     } catch (_) {
                         this._exactLookupRoute = null;
                         void this._clearPrewarmedExactLookupRoute();
                         return null;
                     }
-                } else if (!hashes.some((hash) => termLookupFilterMayContain(filter, hash))) { continue; }
+                } else {
+                    const activeHashes = hasLeadMask ? chunkQueryKeys.map(({hash}) => hash) : hashes;
+                    if (!activeHashes.some((hash) => termLookupFilterMayContain(filter, hash))) { continue; }
+                }
                 selectedBytes += end - start;
                 if (selectedBytes > MAX_EXACT_LOOKUP_SELECTED_BYTES) { return null; }
-                chunks.push({firstId, count, start, end, header, bytes: chunk.bytes});
+                chunks.push({firstId, count, start, end, header, bytes: chunk.bytes, ...(hasLeadMask ? {queryKeys: chunkQueryKeys} : {})});
             }
             selection.set(state, {end: shard.end, generationId: shard.generationId, recordCount: shard.recordCount, chunkCount: shard.chunks.length, chunks, indexFileHandle: shard.indexFileHandle});
         }
@@ -9426,6 +9469,7 @@ view.chunks :
      * @param {boolean} [recordFieldsValidatedByEncoder=false]
      * @param {boolean} [allowSplitChunkBuffers=false]
      * @param {number|null} [precomputedRecordFieldsHash=null]
+     * @param {Uint32Array|null} [leadByteMask=null]
      * @returns {Promise<void>}
      */
     async _appendEncodedChunk(
@@ -9441,6 +9485,7 @@ view.chunks :
         recordFieldsValidatedByEncoder = false,
         allowSplitChunkBuffers = false,
         precomputedRecordFieldsHash = null,
+        leadByteMask = null,
     ) {
         if (count <= 0) { return; }
         await this._validateShardAppendFormat(state);
@@ -9591,7 +9636,7 @@ null;
                     !this._exactLookupRouteAbandoned &&
                     sourceBytes >= MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES
                 ) {
-                    this._recordExactLookupRouteChunk(state, firstId, count, header, lookupIndexBytes, routeFilter, totalChunkBytes);
+                    this._recordExactLookupRouteChunk(state, firstId, count, header, lookupIndexBytes, routeFilter, totalChunkBytes, leadByteMask);
                 }
                 state.pendingLookupIndexChunks.push(header, lookupIndexBytes, recordFields);
                 ++state.pendingLookupIndexChunkCount;
@@ -9622,7 +9667,7 @@ null;
                     this._importSessionActive && !this._exactLookupRouteAbandoned &&
                     sourceBytes >= MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES
                 ) {
-                    this._recordExactLookupRouteChunk(state, firstId, count, lookupIndexChunk, lookupIndexBytes, routeFilter);
+                    this._recordExactLookupRouteChunk(state, firstId, count, lookupIndexChunk, lookupIndexBytes, routeFilter, lookupIndexChunk.byteLength, leadByteMask);
                 }
                 state.pendingLookupIndexChunks.push(lookupIndexChunk);
                 ++state.pendingLookupIndexChunkCount;
@@ -9672,8 +9717,9 @@ null;
      * @param {Uint8Array} payload
      * @param {Uint32Array|null} preparedFilter
      * @param {number} [chunkByteLength=chunk.byteLength]
+     * @param {Uint32Array|null} [leadByteMask=null]
      */
-    _recordExactLookupRouteChunk(state, firstId, count, chunk, payload, preparedFilter, chunkByteLength = chunk.byteLength) {
+    _recordExactLookupRouteChunk(state, firstId, count, chunk, payload, preparedFilter, chunkByteLength = chunk.byteLength, leadByteMask = null) {
         const dictionaryName = this._decodeDictionaryNameFromShardFileName(state.fileName);
         if (dictionaryName === null) { return; }
         /** @type {ExactLookupRoute} */
@@ -9687,7 +9733,8 @@ null;
         const {base: payloadBase, derived: payloadDerived} = splitPersistedTermLookupIndex(payload);
         const omitDerived = payloadDerived.byteLength === 0;
         const filter = (!retainedOnly || omitDerived) ? buildTermLookupFilterFromBase(payloadBase, preparedFilter) : null;
-        const filterBytes = filter?.byteLength ?? 0;
+        const validLeadMask = leadByteMask instanceof Uint32Array && leadByteMask.length === 8 ? leadByteMask : null;
+        const filterBytes = (filter?.byteLength ?? 0) + (validLeadMask?.byteLength ?? 0);
         if (
             (retainedOnly ? (!canRetainChunk || workerMayOwnChunk || (omitDerived && filter === null)) : filter === null) ||
             route.dictionaryName !== dictionaryName ||
@@ -9735,6 +9782,7 @@ null;
             end: shard.end,
             header: (retainedChunk ?? chunk).slice(0, LOOKUP_INDEX_CHUNK_HEADER_BYTES),
             filter,
+            leadByteMask: validLeadMask,
             bytes: retainedChunk,
             payloadLength: payload.byteLength,
         });

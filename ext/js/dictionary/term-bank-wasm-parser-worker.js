@@ -16,7 +16,7 @@
  */
 
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
-import {buildTermLookupFilter} from './term-lookup-route.js';
+import {buildTermLookupFilter, buildTermLookupLeadByteMask} from './term-lookup-route.js';
 import {
     consumeLastTermBankWasmParseProfile,
     copyWasmBackedColumnChunkForWorker,
@@ -49,6 +49,8 @@ const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 4 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 5;
+const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 2 * 1024 * 1024;
+const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 1;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
@@ -126,9 +128,10 @@ function ensureZstdInitialized(zstdModule, zstdDictionary, allowFetchFallback) {
  * @param {import('./term-bank-wasm-parser.js').TermBankWasmExports|null} [wasm=null]
  * @param {number} [compressionLevel]
  * @param {boolean} [compactStorageTarget=true]
+ * @param {boolean} [balancedStorageTarget=false]
  * @returns {import('./zstd-term-content.js').PrecompressedTermContentBlocks|null}
  */
-function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true) {
+function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false) {
     if (
         chunk.contentRowStart !== 0 ||
         chunk.rowCount <= 0 ||
@@ -178,7 +181,10 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
     // from NUL-delimited tokenized glossaries and addresses entries by index,
     // removing the 1 MiB byte-offset cap and eliminating MRF5 length columns.
     const useMediumColumnarGroup = compactStorageTarget && sourceByteLength >= COLUMNAR_MEDIUM_GROUP_MIN_BYTES && sourceByteLength <= COLUMNAR_MEDIUM_GROUP_MAX_BYTES;
-    const columnarTargetBytes = useMediumColumnarGroup ? COLUMNAR_MEDIUM_GROUP_TARGET_BYTES : Math.max(targetBytes, 1024 * 1024);
+    const useBalancedColumnarGroup = !compactStorageTarget && balancedStorageTarget;
+    const columnarTargetBytes = useMediumColumnarGroup ?
+        COLUMNAR_MEDIUM_GROUP_TARGET_BYTES :
+        (useBalancedColumnarGroup ? COLUMNAR_BALANCED_GROUP_TARGET_BYTES : Math.max(targetBytes, 1024 * 1024));
     /** @type {Uint8Array[]} */
     const blockBatches = [];
     /** @type {number[]} */
@@ -221,6 +227,8 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
         if (useMediumColumnarGroup) {
             defaultColumnarLevel = COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
+        } else if (useBalancedColumnarGroup) {
+            defaultColumnarLevel = COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL;
         } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
             defaultColumnarLevel = COLUMNAR_SMALL_GROUP_ZSTD_LEVEL;
         }
@@ -280,7 +288,8 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
-            compactDedup: useMediumColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
+            compactDedup: useMediumColumnarGroup || useBalancedColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
+            noNulGuaranteed: true,
             compactKana: true,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
@@ -469,6 +478,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     scoreList: chunk.scoreList.subarray(segStart, segStart + segRows),
                     inlineBlockOffsets,
                     compactStorageTarget,
+                    balancedStorageTarget,
                 };
                 const encoded = encodePrecompressedPackedRecordFieldsNative(wasm, segParams) ?? encodePrecompressedPackedRecordFields(segParams);
                 if (encoded !== null) {
@@ -488,6 +498,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                 scoreList: chunk.scoreList,
                 inlineBlockOffsets,
                 compactStorageTarget,
+                balancedStorageTarget,
             };
             recordFields = encodePrecompressedPackedRecordFieldsNative(wasm, recordFieldParams) ?? encodePrecompressedPackedRecordFields(recordFieldParams);
         }
@@ -875,6 +886,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                         source?.wasm ?? null,
                         options.termContentCompressionLevel,
                         options.compactStorageTarget !== false,
+                        options.balancedStorageTarget === true,
                     ) :
                     null;
                 const deduplicateProjectedMedia = options.deduplicateProjectedMedia === true;
@@ -1028,6 +1040,11 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                 new DataView(index.bytes.buffer, index.bytes.byteOffset + 12, 4).getUint32(0, true) === 0;
                 if (options.prepareLookupRoute === true || omitDerived) {
                     index.routeFilter ??= buildTermLookupFilter(index.preinternedPlan?.stringHashes);
+                    index.leadByteMask ??= buildTermLookupLeadByteMask(
+                        index.preinternedPlan?.stringsBuffer,
+                        index.preinternedPlan?.stringOffsets,
+                        index.preinternedPlan?.stringLengths,
+                    );
                 }
             }
         }
@@ -1114,6 +1131,7 @@ function collectChunkTransferables(chunk) {
             if (typeof prepared !== 'object' || prepared === null) { continue; }
             addView(Reflect.get(prepared, 'bytes'));
             addView(Reflect.get(prepared, 'routeFilter'));
+            addView(Reflect.get(prepared, 'leadByteMask'));
             const preparedPlan = /** @type {unknown} */ (Reflect.get(prepared, 'preinternedPlan'));
             if (typeof preparedPlan !== 'object' || preparedPlan === null) { continue; }
             addView(Reflect.get(preparedPlan, 'stringLengths'));

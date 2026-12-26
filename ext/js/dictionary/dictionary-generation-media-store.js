@@ -1548,7 +1548,7 @@ export class DictionaryGenerationMediaStore {
             const targetPosition = payloadOffset + offset;
             const truncateTarget = preallocatedTotalBytes > 0 ?
                 (payloadOffset + preallocatedTotalBytes) :
-                targetPosition;
+                (offset === 0 ? 0 : targetPosition);
             /** @type {Promise<void>|null} */
             let truncPromise = null;
             if (truncateTarget > workerTruncatedSize) {

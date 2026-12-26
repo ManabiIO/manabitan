@@ -44,7 +44,8 @@ const DEFAULT_WRITE_FLUSH_THRESHOLD_BYTES = 16 * 1024 * 1024;
 const LOW_MEMORY_WRITE_FLUSH_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const HIGH_MEMORY_WRITE_FLUSH_THRESHOLD_BYTES = 128 * 1024 * 1024;
 const RAW_BYTES_WRITE_FLUSH_THRESHOLD_BYTES = 8 * 1024 * 1024;
-const EAGER_IMPORT_WRITE_START_BYTES = 4 * 1024 * 1024;
+const EAGER_IMPORT_WRITE_START_BYTES = 512 * 1024;
+const SPARSE_IMPORT_WRITE_FLUSH_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const LARGE_IMPORT_WRITE_COALESCE_TARGET_BYTES = 64 * 1024 * 1024;
 const LARGE_IMPORT_WRITE_FLUSH_THRESHOLD_BYTES = 128 * 1024 * 1024;
 const LARGE_IMPORT_EXPECTED_BYTES_THRESHOLD = 128 * 1024 * 1024;
@@ -1495,7 +1496,7 @@ export class TermContentOpfsStore {
     setSparseImportFlushEnabled(value) {
         if (!this._importSessionActive) { return; }
         this._flushThresholdBytes = value === true ?
-            Math.min(this._computeWriteFlushThresholdBytes(), EAGER_IMPORT_WRITE_START_BYTES) :
+            Math.min(this._computeWriteFlushThresholdBytes(), SPARSE_IMPORT_WRITE_FLUSH_THRESHOLD_BYTES) :
             this._computeWriteFlushThresholdBytes();
         this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
     }
@@ -3312,7 +3313,7 @@ export class TermContentOpfsStore {
             !this._importSessionActive &&
             this._committedRoot === null &&
             this._importReadOverlayChunks.length === 0 &&
-            this._segmentStates.length > 1 &&
+            this._segmentStates.length > 0 &&
             (this._loadedForRead || this._prewarmFilesPromise !== null)
         );
     }

@@ -11642,12 +11642,11 @@ int32_t pack_columnar_content_blocks(
             uint32_t r_pos = 0u;
             uint32_t d_pos = 0u;
             uint32_t t_pos = 0u;
-            uint32_t gloss_rel_pos = 0u;
             for (uint32_t e = 0u; e < block_entries; ++e) {
                 if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
                     const uint32_t cp_idx = e >> 8u;
-                    const uint32_t quad[4] = {r_pos, d_pos, t_pos, gloss_rel_pos};
-                    __builtin_memcpy(checkpoints_dst + (cp_idx * 16u), quad, 16u);
+                    const uint32_t triple[3] = {r_pos, d_pos, t_pos};
+                    __builtin_memcpy(checkpoints_dst + (cp_idx * 16u), triple, 12u);
                 }
                 const uint32_t em = entry_meta_ids[e];
                 uint32_t vr = mr[em];
@@ -11670,12 +11669,6 @@ int32_t pack_columnar_content_blocks(
                 } else {
                     while (vt >= 128u) { t_dst[t_pos++] = (uint8_t)((vt & 127u) | 128u); vt >>= 7u; }
                     t_dst[t_pos++] = (uint8_t)vt;
-                }
-
-                if (use_gloss_backrefs != 0u && entry_gloss_backref[e] != 0u) {
-                    gloss_rel_pos += 2u + mbc5_leb128_size(entry_gloss_backref[e]);
-                } else {
-                    gloss_rel_pos += entry_gloss_lens[e] + 1u;
                 }
             }
             dst = checkpoints_dst + checkpoint_bytes;
@@ -11822,12 +11815,10 @@ int32_t pack_columnar_content_blocks(
         /* Plane 2: LEB128 varint metaIds (recording checkpoint offsets) */
         uint8_t* const checkpoints_dst = dst + meta_ids_bytes;
         uint32_t meta_id_pos = 0u;
-        uint32_t gloss_rel_pos = 0u;
         for (uint32_t e = 0u; e < block_entries; ++e) {
             if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
                 const uint32_t cp_idx = e >> 8u;
-                const uint32_t pair[2] = {meta_id_pos, gloss_rel_pos};
-                __builtin_memcpy(checkpoints_dst + (cp_idx * 8u), pair, 8u);
+                __builtin_memcpy(checkpoints_dst + (cp_idx * 8u), &meta_id_pos, 4u);
             }
             uint32_t v = meta_remap[entry_meta_ids[e]];
             if (v < 128u) {
@@ -11838,11 +11829,6 @@ int32_t pack_columnar_content_blocks(
                     v >>= 7u;
                 }
                 dst[meta_id_pos++] = (uint8_t)v;
-            }
-            if (use_gloss_backrefs != 0u && entry_gloss_backref[e] != 0u) {
-                gloss_rel_pos += 2u + mbc5_leb128_size(entry_gloss_backref[e]);
-            } else {
-                gloss_rel_pos += entry_gloss_lens[e] + 1u;
             }
         }
         dst += meta_ids_bytes + checkpoint_bytes;

@@ -15,7 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import {buildTermLookupFilter} from './term-lookup-route.js';
+import {buildTermLookupFilter, buildTermLookupLeadByteMask} from './term-lookup-route.js';
 import {canUsePackedBlockReferences} from './term-record-packed-fields.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
 import {verifyTermBankSourceCrc} from './term-bank-source-crc.js';
@@ -181,6 +181,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * compressLookupKeys?: (content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array,
  * precompressTermContentBlocks?: boolean,
  * compactStorageTarget?: boolean,
+ * balancedStorageTarget?: boolean,
  * termContentBlockTargetBytes?: number,
  * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
@@ -2570,9 +2571,10 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @param {boolean} [compactStorageTarget=false]
+ * @param {boolean} [balancedStorageTarget=false]
  * @returns {Uint8Array|null}
  */
-function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false) {
+function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, balancedStorageTarget = false) {
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
@@ -2611,8 +2613,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         useZstdBaseColumns &&
         typeof wasm.prepare_sorted_fc_term_lookup_keys === 'function' &&
         plan.stringLengths.length >= 64 &&
-        plan.stringsBuffer.byteLength >= 256 * 1024 &&
-        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 10
+        plan.stringsBuffer.byteLength >= 96 * 1024 &&
+        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 6
     ) {
         let isUniformSequence = true;
         const firstSeq = sequenceList[0];
@@ -2625,19 +2627,19 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         if (
             isUniformSequence ||
             (
-                plan.stringsBuffer.byteLength >= 256 * 1024 &&
+                plan.stringsBuffer.byteLength >= 96 * 1024 &&
                 (
                     !compactStorageTarget ||
                     (
                         plan.stringLengths.length > rowCount &&
-                        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 15
+                        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 10
                     )
                 )
             )
         ) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
-            const bucketTargetBytes = 262144;
+            const bucketTargetBytes = isUniformSequence ? 98304 : 65536;
             let useCompactKanaSortedFc = false;
             let hasCanonicalKeyOver255 = false;
             let prepStringsPtr = plan.stringsBuffer.byteOffset;
@@ -2752,12 +2754,16 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     const fcTotalBytes = rawOffsets[bucketCount];
                     const compactKeyLevel = keyBytesLength <= 1280 * 1024 ? 5 : 3;
                     const compactColsLevel = deltaColsLen <= 1280 * 1024 ? 5 : 3;
+                    let nonUniformKeyLevel = balancedStorageTarget ? 3 : 1;
+                    let nonUniformColsLevel = balancedStorageTarget ? 3 : 1;
+                    if (compactStorageTarget) {
+                        nonUniformKeyLevel = compactKeyLevel;
+                        nonUniformColsLevel = compactColsLevel;
+                    }
                     const sortedFcKeyZstdLevel = isUniformSequence ?
                         (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) :
-                        (compactStorageTarget ? compactKeyLevel : 1);
-                    const sortedFcColsZstdLevel = isUniformSequence ?
-                        1 :
-                        (compactStorageTarget ? compactColsLevel : 1);
+                        nonUniformKeyLevel;
+                    const sortedFcColsZstdLevel = isUniformSequence ? 1 : nonUniformColsLevel;
                     if (
                         !isUniformSequence &&
                         compactStorageTarget &&
@@ -2961,7 +2967,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         useCompactKanaKeys = true;
                     }
                 }
-                let keyLevel = 1;
+                let keyLevel = balancedStorageTarget ? 3 : 1;
                 if (compactStorageTarget) {
                     keyLevel = (!useCompactKanaKeys && keyBytesLength <= 1280 * 1024) ? 5 : 3;
                 }
@@ -2976,7 +2982,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
                 const colsLevel = compactStorageTarget ?
                     (expectedCompactColsLen <= 1280 * 1024 ? 5 : 3) :
-                    1;
+                    (balancedStorageTarget ? 3 : 1);
                 const compressedCols = compressFn(deltaColsView, null, colsLevel);
                 if (
                     compressedCols.byteLength > 0 &&
@@ -3177,9 +3183,10 @@ allocator(n, 'segmented lookup compaction'));
  * @param {boolean} [prepareLookupRoute=false]
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @param {boolean} [compactStorageTarget=false]
+ * @param {boolean} [balancedStorageTarget=false]
  * @returns {Map<string, import('./term-lookup-index-preparation.js').PreparedTermLookupIndex>|null}
  */
-function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, indexScratch, scratch, omitPlanStrings = false, prepareLookupRoute = false, compressLookupKeys = null, compactStorageTarget = false) {
+function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, indexScratch, scratch, omitPlanStrings = false, prepareLookupRoute = false, compressLookupKeys = null, compactStorageTarget = false, balancedStorageTarget = false) {
     const compact = wasm.compact_term_lookup_keys;
     const memory = wasm.memory.buffer;
     if (!(sequences instanceof Int32Array) || !(plan.expressionIndexes instanceof Uint32Array) ||
@@ -3231,6 +3238,7 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             indexScratch,
             compressLookupKeys,
             compactStorageTarget,
+            balancedStorageTarget,
         );
         if (bytes === null) { return null; }
         /* eslint-disable @stylistic/semi */
@@ -3240,11 +3248,15 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
             const routeFilter = (prepareLookupRoute || omitDerived) ?
                 (buildTermLookupFilterNative(wasm, runPlan.stringHashes, indexScratch.outputPtr, indexScratch.outputCapacity) ?? buildTermLookupFilter(runPlan.stringHashes)) :
                 null
+            const leadByteMask = (prepareLookupRoute || omitDerived) ?
+                buildTermLookupLeadByteMask(runPlan.stringsBuffer, runPlan.stringOffsets, runPlan.stringLengths) :
+                null
             indexes.set(`${start}:${rows}`, {
                 bytes,
                 planOmittedForNativeIndex: true,
                 preinternedPlan: OMITTED_NATIVE_PREINTERNED_PLAN,
                 ...(routeFilter !== null ? {routeFilter} : {}),
+                ...(leadByteMask !== null ? {leadByteMask} : {}),
             })
             continue
         }
@@ -4501,6 +4513,7 @@ null :
         options.prepareLookupRoute === true,
         options.compressLookupKeys ?? null,
         options.compactStorageTarget === true,
+        options.balancedStorageTarget === true,
     );
                 const bytes = nativeCompactionScratch === null ?
     encodeNativeTermLookupIndex(
@@ -4512,6 +4525,7 @@ null :
         nativeLookupIndexScratch,
         options.compressLookupKeys ?? null,
         options.compactStorageTarget === true,
+        options.balancedStorageTarget === true,
     ) :
     null;
                 const elapsedMs = Math.max(0, safePerformance.now() - tLookupIndexStart);
@@ -4525,8 +4539,16 @@ null :
                     const routeFilter = (options.prepareLookupRoute === true || omitDerived) ?
                         (buildTermLookupFilterNative(parsed.wasm, nativeStringPlan.stringHashes) ?? buildTermLookupFilter(nativeStringPlan.stringHashes)) :
                         null;
+                    const leadByteMask = (options.prepareLookupRoute === true || omitDerived) ?
+                        buildTermLookupLeadByteMask(nativeStringPlan.stringsBuffer, nativeStringPlan.stringOffsets, nativeStringPlan.stringLengths) :
+                        null;
                     chunk.preparedLookupIndexes = new Map([
-                        [`0:${count}`, {bytes, preinternedPlan: termRecordPreinternedPlan, ...(routeFilter !== null ? {routeFilter} : {})}],
+                        [`0:${count}`, {
+                            bytes,
+                            preinternedPlan: termRecordPreinternedPlan,
+                            ...(routeFilter !== null ? {routeFilter} : {}),
+                            ...(leadByteMask !== null ? {leadByteMask} : {}),
+                        }],
                     ]);
                     chunk.preparedLookupIndexEncodeMs = elapsedMs;
                 } else if (nativeCompactionScratch !== null) {
@@ -4921,6 +4943,7 @@ class ParallelTermBankPipelineRun {
             experimentalNativeEscapedKeys: cloneableOptions.experimentalNativeEscapedKeys === true || largeProjectedImport,
             experimentalFusedSingleBank: allowFusedSingleBank,
             compactStorageTarget: cloneableOptions.compactStorageTarget ?? (totalBytes <= 256 * 1024 * 1024 && cloneableOptions.mediaHintFastScan !== true),
+            balancedStorageTarget: cloneableOptions.balancedStorageTarget ?? (totalBytes > 256 * 1024 * 1024 && totalBytes <= 1536 * 1024 * 1024 && cloneableOptions.mediaHintFastScan !== true),
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
         /** @type {Record<string, unknown>} */
@@ -7126,11 +7149,17 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
                     buildTermLookupFilter(prepared.preinternedPlan.stringHashes) :
                     null
             );
+            const leadByteMask = prepared.leadByteMask ?? (
+                (prepareLookupRoute || omitDerived) && prepared.planOmittedForNativeIndex !== true ?
+                    buildTermLookupLeadByteMask(prepared.preinternedPlan.stringsBuffer, prepared.preinternedPlan.stringOffsets, prepared.preinternedPlan.stringLengths) :
+                    null
+            );
             preparedLookupIndexes.set(key, {
                 bytes,
                 ...(canOmitPlanStrings ? {planOmittedForNativeIndex: true} : {}),
                 preinternedPlan: canOmitPlanStrings ? OMITTED_NATIVE_PREINTERNED_PLAN : (prepared.preinternedPlan === plan ? stablePlan : prepared.preinternedPlan),
                 ...(routeFilter !== null ? {routeFilter} : {}),
+                ...(leadByteMask !== null ? {leadByteMask} : {}),
                 ...(nativeEncodingProof === null ? {} : {nativeEncodingProof}),
             });
         }
@@ -7391,6 +7420,7 @@ const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 = 7;
  *   scoreList: Int32Array|Float64Array,
  *   inlineBlockOffsets?: boolean,
  *   compactStorageTarget?: boolean,
+ *   balancedStorageTarget?: boolean,
  * }} params
  * @returns {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null}
  */
@@ -7414,6 +7444,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         scoreList,
         inlineBlockOffsets = false,
         compactStorageTarget = true,
+        balancedStorageTarget = false,
     } = params;
     const uniqueCount = uniqueLengths.length;
     const blockCount = blockUncompressedLengths.length;
@@ -7521,7 +7552,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
         if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
             try {
-                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : 1);
+                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
                 const compressedByteLength = compressed.byteLength;
                 const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
                 if (

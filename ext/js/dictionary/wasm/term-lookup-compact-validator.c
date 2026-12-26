@@ -957,7 +957,7 @@ int32_t queryBaseExact(const QueryBaseExactRequest* req) {
         // When native writer proof is present, reject Bloom false-positive chunks before
         // LZ4-decompressing base columns or scanning key lengths if no query byte sequence
         // appears anywhere inside the contiguous key byte buffer.
-        if (skip_validation && query_count > 0u && query_count <= 8u) {
+        if (skip_validation && query_count > 0u && query_count <= 64u) {
             int any_present = 0;
             for (uint32_t q = 0u; q < query_count; ++q) {
                 const uint32_t qs = query_offsets[q];

@@ -147,6 +147,7 @@ export function canUsePackedBlockReferences(blockStartIndexes, blockUncompressed
  *   scoreList: Int32Array|Float64Array,
  *   inlineBlockOffsets?: boolean,
  *   compactStorageTarget?: boolean,
+ *   balancedStorageTarget?: boolean,
  * }} params
  * @returns {PrecompressedPackedRecordFields|null}
  */
@@ -160,6 +161,7 @@ export function encodePrecompressedPackedRecordFields(params) {
         scoreList,
         inlineBlockOffsets = false,
         compactStorageTarget = true,
+        balancedStorageTarget = false,
     } = params;
     const refCount = uniqueLengths.length;
     const blockCount = blockStartIndexes.length - 1;
@@ -557,7 +559,7 @@ export function encodePrecompressedPackedRecordFields(params) {
     let format = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
     if (mrf5.byteLength >= PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
         try {
-            const compressed = compressTermContentZstd(mrf5, null, compactStorageTarget ? 4 : 1);
+            const compressed = compressTermContentZstd(mrf5, null, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
             const compressedByteLength = compressed.byteLength;
             const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressedByteLength);
             if (
