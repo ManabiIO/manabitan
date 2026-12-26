@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "d15524a0efd31296e0dbc6a915b62f912d86e5f8d7d20d63b7adfd3385b52e03",
+    "sourceDigest": "f5d31c165b499a21e8c319f02be0ecb958e1fa71dcd51c8e3aae356d75ce5731",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -118,6 +118,7 @@
                 "-Wl,--export=buildDerivedFromBase",
                 "-Wl,--export=queryBaseExact",
                 "-Wl,--export=decodeBaseColumns",
+                "-Wl,--export=restoreDeltaPlanes",
                 "-Wl,--export=encodePackedOffsetRecordFields",
                 "-Wl,--export=validatePackedRecordFields",
                 "-Wl,--export=validatePackedLz4RecordFields",
@@ -130,7 +131,7 @@
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "d2dda91b2d5d511109ddba3f9e3a2a46a8a4a36ac289f158e88b5263688f276d"
+            "sha256": "2ab13104cce58038bdf5f4c04e7824ae7d01a0df692839b6795c7012f670fdab"
         }
     ]
 }

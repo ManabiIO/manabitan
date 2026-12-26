@@ -800,7 +800,7 @@ export function createNativeDerivedBuilder(instance) {
  * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['decodeBaseColumns']>|null}
  */
 export function createNativeBaseColumnsDecoder(instance) {
-    const {memory, __heap_base: heapBase, decodeBaseColumns} = instance.exports;
+    const {memory, __heap_base: heapBase, decodeBaseColumns, restoreDeltaPlanes} = instance.exports;
     if (
         !(memory instanceof WebAssembly.Memory) ||
         !(heapBase instanceof WebAssembly.Global) ||
@@ -810,24 +810,30 @@ export function createNativeBaseColumnsDecoder(instance) {
         return null;
     }
     const baseStart = Math.ceil(heapBase.value / 8) * 8;
-    return (src, uncompressedLength, keyLengthsBytes, rowCount, noReadings, useUniformSequence, rawDelta = false, deltaSequenceKeys = false) => {
+    return (src, uncompressedLength, keyLengthsBytes, rowCount, noReadings, useUniformSequence, rawDelta = false, deltaSequenceKeys = false, deltaPlanes = false) => {
+        const inPlace = rawDelta && !deltaPlanes;
         if (
             src.byteLength === 0 ||
             uncompressedLength <= 0 ||
             (rawDelta && src.byteLength !== uncompressedLength) ||
-            ((rawDelta ? 0 : src.byteLength) + uncompressedLength) > MAX_LZ4_WORK_BYTES
+            (deltaPlanes && (!rawDelta || !deltaSequenceKeys || useUniformSequence)) ||
+            ((inPlace ? 0 : src.byteLength) + uncompressedLength) > MAX_LZ4_WORK_BYTES
         ) {
             return null;
         }
         try {
             const srcPtr = baseStart;
-            const dstPtr = rawDelta ? srcPtr : align4(srcPtr + src.byteLength);
+            const dstPtr = inPlace ? srcPtr : align4(srcPtr + src.byteLength);
             const needed = dstPtr + align4(uncompressedLength + 16);
             const missing = needed - memory.buffer.byteLength;
             if (missing > 0) {
                 memory.grow(Math.ceil(missing / 65536));
             }
-            new Uint8Array(memory.buffer, rawDelta ? dstPtr : srcPtr, src.byteLength).set(src);
+            new Uint8Array(memory.buffer, srcPtr, src.byteLength).set(src);
+            if (deltaPlanes && (
+                typeof restoreDeltaPlanes !== 'function' ||
+                restoreDeltaPlanes(srcPtr, dstPtr, src.byteLength, keyLengthsBytes, rowCount * (noReadings ? 2 : 3)) !== 1
+            )) { return null; }
             const ok = Number(decodeBaseColumns(
                 rawDelta ? dstPtr : srcPtr,
                 rawDelta ? 0 : src.byteLength,
@@ -851,7 +857,7 @@ export function createNativeBaseColumnsDecoder(instance) {
  * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['queryBaseExact']>|null}
  */
 export function createNativeExactBaseQuerier(instance) {
-    const {memory, __heap_base: heapBase, queryBaseExact, updateTermKeyHashStripes, decodeCompactKana} = instance.exports;
+    const {memory, __heap_base: heapBase, queryBaseExact, updateTermKeyHashStripes, decodeCompactKana, restoreDeltaPlanes} = instance.exports;
     if (
         !(memory instanceof WebAssembly.Memory) ||
         !(heapBase instanceof WebAssembly.Global) ||
@@ -870,6 +876,7 @@ export function createNativeExactBaseQuerier(instance) {
             useCompactKanaKeys = false,
             compressedBaseColumns = null,
             rawDeltaBaseColumns = false,
+            deltaPlanes = false,
             rawBaseColumnsLength = 0,
             keyLengthsBytes: paramKeyLengthsBytes = 0,
             keyLengths,
@@ -905,6 +912,7 @@ export function createNativeExactBaseQuerier(instance) {
             return null;
         }
         const useCompressedCols = compressedBaseColumns !== null && rawBaseColumnsLength > 0;
+        if (deltaPlanes && (!useCompressedCols || !rawDeltaBaseColumns || !deltaSequenceKeys || useUniformSequence)) { return null; }
         if (useCompressedCols) {
             if (rawDeltaBaseColumns) {
                 if (compressedBaseColumns.byteLength !== rawBaseColumnsLength) { return null; }
@@ -1037,7 +1045,9 @@ export function createNativeExactBaseQuerier(instance) {
                 cursor += align4(sequenceKeyCount) + (seqSlots + sequenceKeyCount) * 2;
             }
 
-            if (useCompactKanaKeys && cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
+            const planesPtr = cursor;
+            if (deltaPlanes) { cursor += rawBaseColumnsLength; }
+            if ((useCompactKanaKeys || deltaPlanes) && cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
             const missing = cursor - memory.buffer.byteLength;
             if (missing > 0) {
                 memory.grow(Math.ceil(missing / 65536));
@@ -1088,7 +1098,15 @@ export function createNativeExactBaseQuerier(instance) {
             }
             qOffsetsView[queryCount] = qPos;
             if (useCompressedCols) {
-                if (!fuseBaseChecksum) {
+                if (deltaPlanes) {
+                    new Uint8Array(buf, planesPtr, rawBaseColumnsLength).set(compressedBaseColumns);
+                    if (
+                        typeof restoreDeltaPlanes !== 'function' ||
+                        restoreDeltaPlanes(planesPtr, decodedColsPtr, rawBaseColumnsLength, paramKeyLengthsBytes, rowCount * (noReadings ? 2 : 3)) !== 1
+                    ) {
+                        return null;
+                    }
+                } else if (!fuseBaseChecksum) {
                     new Uint8Array(buf, compColsSrcPtr, compressedBaseColumns.byteLength).set(compressedBaseColumns);
                 }
             } else {
@@ -1764,7 +1782,7 @@ export function createNativeSortedFcBucketDecoder(instance) {
  * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['querySortedFcColumns']>|null}
  */
 export function createNativeSortedFcColumnsQuerier(instance) {
-    const {memory, __heap_base: heapBase, querySortedFcColumns} = instance.exports;
+    const {memory, __heap_base: heapBase, querySortedFcColumns, restoreDeltaPlanes} = instance.exports;
     if (
         !(memory instanceof WebAssembly.Memory) ||
         !(heapBase instanceof WebAssembly.Global) ||
@@ -1778,6 +1796,7 @@ export function createNativeSortedFcColumnsQuerier(instance) {
     return (params) => {
         const {
             rawDeltaBaseColumns,
+            deltaPlanes = false,
             rowCount,
             keyCount,
             readingPostingCount,
@@ -1793,6 +1812,7 @@ export function createNativeSortedFcColumnsQuerier(instance) {
         const matchedCount = matchedKeys.length;
         if (
             colsLen <= 0 ||
+            (deltaPlanes && (!deltaSequenceKeys || useUniformSequence)) ||
             rowCount <= 0 ||
             rowCount >= 0xffff ||
             keyCount <= 0 ||
@@ -1831,13 +1851,19 @@ export function createNativeSortedFcColumnsQuerier(instance) {
                 seqScratchPtr = cursor;
                 cursor += align4(keyCount);
             }
+            const planesPtr = cursor;
+            if (deltaPlanes) { cursor += colsLen; }
             if (cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
             const missing = cursor - memory.buffer.byteLength;
             if (missing > 0) {
                 memory.grow(Math.ceil(missing / 65536));
             }
             const buf = memory.buffer;
-            new Uint8Array(buf, colsPtr, colsLen).set(rawDeltaBaseColumns);
+            new Uint8Array(buf, deltaPlanes ? planesPtr : colsPtr, colsLen).set(rawDeltaBaseColumns);
+            if (deltaPlanes && (
+                typeof restoreDeltaPlanes !== 'function' ||
+                restoreDeltaPlanes(planesPtr, colsPtr, colsLen, 0, rowCount * (noReadings ? 2 : 3)) !== 1
+            )) { return null; }
             let maxQueryIndex = -1;
             if (matchedCount > 0) {
                 const mk = new Uint16Array(buf, matchedKeysPtr, matchedCount);

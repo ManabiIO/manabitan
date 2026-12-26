@@ -78,6 +78,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     useUniformSequence: boolean,
  *     rawDelta?: boolean,
  *     deltaSequenceKeys?: boolean,
+ *     deltaPlanes?: boolean,
  *   ) => Uint8Array|null,
  *   buildDerived?: (params: {
  *     keyBytes: Uint8Array,
@@ -115,6 +116,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     useCompactKanaKeys?: boolean,
  *     compressedBaseColumns?: Uint8Array|null,
  *     rawDeltaBaseColumns?: boolean,
+ *     deltaPlanes?: boolean,
  *     rawBaseColumnsLength?: number,
  *     keyLengthsBytes?: number,
  *     keyLengths: Uint8Array|Uint16Array,
@@ -175,6 +177,7 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *   decodeCompactKana?: (src: Uint8Array, expectedUtf8Length: number) => Uint8Array|null,
  *   querySortedFcColumns?: (params: {
  *     rawDeltaBaseColumns: Uint8Array,
+ *     deltaPlanes?: boolean,
  *     rowCount: number,
  *     keyCount: number,
  *     readingPostingCount: number,
@@ -1637,13 +1640,9 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
                 exactOnlyMatches: [],
             });
         }
-        let nativeBaseColumns = compressedBaseColumns;
-        if (useZstdBaseColumns) {
-            decodedZstdBaseColumns ??= decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true);
-            nativeBaseColumns = deltaPlanes ?
-                restoreV9DeltaPlanes(decodedZstdBaseColumns, keyLengthsBytes, rowCount, noReadings) :
-                decodedZstdBaseColumns;
-        }
+        const nativeBaseColumns = useZstdBaseColumns ?
+            (decodedZstdBaseColumns ??= decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true)) :
+            compressedBaseColumns;
         const nativeExact = nativeLookupAccelerators.queryBaseExact({
             storedKeyBytes: nativeKeyBytes,
             keyBytesLength,
@@ -1651,6 +1650,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             useCompactKanaKeys: nativeCompactKanaKeys !== null,
             compressedBaseColumns: nativeBaseColumns,
             rawDeltaBaseColumns: useZstdBaseColumns,
+            deltaPlanes,
             rawBaseColumnsLength: rawColsByteLength,
             keyLengthsBytes,
             keyLengths: EMPTY_U8,
@@ -4098,7 +4098,7 @@ export function encodeV9DeltaPlanes(src, flags, rowCount, keyCount) {
 }
 
 /**
- * Restore canonical delta words before any WASM or JS reader sees them.
+ * JS fallback when the native decoder cannot restore planes in its scratch.
  * A predecoded frame may be shared by a planner and several exact queries.
  * @param {Uint8Array} src
  * @param {number} start
@@ -4159,12 +4159,9 @@ export function decodeV9BaseColumns(
     if (!Number.isSafeInteger(uncompressedLength) || uncompressedLength <= 0) {
         throw new Error('Invalid persisted term lookup compressed base columns length');
     }
-    let zstdDecoded = useZstd ?
+    const zstdDecoded = useZstd ?
         (alreadyDecompressed ? src : decodeCompressedLookupKeys(src, uncompressedLength, true)) :
         null;
-    if (deltaPlanes && zstdDecoded !== null) {
-        zstdDecoded = restoreV9DeltaPlanes(zstdDecoded, keyLengthsBytes, rowCount, noReadings);
-    }
     if (typeof nativeLookupAccelerators?.decodeBaseColumns === 'function') {
         const nativeResult = nativeLookupAccelerators.decodeBaseColumns(
             zstdDecoded ?? src,
@@ -4175,11 +4172,12 @@ export function decodeV9BaseColumns(
             useUniformSequence,
             useZstd,
             deltaSequenceKeys,
+            deltaPlanes,
         );
         if (nativeResult !== null) { return nativeResult; }
     }
     const decoded = zstdDecoded !== null ?
-        (deltaPlanes ? zstdDecoded : new Uint8Array(zstdDecoded)) :
+        (deltaPlanes ? restoreV9DeltaPlanes(zstdDecoded, keyLengthsBytes, rowCount, noReadings) : new Uint8Array(zstdDecoded)) :
         lz4DecompressLookupKeysJs(src, uncompressedLength);
     if (decoded === null) {
         throw new Error('Invalid persisted term lookup compressed base columns block');
@@ -5439,9 +5437,8 @@ export function planSortedFcPairedBucketJobs({
         matchedKeys.push({keyId, queryIndex: queryIndex++});
     }
     const nativeResult = nativeLookupAccelerators.querySortedFcColumns({
-        rawDeltaBaseColumns: deltaPlanes ?
-            restoreV9DeltaPlanes(predecodedBaseColumns, 0, rowCount, noReadings) :
-            predecodedBaseColumns,
+        rawDeltaBaseColumns: predecodedBaseColumns,
+        deltaPlanes,
         rowCount,
         keyCount,
         readingPostingCount,
@@ -5733,19 +5730,17 @@ function querySortedFcBaseExact({
         return {hasMatch: false, exactOnlyMatches, exactMatchedRows: null, cols: null};
     }
 
-    let rawDeltaBaseColumns = usePrecomputedColumns ?
+    const rawDeltaBaseColumns = usePrecomputedColumns ?
         EMPTY_U8 :
         (predecodedBaseColumns !== null ?
             predecodedBaseColumns :
             decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true));
-    if (deltaPlanes && !usePrecomputedColumns) {
-        rawDeltaBaseColumns = restoreV9DeltaPlanes(rawDeltaBaseColumns, 0, rowCount, noReadings);
-    }
     if (usePrecomputedColumns || typeof nativeLookupAccelerators?.querySortedFcColumns === 'function') {
         const nativeResult = usePrecomputedColumns ?
             precomputedSortedFcColumns.nativeResult :
             (nativeLookupAccelerators?.querySortedFcColumns?.({
                 rawDeltaBaseColumns,
+                deltaPlanes,
                 rowCount,
                 keyCount,
                 readingPostingCount,
@@ -5859,10 +5854,10 @@ function querySortedFcBaseExact({
         }
     }
 
-    // Always copy a caller-supplied predecoded buffer before undoing deltas in place.
-    const colsBuf = predecodedBaseColumns !== null && !deltaPlanes ?
-        new Uint8Array(predecodedBaseColumns) :
-        rawDeltaBaseColumns;
+    // Never undo deltas in a caller-supplied predecoded buffer.
+    const colsBuf = deltaPlanes ?
+        restoreV9DeltaPlanes(rawDeltaBaseColumns, 0, rowCount, noReadings) :
+        (predecodedBaseColumns !== null ? new Uint8Array(predecodedBaseColumns) : rawDeltaBaseColumns);
     const cols = sliceBaseColumns(colsBuf);
     const {expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = cols;
     undoV9BaseColumnDeltas(
