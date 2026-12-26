@@ -243,8 +243,8 @@ describe('fresh import index writer', () => {
         const writer = await writerFor(file);
         await writer.writeChunks([new Uint8Array(0), first, new Uint8Array(0), second]);
         await writer.close();
-        expect(direct).toEqual([true, true, false, false, true]);
-        expect(file.calls.writes.map(({at}) => at)).toEqual([0, blockBytes / 2, blockBytes, blockBytes * 1.5, blockBytes * 2]);
+        expect(direct).toEqual([true, true, false, true, true, true]);
+        expect(file.calls.writes.map(({at}) => at)).toEqual([0, blockBytes / 2, blockBytes, blockBytes + 3, blockBytes * 1.5 + 3, blockBytes * 2 + 3]);
         expect(Buffer.compare(file.bytes, Buffer.concat([first, second]))).toBe(0);
     });
 

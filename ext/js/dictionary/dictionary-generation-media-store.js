@@ -1275,7 +1275,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
             ++count;
         }
         if (count === 0 || count > descriptor.count) { return null; }
-        if (count === descriptor.count) {
+        if (count === descriptor.slotCount) {
             return {descriptor: {...descriptor, count}, index};
         }
         let selected = index;
@@ -1321,7 +1321,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
             ++count;
         }
         if (count === 0 || count > descriptor.count) { return null; }
-        if (count === descriptor.count) {
+        if (count === descriptor.slotCount) {
             return {descriptor: {...descriptor, count}, index};
         }
         let selected = index;
@@ -1378,7 +1378,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
         ++count;
     }
     if (count === 0 || count > descriptor.count) { return null; }
-    if (count === descriptor.count) {
+    if (count === descriptor.slotCount) {
         return {descriptor: {...descriptor, count}, index};
     }
     // Reuse the immutable index when all occupied slots remain. Copy only
