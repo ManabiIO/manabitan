@@ -26,6 +26,7 @@ const WRITE_TIME_BUDGET_MS = 6;
  * @typedef {object} SyncAccessHandle
  * @property {(buffer: Uint8Array, options?: {at?: number}) => number} write
  * @property {(size: number) => void} truncate
+ * @property {() => number} [getSize]
  * @property {() => void} flush
  * @property {() => void} close
  */
@@ -140,6 +141,8 @@ export class SyncImportIndexWriter {
         /** @type {number} */
         this._position = 0;
         /** @type {number} */
+        this._knownSize = 0;
+        /** @type {number} */
         this._unflushedBytes = 0;
         /** @type {boolean} */
         this._periodicFlush = periodicFlush;
@@ -194,6 +197,7 @@ export class SyncImportIndexWriter {
         this._validatePosition(size);
         await this._enqueue(() => {
             this._access.truncate(size);
+            this._knownSize = size;
             this._position = Math.min(this._position, size);
         });
     }
@@ -219,6 +223,51 @@ export class SyncImportIndexWriter {
             if (!Number.isSafeInteger(total)) { throw new RangeError('Import index chunk length overflow'); }
         }
         await this._enqueue(async () => {
+            await this._writeOwnedChunks(ownedChunks, total, allowYield);
+        }, allowYield);
+    }
+
+    /**
+     * Atomically ensures file size >= `minSize` (when > 0), seeks to `offset`,
+     * and writes `chunks` inside a single queued OPFS operation.
+     * @param {number} offset
+     * @param {Uint8Array[]} chunks
+     * @param {number} [minSize=0]
+     * @param {boolean} [allowYield=true]
+     */
+    async writeChunksAt(offset, chunks, minSize = 0, allowYield = true) {
+        this._validatePosition(offset);
+        if (minSize > 0) { this._validatePosition(minSize); }
+        if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
+        const ownedChunks = [...chunks];
+        let total = 0;
+        for (const chunk of ownedChunks) {
+            if (!(chunk instanceof Uint8Array)) { throw new TypeError('Import index chunk requires Uint8Array'); }
+            total += chunk.byteLength;
+            if (!Number.isSafeInteger(total)) { throw new RangeError('Import index chunk length overflow'); }
+        }
+        await this._enqueue(async () => {
+            if (minSize > 0 && this._knownSize < minSize) {
+                const currentSize = typeof this._access.getSize === 'function' ? this._access.getSize() : this._knownSize;
+                if (currentSize < minSize) {
+                    this._access.truncate(minSize);
+                    this._knownSize = minSize;
+                } else {
+                    this._knownSize = currentSize;
+                }
+            }
+            this._position = offset;
+            await this._writeOwnedChunks(ownedChunks, total, allowYield);
+        }, allowYield);
+    }
+
+    /**
+     * @param {Uint8Array[]} ownedChunks
+     * @param {number} total
+     * @param {boolean} allowYield
+     */
+    async _writeOwnedChunks(ownedChunks, total, allowYield) {
+        {
             this._validateWriteLength(total);
             if (ownedChunks.length === 1) {
                 await this._writeBytes(ownedChunks[0], allowYield);
@@ -274,7 +323,7 @@ export class SyncImportIndexWriter {
                 completed += length;
                 if (allowYield && completed < total) { await this._yieldIfNeeded(); }
             }
-        }, allowYield);
+        }
     }
 
     /**
@@ -467,6 +516,7 @@ export class SyncImportIndexWriter {
             }
             offset += written;
             this._position += written;
+            if (this._position > this._knownSize) { this._knownSize = this._position; }
             this._unflushedBytes += written;
             if (this._periodicFlush && !this._aborted && this._unflushedBytes >= this._periodicFlushBytes) {
                 // Persist bounded batches while parser workers can still make progress.

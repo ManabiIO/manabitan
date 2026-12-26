@@ -538,13 +538,63 @@ function createHelperWorkerSession(signal) {
 const COMPACT_METADATA_WORDS = 6;
 
 /**
- * Reconstructs image-only entry descriptors from a validated central directory
- * snapshot transferred from the importer. Every local header, filename, stream,
- * and CRC32 is still validated directly against `archive` below.
- * @param {unknown} rawDirectory
- * @returns {import('@zip.js/zip.js').Entry[]|null}
+ * Checks common ASCII image extensions case-insensitively without decoding a string.
+ * @param {Uint8Array} filenames
+ * @param {number} start
+ * @param {number} end
+ * @returns {boolean}
  */
-function buildImageEntriesFromCompactDirectory(rawDirectory) {
+function isCommonImageSuffixBytes(filenames, start, end) {
+    const filenameLen = end - start;
+    if (filenameLen < 5) { return false; }
+    const last = filenames[end - 1] | 0x20;
+    if (last === 0x67) { // g (.jpg, .png, .jpeg, .svg)
+        const c4 = filenames[end - 4] | 0x20;
+        if (c4 === 0x2e) {
+            const c3 = filenames[end - 3] | 0x20;
+            const c2 = filenames[end - 2] | 0x20;
+            return (c3 === 0x6a && c2 === 0x70) || (c3 === 0x70 && c2 === 0x6e) || (c3 === 0x73 && c2 === 0x76);
+        }
+        return (
+            filenameLen >= 6 &&
+            filenames[end - 5] === 0x2e &&
+            c4 === 0x6a &&
+            (filenames[end - 3] | 0x20) === 0x70 &&
+            (filenames[end - 2] | 0x20) === 0x65
+        );
+    }
+    if (last === 0x70) { // p (.webp)
+        return (
+            filenameLen >= 6 &&
+            filenames[end - 5] === 0x2e &&
+            (filenames[end - 4] | 0x20) === 0x77 &&
+            (filenames[end - 3] | 0x20) === 0x65 &&
+            (filenames[end - 2] | 0x20) === 0x62
+        );
+    }
+    if (last === 0x66) { // f (.gif, .avif)
+        if (filenames[end - 4] === 0x2e) {
+            return (filenames[end - 3] | 0x20) === 0x67 && (filenames[end - 2] | 0x20) === 0x69;
+        }
+        return (
+            filenameLen >= 6 &&
+            filenames[end - 5] === 0x2e &&
+            (filenames[end - 4] | 0x20) === 0x61 &&
+            (filenames[end - 3] | 0x20) === 0x76 &&
+            (filenames[end - 2] | 0x20) === 0x69
+        );
+    }
+    return false;
+}
+
+/**
+ * Builds a flat zero-Entry TypedArray catalog of image entries from a validated
+ * central directory snapshot transferred from the importer. Every local header,
+ * filename, stream, and CRC32 is still validated directly against `archive`.
+ * @param {unknown} rawDirectory
+ * @returns {import('./source-zip-media-pack.js').CompactImageCatalog|null}
+ */
+function buildImageCatalogFromCompactDirectory(rawDirectory) {
     if (rawDirectory === null || typeof rawDirectory !== 'object') { return null; }
     const count = /** @type {unknown} */ (Reflect.get(rawDirectory, 'count'));
     const metadata = /** @type {unknown} */ (Reflect.get(rawDirectory, 'metadata'));
@@ -557,8 +607,9 @@ function buildImageEntriesFromCompactDirectory(rawDirectory) {
         return null;
     }
     const decodeFilename = createDenseZipFilenameDecoder(filenames);
-    /** @type {import('@zip.js/zip.js').Entry[]} */
-    const imageEntries = [];
+    const keptRows = new Uint32Array(count);
+    let imageCount = 0;
+    let totalNameBytes = 0;
     for (let row = 0; row < count; ++row) {
         const base = row * COMPACT_METADATA_WORDS;
         const filenameStart = metadata[base + 5];
@@ -571,34 +622,85 @@ function buildImageEntriesFromCompactDirectory(rawDirectory) {
             return null;
         }
         const filenameLen = filenameEnd - filenameStart;
-        const isCommonImageSuffix = (
-            (filenameLen > 4 && filenames[filenameEnd - 4] === 0x2e && (
-                (filenames[filenameEnd - 3] === 0x6a && filenames[filenameEnd - 2] === 0x70 && filenames[filenameEnd - 1] === 0x67) || // .jpg
-                (filenames[filenameEnd - 3] === 0x70 && filenames[filenameEnd - 2] === 0x6e && filenames[filenameEnd - 1] === 0x67) // .png
-            )) ||
-            (filenameLen > 5 && filenames[filenameEnd - 5] === 0x2e && (
-                (filenames[filenameEnd - 4] === 0x77 && filenames[filenameEnd - 3] === 0x65 && filenames[filenameEnd - 2] === 0x62 && filenames[filenameEnd - 1] === 0x70) || // .webp
-                (filenames[filenameEnd - 4] === 0x6a && filenames[filenameEnd - 3] === 0x70 && filenames[filenameEnd - 2] === 0x65 && filenames[filenameEnd - 1] === 0x67) // .jpeg
-            ))
-        );
-        if (!isCommonImageSuffix && filenameLen > 5 && filenames[filenameEnd - 5] === 0x2e && filenames[filenameEnd - 4] === 0x6a && filenames[filenameEnd - 3] === 0x73 && filenames[filenameEnd - 2] === 0x6f && filenames[filenameEnd - 1] === 0x6e) {
+        const isCommon = isCommonImageSuffixBytes(filenames, filenameStart, filenameEnd);
+        if (
+            !isCommon &&
+            filenameLen > 5 &&
+            filenames[filenameEnd - 5] === 0x2e &&
+            filenames[filenameEnd - 4] === 0x6a &&
+            filenames[filenameEnd - 3] === 0x73 &&
+            filenames[filenameEnd - 2] === 0x6f &&
+            filenames[filenameEnd - 1] === 0x6e
+        ) {
             continue;
         }
-        const filename = decodeFilename(filenameStart, filenameEnd);
-        if (!isCommonImageSuffix && getImageMediaTypeFromFileName(filename) === null) { continue; }
-        imageEntries.push(/** @type {import('@zip.js/zip.js').Entry} */ (/** @type {unknown} */ ({
-            filename,
-            rawFilename: filenames.subarray(filenameStart, filenameEnd),
-            offset: metadata[base],
-            compressedSize: metadata[base + 1],
-            uncompressedSize: metadata[base + 2],
-            compressionMethod,
-            signature: metadata[base + 4],
+        if (!isCommon && getImageMediaTypeFromFileName(decodeFilename(filenameStart, filenameEnd)) === null) {
+            continue;
+        }
+        keptRows[imageCount++] = row;
+        totalNameBytes += filenameLen;
+    }
+    const offsets = new Float64Array(imageCount);
+    const compressedSizes = new Uint32Array(imageCount);
+    const uncompressedSizes = new Uint32Array(imageCount);
+    const compressionMethods = new Uint8Array(imageCount);
+    const signatures = new Uint32Array(imageCount);
+    const rawFilenameOffsets = new Uint32Array(imageCount + 1);
+    const rawFilenamesData = new Uint8Array(totalNameBytes);
+    let nameCursor = 0;
+    for (let i = 0; i < imageCount; ++i) {
+        const row = keptRows[i];
+        const base = row * COMPACT_METADATA_WORDS;
+        const filenameStart = metadata[base + 5];
+        const filenameEnd = row + 1 < count ? metadata[base + COMPACT_METADATA_WORDS + 5] : filenames.length;
+        const filenameLen = filenameEnd - filenameStart;
+        offsets[i] = metadata[base];
+        compressedSizes[i] = metadata[base + 1];
+        uncompressedSizes[i] = metadata[base + 2];
+        compressionMethods[i] = metadata[base + 3];
+        signatures[i] = metadata[base + 4] >>> 0;
+        rawFilenameOffsets[i] = nameCursor;
+        rawFilenamesData.set(filenames.subarray(filenameStart, filenameEnd), nameCursor);
+        nameCursor += filenameLen;
+    }
+    rawFilenameOffsets[imageCount] = nameCursor;
+    const decodePackedFilename = createDenseZipFilenameDecoder(rawFilenamesData);
+    return {
+        kind: 'compact-image-catalog',
+        count: imageCount,
+        offsets,
+        compressedSizes,
+        uncompressedSizes,
+        compressionMethods,
+        signatures,
+        rawFilenamesData,
+        rawFilenameOffsets,
+        getFilename: (index) => decodePackedFilename(rawFilenameOffsets[index], rawFilenameOffsets[index + 1]),
+    };
+}
+
+/**
+ * Materializes Entry[] only for the legacy external-media fallback path.
+ * @param {import('./source-zip-media-pack.js').CompactImageCatalog} catalog
+ * @returns {import('@zip.js/zip.js').Entry[]}
+ */
+function materializeEntriesFromCatalog(catalog) {
+    /** @type {import('@zip.js/zip.js').Entry[]} */
+    const entries = new Array(catalog.count);
+    for (let i = 0; i < catalog.count; ++i) {
+        entries[i] = /** @type {import('@zip.js/zip.js').Entry} */ (/** @type {unknown} */ ({
+            filename: catalog.getFilename(i),
+            rawFilename: catalog.rawFilenamesData.subarray(catalog.rawFilenameOffsets[i], catalog.rawFilenameOffsets[i + 1]),
+            offset: catalog.offsets[i],
+            compressedSize: catalog.compressedSizes[i],
+            uncompressedSize: catalog.uncompressedSizes[i],
+            compressionMethod: catalog.compressionMethods[i],
+            signature: catalog.signatures[i],
             encrypted: false,
             directory: false,
-        })));
+        }));
     }
-    return imageEntries;
+    return entries;
 }
 
 /** @param {unknown} payload */
@@ -648,8 +750,10 @@ async function prepare(payload) {
             setTermBankWasmModule(suppliedWasmModule);
             cachedHelperWasmModulePromise = Promise.resolve(suppliedWasmModule);
         }
-        let imageEntries = buildImageEntriesFromCompactDirectory(compactDirectory);
-        if (imageEntries === null) {
+        const imageCatalog = buildImageCatalogFromCompactDirectory(compactDirectory);
+        /** @type {import('@zip.js/zip.js').Entry[]|null} */
+        let imageEntries = null;
+        if (imageCatalog === null) {
             const entries = await readDenseZipDirectory(archive);
             if (entries === null) {
                 self.postMessage({type: 'result', value: null});
@@ -661,11 +765,14 @@ async function prepare(payload) {
             )
             /* eslint-enable @stylistic/semi */
         }
+        const imageCount = imageCatalog !== null ? imageCatalog.count : /** @type {import('@zip.js/zip.js').Entry[]} */ (imageEntries).length;
+        /** @type {import('./source-zip-media-pack.js').CompactImageCatalog|import('@zip.js/zip.js').Entry[]} */
+        const imageSources = imageCatalog ?? /** @type {import('@zip.js/zip.js').Entry[]} */ (imageEntries);
         /* eslint-disable @stylistic/semi */
         const hardwareConcurrency = globalThis.navigator?.hardwareConcurrency ?? 0
         const canSplitValidation = (
             hardwareConcurrency >= 4 &&
-            imageEntries.length >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
+            imageCount >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
             typeof Worker === 'function'
         )
         const parallelSliceCount = hardwareConcurrency >= 12 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
@@ -728,7 +835,7 @@ async function prepare(payload) {
         let packed = allowGenerationMedia ?
             await preparePackedSourceZipMediaIndex(
                 archive,
-                imageEntries,
+                imageSources,
                 rawReader,
                 () => {},
                 emitV2PayloadRange,
@@ -738,15 +845,15 @@ async function prepare(payload) {
                 canSplitValidation ? parallelScaling : void 0,
             ) :
             null
-        if (packed === null && allowPathGenerationMedia && imageEntries.length >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
+        if (packed === null && allowPathGenerationMedia && imageCount >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
             const canSplitPathValidation = (
                 hardwareConcurrency >= 4 &&
-                imageEntries.length >= PARALLEL_SOURCE_ZIP_PATH_MEDIA_MIN_COUNT &&
+                imageCount >= PARALLEL_SOURCE_ZIP_PATH_MEDIA_MIN_COUNT &&
                 typeof Worker === 'function'
             )
             packed = await preparePackedSourceZipMediaPathIndex(
                 archive,
-                imageEntries,
+                imageSources,
                 rawReader,
                 () => {},
                 emittedV2Range ? void 0 : emitPayloadRange,
@@ -758,15 +865,16 @@ async function prepare(payload) {
         }
         /* eslint-enable @stylistic/semi */
         if (packed === null) {
-            if (allowExternalMedia && imageEntries.length >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
+            if (allowExternalMedia && imageCount >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
+                const externalEntries = imageEntries ?? (imageCatalog !== null ? materializeEntriesFromCatalog(imageCatalog) : []);
                 const canSplitExternal = (
                     hardwareConcurrency >= 4 &&
-                    imageEntries.length >= PARALLEL_EXTERNAL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
+                    externalEntries.length >= PARALLEL_EXTERNAL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
                     typeof Worker === 'function'
                 );
                 const externalPacked = await preparePackedExternalSourceZipMedia(
                     archive,
-                    imageEntries,
+                    externalEntries,
                     () => {},
                     canSplitExternal ? validateSliceInHelperWorker : void 0,
                     parallelSliceCount,

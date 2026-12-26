@@ -42,7 +42,7 @@ import {
 import {RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS} from './raw-term-content.js';
 import {MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS} from './term-lookup-index-preparation.js';
 import {getTermBankExperimentMask, snapshotTermBankExperiments} from './term-bank-experiments.js';
-import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
+import {MEDIA_ZIP_BATCH_MAX_FILES, RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
 import {registerOwnedTermContent} from './term-content-ownership.js';
 import {compileCanonicalScanModule} from './term-content-canonical-scan-module.js';
 import {compressTermContentZstd, getCompiledTermContentZstdAssets, isTermContentZstdInitialized} from './zstd-term-content.js';
@@ -93,8 +93,8 @@ const PARALLEL_WORKER_CANCELLATION_POLL_MS = 25;
 const OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES = 512 * 1024 * 1024;
 const LOW_MEMORY_PARALLEL_SOURCE_LIMIT_BYTES = 64 * 1024 * 1024;
 const MAX_WASM32_BUFFER_BYTES = 0xffffffff;
-const MAX_WASM_MEDIA_BATCH_BYTES = 4 * 1024 * 1024;
-const MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES = 6 * 1024 * 1024;
+const MAX_WASM_MEDIA_BATCH_BYTES = 8 * 1024 * 1024;
+const MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES = 10 * 1024 * 1024;
 /** @type {Uint8Array} */
 let reusableMediaPackedPaths = new Uint8Array(0);
 
@@ -156,7 +156,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, getReadyWorkers?: () => Worker[]|null, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, compact_webp_block_headers_v5?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact_v5?: (...args: number[]) => number, validate_raw_zip_media_batch?: (...args: number[]) => number, compact_webp_block_headers_v5?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -358,6 +358,8 @@ async function getWasm() {
             pack_zip_media_batch_webp_compact: typeof exports.pack_zip_media_batch_webp_compact === 'function' ? exports.pack_zip_media_batch_webp_compact : void 0,
             pack_raw_zip_media_batch: typeof exports.pack_raw_zip_media_batch === 'function' ? exports.pack_raw_zip_media_batch : void 0,
             pack_raw_zip_media_batch_webp_compact: typeof exports.pack_raw_zip_media_batch_webp_compact === 'function' ? exports.pack_raw_zip_media_batch_webp_compact : void 0,
+            pack_raw_zip_media_batch_webp_compact_v5: typeof exports.pack_raw_zip_media_batch_webp_compact_v5 === 'function' ? exports.pack_raw_zip_media_batch_webp_compact_v5 : void 0,
+            validate_raw_zip_media_batch: typeof exports.validate_raw_zip_media_batch === 'function' ? exports.validate_raw_zip_media_batch : void 0,
             compact_webp_block_headers_v5: typeof exports.compact_webp_block_headers_v5 === 'function' ? exports.compact_webp_block_headers_v5 : void 0,
             project_single_glossary_image_path: typeof exports.project_single_glossary_image_path === 'function' ? exports.project_single_glossary_image_path : void 0,
             get_media_batch_rows_ptr: typeof exports.get_media_batch_rows_ptr === 'function' ? exports.get_media_batch_rows_ptr : void 0,
@@ -892,11 +894,12 @@ export async function validateAndPackRawZipMediaBatchWebpCompactWasm(params) {
         blockIds = null,
     } = params;
     const batchLen = end - start;
-    if (batchLen <= 0 || batchLen > RAW_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
+    if (batchLen <= 0 || batchLen > MEDIA_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
         return {status: 'fallback'};
     }
     let compressedBytes = 0;
     let uncompressedBytes = 0;
+    let hasDeflate = false;
     for (let i = start; i < end; ++i) {
         const cSize = compressedSizes[i];
         const uSize = uncompressedSizes[i];
@@ -908,6 +911,7 @@ export async function validateAndPackRawZipMediaBatchWebpCompactWasm(params) {
         if (!Number.isSafeInteger(relOff) || relOff < 0 || relOff > 0xffffffff) {
             return {status: 'fallback'};
         }
+        if (method === 8) { hasDeflate = true; }
         compressedBytes += cSize;
         uncompressedBytes += uSize;
     }
@@ -924,7 +928,9 @@ export async function validateAndPackRawZipMediaBatchWebpCompactWasm(params) {
         return {status: 'fallback'};
     }
     const wasm = await getWasm();
-    if (typeof wasm.pack_raw_zip_media_batch_webp_compact !== 'function') {
+    const useV5Compact = blockIds instanceof Uint32Array && end <= blockIds.length && typeof wasm.compact_webp_block_headers_v5 === 'function';
+    const useFusedV5 = useV5Compact && typeof wasm.pack_raw_zip_media_batch_webp_compact_v5 === 'function';
+    if (!useFusedV5 && typeof wasm.pack_raw_zip_media_batch_webp_compact !== 'function') {
         return {status: 'fallback'};
     }
     wasm.wasm_reset_heap();
@@ -939,11 +945,12 @@ export async function validateAndPackRawZipMediaBatchWebpCompactWasm(params) {
     const outputPtr = allocateWasmBuffer(wasm, Math.max(1, uncompressedBytes), 'raw ZIP compact output');
     const modesAndLengthsPtr = allocateWasmBuffer(wasm, batchLen * 2, 'raw ZIP WebP modes');
     const dataOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP data offsets');
-    const useV5Compact = blockIds instanceof Uint32Array && end <= blockIds.length && typeof wasm.compact_webp_block_headers_v5 === 'function';
     const blockIdsPtr = useV5Compact ? allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP v5 block IDs') : 0;
     const outBlockIdsPtr = useV5Compact ? allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP v5 template IDs') : 0;
     const outTemplatesPtr = useV5Compact ? allocateWasmBuffer(wasm, batchLen * 48, 'raw ZIP v5 templates') : 0;
     const outCompCountPtr = useV5Compact ? allocateWasmBuffer(wasm, 4, 'raw ZIP v5 template count') : 0;
+    const scratchBytes = useFusedV5 && hasDeflate ? Math.min(uncompressedBytes, 64 * 16384) : 1;
+    const scratchPtr = useFusedV5 ? allocateWasmBuffer(wasm, scratchBytes, 'raw ZIP v5 inflate scratch') : 0;
     const memBytes = new Uint8Array(wasm.memory.buffer);
     memBytes.set(rawBytes, rawPtr);
     if (fnLen > 0) {
@@ -964,52 +971,90 @@ export async function validateAndPackRawZipMediaBatchWebpCompactWasm(params) {
         new Uint32Array(wasm.memory.buffer, blockIdsPtr, batchLen).set(blockIds.subarray(start, end));
     }
     const startedAt = safePerformance.now();
-    let outputLength = wasm.pack_raw_zip_media_batch_webp_compact(
-        rawPtr,
-        rawBytes.byteLength,
-        headerOffsetsPtr,
-        compressedLengthsPtr,
-        uncompressedLengthsPtr,
-        methodsPtr,
-        signaturesPtr,
-        fnPtr,
-        fnLen,
-        fnOffsetsPtr,
-        batchLen,
-        outputPtr,
-        uncompressedBytes,
-        modesAndLengthsPtr,
-        dataOffsetsPtr,
-    );
-    if (outputLength === -10) { return {status: 'retry-window'}; }
-    if (outputLength === -11 || outputLength === -12 || outputLength === -13) { return {status: 'integrity-fallback'}; }
-    if (outputLength < 0) { throwCompressedZipMediaValidationError(outputLength); }
-    if (outputLength > uncompressedBytes) {
-        throw new Error('Compact WebP raw ZIP media batch returned an invalid byte length');
-    }
     /** @type {Uint32Array|null} */
     let blockTemplateIds = null;
     /** @type {Uint8Array|null} */
     let blockTemplates = null;
-    if (useV5Compact) {
-        const compactedLength = /** @type {(...args: number[]) => number} */ (wasm.compact_webp_block_headers_v5)(
-            outputPtr,
-            outputLength,
-            modesAndLengthsPtr,
+    let outputLength = 0;
+    if (useFusedV5) {
+        outputLength = /** @type {(...args: number[]) => number} */ (wasm.pack_raw_zip_media_batch_webp_compact_v5)(
+            rawPtr,
+            rawBytes.byteLength,
+            headerOffsetsPtr,
+            compressedLengthsPtr,
+            uncompressedLengthsPtr,
+            methodsPtr,
+            signaturesPtr,
+            fnPtr,
+            fnLen,
+            fnOffsetsPtr,
             blockIdsPtr,
             batchLen,
+            outputPtr,
+            uncompressedBytes,
+            scratchPtr,
+            scratchBytes,
+            modesAndLengthsPtr,
+            dataOffsetsPtr,
             outBlockIdsPtr,
             outTemplatesPtr,
             outCompCountPtr,
         );
-        if (compactedLength < 0 || compactedLength > outputLength) {
-            throw new Error('Compact WebP v5 block header compaction failed');
+        if (outputLength === -10) { return {status: 'retry-window'}; }
+        if (outputLength === -11 || outputLength === -12 || outputLength === -13) { return {status: 'integrity-fallback'}; }
+        if (outputLength < 0) { throwCompressedZipMediaValidationError(outputLength); }
+        if (outputLength > uncompressedBytes) {
+            throw new Error('Compact WebP v5 raw ZIP media batch returned an invalid byte length');
         }
-        outputLength = compactedLength;
         const compCount = new Uint32Array(wasm.memory.buffer, outCompCountPtr, 1)[0];
         if (compCount > 0) {
             blockTemplateIds = new Uint32Array(new Uint32Array(wasm.memory.buffer, outBlockIdsPtr, compCount));
             blockTemplates = new Uint8Array(new Uint8Array(wasm.memory.buffer, outTemplatesPtr, compCount * 48));
+        }
+    } else {
+        outputLength = /** @type {(...args: number[]) => number} */ (wasm.pack_raw_zip_media_batch_webp_compact)(
+            rawPtr,
+            rawBytes.byteLength,
+            headerOffsetsPtr,
+            compressedLengthsPtr,
+            uncompressedLengthsPtr,
+            methodsPtr,
+            signaturesPtr,
+            fnPtr,
+            fnLen,
+            fnOffsetsPtr,
+            batchLen,
+            outputPtr,
+            uncompressedBytes,
+            modesAndLengthsPtr,
+            dataOffsetsPtr,
+        );
+        if (outputLength === -10) { return {status: 'retry-window'}; }
+        if (outputLength === -11 || outputLength === -12 || outputLength === -13) { return {status: 'integrity-fallback'}; }
+        if (outputLength < 0) { throwCompressedZipMediaValidationError(outputLength); }
+        if (outputLength > uncompressedBytes) {
+            throw new Error('Compact WebP raw ZIP media batch returned an invalid byte length');
+        }
+        if (useV5Compact) {
+            const compactedLength = /** @type {(...args: number[]) => number} */ (wasm.compact_webp_block_headers_v5)(
+                outputPtr,
+                outputLength,
+                modesAndLengthsPtr,
+                blockIdsPtr,
+                batchLen,
+                outBlockIdsPtr,
+                outTemplatesPtr,
+                outCompCountPtr,
+            );
+            if (compactedLength < 0 || compactedLength > outputLength) {
+                throw new Error('Compact WebP v5 block header compaction failed');
+            }
+            outputLength = compactedLength;
+            const compCount = new Uint32Array(wasm.memory.buffer, outCompCountPtr, 1)[0];
+            if (compCount > 0) {
+                blockTemplateIds = new Uint32Array(new Uint32Array(wasm.memory.buffer, outBlockIdsPtr, compCount));
+                blockTemplates = new Uint8Array(new Uint8Array(wasm.memory.buffer, outTemplatesPtr, compCount * 48));
+            }
         }
     }
     const inflateMs = Math.max(0, safePerformance.now() - startedAt);
@@ -1077,7 +1122,7 @@ export async function validateAndPackRawZipMediaBatchWasm(params) {
         targetOffset = 0,
     } = params;
     const batchLen = end - start;
-    if (batchLen <= 0 || batchLen > RAW_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
+    if (batchLen <= 0 || batchLen > MEDIA_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
         return {status: 'fallback'};
     }
     let compressedBytes = 0;
@@ -1186,6 +1231,120 @@ export async function validateAndPackRawZipMediaBatchWasm(params) {
         bytes.set(wasmSlice);
     }
     return {status: 'ok', bytes, dataOffsets, inflateMs, compactBytes, uncompressedBytes};
+}
+
+/**
+ * Validates raw ZIP local headers, filenames, and CRC32 over stored or DEFLATE
+ * entries in a single WASM call without repacking output payloads (for v3 path
+ * archives that stream raw archive bytes directly).
+ * @param {{
+ *   rawBytes: Uint8Array,
+ *   baseOffset: number,
+ *   offsets: Float64Array,
+ *   compressedSizes: Uint32Array,
+ *   uncompressedSizes: Uint32Array,
+ *   compressionMethods: Uint8Array,
+ *   signatures: Uint32Array,
+ *   rawFilenamesData: Uint8Array,
+ *   rawFilenameOffsets: Uint32Array,
+ *   start: number,
+ *   end: number,
+ * }} params
+ * @returns {Promise<{status: 'fallback'|'retry-window'|'integrity-fallback'}|{status: 'ok', dataOffsets: Uint32Array, inflateMs: number}>}
+ */
+export async function validateRawZipMediaBatchWasm(params) {
+    const {
+        rawBytes,
+        baseOffset,
+        offsets,
+        compressedSizes,
+        uncompressedSizes,
+        compressionMethods,
+        signatures,
+        rawFilenamesData,
+        rawFilenameOffsets,
+        start,
+        end,
+    } = params;
+    const batchLen = end - start;
+    if (batchLen <= 0 || batchLen > MEDIA_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
+        return {status: 'fallback'};
+    }
+    let maxDeflateUncompressed = 0;
+    for (let i = start; i < end; ++i) {
+        const relOff = offsets[i] - baseOffset;
+        if (!Number.isSafeInteger(relOff) || relOff < 0 || relOff > 0xffffffff) {
+            return {status: 'fallback'};
+        }
+        const uSize = uncompressedSizes[i];
+        if (compressionMethods[i] === 8 && uSize > maxDeflateUncompressed) {
+            maxDeflateUncompressed = uSize;
+        }
+    }
+    if (!Number.isSafeInteger(maxDeflateUncompressed) || maxDeflateUncompressed > MAX_WASM_MEDIA_BATCH_BYTES) {
+        return {status: 'fallback'};
+    }
+    const fnBase = rawFilenameOffsets[start];
+    const fnEnd = rawFilenameOffsets[end];
+    const fnLen = fnEnd - fnBase;
+    if (!Number.isSafeInteger(fnLen) || fnLen < 0 || fnEnd > rawFilenamesData.byteLength) {
+        return {status: 'fallback'};
+    }
+    const wasm = await getWasm();
+    if (typeof wasm.validate_raw_zip_media_batch !== 'function') {
+        return {status: 'fallback'};
+    }
+    wasm.wasm_reset_heap();
+    const rawPtr = allocateWasmBuffer(wasm, rawBytes.byteLength, 'raw ZIP media validate input');
+    const headerOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP validate header offsets');
+    const compressedLengthsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP validate compressed lengths');
+    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP validate uncompressed lengths');
+    const methodsPtr = allocateWasmBuffer(wasm, batchLen, 'raw ZIP validate methods');
+    const signaturesPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP validate signatures');
+    const fnPtr = allocateWasmBuffer(wasm, Math.max(1, fnLen), 'raw ZIP validate filenames');
+    const fnOffsetsPtr = allocateWasmBuffer(wasm, (batchLen + 1) * 4, 'raw ZIP validate filename offsets');
+    const scratchBytes = Math.max(1, maxDeflateUncompressed);
+    const scratchPtr = allocateWasmBuffer(wasm, scratchBytes, 'raw ZIP validate inflate scratch');
+    const dataOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP validate data offsets');
+    const memBytes = new Uint8Array(wasm.memory.buffer);
+    memBytes.set(rawBytes, rawPtr);
+    if (fnLen > 0) {
+        memBytes.set(rawFilenamesData.subarray(fnBase, fnEnd), fnPtr);
+    }
+    const headerOffsetsView = new Uint32Array(wasm.memory.buffer, headerOffsetsPtr, batchLen);
+    const fnOffsetsView = new Uint32Array(wasm.memory.buffer, fnOffsetsPtr, batchLen + 1);
+    for (let k = 0; k < batchLen; ++k) {
+        headerOffsetsView[k] = offsets[start + k] - baseOffset;
+        fnOffsetsView[k] = rawFilenameOffsets[start + k] - fnBase;
+    }
+    fnOffsetsView[batchLen] = fnLen;
+    new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, batchLen).set(compressedSizes.subarray(start, end));
+    new Uint32Array(wasm.memory.buffer, uncompressedLengthsPtr, batchLen).set(uncompressedSizes.subarray(start, end));
+    new Uint8Array(wasm.memory.buffer, methodsPtr, batchLen).set(compressionMethods.subarray(start, end));
+    new Uint32Array(wasm.memory.buffer, signaturesPtr, batchLen).set(signatures.subarray(start, end));
+    const startedAt = safePerformance.now();
+    const status = wasm.validate_raw_zip_media_batch(
+        rawPtr,
+        rawBytes.byteLength,
+        headerOffsetsPtr,
+        compressedLengthsPtr,
+        uncompressedLengthsPtr,
+        methodsPtr,
+        signaturesPtr,
+        fnPtr,
+        fnLen,
+        fnOffsetsPtr,
+        batchLen,
+        scratchPtr,
+        scratchBytes,
+        dataOffsetsPtr,
+    );
+    const inflateMs = Math.max(0, safePerformance.now() - startedAt);
+    if (status === -10) { return {status: 'retry-window'}; }
+    if (status === -11 || status === -12 || status === -13) { return {status: 'integrity-fallback'}; }
+    if (status < 0) { throwCompressedZipMediaValidationError(status); }
+    const dataOffsets = new Uint32Array(new Uint32Array(wasm.memory.buffer, dataOffsetsPtr, batchLen));
+    return {status: 'ok', dataOffsets, inflateMs};
 }
 
 /**

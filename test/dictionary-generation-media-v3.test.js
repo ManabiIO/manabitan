@@ -423,4 +423,73 @@ describe('Generation media v3 sorted-path index', () => {
             mockOpfs.restore()
         }
     })
+
+    test('validateRawZipMediaBatchWasm validates stored/deflated entries and flags retry-window or bad CRC', async () => {
+        const {readFile} = await import('node:fs/promises')
+        const {deflateRawSync} = await import('node:zlib')
+        const {setTermBankWasmModule, validateRawZipMediaBatchWasm} = await import('../ext/js/dictionary/term-bank-wasm-parser.js')
+        setTermBankWasmModule(await WebAssembly.compile(await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url))))
+        const enc = new TextEncoder()
+        const names = ['images/a.png', 'images/b.webp']
+        const bodies = [enc.encode('stored-png-payload-123456'), enc.encode('deflated-webp-payload-'.repeat(8))]
+        const offsets = new Float64Array(2)
+        const compressedSizes = new Uint32Array(2)
+        const uncompressedSizes = new Uint32Array(2)
+        const compressionMethods = new Uint8Array(2)
+        const signatures = new Uint32Array(2)
+        const fnOffsets = new Uint32Array(3)
+        const fnParts = names.map((n) => enc.encode(n))
+        /** @type {Uint8Array[]} */
+        const parts = []
+        let cursor = 0
+        let fnCursor = 0
+        for (let i = 0; i < 2; ++i) {
+            const orig = bodies[i]
+            const body = i === 1 ? new Uint8Array(deflateRawSync(orig)) : orig
+            const method = i === 1 ? 8 : 0
+            const hdr = new Uint8Array(30 + fnParts[i].byteLength)
+            const dv = new DataView(hdr.buffer)
+            dv.setUint32(0, 0x04034b50, true)
+            dv.setUint16(8, method, true)
+            dv.setUint32(18, body.byteLength, true)
+            dv.setUint16(26, fnParts[i].byteLength, true)
+            hdr.set(fnParts[i], 30)
+            offsets[i] = cursor
+            compressedSizes[i] = body.byteLength
+            uncompressedSizes[i] = orig.byteLength
+            compressionMethods[i] = method
+            signatures[i] = computeGenerationMediaCrc(orig)
+            fnOffsets[i] = fnCursor
+            fnCursor += fnParts[i].byteLength
+            parts.push(hdr, body)
+            cursor += hdr.byteLength + body.byteLength
+        }
+        fnOffsets[2] = fnCursor
+        const rawFilenamesData = new Uint8Array(fnCursor)
+        rawFilenamesData.set(fnParts[0], fnOffsets[0])
+        rawFilenamesData.set(fnParts[1], fnOffsets[1])
+        const rawBytes = new Uint8Array(cursor)
+        let off = 0
+        for (const p of parts) {
+            rawBytes.set(p, off)
+            off += p.byteLength
+        }
+        const ok = await validateRawZipMediaBatchWasm({
+            rawBytes, baseOffset: 0, offsets, compressedSizes, uncompressedSizes, compressionMethods, signatures, rawFilenamesData, rawFilenameOffsets: fnOffsets, start: 0, end: 2,
+        })
+        expect(ok.status).toBe('ok')
+        if (ok.status === 'ok') {
+            expect(ok.dataOffsets[0]).toBe(30 + fnParts[0].byteLength)
+            expect(ok.dataOffsets[1]).toBe(offsets[1] + 30 + fnParts[1].byteLength)
+        }
+        const trunc = await validateRawZipMediaBatchWasm({
+            rawBytes: rawBytes.subarray(0, rawBytes.byteLength - 4), baseOffset: 0, offsets, compressedSizes, uncompressedSizes, compressionMethods, signatures, rawFilenamesData, rawFilenameOffsets: fnOffsets, start: 0, end: 2,
+        })
+        expect(trunc.status).toBe('retry-window')
+        const badSigs = Uint32Array.from(signatures)
+        badSigs[1] ^= 1
+        await expect(validateRawZipMediaBatchWasm({
+            rawBytes, baseOffset: 0, offsets, compressedSizes, uncompressedSizes, compressionMethods, signatures: badSigs, rawFilenamesData, rawFilenameOffsets: fnOffsets, start: 0, end: 2,
+        })).rejects.toThrow()
+    })
 })

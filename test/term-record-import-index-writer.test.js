@@ -258,6 +258,18 @@ describe('fresh import index writer', () => {
         expect(file.calls.writes.map((x) => x.bytes.length)).toEqual([...new Array(8).fill(512 * 1024), 17]);
     });
 
+    test('writeChunksAt atomically pre-extends, seeks, and writes in one queued step', async () => {
+        const file = memoryFile();
+        const writer = await writerFor(file);
+        await writer.writeChunksAt(4, [Uint8Array.of(10, 20, 30)], 12, false);
+        expect(file.bytes.length).toBe(12);
+        expect([...file.bytes.subarray(0, 12)]).toEqual([0, 0, 0, 0, 10, 20, 30, 0, 0, 0, 0, 0]);
+        await writer.writeChunksAt(1, [Uint8Array.of(7, 8)], 6, false);
+        expect(file.bytes.length).toBe(12);
+        expect([...file.bytes.subarray(0, 12)]).toEqual([0, 7, 8, 0, 10, 20, 30, 0, 0, 0, 0, 0]);
+        await writer.close();
+    });
+
     test('keeps flush and close failures sticky and closes exactly once', async () => {
         const flushError = new Error('flush witness');
         const closeError = new Error('close witness');
