@@ -10,7 +10,7 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Worker} from 'node:worker_threads';
 import {afterAll, beforeAll, expect, test} from 'vitest';
-import {bundleSourceZipMediaWorker, SOURCE_ZIP_MEDIA_WORKER_FILE} from '../dev/bundle-term-bank-parser-worker.js';
+import {bundleSourceZipMediaSliceWorker, bundleSourceZipMediaWorker, SOURCE_ZIP_MEDIA_WORKER_FILE} from '../dev/bundle-term-bank-parser-worker.js';
 
 /** @typedef {import('../ext/js/dictionary/source-zip-media-pack.js').SourceMediaIndexPack} SourceMediaIndexPack */
 /** @typedef {{type: 'payload-range', geometry: Omit<import('dictionary-importer').GenerationMediaDescriptor, 'dataBytes'>, offset: number, blob: Blob}|{type: 'result', value: {blob: Blob, plan: SourceMediaIndexPack['plan'], metrics: Omit<SourceMediaIndexPack, 'blob'|'plan'>}|null}} MediaMessage */
@@ -144,6 +144,20 @@ async function snapshot(messages) {
     }
     return {messages: values, bytes};
 }
+
+test('packaged lightweight media slice worker is deterministic and compact', async () => {
+    const extensionDirectory = fileURLToPath(new URL('../ext', import.meta.url));
+    const sliceBundle = await bundleSourceZipMediaSliceWorker(extensionDirectory);
+    const sliceBundleAgain = await bundleSourceZipMediaSliceWorker(extensionDirectory);
+    const prepBundle = await bundleSourceZipMediaWorker(extensionDirectory);
+    expect(sliceBundleAgain).toEqual(sliceBundle);
+    expect(sliceBundle.byteLength).toBeGreaterThan(0);
+    expect(sliceBundle.byteLength).toBeLessThan(128 * 1024);
+    expect(prepBundle.byteLength).toBeLessThan(360 * 1024);
+    const sliceText = Buffer.from(sliceBundle).toString('utf8');
+    expect(sliceText).not.toContain('DictionaryGenerationMediaStore');
+    expect(sliceText).not.toContain('parse_term_bank');
+});
 
 test.each([
     'valid',

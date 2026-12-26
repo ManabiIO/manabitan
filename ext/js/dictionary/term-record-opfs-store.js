@@ -6726,7 +6726,7 @@ EMPTY_BYTES;
                     const coalesceIntoOneWave = (
                         sortedFcChunks.length > 0 &&
                         sortedFcChunks.length <= 4 &&
-                        exactQueryKeys.length <= 8
+                        sortedFcBucketJobs.length <= 8
                     );
                     if (coalesceIntoOneWave) {
                         const allJobs = [...sortedFcBucketJobs, ...phase2Candidates];

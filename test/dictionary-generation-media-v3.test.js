@@ -492,4 +492,62 @@ describe('Generation media v3 sorted-path index', () => {
             rawBytes, baseOffset: 0, offsets, compressedSizes, uncompressedSizes, compressionMethods, signatures: badSigs, rawFilenamesData, rawFilenameOffsets: fnOffsets, start: 0, end: 2,
         })).rejects.toThrow()
     })
+
+    test('stageRanges accepts out-of-order Uint8Array ranges over the direct MessagePort fallback and rejects missing ranges', async () => {
+        const mockOpfs = installMockOpfs()
+        try {
+            const pA = new TextEncoder().encode('alpha-direct-')
+            const pB = new TextEncoder().encode('beta-direct!')
+            const combined = new Uint8Array(pA.byteLength + pB.byteLength)
+            combined.set(pA, 0)
+            combined.set(pB, pA.byteLength)
+            const records = [
+                makeRecord('images/ref/a.webp', 0, pA),
+                makeRecord('images/ref/b.webp', pA.byteLength, pB),
+            ]
+            const plan = createGenerationMediaPathIndex(records, combined.byteLength)
+            expect(plan).not.toBeNull()
+            if (plan === null) { return }
+            const store = new DictionaryGenerationMediaStore()
+            const geometry = {
+                version: /** @type {const} */ (3),
+                slotCount: plan.descriptor.slotCount,
+                count: plan.descriptor.count,
+                indexBytes: plan.descriptor.indexBytes,
+            }
+            const staged = store.stageRanges(GENERATION, geometry)
+            const direct = staged.acquireDirectWritePort()
+            expect(direct).not.toBeNull()
+            if (direct === null) { return }
+            // Send second chunk before first chunk over the direct port.
+            const copyB = Uint8Array.from(pB)
+            const copyA = Uint8Array.from(pA)
+            direct.port.postMessage({type: 'writeAt', offset: direct.payloadOffset + pA.byteLength, chunk: copyB, minSize: direct.payloadOffset + combined.byteLength}, [copyB.buffer])
+            staged.recordDirectRange(pA.byteLength, pB.byteLength, combined.byteLength)
+            direct.port.postMessage({type: 'writeAt', offset: direct.payloadOffset, chunk: copyA, minSize: direct.payloadOffset + combined.byteLength}, [copyA.buffer])
+            staged.recordDirectRange(0, pA.byteLength, combined.byteLength)
+            direct.port.postMessage({type: 'direct-write-end', count: 2})
+            direct.port.close()
+            staged.select(plan)
+            await staged.promise
+            const readA = await store.read(GENERATION, plan.descriptor, 'images/ref/a.webp')
+            const readB = await store.read(GENERATION, plan.descriptor, 'images/ref/b.webp')
+            expect(new Uint8Array(readA?.content ?? new ArrayBuffer(0))).toEqual(pA)
+            expect(new Uint8Array(readB?.content ?? new ArrayBuffer(0))).toEqual(pB)
+
+            // Shortfall on direct-write-end rejects cleanly without sealing.
+            const stagedShort = store.stageRanges(GENERATION, geometry)
+            const directShort = stagedShort.acquireDirectWritePort()
+            expect(directShort).not.toBeNull()
+            if (directShort === null) { return }
+            stagedShort.recordDirectRange(0, pA.byteLength, combined.byteLength)
+            stagedShort.recordDirectRange(pA.byteLength, pB.byteLength, combined.byteLength)
+            directShort.port.postMessage({type: 'direct-write-end', count: 0})
+            directShort.port.close()
+            stagedShort.select(plan)
+            await expect(stagedShort.promise).rejects.toThrow(/ended before all expected|ended before all ranges/)
+        } finally {
+            mockOpfs.restore()
+        }
+    })
 })

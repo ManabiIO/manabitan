@@ -17,7 +17,7 @@
 
 import {deferPromise} from '../core/utilities.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
-import {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
+import {RAW_ZIP_BATCH_MAX_FILES, RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES, RAW_ZIP_BATCH_MAX_RANGE_BYTES} from './term-bank-source-limits.js';
 
 const SOURCE_TERM_BANK_BATCH_MAX_FILES = 80;
 const SOURCE_TERM_BANK_BATCH_MAX_BYTES = 192 * 1024 * 1024;
@@ -33,8 +33,6 @@ const CHUNKED_ARCHIVE_MIN_BYTES = 8 * 1024 * 1024;
 const CHUNKED_ARCHIVE_SLICE_BYTES = 4 * 1024 * 1024;
 const CHUNKED_ARCHIVE_HIGH_CAPABILITY_PREFETCH_CONCURRENCY = 8;
 const CHUNKED_ARCHIVE_LOW_CAPABILITY_PREFETCH_CONCURRENCY = 2;
-
-export const RAW_ZIP_BATCH_MAX_RANGE_BYTES = 16 * 1024 * 1024;
 
 const RAW_ZIP_BATCH_MAX_GAP_BYTES = 256 * 1024;
 const ORDERED_TERM_WINDOW_MAX_FILES = 96;
@@ -57,9 +55,7 @@ function isLowCapabilityHost() {
     );
 }
 
-export {RAW_ZIP_BATCH_MAX_FILES} from './term-bank-source-limits.js';
-
-export const RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+export {RAW_ZIP_BATCH_MAX_FILES, RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES, RAW_ZIP_BATCH_MAX_RANGE_BYTES} from './term-bank-source-limits.js';
 
 /** @typedef {import('@zip.js/zip.js').Entry|{filename: string}} TermBankSourceFile */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename: string}} CompressedTermBankSource */

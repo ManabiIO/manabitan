@@ -1661,8 +1661,71 @@ export class DictionaryImporter {
             failure: /** @type {Error|null} */ (null),
         };
         let bulkImportStartedForMedia = false;
+        let directMediaPortAttached = false;
+        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
+        let pendingMediaGeometry = null;
         /** @type {Array<{geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number}>} */
         const pendingEarlyMediaRanges = [];
+        /**
+         * Opens the staged media range writer and attaches a direct MessagePort
+         * from the preparation worker straight to the OPFS I/O worker when available.
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         */
+        const ensureStagedMediaRangeWriter = (geometry) => {
+            if (stagedSourceMedia.write === null) {
+                stagedSourceMedia.write = dictionaryDatabase.stageGenerationMediaPayloadRanges(geometry);
+            }
+            const staged = stagedSourceMedia.write;
+            if (
+                !directMediaPortAttached &&
+                sourceMediaPreparation !== null &&
+                typeof sourceMediaPreparation.attachDirectWritePort === 'function' &&
+                'acquireDirectWritePort' in staged &&
+                typeof staged.acquireDirectWritePort === 'function'
+            ) {
+                const direct = staged.acquireDirectWritePort();
+                if (direct !== null) {
+                    directMediaPortAttached = true;
+                    if (!sourceMediaPreparation.attachDirectWritePort(direct.port, direct.payloadOffset, direct.maxDataBytes, geometry)) {
+                        try { direct.port.close(); } catch (_) { /* ignore */ }
+                    }
+                }
+            }
+        };
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         */
+        const handlePreparedMediaGeometry = (geometry) => {
+            if (!acceptMediaPrefetch || this._isCancelled() || stagedSourceMedia.failure !== null) { return; }
+            if (!bulkImportStartedForMedia) {
+                pendingMediaGeometry = geometry;
+                return;
+            }
+            try {
+                ensureStagedMediaRangeWriter(geometry);
+            } catch (error) {
+                stagedSourceMedia.failure = toError(error);
+            }
+        };
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         * @param {number} offset
+         * @param {number} size
+         * @param {number} [expectedTotalBytes]
+         */
+        const forwardDirectMediaRange = (geometry, offset, size, expectedTotalBytes) => {
+            if (!acceptMediaPrefetch || this._isCancelled() || stagedSourceMedia.failure !== null) { return; }
+            try {
+                const staged = stagedSourceMedia.write;
+                if (staged === null || !('recordDirectRange' in staged) || typeof staged.recordDirectRange !== 'function') {
+                    throw new Error('Direct media range arrived without an active range writer');
+                }
+                void geometry;
+                staged.recordDirectRange(offset, size, expectedTotalBytes);
+            } catch (error) {
+                stagedSourceMedia.failure = toError(error);
+            }
+        };
         /**
          * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
          * @param {number} offset
@@ -1676,11 +1739,9 @@ export class DictionaryImporter {
                 return;
             }
             try {
-                if (stagedSourceMedia.write === null) {
-                    stagedSourceMedia.write = dictionaryDatabase.stageGenerationMediaPayloadRanges(geometry);
-                }
+                ensureStagedMediaRangeWriter(geometry);
                 const staged = stagedSourceMedia.write;
-                if (!('appendRange' in staged)) { return; }
+                if (staged === null || !('appendRange' in staged)) { return; }
                 void staged.appendRange(offset, data, expectedTotalBytes).catch((error) => {
                     stagedSourceMedia.failure = toError(error);
                 });
@@ -1848,6 +1909,7 @@ export class DictionaryImporter {
                         canWriteGenerationMediaEarly,
                         canWriteGenerationMediaEarly,
                         getCompiledTermBankWasmModule(),
+                        {onGeometryReady: handlePreparedMediaGeometry, onDirectPayloadRange: forwardDirectMediaRange},
                     );
                     if (sourceMediaPreparation !== null && canWriteGenerationMediaEarly) {
                         dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
@@ -2062,6 +2124,13 @@ export class DictionaryImporter {
                 dictionaryDatabase.canWriteGenerationMedia()
             );
             bulkImportStartedForMedia = canWriteGenerationMedia;
+            if (canWriteGenerationMedia && pendingMediaGeometry !== null && stagedSourceMedia.write === null) {
+                const queuedGeometry = pendingMediaGeometry;
+                pendingMediaGeometry = null;
+                handlePreparedMediaGeometry(queuedGeometry);
+            } else {
+                pendingMediaGeometry = null;
+            }
             if (pendingEarlyMediaRanges.length > 0) {
                 const queuedRanges = pendingEarlyMediaRanges.splice(0);
                 if (canWriteGenerationMedia) {
@@ -2157,6 +2226,8 @@ export class DictionaryImporter {
                     canWriteExternalMediaBlob,
                     canWriteGenerationMedia,
                     canWriteGenerationMedia,
+                    null,
+                    {onGeometryReady: handlePreparedMediaGeometry, onDirectPayloadRange: forwardDirectMediaRange},
                 );
                 if (sourceMediaPreparation !== null) {
                     if (canWriteGenerationMedia) {
@@ -3881,6 +3952,7 @@ export class DictionaryImporter {
             rawZipPayloadReader?.stopPrefetch();
             sourceMediaPreparation?.cancel();
             await cancelPrestartedParallelTermBankRun(compressedImportRunPlan?.loaders ?? null);
+            pendingMediaGeometry = null;
             pendingEarlyMediaRanges.length = 0;
             if (stagedSourceMedia.preparation !== null || stagedSourceMedia.write !== null) {
                 try {
