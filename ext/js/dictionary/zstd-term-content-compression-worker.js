@@ -41,7 +41,7 @@ self.addEventListener('message', (event) => {
             const {initializeTermContentZstd} = await modulePromise
             await initializeTermContentZstd(
                 {module: data.module, dictionary: data.dictionary},
-                {prewarmWorkers: true, initializeDecoder: data.role === 'decode'},
+                {prewarmWorkers: true, initializeDecoder: data.role === 'decode', initializeEncoder: data.role !== 'decode'},
             )
         })()
         void initialization.then(

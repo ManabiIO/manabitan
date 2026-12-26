@@ -682,8 +682,10 @@ export class RawZipPayloadReader {
         if (useContiguousWindow) {
             contiguousEntry.consumed = true;
         }
+        const chunkedSliceIndex = this._chunkedArchiveSlices !== null ? Math.floor(offset / CHUNKED_ARCHIVE_SLICE_BYTES) : -1;
+        const chunkedSliceReady = chunkedSliceIndex >= 0 && (this._chunkedArchiveResolved?.[chunkedSliceIndex] ?? null) !== null;
         const ranged = this._archiveContent instanceof Blob && (
-            (forceRanged && this._archiveBytesPromise === null && this._chunkedArchiveSlices === null) ||
+            (forceRanged && this._archiveBytesPromise === null && (this._chunkedArchiveSlices === null || !chunkedSliceReady)) ||
             provedWindow ||
             useContiguousWindow ||
             archiveSize > RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES

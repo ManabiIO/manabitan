@@ -1654,11 +1654,15 @@ export class TermContentBlockStore {
         return new TermContentBlockImportSession(this, this._allowSmallInitialImportBlocks);
     }
 
-    /** */
-    clearCache() {
+    /**
+     * @param {{preservePackedHeaders?: boolean}} [options]
+     */
+    clearCache(options = {}) {
         ++this._cacheGeneration;
         this._cache.clear();
-        this._packedBlockHeaderCache.clear();
+        if (options.preservePackedHeaders !== true) {
+            this._packedBlockHeaderCache.clear();
+        }
         // Old readers retain their promises, but new readers must not join them.
         this._inFlightBlocks.clear();
     }
@@ -2348,7 +2352,7 @@ export class TermContentBlockStore {
                     if (
                         hasParallelDecode &&
                         decodeRequests.length >= 2 &&
-                        totalUncompressedBytes >= 5 * 1024 * 1024
+                        totalUncompressedBytes >= 2 * 1024 * 1024
                     ) {
                         decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
                         if (generation !== this._cacheGeneration) {

@@ -123,6 +123,7 @@ export class PopupPreviewFrame {
             childrenSupported: false,
             hotkeyHandler: this._hotkeyHandler,
             browser: null,
+            listenToDatabaseUpdated: false,
         });
         this._frontend.setOptionsContextOverride(this._optionsContext);
         await this._frontend.prepare();

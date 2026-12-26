@@ -78,6 +78,29 @@ async function handleRequest(value) {
                         writers.delete(writerId);
                     }
                     break;
+                case 'finalizeWithChunksAndHeader': {
+                    if (!Array.isArray(data.chunks) || !(data.header instanceof Uint8Array)) {
+                        throw new TypeError('Import index finalize requires chunks array and Uint8Array header');
+                    }
+                    /** @type {Uint8Array[]} */
+                    const chunks = [];
+                    for (const item of data.chunks) {
+                        if (!(item instanceof Uint8Array)) {
+                            throw new TypeError('Import index chunk requires Uint8Array');
+                        }
+                        chunks.push(item);
+                    }
+                    try {
+                        await writer.finalizeWithChunksAndHeader(
+                            chunks,
+                            data.header,
+                            data.allowYield === true,
+                        );
+                    } finally {
+                        writers.delete(writerId);
+                    }
+                    break;
+                }
                 case 'seek':
                     await writer.seek(/** @type {number} */ (data.offset));
                     break;

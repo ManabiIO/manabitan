@@ -196,7 +196,25 @@ export class SyncImportIndexWriter {
      * @returns {Promise<void>}
      */
     async finalizeWithHeader(header) {
+        return await this.finalizeWithChunksAndHeader([], header, false);
+    }
+
+    /**
+     * Optionally writes trailing chunks, writes the finalized header at offset 0,
+     * flushes, and closes the handle in a single queued step to avoid redundant
+     * async handoffs during finalization.
+     * @param {Uint8Array[]} chunks
+     * @param {Uint8Array} header
+     * @param {boolean} [allowYield=false]
+     * @returns {Promise<void>}
+     */
+    async finalizeWithChunksAndHeader(chunks, header, allowYield = false) {
+        if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
         if (!(header instanceof Uint8Array)) { throw new TypeError('Import index header requires Uint8Array'); }
+        const ownedChunks = [...chunks];
+        for (const chunk of ownedChunks) {
+            if (!(chunk instanceof Uint8Array)) { throw new TypeError('Import index chunk requires Uint8Array'); }
+        }
         if (this._closePromise !== null) {
             await this._closePromise;
             if (this._aborted) {
@@ -213,6 +231,11 @@ export class SyncImportIndexWriter {
             const errors = this._failure === null ? [] : [this._failure];
             if (!this._aborted && errors.length === 0) {
                 try {
+                    for (const chunk of ownedChunks) {
+                        if (chunk.byteLength > 0) {
+                            await this._writeBytes(chunk, allowYield);
+                        }
+                    }
                     this._position = 0;
                     await this._writeBytes(header, false);
                     this._access.flush();

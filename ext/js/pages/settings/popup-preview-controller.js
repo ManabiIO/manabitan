@@ -36,6 +36,8 @@ export class PopupPreviewController {
         this._customOuterCss = querySelectorNotNull(document, '#custom-popup-outer-css');
         /** @type {HTMLElement} */
         this._previewFrameContainer = querySelectorNotNull(document, '.preview-frame-container');
+        /** @type {?ReturnType<typeof setTimeout>} */
+        this._databaseUpdatedTimer = null;
     }
 
     /** */
@@ -85,6 +87,10 @@ export class PopupPreviewController {
 
     /** */
     _onOptionsContextChange() {
+        if (this._databaseUpdatedTimer !== null) {
+            clearTimeout(this._databaseUpdatedTimer);
+            this._databaseUpdatedTimer = null;
+        }
         const optionsContext = this._settingsController.getOptionsContext();
         this._invoke('updateOptionsContext', {optionsContext});
     }
@@ -99,7 +105,13 @@ export class PopupPreviewController {
      */
     _onDatabaseUpdated({type}) {
         if (type !== 'dictionary') { return; }
-        this._onOptionsContextChange();
+        if (this._databaseUpdatedTimer !== null) {
+            clearTimeout(this._databaseUpdatedTimer);
+        }
+        this._databaseUpdatedTimer = setTimeout(() => {
+            this._databaseUpdatedTimer = null;
+            this._onOptionsContextChange();
+        }, 150);
     }
 
     /**

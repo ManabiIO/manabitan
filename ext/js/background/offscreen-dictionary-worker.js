@@ -879,14 +879,19 @@ export class OffscreenDictionaryWorkerHandler {
                 };
                 return await this._translator.findTerms(mode, text, modifiedOptions);
             }
-            case 'findTermsStructuredOffscreen':
+            case 'findTermsStructuredOffscreen': {
                 await this._ensureDatabasePrepared();
-                return await this._translator.findTerms(
+                const runFindTerms = () => this._translator.findTerms(
                     /** @type {import('translator').FindTermsMode} */ (params.mode),
                     /** @type {string} */ (params.text ?? ''),
                     /** @type {import('translation').FindTermsOptions} */ (params.options),
                     /** @type {number|undefined} */ (params.responseLimit),
                 );
+                if (typeof this._dictionaryDatabase.withDirectReadSession === 'function') {
+                    return await this._dictionaryDatabase.withDirectReadSession(runFindTerms);
+                }
+                return await runFindTerms();
+            }
             case 'getTermFrequenciesOffscreen':
                 await this._ensureDatabasePrepared();
                 return await this._translator.getTermFrequencies(

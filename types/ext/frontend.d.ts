@@ -46,6 +46,8 @@ export type ConstructorDetails = {
     hotkeyHandler: HotkeyHandler;
     /** The detected browser */
     browser: Environment.Browser | null;
+    /** Whether this frontend should refresh automatically on databaseUpdated events. */
+    listenToDatabaseUpdated?: boolean;
 };
 
 export type PageType = 'web' | 'popup' | 'search';

@@ -1102,8 +1102,11 @@ export class DictionaryDatabase {
     }
 
     /** Clears lookup state that may reference rolled-back import rows. */
-    _clearBulkImportRuntimeCaches() {
-        this._clearTermEntryContentMetaCaches();
+    /**
+     * @param {boolean} [preservePackedHeaders=false]
+     */
+    _clearBulkImportRuntimeCaches(preservePackedHeaders = false) {
+        this._clearTermEntryContentMetaCaches(preservePackedHeaders);
         this._termEntryContentCache.clear();
         this._invalidateTermLookupCaches();
         this._invalidateMetadataLookupCaches();
@@ -1794,7 +1797,7 @@ export class DictionaryDatabase {
                 const tCacheResetStart = safePerformance.now();
                 committedDictionariesWithTermMeta = this._dictionariesWithTermMeta;
                 committedDictionariesWithTagMeta = this._dictionariesWithTagMeta;
-                this._clearBulkImportRuntimeCaches();
+                this._clearBulkImportRuntimeCaches(true);
                 cacheResetMs = safePerformance.now() - tCacheResetStart;
                 this._deferTermsVirtualTableSync = false;
                 const tRuntimePragmasStart = safePerformance.now();
@@ -9425,12 +9428,44 @@ db.selectObjects(`
         this._termsVirtualTableDirty = count > 0;
     }
 
-    /** */
-    _clearTermEntryContentMetaCaches() {
+    /**
+     * Executes `fn` inside a single refcounted direct read session on the
+     * term-content store so multi-call lookups open/close SyncAccessHandle once.
+     * @template T
+     * @param {() => Promise<T>} fn
+     * @returns {Promise<T>}
+     */
+    async withDirectReadSession(fn) {
+        const preferFileSnapshots = (
+            typeof this._termContentStore.hasPendingOrReadyFileSnapshots === 'function' &&
+            this._termContentStore.hasPendingOrReadyFileSnapshots()
+        );
+        const canOpen = (
+            !preferFileSnapshots &&
+            this._onlineContentSnapshots === null &&
+            !this._onlineContentPublicationRecoveryRequired &&
+            typeof this._termContentStore.beginDirectReadSession === 'function'
+        );
+        /** @type {(() => void)|null} */
+        let release = null;
+        if (canOpen) {
+            release = await this._termContentStore.beginDirectReadSession().catch(() => null);
+        }
+        try {
+            return await fn();
+        } finally {
+            release?.();
+        }
+    }
+
+    /**
+     * @param {boolean} [preservePackedHeaders=false]
+     */
+    _clearTermEntryContentMetaCaches(preservePackedHeaders = false) {
         this._resetGroupLocalContentDedupPolicy();
         this._termContentMetadataArena = null;
         this._termEntryContentMetaByHash.clear();
-        this._termContentBlockStore.clearCache();
+        this._termContentBlockStore.clearCache({preservePackedHeaders});
         this._termEntryContentMetaHashPairTable = new Uint32Array(0);
         this._termEntryContentMetaHash1Table = new Uint32Array(0);
         this._termEntryContentMetaHash2Table = new Uint32Array(0);

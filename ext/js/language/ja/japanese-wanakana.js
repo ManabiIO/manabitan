@@ -18,14 +18,39 @@
 import {HIRAGANA_TO_ROMAJI, ROMAJI_TO_HIRAGANA} from './japanese-kana-romaji-dicts.js';
 import {convertHiraganaToKatakana} from './japanese.js';
 
+const ROMAJI_OR_PUNCT_PATTERN = /[a-z.,:/!?~‘’“”[\](){} -]/i;
+
+/**
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeRomajiRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const ROMAJI_TO_HIRAGANA_ENTRIES = Object.entries(ROMAJI_TO_HIRAGANA);
+const ROMAJI_TO_HIRAGANA_TIERS = [
+    ROMAJI_TO_HIRAGANA_ENTRIES.slice(0, 20),
+    ROMAJI_TO_HIRAGANA_ENTRIES.slice(20).filter(([key]) => key.length === 4),
+    ROMAJI_TO_HIRAGANA_ENTRIES.slice(20).filter(([key]) => key.length === 3),
+    ROMAJI_TO_HIRAGANA_ENTRIES.slice(20).filter(([key]) => key.length === 2),
+    ROMAJI_TO_HIRAGANA_ENTRIES.slice(20).filter(([key]) => key.length === 1),
+].map((entries) => ({
+    pattern: new RegExp(entries.map(([key]) => escapeRomajiRegex(key)).join('|'), 'g'),
+    map: new Map(entries),
+}));
+
 /**
  * @param {string} text
  * @returns {string}
  */
 export function convertToHiragana(text) {
+    if (!ROMAJI_OR_PUNCT_PATTERN.test(text)) {
+        return fillSokuonGaps(text);
+    }
     let newText = text.toLowerCase();
-    for (const [romaji, kana] of Object.entries(ROMAJI_TO_HIRAGANA)) {
-        newText = newText.replaceAll(romaji, kana);
+    for (const {pattern, map} of ROMAJI_TO_HIRAGANA_TIERS) {
+        newText = newText.replace(pattern, (match) => map.get(match) ?? match);
     }
     return fillSokuonGaps(newText);
 }
