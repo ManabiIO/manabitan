@@ -185,6 +185,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
  * onPipelineStarted?: () => Promise<void>|void,
+ * onWorkersDraining?: () => void,
  * directBlobSource?: import('./term-bank-source-pipeline.js').DirectTermBankBlobSource|null,
  * forbidBorrowedMemory?: boolean,
  * deduplicateProjectedMedia?: boolean,
@@ -4878,7 +4879,7 @@ class ParallelTermBankPipelineRun {
         /** @type {((chunk: TermBankColumnChunk, progress: {processedRows: number, totalRows: number, chunkIndex: number, chunkCount: number}) => Promise<void>|void)|null} */
         this._onChunk = onChunk;
         const largeProjectedImport = options.projectImagePaths === true && totalBytes >= OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES;
-        const {shouldPrecompressTermContent, onPipelineStarted, directBlobSource, ...cloneableOptions} = options;
+        const {shouldPrecompressTermContent, onPipelineStarted, onWorkersDraining, directBlobSource, ...cloneableOptions} = options;
         /** @type {(() => boolean)|null} */
         this._shouldPrecompressTermContent = typeof shouldPrecompressTermContent === 'function' ?
             /** @type {() => boolean} */ (shouldPrecompressTermContent) :
@@ -4887,6 +4888,12 @@ class ParallelTermBankPipelineRun {
         this._onPipelineStarted = typeof onPipelineStarted === 'function' ?
             /** @type {() => Promise<void>|void} */ (onPipelineStarted) :
             null;
+        /** @type {(() => void)|null} */
+        this._onWorkersDraining = typeof onWorkersDraining === 'function' ?
+            /** @type {() => void} */ (onWorkersDraining) :
+            null;
+        /** @type {boolean} */
+        this._workersDrainingNotified = false;
         const candidateDirectBlobSource = /** @type {import('./term-bank-source-pipeline.js').DirectTermBankBlobSource|null|undefined} */ (directBlobSource);
         const canUseDirectBlobSource = (
             candidateDirectBlobSource !== null &&
@@ -5059,13 +5066,15 @@ class ParallelTermBankPipelineRun {
      * @param {(() => boolean)|null} [shouldPrecompressTermContent]
      * @param {(() => boolean)|null} [shouldCancel]
      * @param {boolean} [retireWorkers]
+     * @param {(() => void)|null} [onWorkersDraining]
      * @returns {Promise<boolean>}
      */
-    async finishWithSink(onChunk = null, onPipelineStarted = null, shouldPrecompressTermContent = null, shouldCancel = null, retireWorkers = false) {
+    async finishWithSink(onChunk = null, onPipelineStarted = null, shouldPrecompressTermContent = null, shouldCancel = null, retireWorkers = false, onWorkersDraining = null) {
         if (onChunk !== null) { this._onChunk = onChunk; }
         if (onPipelineStarted !== null) { this._onPipelineStarted = onPipelineStarted; }
         if (shouldPrecompressTermContent !== null) { this._shouldPrecompressTermContent = shouldPrecompressTermContent; }
         if (shouldCancel !== null) { this._shouldCancel = shouldCancel; }
+        if (typeof onWorkersDraining === 'function') { this._onWorkersDraining = onWorkersDraining; }
         if (retireWorkers) { this._retireWorkers = true; }
         this._finished = true;
         try {
@@ -5431,6 +5440,14 @@ class ParallelTermBankPipelineRun {
                 const oldest = inFlight.shift();
                 if (typeof oldest !== 'undefined') { await oldest.done; }
             }
+            if (!this._workersDrainingNotified && this._onWorkersDraining !== null && !this._failed) {
+                this._workersDrainingNotified = true;
+                try {
+                    this._onWorkersDraining();
+                } catch (_) {
+                    // Best-effort boost signal.
+                }
+            }
             sendEndRun();
             // This is the same lifetime boundary that permits a following job
             // to reset the heap. A final import plan has no following source
@@ -5741,6 +5758,7 @@ export async function parseTermBankWithWasmColumnChunksParallelCompressedLazy(so
                 typeof options.shouldPrecompressTermContent === 'function' ? options.shouldPrecompressTermContent : null,
                 shouldCancel,
                 retireWorkers,
+                typeof options.onWorkersDraining === 'function' ? options.onWorkersDraining : null,
             );
         }
         await prestarted.run.abortPrestarted();
@@ -7503,7 +7521,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
         if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
             try {
-                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : 3);
+                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : 1);
                 const compressedByteLength = compressed.byteLength;
                 const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
                 if (

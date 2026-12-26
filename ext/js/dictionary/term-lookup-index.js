@@ -160,6 +160,15 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     sortedQueries: Uint8Array[],
  *     skipValidation: boolean,
  *   }) => {matched: number, localIds: Uint32Array}|null,
+ *   extractSortedFcKeysByLocalIds?: (params: {
+ *     fc: Uint8Array,
+ *     bucketKeyCount: number,
+ *     maxKeyLen: number,
+ *     expectedFirstKey: Uint8Array,
+ *     nextFirstKey: Uint8Array|null,
+ *     sortedLocalIds: number[],
+ *     skipValidation: boolean,
+ *   }) => {keyBytes: Uint8Array, offsets: Uint32Array}|null,
  *   decodeCompactKana?: (src: Uint8Array, expectedUtf8Length: number) => Uint8Array|null,
  *   querySortedFcColumns?: (params: {
  *     rawDeltaBaseColumns: Uint8Array,
@@ -5138,6 +5147,10 @@ function querySortedFcBaseExact({
     const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
     /** @type {Map<number, {keyBytes: Uint8Array, keyOffsets: Uint32Array, firstKeyId: number}>} */
     const decodedBuckets = new Map();
+    /** @type {Map<number, Uint8Array>} */
+    const extractedKeyBytesById = new Map();
+    /** @type {Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
+    const matchedKeyMap = new Map();
     /**
      * @param {number} b
      * @returns {{keyBytes: Uint8Array, keyOffsets: Uint32Array, firstKeyId: number}}
@@ -5159,6 +5172,10 @@ function querySortedFcBaseExact({
      * @throws {Error} If a compact kana key fails validation.
      */
     const getKeyBytesById = (keyId) => {
+        const matched = matchedKeyMap.get(keyId);
+        if (typeof matched !== 'undefined') { return matched.bytes; }
+        const extracted = extractedKeyBytesById.get(keyId);
+        if (typeof extracted !== 'undefined') { return extracted; }
         const b = findSortedFcBucketForKeyId(container.bucketFirstKeyIds, container.bucketCount, keyId);
         const bucket = getBucket(b);
         const local = keyId - bucket.firstKeyId;
@@ -5190,8 +5207,6 @@ function querySortedFcBaseExact({
 
     /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
     const exactOnlyMatches = [];
-    /** @type {Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
-    const matchedKeyMap = new Map();
     let minMatchedKey = U16_NULL;
     let maxMatchedKey = -1;
 
@@ -5324,6 +5339,74 @@ function querySortedFcBaseExact({
             /** @type {Map<number, {expressionBytes: Uint8Array, readingBytes: Uint8Array|null, sequence: number|null}>|null} */
             let exactMatchedRows = null;
             if (compactMatchedRowsOnly && nativeResult.matchedRowMeta !== null) {
+                if (typeof nativeLookupAccelerators?.extractSortedFcKeysByLocalIds === 'function') {
+                    /** @type {Map<number, Set<number>>} */
+                    const idsByBucket = new Map();
+                    /** @param {number} keyId */
+                    const enqueueKeyId = (keyId) => {
+                        if (keyId < 0 || keyId === U16_NULL || matchedKeyMap.has(keyId) || extractedKeyBytesById.has(keyId)) { return; }
+                        const b = findSortedFcBucketForKeyId(container.bucketFirstKeyIds, container.bucketCount, keyId);
+                        if (decodedBuckets.has(b)) { return; }
+                        let set = idsByBucket.get(b);
+                        if (typeof set === 'undefined') {
+                            set = new Set();
+                            idsByBucket.set(b, set);
+                        }
+                        set.add(keyId - container.bucketFirstKeyIds[b]);
+                    };
+                    for (const meta of nativeResult.matchedRowMeta.values()) {
+                        enqueueKeyId(meta.expressionKey);
+                        if (meta.readingKey !== U16_NULL) { enqueueKeyId(meta.readingKey); }
+                    }
+                    for (const [b, localIdSet] of idsByBucket) {
+                        const predecoded = predecodedBuckets?.get(b) ?? null;
+                        if (predecoded !== null && !(predecoded instanceof Uint8Array)) { continue; }
+                        const rawLen = container.bucketRawLengths[b];
+                        const fc = (predecoded instanceof Uint8Array && predecoded.byteLength === rawLen) ?
+                            predecoded :
+                            decodeCompressedLookupKeys(
+                                container.compPayload.subarray(
+                                    container.bucketCompOffsets[b],
+                                    container.bucketCompOffsets[b + 1],
+                                ),
+                                rawLen,
+                                true,
+                            );
+                        const sortedLocalIds = [...localIdSet].sort((a, c) => a - c);
+                        const firstKeyId = container.bucketFirstKeyIds[b];
+                        const bucketKeyCount = container.bucketFirstKeyIds[b + 1] - firstKeyId;
+                        const expectedFkStart = container.bucketFirstKeyByteOffsets[b];
+                        const expectedFkEnd = container.bucketFirstKeyByteOffsets[b + 1];
+                        const hasNext = b + 1 < container.bucketCount;
+                        const nextFkStart = hasNext ? container.bucketFirstKeyByteOffsets[b + 1] : 0;
+                        const nextFkEnd = hasNext ? container.bucketFirstKeyByteOffsets[b + 2] : 0;
+                        const extracted = nativeLookupAccelerators.extractSortedFcKeysByLocalIds({
+                            fc,
+                            bucketKeyCount,
+                            maxKeyLen,
+                            expectedFirstKey: container.firstKeysBytes.subarray(expectedFkStart, expectedFkEnd),
+                            nextFirstKey: hasNext ? container.firstKeysBytes.subarray(nextFkStart, nextFkEnd) : null,
+                            sortedLocalIds,
+                            skipValidation: skipRowValidation,
+                        });
+                        if (extracted !== null) {
+                            for (let t = 0; t < sortedLocalIds.length; ++t) {
+                                const slice = extracted.keyBytes.subarray(extracted.offsets[t], extracted.offsets[t + 1]);
+                                let expanded = slice;
+                                if (useCompactKanaKeys) {
+                                    const decodedKana = decodeCompactKanaUtf8(slice);
+                                    if (decodedKana === null) {
+                                        throw new Error('Invalid compact kana sorted front-coded lookup key');
+                                    }
+                                    expanded = decodedKana;
+                                }
+                                extractedKeyBytesById.set(firstKeyId + sortedLocalIds[t], expanded);
+                            }
+                        } else {
+                            predecodedBuckets?.set(b, fc);
+                        }
+                    }
+                }
                 exactMatchedRows = new Map();
                 for (const [row, meta] of nativeResult.matchedRowMeta) {
                     exactMatchedRows.set(row, {

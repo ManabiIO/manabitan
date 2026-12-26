@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "47c5e72f17bd7387dc28aacc018644ead14ce6315005c3b0b8abe721220e9af2",
+    "sourceDigest": "b5aeffdde80e102dc43dd4b2bda993cdc823483be4e3b11d3f733c1e8edea400",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -122,11 +122,12 @@
                 "-Wl,--export=querySortedFcColumns",
                 "-Wl,--export=decodeCompactKana",
                 "-Wl,--export=querySortedFcBucketExact",
+                "-Wl,--export=extractSortedFcKeysByLocalIds",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "e3612ded6fa18837f266ed6c3abf81b8284abe9d709978f79be4a11e73ee02cc"
+            "sha256": "64d93c317ac6accd775d45ea0242e5f409773d6777f11f4347d8f0a68319d67b"
         }
     ]
 }

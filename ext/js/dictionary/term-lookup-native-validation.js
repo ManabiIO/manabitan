@@ -307,6 +307,7 @@ export function loadNativeLookupChecks() {
         const validatePackedLz4RecordFields = createNativePackedLz4RecordFieldsValidator(instance);
         const decodeSortedFcBucket = createNativeSortedFcBucketDecoder(instance);
         const querySortedFcBucketExact = createNativeSortedFcBucketExactQuerier(instance);
+        const extractSortedFcKeysByLocalIds = createNativeSortedFcBucketKeyExtractor(instance);
         const decodeCompactKana = createNativeCompactKanaDecoder(instance);
         const querySortedFcColumns = createNativeSortedFcColumnsQuerier(instance);
         if (
@@ -316,6 +317,7 @@ export function loadNativeLookupChecks() {
             queryBaseExact !== null ||
             decodeSortedFcBucket !== null ||
             querySortedFcBucketExact !== null ||
+            extractSortedFcKeysByLocalIds !== null ||
             decodeCompactKana !== null ||
             querySortedFcColumns !== null
         ) {
@@ -326,6 +328,7 @@ export function loadNativeLookupChecks() {
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
                 ...(decodeSortedFcBucket !== null ? {decodeSortedFcBucket} : {}),
                 ...(querySortedFcBucketExact !== null ? {querySortedFcBucketExact} : {}),
+                ...(extractSortedFcKeysByLocalIds !== null ? {extractSortedFcKeysByLocalIds} : {}),
                 ...(decodeCompactKana !== null ? {decodeCompactKana} : {}),
                 ...(querySortedFcColumns !== null ? {querySortedFcColumns} : {}),
             });
@@ -1599,6 +1602,92 @@ export function createNativeSortedFcBucketExactQuerier(instance) {
             return {
                 matched,
                 localIds: new Uint32Array(memory.buffer.slice(outIdsPtr, outIdsPtr + queryCount * 4)),
+            };
+        } catch (_) {
+            return null;
+        }
+    };
+}
+
+/**
+ * Streaming extraction of selected keys by strictly ascending local IDs inside
+ * one front-coded sorted key bucket using a single prev_key buffer in WASM.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['extractSortedFcKeysByLocalIds']>|null}
+ */
+export function createNativeSortedFcBucketKeyExtractor(instance) {
+    const {memory, __heap_base: heapBase, extractSortedFcKeysByLocalIds} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof extractSortedFcKeysByLocalIds !== 'function'
+    ) {
+        return null;
+    }
+    const requestStart = Math.ceil(heapBase.value / 8) * 8;
+    const dataStart = Math.ceil((requestStart + 17 * 4) / 16) * 16;
+    return (params) => {
+        const {
+            fc,
+            bucketKeyCount,
+            maxKeyLen,
+            expectedFirstKey,
+            nextFirstKey,
+            sortedLocalIds,
+            skipValidation,
+        } = params;
+        const fcLen = fc.byteLength;
+        const expLen = expectedFirstKey.byteLength;
+        const hasNext = nextFirstKey !== null;
+        const nextLen = hasNext ? nextFirstKey.byteLength : 0;
+        const targetCount = sortedLocalIds.length;
+        if (bucketKeyCount <= 0 || maxKeyLen <= 0 || fcLen <= 0 || targetCount <= 0) { return null; }
+        const outBytesCap = Math.min(Math.floor(MAX_LZ4_WORK_BYTES / 2), Math.max(256, Math.min(fcLen, targetCount * maxKeyLen)));
+        let cursor = dataStart;
+        const fcPtr = cursor; cursor = align4(cursor + fcLen);
+        const expPtr = cursor; cursor = align4(cursor + expLen);
+        const nextPtr = cursor; cursor = align4(cursor + nextLen);
+        const idsPtr = cursor; cursor += targetCount * 4;
+        const outBytesPtr = cursor; cursor = align4(cursor + outBytesCap);
+        const outOffsetsPtr = cursor; cursor += (targetCount + 1) * 4;
+        const prevKeyPtr = cursor; cursor = align4(cursor + maxKeyLen);
+        if (cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
+        try {
+            const missing = cursor - memory.buffer.byteLength;
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            const buf = memory.buffer;
+            const u8 = new Uint8Array(buf);
+            u8.set(fc, fcPtr);
+            u8.set(expectedFirstKey, expPtr);
+            if (hasNext) { u8.set(nextFirstKey, nextPtr); }
+            new Uint32Array(buf, idsPtr, targetCount).set(sortedLocalIds);
+            new Uint32Array(buf, requestStart, 17).set([
+                fcPtr,
+                fcLen,
+                bucketKeyCount,
+                maxKeyLen,
+                expPtr,
+                expLen,
+                nextPtr,
+                nextLen,
+                hasNext ? 1 : 0,
+                idsPtr,
+                targetCount,
+                outBytesPtr,
+                outBytesCap,
+                outOffsetsPtr,
+                prevKeyPtr,
+                maxKeyLen,
+                skipValidation ? 1 : 0,
+            ]);
+            const written = Number(extractSortedFcKeysByLocalIds(requestStart));
+            if (written < 0) { return null; }
+            return {
+                keyBytes: new Uint8Array(memory.buffer.slice(outBytesPtr, outBytesPtr + written)),
+                offsets: new Uint32Array(memory.buffer.slice(outOffsetsPtr, outOffsetsPtr + (targetCount + 1) * 4)),
             };
         } catch (_) {
             return null;

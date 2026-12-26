@@ -1246,6 +1246,18 @@ export class DictionaryGenerationMediaStore {
         this._files = new Map();
         /** @type {Map<string, {descriptorKey: string, promise: Promise<Uint8Array>}>} */
         this._v3Indexes = new Map();
+        /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
+        this._prewarmedWorkerClientPromise = null;
+    }
+
+    /**
+     * Prewarms the dedicated OPFS I/O worker client while media validation is
+     * still running so staging avoids cold worker startup overhead.
+     */
+    prewarmImportWorker() {
+        if (this._prewarmedWorkerClientPromise !== null) { return; }
+        if (typeof Worker !== 'function' || typeof FileSystemFileHandle !== 'function') { return; }
+        this._prewarmedWorkerClientPromise = createImportIndexWorkerClient().catch(() => null);
     }
 
     /** @returns {boolean} */
@@ -1417,7 +1429,11 @@ export class DictionaryGenerationMediaStore {
         const setupPromise = Promise.resolve().then(async () => {
             if (cancelled) { return; }
             const canTryWorker = typeof Worker === 'function' && typeof FileSystemFileHandle === 'function';
-            const clientPromise = canTryWorker ? createImportIndexWorkerClient() : Promise.resolve(null);
+            const prewarmedClientPromise = this._prewarmedWorkerClientPromise;
+            this._prewarmedWorkerClientPromise = null;
+            const clientPromise = prewarmedClientPromise !== null ?
+                prewarmedClientPromise :
+                (canTryWorker ? createImportIndexWorkerClient() : Promise.resolve(null));
             let handle;
             try {
                 const directory = await this._getDirectory(true);
@@ -2350,6 +2366,15 @@ export class DictionaryGenerationMediaStore {
     async reset() {
         this._files.clear();
         this._v3Indexes.clear();
+        if (this._prewarmedWorkerClientPromise !== null) {
+            const clientPromise = this._prewarmedWorkerClientPromise;
+            this._prewarmedWorkerClientPromise = null;
+            try {
+                (await clientPromise)?.dispose();
+            } catch (_) {
+                // Ignore prewarm disposal errors during reset.
+            }
+        }
         const directory = await this._getDirectory(false);
         if (directory === null) { return; }
         const root = await this._getRoot();

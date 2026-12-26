@@ -2249,9 +2249,9 @@ export class TermContentOpfsStore {
             this._writeDrainMetrics.mergedWriteBytes += groupBytes;
             // Blob construction lets the browser assemble the write payload
             // without allocating and filling another large JavaScript buffer.
-            if (this._firstLegacySyncWriter === null || !await this._tryWriteFirstLegacySyncChunks(group, groupBytes)) {
-                await this._writeDataToActiveSegments(new Blob(group), false, expectedDetachGeneration);
-            }
+            await (this._firstLegacySyncWriter !== null ?
+                this._writeGroupToFirstLegacySyncWriter(group, groupBytes, expectedDetachGeneration) :
+                this._writeDataToActiveSegments(new Blob(group), false, expectedDetachGeneration));
             group = [];
             groupBytes = 0;
         };
@@ -2270,6 +2270,64 @@ export class TermContentOpfsStore {
             }
         }
         await flushGroup();
+    }
+
+    /**
+     * Writes a coalesced chunk group through the active sync writer, splitting
+     * cleanly at MAX_FILE_SEGMENT_BYTES so multi-segment rollovers never fall
+     * back to Blob + createWritable (.crswap copies).
+     * @param {Uint8Array[]} group
+     * @param {number} groupBytes
+     * @param {number} expectedDetachGeneration
+     * @returns {Promise<void>}
+     */
+    async _writeGroupToFirstLegacySyncWriter(group, groupBytes, expectedDetachGeneration) {
+        let pendingGroup = group;
+        let pendingBytes = groupBytes;
+        while (pendingGroup.length > 0) {
+            if (this._detachGeneration !== expectedDetachGeneration) { return; }
+            const segment = this._getActiveSegmentState();
+            if (segment === null || this._firstLegacySyncWriter === null) {
+                await this._writeDataToActiveSegments(new Blob(pendingGroup), false, expectedDetachGeneration);
+                return;
+            }
+            const remaining = MAX_FILE_SEGMENT_BYTES - segment.fileLength;
+            if (remaining <= 0) {
+                await this._rollActiveSegmentIfNeeded(1, expectedDetachGeneration);
+                continue;
+            }
+            if (pendingBytes <= remaining) {
+                if (!await this._tryWriteFirstLegacySyncChunks(pendingGroup, pendingBytes)) {
+                    await this._writeDataToActiveSegments(new Blob(pendingGroup), false, expectedDetachGeneration);
+                }
+                return;
+            }
+            /** @type {Uint8Array[]} */
+            const head = [];
+            /** @type {Uint8Array[]} */
+            const tail = [];
+            let need = remaining;
+            for (const chunk of pendingGroup) {
+                if (chunk.byteLength <= 0) { continue; }
+                if (need <= 0) {
+                    tail.push(chunk);
+                } else if (chunk.byteLength <= need) {
+                    head.push(chunk);
+                    need -= chunk.byteLength;
+                } else {
+                    head.push(chunk.subarray(0, need));
+                    tail.push(chunk.subarray(need));
+                    need = 0;
+                }
+            }
+            if (!await this._tryWriteFirstLegacySyncChunks(head, remaining)) {
+                await this._writeDataToActiveSegments(new Blob(pendingGroup), false, expectedDetachGeneration);
+                return;
+            }
+            await this._rollActiveSegmentIfNeeded(1, expectedDetachGeneration);
+            pendingGroup = tail;
+            pendingBytes -= remaining;
+        }
     }
 
     /** @returns {Promise<void>} */
