@@ -21,6 +21,7 @@ import {safePerformance} from '../core/safe-performance.js';
 import {createImportIndexWorkerClient} from './term-record-import-index-worker-client.js';
 
 const MEDIA_WORKER_PERIODIC_FLUSH_BYTES = 512 * 1024 * 1024;
+const MEDIA_WORKER_MAX_WRITE_BYTES = 16 * 1024 * 1024;
 
 const DIRECTORY = 'manabitan-dictionary-media-v1';
 const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -357,8 +358,13 @@ export function createGenerationMediaCompactIndexWriter(count, getPath) {
     if (slotCount > Math.min(MAX_ROWS, count * 1.25)) { return null; }
     const index = new Uint8Array(getGenerationMediaV4IndexBytes(slotCount));
     const view = new DataView(index.buffer);
+    const blockCount = Math.ceil(slotCount / V4_SLOTS_PER_BLOCK);
+    const slotWritten = new Uint8Array(count);
+    const blockBaseOffset = new Float64Array(blockCount).fill(-1);
+    const blockNextOffset = new Float64Array(blockCount).fill(-1);
+    const blockLastLocalSlot = new Int16Array(blockCount).fill(-1);
+    const blockDataBytes = new Uint32Array(blockCount);
     let written = 0;
-    let expectedNextOffset = 0;
     let settled = false;
     return {
         geometry() {
@@ -366,13 +372,13 @@ export function createGenerationMediaCompactIndexWriter(count, getPath) {
         },
         write(i, path, offset, length, outputLength, method, signature, webpMode = V4_MODE_RAW) {
             if (
-                settled || !Number.isInteger(i) || i !== written || i >= count ||
+                settled || !Number.isInteger(i) || i < 0 || i >= count || slotWritten[i] !== 0 ||
                 method !== 0 ||
                 (webpMode !== V4_MODE_RAW && webpMode !== V4_MODE_WEBP_VP8_EVEN && webpMode !== V4_MODE_WEBP_VP8_ODD_PAD) ||
                 !Number.isInteger(length) || length < (webpMode === V4_MODE_RAW ? 1 : 3) || length > V4_LENGTH_MASK ||
                 outputLength !== length + (webpMode === V4_MODE_WEBP_VP8_EVEN ? 23 : (webpMode === V4_MODE_WEBP_VP8_ODD_PAD ? 24 : 0)) ||
                 !Number.isInteger(signature) || signature < 0 || signature > 0xffffffff ||
-                offset !== expectedNextOffset || offset + length > MAX_DATA_BYTES ||
+                !Number.isSafeInteger(offset) || offset < 0 || offset > 0xffffffff || offset + length > MAX_DATA_BYTES ||
                 typeof path !== 'string' || getPathId(path, prefix, suffix) !== ids[i]
             ) {
                 settled = true;
@@ -381,10 +387,24 @@ export function createGenerationMediaCompactIndexWriter(count, getPath) {
             const slot = ids[i] - firstId;
             const blockIndex = slot >>> 6;
             const localSlot = slot & 63;
+            if (blockBaseOffset[blockIndex] < 0) {
+                blockBaseOffset[blockIndex] = offset;
+                blockNextOffset[blockIndex] = offset + length;
+                blockLastLocalSlot[blockIndex] = localSlot;
+                blockDataBytes[blockIndex] = length;
+            } else {
+                if (localSlot <= blockLastLocalSlot[blockIndex] || offset !== blockNextOffset[blockIndex]) {
+                    settled = true;
+                    return false;
+                }
+                blockNextOffset[blockIndex] = offset + length;
+                blockLastLocalSlot[blockIndex] = localSlot;
+                blockDataBytes[blockIndex] += length;
+            }
             const row = (blockIndex * V4_BLOCK_STRIDE_BYTES) + V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
             view.setUint16(row, (webpMode << 14) | length, true);
             view.setUint32(row + 2, signature, true);
-            expectedNextOffset = offset + length;
+            slotWritten[i] = 1;
             ++written;
             return true;
         },
@@ -394,33 +414,39 @@ export function createGenerationMediaCompactIndexWriter(count, getPath) {
             if (
                 written !== count ||
                 !Number.isSafeInteger(dataBytes) ||
-                dataBytes !== expectedNextOffset ||
                 dataBytes <= 0 ||
                 dataBytes > MAX_DATA_BYTES
             ) {
                 return null;
             }
-            const blockCount = Math.ceil(slotCount / V4_SLOTS_PER_BLOCK);
-            let runningOffset = 0;
+            /** @type {number[]} */
+            const nonEmptyBlocks = [];
+            for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+                const base = blockBaseOffset[blockIndex];
+                if (base < 0) { continue; }
+                if (base + blockDataBytes[blockIndex] > dataBytes) { return null; }
+                nonEmptyBlocks.push(blockIndex);
+            }
+            nonEmptyBlocks.sort((a, b) => blockBaseOffset[a] - blockBaseOffset[b]);
+            let cursor = 0;
+            for (const blockIndex of nonEmptyBlocks) {
+                if (blockBaseOffset[blockIndex] !== cursor) { return null; }
+                cursor += blockDataBytes[blockIndex];
+            }
+            if (cursor !== dataBytes) { return null; }
             for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
                 const blockByteStart = blockIndex * V4_BLOCK_STRIDE_BYTES;
                 const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
                 const blockFirstId = firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
-                view.setUint32(blockByteStart, runningOffset, true);
+                const base = blockBaseOffset[blockIndex] >= 0 ? blockBaseOffset[blockIndex] : 0;
+                view.setUint32(blockByteStart, base, true);
                 view.setUint32(blockByteStart + 4, 0, true);
-                let blockDataBytes = 0;
-                for (let localSlot = 0; localSlot < blockSlots; ++localSlot) {
-                    const row = blockByteStart + V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
-                    blockDataBytes += view.getUint16(row, true) & V4_LENGTH_MASK;
-                }
-                runningOffset += blockDataBytes;
                 view.setUint32(
                     blockByteStart + 8,
                     computeGenerationMediaV4BlockCrc(index, blockByteStart, blockFirstId, blockSlots),
                     true,
                 );
             }
-            if (runningOffset !== dataBytes) { return null; }
             return {index, descriptor: {version: 4, prefix, suffix, firstId, slotCount, count, dataBytes}};
         },
     };
@@ -1159,6 +1185,9 @@ export class DictionaryGenerationMediaStore {
             }
         };
         let setupDone = false;
+        /** @type {{handle: FileSystemFileHandle|null}} */
+        const openedHandleState = {handle: null};
+        let workerCursor = 0;
         const setupPromise = Promise.resolve().then(async () => {
             if (cancelled) { return; }
             const canTryWorker = typeof Worker === 'function' && typeof FileSystemFileHandle === 'function';
@@ -1174,6 +1203,7 @@ export class DictionaryGenerationMediaStore {
                     throw new Error('Dictionary media requires OPFS');
                 }
                 handle = await directory.getFileHandle(generationId + '.bin', {create: true});
+                openedHandleState.handle = handle;
             } catch (error) {
                 (await clientPromise)?.dispose();
                 throw error;
@@ -1193,7 +1223,7 @@ export class DictionaryGenerationMediaStore {
                 typeof handle.createSyncAccessHandle === 'function'
             ) {
                 workerClient = client;
-                const opened = await client.open(handle, MEDIA_WORKER_PERIODIC_FLUSH_BYTES);
+                const opened = await client.open(handle, MEDIA_WORKER_PERIODIC_FLUSH_BYTES, MEDIA_WORKER_MAX_WRITE_BYTES);
                 if (opened !== null) {
                     if (cancelled) {
                         closed = true;
@@ -1281,8 +1311,13 @@ export class DictionaryGenerationMediaStore {
                 truncPromise = writer.truncate(desiredEnd);
                 void truncPromise.catch(() => {});
             }
-            const seekPromise = writer.seek(payloadOffset + offset);
-            void seekPromise.catch(() => {});
+            const targetPosition = payloadOffset + offset;
+            /** @type {Promise<void>|null} */
+            let seekPromise = null;
+            if (targetPosition !== workerCursor) {
+                seekPromise = writer.seek(targetPosition);
+                void seekPromise.catch(() => {});
+            }
             const buffer = bytes.buffer instanceof ArrayBuffer ?
                 /** @type {ArrayBuffer & {resizable?: boolean, detached?: boolean}} */ (bytes.buffer) :
                 null;
@@ -1295,11 +1330,12 @@ export class DictionaryGenerationMediaStore {
             ) ?
                 bytes :
                 Uint8Array.from(bytes);
-            const writePromise = writer.writeOwnedChunks([owned]);
+            const writePromise = writer.writeOwnedChunks([owned], false);
+            workerCursor = payloadOffset + end;
             void writePromise.catch(() => {});
             const completion = (async () => {
                 if (truncPromise !== null) { await truncPromise; }
-                await seekPromise;
+                if (seekPromise !== null) { await seekPromise; }
                 await writePromise;
                 metrics.payloadWriteMs += safePerformance.now() - start;
             })();
@@ -1417,13 +1453,14 @@ export class DictionaryGenerationMediaStore {
                             truncPromise = writer.truncate(desiredEnd);
                             void truncPromise.catch(() => {});
                         }
+                        workerCursor = -1;
                         const completed = await streamBlobSlices(
                             /** @type {Blob} */ (data),
                             () => cancelled || closed || workerWriter !== writer,
                             async (chunk, sliceOffset) => {
                                 const seekPromise = writer.seek(payloadOffset + offset + sliceOffset);
                                 void seekPromise.catch(() => {});
-                                await writer.writeOwnedChunks([chunk]);
+                                await writer.writeOwnedChunks([chunk], false);
                                 await seekPromise;
                             },
                         );
@@ -1529,9 +1566,12 @@ export class DictionaryGenerationMediaStore {
                     metrics.closeMs = safePerformance.now() - t;
                     closed = true;
                 }
-                const directory = await this._getDirectory(false);
-                if (directory === null) { throw new Error('Missing generation media directory'); }
-                const handle = await directory.getFileHandle(generationId + '.bin');
+                let handle = openedHandleState.handle;
+                if (handle === null) {
+                    const directory = await this._getDirectory(false);
+                    if (directory === null) { throw new Error('Missing generation media directory'); }
+                    handle = await directory.getFileHandle(generationId + '.bin');
+                }
                 let t = safePerformance.now();
                 const file = await handle.getFile();
                 metrics.fileSnapshotMs = safePerformance.now() - t;

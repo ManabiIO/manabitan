@@ -51,10 +51,12 @@ async function handleRequest(value) {
             opening.add(writerId);
             try {
                 const periodicFlushBytes = typeof data.periodicFlushBytes === 'number' ? data.periodicFlushBytes : void 0;
+                const maxWriteBytes = typeof data.maxWriteBytes === 'number' ? data.maxWriteBytes : void 0;
                 const writer = await openSyncImportIndexWriter(
                     /** @type {Parameters<typeof openSyncImportIndexWriter>[0]} */ (data.fileHandle),
                     true,
                     periodicFlushBytes,
+                    maxWriteBytes,
                 );
                 if (writer === null) {
                     result = 'unsupported';
