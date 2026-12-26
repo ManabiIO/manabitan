@@ -57,6 +57,18 @@ export const ZSTD_DECODER_WARMUP_FRAME = new Uint8Array([
     0xef, 0x1a, 0xf8, 0x06, 0xd0, 0x57, 0x65, 0xac, 0x51, 0x05,
 ]);
 
+// Valid 83-byte Zstd RLE frame decompressing to 2,097,152 zero bytes so the
+// coordinator and decode workers pre-grow their retained 2 MiB decode buffer
+// during idle settle instead of reallocating on the first lookup.
+export const ZSTD_DECODER_PREGROW_FRAME = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x48, 0x00, 0x00, 0x20, 0x00, 0x54, 0x00, 0x00, 0x10, 0x00, 0x00,
+    0x01, 0x00, 0xfb, 0xff, 0x39, 0xc0, 0x02, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02,
+    0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02,
+    0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02,
+    0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x03,
+    0x00, 0x10, 0x00,
+]);
+
 // Minimal jmdict-dictionary-compressed frame (56 B) used during decoder
 // initialization and route prewarm so ZSTD_createDDict and
 // ZSTD_decompress_usingDDict compile ahead of timed first lookup.
@@ -826,10 +838,8 @@ async function initializeCodec(assets, forceInitializeDecoder = false, initializ
                 // and grow the retained 2 MiB decode buffer during idle settle.
                 const enveloped = wrapCompressedTermContentBlock(ZSTD_DECODER_WARMUP_FRAME);
                 decompressTermContentZstd(ZSTD_DECODER_WARMUP_FRAME, null, {maxOutputSize: 4096});
-                decompressEnvelopedTermContentZstd(enveloped, null, {
-                    defaultHeapSize: 2 * 1024 * 1024,
-                    maxOutputSize: 2 * 1024 * 1024,
-                });
+                decompressEnvelopedTermContentZstd(enveloped, null, {maxOutputSize: 4096});
+                decompressTermContentZstd(ZSTD_DECODER_PREGROW_FRAME, null, {maxOutputSize: 2 * 1024 * 1024});
                 if (jmdictDict !== null) {
                     const envelopedJmdict = wrapCompressedTermContentBlock(ZSTD_JMDICT_DECODER_WARMUP_FRAME);
                     decompressEnvelopedTermContentZstd(envelopedJmdict, 'jmdict', {maxOutputSize: 4096});

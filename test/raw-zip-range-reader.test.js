@@ -1568,5 +1568,23 @@ describe('bounded large ZIP entry reads', () => {
         const trackedArchive = new TrackedBlob(pad64MiB);
         const trackedPlan = makePipeline(trackedArchive, trackedLargeFiles).createCompressedImportRunPlan(0);
         expect(trackedPlan?.directBlobSource).toBeUndefined();
+
+        // 5. Large native Blob (>= 64 MiB) with VNDB-shaped banks (>= 16 MiB total, >= 64 KiB/bank avg) -> attached.
+        const vndbBankSize = 128 * 1024;
+        const vndbBankCount = 128; // 16 MiB total
+        const vndbFiles = Array.from({length: vndbBankCount}, (_, i) => ({
+            filename: `term_bank_${i + 1}.json`,
+            rawFilename: name,
+            offset: i * (vndbBankSize + 64),
+            compressionMethod: /** @type {0|8} */ (8),
+            compressedSize: vndbBankSize,
+            uncompressedSize: vndbBankSize * 4,
+            signature: 0x12345678,
+            getData: () => {},
+        }));
+        const vndbArchive = new Blob(pad64MiB);
+        const vndbPlan = makePipeline(vndbArchive, vndbFiles).createCompressedImportRunPlan(0);
+        expect(vndbPlan?.directBlobSource?.archive).toBe(vndbArchive);
+        expect(vndbPlan?.directBlobSource?.entries).toHaveLength(vndbBankCount);
     });
 });

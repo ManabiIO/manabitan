@@ -2388,6 +2388,143 @@ int32_t querySortedFcBucketExact(const QuerySortedFcBucketExactRequest* req) {
 }
 
 typedef struct {
+    uint32_t fc;
+    uint32_t fc_len;
+    uint32_t bucket_key_count;
+    uint32_t max_key_len;
+    uint32_t expected_first_key;
+    uint32_t expected_first_key_len;
+    uint32_t next_first_key;
+    uint32_t next_first_key_len;
+    uint32_t has_next_bucket;
+    uint32_t target_local_ids;
+    uint32_t target_count;
+    uint32_t out_bytes;
+    uint32_t out_bytes_cap;
+    uint32_t out_offsets;
+    uint32_t prev_key_buf;
+    uint32_t prev_key_cap;
+    uint32_t skip_validation;
+} ExtractSortedFcKeysRequest;
+
+_Static_assert(sizeof(ExtractSortedFcKeysRequest) == 17 * sizeof(uint32_t), "ExtractSortedFcKeysRequest ABI");
+
+/* Streaming extraction of specific keys by strictly ascending local IDs inside
+ * one front-coded sorted key bucket using only a single prev_key buffer.
+ * Returns total bytes written (>= 0), -2 if out_bytes_cap is exceeded, or -1 on
+ * malformed input. */
+int32_t extractSortedFcKeysByLocalIds(const ExtractSortedFcKeysRequest* req) {
+    const uint8_t* const fc = (const uint8_t*)(uintptr_t)req->fc;
+    const uint32_t fc_len = req->fc_len;
+    const uint32_t bucket_key_count = req->bucket_key_count;
+    const uint32_t max_key_len = req->max_key_len;
+    const uint8_t* const expected_first_key = (const uint8_t*)(uintptr_t)req->expected_first_key;
+    const uint32_t expected_first_key_len = req->expected_first_key_len;
+    const uint8_t* const next_first_key = (const uint8_t*)(uintptr_t)req->next_first_key;
+    const uint32_t next_first_key_len = req->next_first_key_len;
+    const uint32_t has_next_bucket = req->has_next_bucket;
+    const uint32_t* const target_local_ids = (const uint32_t*)(uintptr_t)req->target_local_ids;
+    const uint32_t target_count = req->target_count;
+    uint8_t* const out_bytes = (uint8_t*)(uintptr_t)req->out_bytes;
+    const uint32_t out_bytes_cap = req->out_bytes_cap;
+    uint32_t* const out_offsets = (uint32_t*)(uintptr_t)req->out_offsets;
+    uint8_t* const prev_key = (uint8_t*)(uintptr_t)req->prev_key_buf;
+    const uint32_t prev_key_cap = req->prev_key_cap;
+    const int skip_validation = req->skip_validation != 0u;
+
+    if (bucket_key_count == 0u || max_key_len == 0u || target_count == 0u || max_key_len > prev_key_cap) {
+        return -1;
+    }
+    for (uint32_t t = 0u; t < target_count; ++t) {
+        if (target_local_ids[t] >= bucket_key_count) { return -1; }
+        if (t > 0u && target_local_ids[t] <= target_local_ids[t - 1u]) { return -1; }
+    }
+
+    uint32_t t_idx = 0u;
+    uint32_t out_pos = 0u;
+    uint32_t fc_pos = 0u;
+    uint32_t prev_len = 0u;
+    for (uint32_t i = 0u; i < bucket_key_count; ++i) {
+        if (fc_pos >= fc_len) { return -1; }
+        const uint32_t shared = fc[fc_pos++];
+        if (i == 0u ? shared != 0u : shared > prev_len) { return -1; }
+        uint32_t suffix_len = 0u;
+        uint32_t shift = 0u;
+        for (;;) {
+            if (fc_pos >= fc_len || shift > 21u) { return -1; }
+            const uint32_t byte = fc[fc_pos++];
+            suffix_len |= (byte & 0x7fu) << shift;
+            if ((byte & 0x80u) == 0u) { break; }
+            shift += 7u;
+        }
+        const uint32_t key_len = shared + suffix_len;
+        if (key_len < shared || key_len == 0u || key_len > max_key_len || suffix_len > fc_len - fc_pos) {
+            return -1;
+        }
+        if (i == 0u) {
+            if (suffix_len > 0u) {
+                fc_copy_bytes(prev_key, fc + fc_pos, suffix_len);
+                fc_pos += suffix_len;
+            }
+            if (
+                key_len != expected_first_key_len ||
+                fc_compare_bytes(prev_key, key_len, expected_first_key, expected_first_key_len) != 0
+            ) {
+                return -1;
+            }
+            prev_len = key_len;
+        } else {
+            if (!skip_validation) {
+                if (suffix_len == 0u) { return -1; }
+                if (shared == 255u) {
+                    const uint32_t cmp_len = prev_len < key_len ? prev_len : key_len;
+                    uint32_t d = 255u;
+                    int ok = 0;
+                    while (d < cmp_len) {
+                        const uint8_t nb = fc[fc_pos + (d - 255u)];
+                        if (nb != prev_key[d]) {
+                            ok = nb > prev_key[d];
+                            break;
+                        }
+                        ++d;
+                    }
+                    if (d == cmp_len) { ok = key_len > prev_len; }
+                    if (!ok) { return -1; }
+                } else if (shared != prev_len && fc[fc_pos] <= prev_key[shared]) {
+                    return -1;
+                }
+            }
+            if (suffix_len > 0u) {
+                fc_copy_bytes(prev_key + shared, fc + fc_pos, suffix_len);
+                fc_pos += suffix_len;
+            }
+            prev_len = key_len;
+        }
+        if (t_idx < target_count && i == target_local_ids[t_idx]) {
+            if (out_pos > out_bytes_cap || key_len > out_bytes_cap - out_pos) { return -2; }
+            out_offsets[t_idx] = out_pos;
+            fc_copy_bytes(out_bytes + out_pos, prev_key, key_len);
+            out_pos += key_len;
+            ++t_idx;
+            if (t_idx == target_count && skip_validation) {
+                if (out_pos > 0x7fffffffu) { return -2; }
+                out_offsets[target_count] = out_pos;
+                return (int32_t)out_pos;
+            }
+        }
+    }
+    if (fc_pos != fc_len) { return -1; }
+    if (has_next_bucket != 0u) {
+        if (fc_compare_bytes(prev_key, prev_len, next_first_key, next_first_key_len) >= 0) {
+            return -1;
+        }
+    }
+    if (t_idx != target_count || out_pos > 0x7fffffffu) { return -1; }
+    out_offsets[target_count] = out_pos;
+    return (int32_t)out_pos;
+}
+
+typedef struct {
     uint32_t cols_buf;
     uint32_t cols_len;
     uint32_t row_count;

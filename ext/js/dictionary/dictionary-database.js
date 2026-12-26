@@ -8403,6 +8403,13 @@ db.selectObjects(`
     }
 
     /**
+     * Prewarms the generation media OPFS I/O worker while media validation runs.
+     */
+    prewarmGenerationMediaImportWorker() {
+        this._generationMediaStore?.prewarmImportWorker();
+    }
+
+    /**
      * Register the readonly worker's verified Blob under the live journal.
      * The returned owner only seals or discards this exact staged operation.
      * @param {Blob} blob

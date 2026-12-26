@@ -1657,6 +1657,50 @@ describe('compact v9 persisted term lookup index', () => {
                 skipValidation: false,
             });
             expect(badBoundary).toBeNull();
+
+            // Test streaming extractSortedFcKeysByLocalIds.
+            const {createNativeSortedFcBucketKeyExtractor} = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+            const extractSortedFcKeysByLocalIds = createNativeSortedFcBucketKeyExtractor(vInst);
+            expect(extractSortedFcKeysByLocalIds).not.toBeNull();
+            const extracted = extractSortedFcKeysByLocalIds?.({
+                fc,
+                bucketKeyCount: keys.length,
+                maxKeyLen: 64,
+                expectedFirstKey: keys[0],
+                nextFirstKey: enc.encode('zeta'),
+                sortedLocalIds: [1, 4],
+                skipValidation: false,
+            });
+            expect(extracted).not.toBeNull();
+            const dec = new TextDecoder();
+            const extractedStrings = [0, 1].map((t) => dec.decode(extracted?.keyBytes.subarray(extracted.offsets[t], extracted.offsets[t + 1])));
+            expect(extractedStrings).toStrictEqual([dec.decode(keys[1]), dec.decode(keys[4])]);
+
+            // Early-stop with skipValidation=true ignores trailing corruption after target_local_ids.
+            const corruptTail = new Uint8Array(fc);
+            corruptTail[corruptTail.byteLength - 5] = 0x61; // 'gamma' -> 'aamma' (< 'delta')
+            const earlyRes = extractSortedFcKeysByLocalIds?.({
+                fc: corruptTail,
+                bucketKeyCount: keys.length,
+                maxKeyLen: 64,
+                expectedFirstKey: keys[0],
+                nextFirstKey: null,
+                sortedLocalIds: [0, 2],
+                skipValidation: true,
+            });
+            expect(earlyRes).not.toBeNull();
+            expect([0, 1].map((t) => dec.decode(earlyRes?.keyBytes.subarray(earlyRes.offsets[t], earlyRes.offsets[t + 1])))).toStrictEqual([dec.decode(keys[0]), dec.decode(keys[2])]);
+
+            // Strict validation rejects the same corrupted tail.
+            expect(extractSortedFcKeysByLocalIds?.({
+                fc: corruptTail,
+                bucketKeyCount: keys.length,
+                maxKeyLen: 64,
+                expectedFirstKey: keys[0],
+                nextFirstKey: null,
+                sortedLocalIds: [0, 2],
+                skipValidation: false,
+            })).toBeNull();
         } finally {
             registerNativeLookupIndexAccelerators(null);
         }

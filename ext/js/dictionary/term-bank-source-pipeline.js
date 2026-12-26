@@ -45,6 +45,8 @@ const ORDERED_TERM_WINDOW_HIGH_CAPABILITY_MAX_IN_FLIGHT = 8;
 const ORDERED_TERM_WINDOW_LOW_CAPABILITY_MAX_IN_FLIGHT = 2;
 const WORKER_DIRECT_BLOB_MIN_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const WORKER_DIRECT_BLOB_MIN_AVG_BANK_BYTES = 512 * 1024;
+const WORKER_DIRECT_BLOB_MIN_TOTAL_COMPRESSED_BYTES = 16 * 1024 * 1024;
+const WORKER_DIRECT_BLOB_MIN_COALESCED_AVG_BANK_BYTES = 64 * 1024;
 
 /** @returns {boolean} */
 function isLowCapabilityHost() {
@@ -1679,7 +1681,13 @@ export class TermBankSourcePipeline {
             directEntries !== null &&
             this._directArchive !== null &&
             this._directArchive.size >= WORKER_DIRECT_BLOB_MIN_ARCHIVE_BYTES &&
-            compressedBytes >= files.length * WORKER_DIRECT_BLOB_MIN_AVG_BANK_BYTES
+            (
+                compressedBytes >= files.length * WORKER_DIRECT_BLOB_MIN_AVG_BANK_BYTES ||
+                (
+                    compressedBytes >= WORKER_DIRECT_BLOB_MIN_TOTAL_COMPRESSED_BYTES &&
+                    compressedBytes >= files.length * WORKER_DIRECT_BLOB_MIN_COALESCED_AVG_BANK_BYTES
+                )
+            )
         ) {
             return {
                 files,

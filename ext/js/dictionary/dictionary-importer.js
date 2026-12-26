@@ -1797,6 +1797,7 @@ export class DictionaryImporter {
                                 prepareLookupRoute: this._prepareExactLookupRoute,
                                 omitPreparedPlanStrings: this._prepareExactLookupRoute,
                                 precompressTermContentBlocks: true,
+                                onWorkersDraining: () => { sourceMediaPreparation?.boost?.(); },
                                 ...(prestartPlan.directBlobSource ? {directBlobSource: prestartPlan.directBlobSource} : {}),
                                 maxPendingChunks: 2,
                             },
@@ -1848,6 +1849,9 @@ export class DictionaryImporter {
                         canWriteGenerationMediaEarly,
                         getCompiledTermBankWasmModule(),
                     );
+                    if (sourceMediaPreparation !== null && canWriteGenerationMediaEarly) {
+                        dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
+                    }
                 }
             } catch (error) {
                 sourceMediaPreparation?.cancel();
@@ -2136,6 +2140,9 @@ export class DictionaryImporter {
                     canWriteGenerationMedia,
                 );
                 if (sourceMediaPreparation !== null) {
+                    if (canWriteGenerationMedia) {
+                        dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
+                    }
                     stagedSourceMedia.preparation = sourceMediaPreparation.result.then((prepared) => {
                         if (!canWriteGenerationMedia || prepared === null || prepared.kind === 'external' || prepared.blob === null || !acceptMediaPrefetch || this._isCancelled()) { return prepared; }
                         try {
@@ -3099,6 +3106,7 @@ export class DictionaryImporter {
                             () => dictionaryDatabase.canUseGroupLocalPrecompressedContent?.() === true,
                             flushPrefetchedTagBankWhileParsing,
                             canDeferProjectedMedia,
+                            sourceMediaPreparation !== null ? () => { sourceMediaPreparation?.boost?.(); } : null,
                         );
                         termBankSourcePipeline.releaseBatch(sourceTermFileBatch);
                         lastFastTermBankReadProfile = this._lastFastTermBankReadProfile ?? null;
@@ -6217,9 +6225,10 @@ export class DictionaryImporter {
      * @param {(() => boolean)|null} [shouldPrecompressTermContent]
      * @param {(() => Promise<void>|void)|null} [onPipelineStarted]
      * @param {boolean} [deferProjectedMedia]
+     * @param {(() => void)|null} [onWorkersDraining]
      * @returns {Promise<{termList: import('dictionary-database').DatabaseTermEntry[], requirements: import('dictionary-importer').ImportRequirement[]|null}>}
      */
-    async _readTermBankFileFast(termFile, version, dictionaryTitle, prefixWildcardsSupported, useMediaPipeline, enableTermEntryContentDedup, termContentStorageMode, onChunk = void 0, preloadedBytes = null, wasmRowChunkSizeOverride = null, allowNativeImageProjection = false, shouldPrecompressTermContent = null, onPipelineStarted = null, deferProjectedMedia = false) {
+    async _readTermBankFileFast(termFile, version, dictionaryTitle, prefixWildcardsSupported, useMediaPipeline, enableTermEntryContentDedup, termContentStorageMode, onChunk = void 0, preloadedBytes = null, wasmRowChunkSizeOverride = null, allowNativeImageProjection = false, shouldPrecompressTermContent = null, onPipelineStarted = null, deferProjectedMedia = false, onWorkersDraining = null) {
         this._lastFastTermBankReadProfile = null;
         /** @type {import('./term-bank-source-pipeline.js').DeferredTermBankSourceBatch|null} */
         let deferredSourceBatch = null;
@@ -6632,6 +6641,7 @@ export class DictionaryImporter {
                 ),
                 ...(typeof shouldPrecompressTermContent === 'function' ? {shouldPrecompressTermContent} : {}),
                 ...(typeof onPipelineStarted === 'function' ? {onPipelineStarted} : {}),
+                ...(typeof onWorkersDraining === 'function' ? {onWorkersDraining} : {}),
                 ...(lazySourceBatch?.compressed === true && lazySourceBatch.directBlobSource ? {directBlobSource: lazySourceBatch.directBlobSource} : {}),
                 maxPendingChunks: useDirectArtifactChunkImport ? 2 : 1,
             };

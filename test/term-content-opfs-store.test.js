@@ -2225,6 +2225,103 @@ describe('TermContentOpfsStore', () => {
         expect(createWritableCalls).toBe(0);
     });
 
+    test('multi-chunk group crossing segment boundary splits cleanly across sync writers without createWritable', async () => {
+        const store = new TermContentOpfsStore();
+        const seg0Limit = 128 * 1024 * 1024;
+        const seg0Initial = seg0Limit - 16;
+        /** @type {Uint8Array[]} */
+        const seg0Bytes = [];
+        /** @type {Uint8Array[]} */
+        const seg1Bytes = [];
+        let seg0Position = seg0Initial;
+        let seg1Position = 0;
+        let createWritableCalls = 0;
+        const seg0Handle = {
+            createWritable: vi.fn(async () => {
+                ++createWritableCalls;
+                throw new Error('Unexpected createWritable fallback on segment 0');
+            }),
+        };
+        const seg1Handle = {
+            getFile: async () => ({size: 0}),
+            createSyncAccessHandle: async () => ({
+                getSize: () => seg1Position,
+                write: (/** @type {Uint8Array} */ buf, /** @type {{at?: number}} */ opts) => {
+                    expect(opts?.at).toBe(seg1Position);
+                    seg1Bytes.push(Uint8Array.from(buf));
+                    seg1Position += buf.byteLength;
+                    return buf.byteLength;
+                },
+                flush: () => {},
+                close: () => {},
+            }),
+            createWritable: vi.fn(async () => {
+                ++createWritableCalls;
+                throw new Error('Unexpected createWritable fallback on segment 1');
+            }),
+        };
+        const reservation = {
+            access: {close: () => {}},
+            writer: /** @type {unknown} */ (null),
+            fileHandle: seg0Handle,
+            active: true,
+            released: false,
+            releaseError: null,
+        };
+        reservation.writer = {
+            get position() { return seg0Position; },
+            async writeChunks(/** @type {Uint8Array[]} */ chunks) {
+                for (const c of chunks) {
+                    seg0Bytes.push(Uint8Array.from(c));
+                    seg0Position += c.byteLength;
+                }
+            },
+            async close() { reservation.released = true; },
+            async abort() { reservation.released = true; },
+        };
+        Reflect.set(store, '_importSessionActive', true);
+        Reflect.set(store, '_segmentStates', [{
+            index: 0,
+            fileName: 'manabitan-term-content.bin',
+            fileHandle: seg0Handle,
+            fileLength: seg0Initial,
+            startOffset: 0,
+            readFile: null,
+        }]);
+        Reflect.set(store, '_activeSegmentIndex', 0);
+        Reflect.set(store, '_length', seg0Initial);
+        Reflect.set(store, '_firstLegacySyncWriter', reservation);
+        Reflect.set(store, '_getStorageDirectory', async () => ({
+            getFileHandle: async () => seg1Handle,
+        }));
+        const c0 = new Uint8Array(10).fill(0x11);
+        const c1 = new Uint8Array(12).fill(0x22);
+        const c2 = new Uint8Array(8).fill(0x33);
+        const detachGen = /** @type {number} */ (Reflect.get(store, '_detachGeneration'));
+        await /** @type {{_writeGroupToFirstLegacySyncWriter: (group: Uint8Array[], groupBytes: number, expectedDetachGeneration: number) => Promise<void>}} */ (/** @type {unknown} */ (store))._writeGroupToFirstLegacySyncWriter([c0, c1, c2], 30, detachGen);
+        let len0 = 0;
+        for (const b of seg0Bytes) { len0 += b.byteLength; }
+        const joined0 = new Uint8Array(len0);
+        let off0 = 0;
+        for (const b of seg0Bytes) {
+            joined0.set(b, off0);
+            off0 += b.byteLength;
+        }
+        let len1 = 0;
+        for (const b of seg1Bytes) { len1 += b.byteLength; }
+        const joined1 = new Uint8Array(len1);
+        let off1 = 0;
+        for (const b of seg1Bytes) {
+            joined1.set(b, off1);
+            off1 += b.byteLength;
+        }
+        expect(joined0.byteLength).toBe(16);
+        expect(joined1.byteLength).toBe(14);
+        expect([...joined0]).toEqual([...c0, ...c1.subarray(0, 6)]);
+        expect([...joined1]).toEqual([...c1.subarray(6), ...c2]);
+        expect(createWritableCalls).toBe(0);
+    });
+
     test('_runMutationExclusive awaits and closes in-flight direct read handle opens and blocks concurrent direct sessions', async () => {
         const store = new TermContentOpfsStore();
         const openGate = deferPromise();
