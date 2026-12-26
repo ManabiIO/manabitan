@@ -990,7 +990,7 @@ describe('compression experiment admission', () => {
 })
 
 describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
-    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 6 keys / level 3 cols', async () => {
+    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 3 keys / level 1 cols', async () => {
         const wasmBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url))
         const module = await WebAssembly.compile(wasmBytes)
         const instance = await WebAssembly.instantiate(module, {env: {}})
@@ -1058,7 +1058,7 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         ])
 
         // Uniform-sequence SORTED_FC with high shared-prefix ratio compresses
-        // key buckets at Zstd level 6 and delta columns at level 3.
+        // key buckets at Zstd level 3 and delta columns at level 1.
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
@@ -1102,8 +1102,8 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         )
         expect(preparedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels[0]).toBe(6)
-        expect(seenLevels.at(-1)).toBe(3)
+        expect(seenLevels[0]).toBe(3)
+        expect(seenLevels.at(-1)).toBe(1)
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)

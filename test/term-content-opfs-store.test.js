@@ -20,6 +20,8 @@ import {afterEach, describe, expect, test, vi} from 'vitest';
 import {deferPromise} from '../ext/js/core/utilities.js';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {TermContentIntegrityError, TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
+import {TermContentBlockStore} from '../ext/js/dictionary/term-content-block-store.js';
+import {TERM_CONTENT_BLOCK_ENVELOPE_MAGIC} from '../ext/js/dictionary/term-content-block-envelope.js';
 
 /** @typedef {FileSystemDirectoryHandle & {entries: () => AsyncIterableIterator<[string, FileSystemFileHandle]>}} MutableDirectory */
 
@@ -2562,5 +2564,170 @@ describe('TermContentOpfsStore', () => {
         expect(terminated).toBe(1);
         expect(storageBytes.subarray(0, 7)).toStrictEqual(Uint8Array.of(10, 20, 30, 40, 50, 60, 70));
         expect(storageBytes.subarray(7)).toStrictEqual(blobBytes);
+    });
+
+    /**
+     * @returns {{sentBatches: Uint8Array[][], getStorageBytes: () => Uint8Array, restore: () => void}}
+     */
+    function setupDetachingOpfsWorkerEnv() {
+        /** @type {Uint8Array[][]} */
+        const sentBatches = [];
+        let storageBytes = new Uint8Array(0);
+        const origCreateWorker = globalThis.Worker;
+        class FakeWorker extends EventTarget {
+            constructor() {
+                super();
+                this._messages = 0;
+                queueMicrotask(() => {
+                    this.dispatchEvent(new MessageEvent('message', {data: {type: 'ready'}}));
+                });
+            }
+
+            /**
+             * @param {{id: number, writerId: number, action: string, chunks?: Uint8Array[]}} data
+             * @param {Transferable[]} [transfer]
+             */
+            postMessage(data, transfer) {
+                ++this._messages;
+                const transferred = Array.isArray(transfer) ? transfer : [];
+                const clonedChunks = data.action === 'writeChunks' && Array.isArray(data.chunks) ?
+                    data.chunks.map((chunk) => ({ref: chunk, copy: Uint8Array.from(chunk)})) :
+                    [];
+                for (const item of transferred) {
+                    if (item instanceof ArrayBuffer) {
+                        structuredClone(item, {transfer: [item]});
+                    }
+                }
+                queueMicrotask(() => {
+                    if (data.action === 'openStrictEmpty') {
+                        this.dispatchEvent(new MessageEvent('message', {data: {id: data.id, result: 'opened'}}));
+                        return;
+                    }
+                    if (data.action === 'writeChunks') {
+                        sentBatches.push(clonedChunks.map((entry) => entry.ref));
+                        for (const entry of clonedChunks) {
+                            const grown = new Uint8Array(storageBytes.byteLength + entry.copy.byteLength);
+                            grown.set(storageBytes);
+                            grown.set(entry.copy, storageBytes.byteLength);
+                            storageBytes = grown;
+                        }
+                    }
+                    this.dispatchEvent(new MessageEvent('message', {data: {id: data.id, result: void 0}}));
+                });
+            }
+
+            terminate() {}
+        }
+        vi.stubGlobal('Worker', FakeWorker);
+        const fileHandle = {
+            kind: 'file',
+            name: 'manabitan-term-content.bin',
+            getFile: async () => new File([storageBytes], 'manabitan-term-content.bin'),
+            createWritable: async () => ({write: async () => {}, close: async () => {}, abort: async () => {}}),
+            createSyncAccessHandle: async () => ({write: () => 0, flush: () => {}, close: () => {}, getSize: () => 0, truncate: () => {}}),
+        };
+        const root = /** @type {FileSystemDirectoryHandle} */ (/** @type {unknown} */ ({
+            getFileHandle: async () => fileHandle,
+            async *entries() { yield ['manabitan-term-content.bin', fileHandle]; },
+            removeEntry: async () => {},
+        }));
+        vi.stubGlobal('navigator', {storage: {getDirectory: vi.fn(async () => root)}});
+        return {
+            sentBatches,
+            getStorageBytes: () => storageBytes,
+            restore: () => {
+                vi.stubGlobal('Worker', origCreateWorker);
+            },
+        };
+    }
+
+    test('omitOverlay alone keeps caller buffers attached while transferOwnedChunks transfers owned chunks even when mixed', async () => {
+        const env = setupDetachingOpfsWorkerEnv();
+        try {
+            const store = new TermContentOpfsStore();
+            await store.prepare();
+            const checkpoint = await store.createImportCheckpoint();
+            expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+            store.setQueueImportWritesEnabled(false);
+            await store.beginImportSession(checkpoint);
+
+            const keep0 = new Uint8Array(new ArrayBuffer(16)).fill(0x11);
+            const keep1 = new Uint8Array(new ArrayBuffer(8)).fill(0x22);
+            await store.appendBatchWithDerivedChunks([keep0], () => [keep1], {omitOverlay: true});
+            expect(Reflect.get(store, '_importReadOverlayChunks')).toHaveLength(0);
+            expect(keep0.byteLength).toBe(16);
+            expect(keep1.byteLength).toBe(8);
+            expect(env.sentBatches).toHaveLength(1);
+            expect(Object.is(env.sentBatches[0][0], keep0)).toBe(false);
+
+            const owned0 = new Uint8Array(new ArrayBuffer(16)).fill(0xaa);
+            const borrowed = new Uint8Array(new ArrayBuffer(12)).subarray(2, 10);
+            borrowed.fill(0xbb);
+            await store.appendBatchWithDerivedChunks([owned0], () => [borrowed], {omitOverlay: true, transferOwnedChunks: true});
+            expect(Reflect.get(store, '_importReadOverlayChunks')).toHaveLength(0);
+            expect(env.sentBatches).toHaveLength(2);
+            expect(env.sentBatches[1]).toHaveLength(2);
+            expect(Object.is(env.sentBatches[1][0], owned0)).toBe(true);
+            expect(owned0.byteLength).toBe(0);
+            expect(Object.is(env.sentBatches[1][1], borrowed)).toBe(false);
+            expect(borrowed.byteLength).toBe(8);
+            expect(borrowed[0]).toBe(0xbb);
+            await store.endImportSession();
+        } finally {
+            env.restore();
+        }
+    });
+
+    test('columnar appendPrecompressedBlocks remembers inline block headers when worker transfers detach buffers', async () => {
+        const env = setupDetachingOpfsWorkerEnv();
+        try {
+            const store = new TermContentOpfsStore();
+            await store.prepare();
+            const checkpoint = await store.createImportCheckpoint();
+            expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+            store.setQueueImportWritesEnabled(false);
+            await store.beginImportSession(checkpoint);
+
+            const blockStore = new TermContentBlockStore(store);
+            const session = blockStore.beginImportSession();
+            const batch = new Uint8Array(new ArrayBuffer(64));
+            batch.set(TERM_CONTENT_BLOCK_ENVELOPE_MAGIC, 0);
+            batch.fill(0x42, TERM_CONTENT_BLOCK_ENVELOPE_MAGIC.byteLength);
+            const precompressed = {
+                blockBatches: [batch],
+                blockBatchCounts: new Uint32Array([1]),
+                blockCompressedLengths: new Uint32Array([batch.byteLength]),
+                blockUncompressedLengths: new Uint32Array([256]),
+                blockStartIndexes: new Uint32Array([0, 1]),
+                uniqueLengths: new Uint32Array([1]),
+                uncompressedBytes: 256,
+                compressedBytes: batch.byteLength,
+                compressionDictName: null,
+                columnarBlocks: true,
+                packMs: 0,
+                compressMs: 0,
+                envelopeMs: 0,
+            };
+            const result = await session.appendPrecompressedBlocks('test-dict', precompressed);
+            expect(result).not.toBeNull();
+            expect(result?.inlineBlockOffsetsUsed).toBe(true);
+            expect(batch.byteLength).toBe(0);
+            expect(env.sentBatches).toHaveLength(1);
+            expect(Object.is(env.sentBatches[0][0], batch)).toBe(true);
+            const inlineHeaders = /** @type {Map<number, Uint8Array>} */ (Reflect.get(session, '_inlineHeaderBytesBySlot'));
+            expect(inlineHeaders.size).toBe(1);
+            const headerBytes = inlineHeaders.values().next().value;
+            if (!(headerBytes instanceof Uint8Array)) {
+                throw new Error('Expected cached inline header bytes');
+            }
+            expect(headerBytes.byteLength).toBe(16);
+            const headerView = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+            expect(headerView.getUint32(0, true)).toBe(0);
+            expect(headerView.getUint32(8, true)).toBe(64);
+            expect(headerView.getUint32(12, true)).toBe(256);
+            await store.endImportSession();
+        } finally {
+            env.restore();
+        }
     });
 });

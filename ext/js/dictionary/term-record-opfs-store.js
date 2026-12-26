@@ -1589,7 +1589,7 @@ function tryCompressPackedRecordFieldsWithZstd(packedFields, count, cloneOnFallb
     }
     let compressed;
     try {
-        compressed = compressTermContentZstd(packedFields, null, 5);
+        compressed = compressTermContentZstd(packedFields, null, 3);
     } catch (_) {
         return cloneOnFallback ? Uint8Array.from(packedFields) : packedFields;
     }
@@ -6732,7 +6732,7 @@ EMPTY_BYTES;
                                 recordPredecoded(sortedFcBucketJobs[j], res.value);
                             }
                         }
-                    } else if (sortedFcBucketJobs.length === 1 && sortedFcBucketJobs[0].hasChunkWriterProof) {
+                    } else if (sortedFcBucketJobs.length === 1) {
                         const singleJob = sortedFcBucketJobs[0];
                         try {
                             const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
@@ -6743,12 +6743,17 @@ EMPTY_BYTES;
                     }
                     /** @type {Set<number>} */
                     const skippedFalsePositiveChunks = new Set();
+                    /** @type {Set<number>} */
+                    const skippedFalsePositiveRecordFieldsChunks = new Set();
                     for (const fcChunk of sortedFcChunks) {
-                        if (!fcChunk.hasChunkWriterProof) { continue; }
                         const buckets = predecodedZstdState.map?.get(fcChunk.chunkIndex)?.sortedFcBuckets;
                         if (!(buckets instanceof Map)) { continue; }
                         if (!checkPredecodedSortedFcBucketMatch(fcChunk.payloadSlice, exactQueryKeys, buckets)) {
-                            skippedFalsePositiveChunks.add(fcChunk.chunkIndex);
+                            if (fcChunk.hasChunkWriterProof) {
+                                skippedFalsePositiveChunks.add(fcChunk.chunkIndex);
+                            } else {
+                                skippedFalsePositiveRecordFieldsChunks.add(fcChunk.chunkIndex);
+                            }
                         }
                     }
                     // Phase 2: Batch all remaining baseColumns, keyBytes, and MRF6
@@ -6758,6 +6763,7 @@ EMPTY_BYTES;
                     let phase2CompressedBytes = 0;
                     for (const job of phase2Candidates) {
                         if (skippedFalsePositiveChunks.has(job.chunkIndex)) { continue; }
+                        if (job.kind === 'recordFields' && skippedFalsePositiveRecordFieldsChunks.has(job.chunkIndex)) { continue; }
                         phase2Jobs.push(job);
                         phase2CompressedBytes += job.content.byteLength;
                     }
@@ -10166,7 +10172,7 @@ null,
                 this._importIndexWorkerPromise ??= createImportIndexWorkerClient();
                 const worker = await this._importIndexWorkerPromise;
                 if (worker !== null) {
-                    const writer = await worker.open(fileHandle);
+                    const writer = await worker.open(fileHandle, void 0, 16 * 1024 * 1024);
                     if (writer !== null) {
                         ++this._lookupIndexWriteMetrics.workerFileCount;
                         return writer;

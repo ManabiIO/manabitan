@@ -46,9 +46,9 @@ const MAX_RELATIVE_RANGE_OVERHEAD = 1 / 8;
 const MIN_COMPACT_MEDIA_WASTE_BYTES = 2 * 1024 * 1024;
 const MIN_COMPACT_MEDIA_WASTE_PERCENT = 3;
 const COMPACT_STAGING_CAPACITY_BYTES = 16 * 1024 * 1024;
-const V4_WORK_UNIT_TARGET_BYTES = 12 * 1024 * 1024;
-const V3_WORK_UNIT_TARGET_MIN_BYTES = 8 * 1024 * 1024;
-const V3_WORK_UNIT_MAX_COUNT = 24;
+const V4_WORK_UNIT_TARGET_BYTES = 6 * 1024 * 1024;
+const V3_WORK_UNIT_TARGET_MIN_BYTES = 4 * 1024 * 1024;
+const V3_WORK_UNIT_MAX_COUNT = 48;
 const V3_WORK_UNIT_MIN_TAIL_ENTRIES = 256;
 
 /**
@@ -69,6 +69,7 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
 
 /**
  * @typedef {{
+ *   ready?: () => Promise<boolean>,
  *   runUnit: (
  *     request: PackedSourceZipMediaSliceRequest,
  *     options?: {onValidatedRange?: EmitValidatedMediaRange, collectPayload?: boolean},
@@ -2201,6 +2202,10 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                 ++activeWorkers;
                 void (async () => {
                     try {
+                        if (typeof session.ready === 'function') {
+                            const ready = await session.ready();
+                            if (!ready || aborted) { return; }
+                        }
                         while (!aborted) {
                             const u = nextUnitIndex++;
                             if (u >= unitCount) { break; }
@@ -2249,7 +2254,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
 
             const spawnBoostHelpers = () => {
                 const remainingUnits = unitCount - nextUnitIndex;
-                const targetHelpers = Math.min(maxHelpers, Math.max(0, remainingUnits - 1));
+                const targetHelpers = Math.min(maxHelpers, spawnedHelperCount + Math.max(0, remainingUnits - 1));
                 while (!aborted && spawnedHelperCount < targetHelpers && nextUnitIndex < unitCount) {
                     spawnHelperWorker();
                 }

@@ -163,14 +163,14 @@ describe('MBC5 columnar glossary backrefs and split meta planes', () => {
         expect(() => unpackColumnarContentBlocksToEntries([corrupt], packed.blockStartIndexes, entries.length)).toThrow();
     });
 
-    test('produces plain MBC5 with flags === 0 when compactDedup is false', () => {
+    test('disables gloss backrefs while allowing split-meta MBC5 when compactDedup is false', () => {
         const entries = [];
         for (let i = 0; i < 300; ++i) {
             entries.push(makeMbr6(`r${i % 4}`, `def${i % 32}`, `term${i % 10}`, '["repeated-gloss-payload"]'));
         }
         const {packed, blocks} = packEntries(entries, 4 * 1024 * 1024, false);
         const dv = new DataView(blocks[0].buffer, blocks[0].byteOffset, 24);
-        expect((dv.getUint32(20, true) & 0xc0000000) >>> 0).toBe(0);
+        expect((dv.getUint32(20, true) & 0x80000000) >>> 0).toBe(0);
         const unpacked = unpackColumnarContentBlocksToEntries(blocks, packed.blockStartIndexes, entries.length);
         for (let i = 0; i < entries.length; ++i) {
             expect(unpacked.buffer.subarray(unpacked.offsets[i], unpacked.offsets[i] + unpacked.lengths[i])).toEqual(entries[i]);

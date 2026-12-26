@@ -182,6 +182,7 @@ function handleValidateSlicePool(port) {
         })();
     });
     port.start?.();
+    port.postMessage({type: 'pool-ready'});
 }
 
 /**
@@ -365,10 +366,17 @@ function createHelperWorkerSession(signal) {
     let nextUnitId = 1;
     /** @type {Promise<MessagePort|null>|null} */
     let readyPromise = null;
+    /** @type {((value: MessagePort|null) => void)|null} */
+    let resolvePoolReady = null;
     /** @type {Map<number, {resolve: (value: {result: import('./source-zip-media-pack.js').PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[]}) => void, reject: (error: Error) => void, onValidatedRange?: import('./source-zip-media-pack.js').EmitValidatedMediaRange}>} */
     const pending = new Map();
 
     const failAll = () => {
+        if (resolvePoolReady !== null) {
+            const resolve = resolvePoolReady;
+            resolvePoolReady = null;
+            resolve(null);
+        }
         for (const entry of pending.values()) {
             entry.resolve({result: null});
         }
@@ -413,6 +421,14 @@ function createHelperWorkerSession(signal) {
                 const rawMessage = /** @type {unknown} */ (event.data);
                 if (rawMessage === null || typeof rawMessage !== 'object') { return; }
                 const messageType = /** @type {unknown} */ (Reflect.get(rawMessage, 'type'));
+                if (messageType === 'pool-ready') {
+                    if (resolvePoolReady !== null) {
+                        const resolve = resolvePoolReady;
+                        resolvePoolReady = null;
+                        resolve(port);
+                    }
+                    return;
+                }
                 const unitId = /** @type {unknown} */ (Reflect.get(rawMessage, 'unitId'));
                 if (typeof unitId !== 'number') { return; }
                 const entry = pending.get(unitId);
@@ -462,6 +478,9 @@ function createHelperWorkerSession(signal) {
             port.start?.();
             helper.addEventListener('error', onWorkerError, {once: true});
             helper.addEventListener('messageerror', onWorkerError, {once: true});
+            const poolReadyPromise = new Promise((resolve) => {
+                resolvePoolReady = resolve;
+            });
             try {
                 helper.postMessage(
                     {
@@ -475,12 +494,15 @@ function createHelperWorkerSession(signal) {
                 dispose();
                 return null;
             }
-            return port;
+            return poolReadyPromise;
         });
         return readyPromise;
     };
 
     return {
+        async ready() {
+            return (await ensureReady()) !== null;
+        },
         async runUnit(request, options = {}) {
             const activePort = await ensureReady();
             if (activePort === null || disposed) { return {result: null}; }

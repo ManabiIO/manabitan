@@ -11112,6 +11112,50 @@ int32_t compact_kana_encode_string_plan(
     uint8_t* const out_strings = (uint8_t*)(uintptr_t)out_strings_ptr;
     uint16_t* const out_lengths = (uint16_t*)(uintptr_t)out_lengths_ptr;
     uint32_t* const out_offsets = (uint32_t*)(uintptr_t)out_offsets_ptr;
+    if (strings_len >= 16384u) {
+        int found_kana = 0;
+        const uint32_t stride = key_count > 64u ? (key_count >> 6u) : 1u;
+#if defined(__wasm_simd128__)
+        const v128_t target_e3 = wasm_i8x16_splat((int8_t)0xe3);
+#endif
+        for (uint32_t k = 0u; k < key_count && !found_kana; k += stride) {
+            const uint32_t off = offsets[k];
+            const uint32_t len = lengths[k];
+            if (len == 0u || off > strings_len || len > strings_len - off) { return 0; }
+            const uint8_t* const p = strings + off;
+            const uint32_t scan_len = len < 256u ? len : 256u;
+            uint32_t j = 0u;
+#if defined(__wasm_simd128__)
+            for (; j + 16u <= scan_len; j += 16u) {
+                const v128_t v = wasm_v128_load(p + j);
+                uint32_t mask = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(v, target_e3));
+                while (mask != 0u) {
+                    const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+                    const uint32_t pos = j + bit;
+                    if (len - pos >= 3u) {
+                        const uint8_t b1 = p[pos + 1u];
+                        if (b1 == 0x81u || b1 == 0x82u || b1 == 0x83u) {
+                            found_kana = 1;
+                            break;
+                        }
+                    }
+                    mask &= mask - 1u;
+                }
+                if (found_kana) { break; }
+            }
+#endif
+            for (; !found_kana && j + 3u <= scan_len; ++j) {
+                if (p[j] == 0xe3u) {
+                    const uint8_t b1 = p[j + 1u];
+                    if (b1 == 0x81u || b1 == 0x82u || b1 == 0x83u) {
+                        found_kana = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!found_kana) { return 0; }
+    }
     uint32_t out_pos = 0u;
     for (uint32_t k = 0u; k < key_count; ++k) {
         const uint32_t off = offsets[k];
@@ -11189,9 +11233,10 @@ int32_t pack_columnar_content_blocks(
         (MBC5_META_HASH_SIZE * 4u) +
         (MBC5_MAX_UNIQUE_META * 16u) + /* meta_off, meta_len, meta_freq, meta_order */
         (MBC5_MAX_UNIQUE_META * 4u) +  /* meta_remap */
-        (MBC5_MAX_BLOCK_ENTRIES * 12u); /* entry_meta_id, entry_gloss_off, entry_gloss_len */
+        (MBC5_MAX_BLOCK_ENTRIES * 12u) + /* entry_meta_id, entry_gloss_off, entry_gloss_len */
+        (MBC5_MAX_UNIQUE_META * 32u); /* split-meta component tables */
     const uint32_t needed_scratch = enable_compact_dedup != 0u ?
-        (base_scratch + (MBC5_GLOSS_HASH_SIZE * 4u) + (MBC5_MAX_BLOCK_ENTRIES * 4u) + (MBC5_MAX_UNIQUE_META * 32u)) :
+        (base_scratch + (MBC5_GLOSS_HASH_SIZE * 4u) + (MBC5_MAX_BLOCK_ENTRIES * 4u)) :
         base_scratch;
     if (scratch_capacity < needed_scratch) { return 0; }
 
@@ -11215,15 +11260,15 @@ int32_t pack_columnar_content_blocks(
     uint32_t* const entry_meta_ids = meta_remap + MBC5_MAX_UNIQUE_META;
     uint32_t* const entry_gloss_offs = entry_meta_ids + MBC5_MAX_BLOCK_ENTRIES;
     uint32_t* const entry_gloss_lens = entry_gloss_offs + MBC5_MAX_BLOCK_ENTRIES;
-    uint32_t* const gloss_hash_table = enable_compact_dedup != 0u ? (entry_gloss_lens + MBC5_MAX_BLOCK_ENTRIES) : 0;
+    uint16_t* const m_comp_ids = (uint16_t*)(entry_gloss_lens + MBC5_MAX_BLOCK_ENTRIES);
+    uint16_t* const comp_first_m = m_comp_ids + (MBC5_MAX_UNIQUE_META * 3u);
+    uint32_t* const comp_freq = (uint32_t*)(comp_first_m + (MBC5_MAX_UNIQUE_META * 3u));
+    uint32_t* const comp_order = comp_freq + MBC5_MAX_UNIQUE_META;
+    uint32_t* const comp_remap = comp_order + MBC5_MAX_UNIQUE_META;
+    uint32_t* const part_offs = comp_remap + MBC5_MAX_UNIQUE_META;
+    uint32_t* const part_lens = part_offs + MBC5_MAX_UNIQUE_META;
+    uint32_t* const gloss_hash_table = enable_compact_dedup != 0u ? (part_lens + MBC5_MAX_UNIQUE_META) : 0;
     uint32_t* const entry_gloss_backref = enable_compact_dedup != 0u ? (gloss_hash_table + MBC5_GLOSS_HASH_SIZE) : 0;
-    uint16_t* const m_comp_ids = enable_compact_dedup != 0u ? (uint16_t*)(entry_gloss_backref + MBC5_MAX_BLOCK_ENTRIES) : 0;
-    uint16_t* const comp_first_m = enable_compact_dedup != 0u ? (m_comp_ids + (MBC5_MAX_UNIQUE_META * 3u)) : 0;
-    uint32_t* const comp_freq = enable_compact_dedup != 0u ? (uint32_t*)(comp_first_m + (MBC5_MAX_UNIQUE_META * 3u)) : 0;
-    uint32_t* const comp_order = enable_compact_dedup != 0u ? (comp_freq + MBC5_MAX_UNIQUE_META) : 0;
-    uint32_t* const comp_remap = enable_compact_dedup != 0u ? (comp_order + MBC5_MAX_UNIQUE_META) : 0;
-    uint32_t* const part_offs = enable_compact_dedup != 0u ? (comp_remap + MBC5_MAX_UNIQUE_META) : 0;
-    uint32_t* const part_lens = enable_compact_dedup != 0u ? (part_offs + MBC5_MAX_UNIQUE_META) : 0;
 
     uint32_t block_count = 0u;
     uint32_t out_cursor = 0u;
@@ -11434,7 +11479,7 @@ int32_t pack_columnar_content_blocks(
         uint32_t comp_counts[3] = {0u, 0u, 0u};
         uint32_t comp_tbl_bytes[3] = {0u, 0u, 0u};
         uint32_t comp_ids_bytes[3] = {0u, 0u, 0u};
-        if (enable_compact_dedup != 0u && unique_meta_count > MBC5_MIN_SPLIT_META) {
+        if (unique_meta_count > MBC5_MIN_SPLIT_META) {
             int split_ok = 1;
             for (uint32_t c = 0u; c < 3u && split_ok; ++c) {
                 if (meta_gen >= 0xffffu) {
@@ -11662,7 +11707,8 @@ int32_t pack_columnar_content_blocks(
                         g_rel += (uint32_t)enc_len + 1u;
                     }
                 }
-                if (kana_ok && kana_saved >= 64ull) {
+                const uint64_t min_kana_saved = gloss_bytes_total >= 16384ull ? (gloss_bytes_total >> 8u) : 64ull;
+                if (kana_ok && kana_saved >= min_kana_saved) {
                     use_compact_kana = 1u;
                 } else {
                     dst = gloss_plane_start_ptr;
@@ -11828,7 +11874,8 @@ int32_t pack_columnar_content_blocks(
                     g_rel += (uint32_t)enc_len + 1u;
                 }
             }
-            if (kana_ok && kana_saved >= 64ull) {
+            const uint64_t min_kana_saved = gloss_bytes_total >= 16384ull ? (gloss_bytes_total >> 8u) : 64ull;
+            if (kana_ok && kana_saved >= min_kana_saved) {
                 use_compact_kana = 1u;
             } else {
                 dst = gloss_plane_start_ptr;

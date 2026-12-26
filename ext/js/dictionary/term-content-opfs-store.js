@@ -137,6 +137,8 @@ export class TermContentOpfsStore {
         this._importReadOverlayOffsets = [];
         /** @type {number} */
         this._importReadOverlayBytes = 0;
+        /** @type {WeakSet<Uint8Array>} */
+        this._transferOwnedWriteChunks = new WeakSet();
         /** @type {boolean} */
         this._loadedForRead = false;
         /** @type {number} */
@@ -912,20 +914,57 @@ export class TermContentOpfsStore {
         if (writer instanceof WorkerImportIndexWriter) {
             if (transferOwnedSingleChunk && chunks.length === 1) {
                 await writer.writeOwnedChunks(chunks, false);
-            } else if (chunks.length === 1) {
-                await writer.writeOwnedChunks([Uint8Array.from(chunks[0])], false);
             } else {
-                // Coalesce into one owned buffer so _importReadOverlayChunks
-                // never holds detached ArrayBuffers and the worker executes
-                // a single transfer + write call.
-                const merged = new Uint8Array(size);
-                let offset = 0;
+                /** @type {Set<Uint8Array>} */
+                const transferableChunks = new Set();
+                /** @type {Set<ArrayBuffer>} */
+                const seenBuffers = new Set();
+                let nonEmptyCount = 0;
                 for (const chunk of chunks) {
                     if (chunk.byteLength <= 0) { continue; }
-                    merged.set(chunk, offset);
-                    offset += chunk.byteLength;
+                    ++nonEmptyCount;
+                    if (
+                        this._transferOwnedWriteChunks.has(chunk) &&
+                        chunk.buffer instanceof ArrayBuffer &&
+                        Reflect.get(chunk.buffer, 'resizable') !== true &&
+                        Reflect.get(chunk.buffer, 'detached') !== true &&
+                        chunk.byteOffset === 0 &&
+                        chunk.byteLength === chunk.buffer.byteLength &&
+                        !seenBuffers.has(chunk.buffer)
+                    ) {
+                        seenBuffers.add(chunk.buffer);
+                        transferableChunks.add(chunk);
+                    }
                 }
-                await writer.writeOwnedChunks([merged], false);
+                if (transferableChunks.size > 0) {
+                    /** @type {Uint8Array[]} */
+                    const writeChunks = [];
+                    for (const chunk of chunks) {
+                        if (chunk.byteLength <= 0) { continue; }
+                        if (transferableChunks.has(chunk)) {
+                            this._transferOwnedWriteChunks.delete(chunk);
+                            writeChunks.push(chunk);
+                        } else {
+                            writeChunks.push(Uint8Array.from(chunk));
+                        }
+                    }
+                    await writer.writeOwnedChunks(writeChunks, false);
+                } else if (nonEmptyCount === 1) {
+                    const only = chunks.find((c) => c.byteLength > 0);
+                    await writer.writeOwnedChunks([Uint8Array.from(/** @type {Uint8Array} */ (only))], false);
+                } else {
+                    // Coalesce into one owned buffer so _importReadOverlayChunks
+                    // never holds detached ArrayBuffers and the worker executes
+                    // a single transfer + write call.
+                    const merged = new Uint8Array(size);
+                    let offset = 0;
+                    for (const chunk of chunks) {
+                        if (chunk.byteLength <= 0) { continue; }
+                        merged.set(chunk, offset);
+                        offset += chunk.byteLength;
+                    }
+                    await writer.writeOwnedChunks([merged], false);
+                }
             }
         } else {
             await writer.writeChunks(chunks);
@@ -1683,9 +1722,10 @@ export class TermContentOpfsStore {
      * durability boundary if the underlying OPFS write later fails.
      * @param {Uint8Array[]} primaryChunks
      * @param {(offsets: number[], lengths: number[]) => Uint8Array[]} createDerivedChunks
+     * @param {{omitOverlay?: boolean, transferOwnedChunks?: boolean}} [options]
      * @returns {Promise<{primaryOffsets: number[], primaryLengths: number[], derivedOffsets: number[], derivedLengths: number[]}>}
      */
-    async appendBatchWithDerivedChunks(primaryChunks, createDerivedChunks) {
+    async appendBatchWithDerivedChunks(primaryChunks, createDerivedChunks, options) {
         return await this._runMutationExclusive(async () => {
             if (primaryChunks.length === 0) {
                 return {primaryOffsets: [], primaryLengths: [], derivedOffsets: [], derivedLengths: []};
@@ -1710,7 +1750,7 @@ export class TermContentOpfsStore {
             const allOffsets = [];
             /** @type {number[]} */
             const allLengths = [];
-            this._appendBatchInternal(allChunks, allOffsets, allLengths);
+            this._appendBatchInternal(allChunks, allOffsets, allLengths, options?.omitOverlay === true, options?.transferOwnedChunks === true);
             await this._finalizeAppendBatch(allChunks);
             return {
                 primaryOffsets: allOffsets.slice(0, primaryChunks.length),
@@ -1822,9 +1862,11 @@ export class TermContentOpfsStore {
      * @param {Uint8Array[]} chunks
      * @param {number[]} offsets
      * @param {number[]} lengths
+     * @param {boolean} [omitOverlay=false]
+     * @param {boolean} [transferOwned=false]
      * @returns {void}
      */
-    _appendBatchInternal(chunks, offsets, lengths) {
+    _appendBatchInternal(chunks, offsets, lengths, omitOverlay = false, transferOwned = false) {
         const startOffset = this._getBufferedLength();
         let totalBytes = 0;
         for (const chunk of chunks) {
@@ -1846,9 +1888,21 @@ export class TermContentOpfsStore {
                     this._chunkOffsets.push(nextOffset);
                     this._chunks.push(chunk);
                 } else if (this._importSessionActive) {
-                    this._importReadOverlayOffsets.push(nextOffset);
-                    this._importReadOverlayChunks.push(chunk);
-                    this._importReadOverlayBytes += length;
+                    if (omitOverlay) {
+                        if (
+                            transferOwned &&
+                            chunk.buffer instanceof ArrayBuffer &&
+                            Reflect.get(chunk.buffer, 'resizable') !== true &&
+                            chunk.byteOffset === 0 &&
+                            chunk.byteLength === chunk.buffer.byteLength
+                        ) {
+                            this._transferOwnedWriteChunks.add(chunk);
+                        }
+                    } else {
+                        this._importReadOverlayOffsets.push(nextOffset);
+                        this._importReadOverlayChunks.push(chunk);
+                        this._importReadOverlayBytes += length;
+                    }
                 }
                 nextOffset += length;
             }

@@ -690,7 +690,7 @@ export class DictionaryDatabase {
                 // Opening the connection restores the committed dictionary mappings.
                 // Parser workers compress group-local blocks in-place; keep the separate
                 // fallback compression pool lazy so it does not compete for CPU cores.
-                await initializeTermContentZstd(void 0, {prewarmWorkers: false});
+                await initializeTermContentZstd(void 0, {prewarmWorkers: false, initializeDecoder: true});
                 this._termContentZstdInitialized = true;
                 this._prewarmTermContentDecodeWorkers();
                 await this._deleteLegacyIndexedDb();

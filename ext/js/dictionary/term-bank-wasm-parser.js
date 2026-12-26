@@ -2622,7 +2622,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         ) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
-            const bucketTargetBytes = isUniformSequence ? 524288 : 262144;
+            const bucketTargetBytes = 262144;
             let useCompactKanaSortedFc = false;
             let hasCanonicalKeyOver255 = false;
             let prepStringsPtr = plan.stringsBuffer.byteOffset;
@@ -2717,8 +2717,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 6 : 1) : 1;
-                    const sortedFcColsZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
+                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
+                    const sortedFcColsZstdLevel = 1;
                     for (let b = 0; b < bucketCount; ++b) {
                         const rStart = rawOffsets[b];
                         const rEnd = rawOffsets[b + 1];
@@ -7407,7 +7407,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
         if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
             try {
-                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : 1);
+                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : 3);
                 const compressedByteLength = compressed.byteLength;
                 const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
                 if (
@@ -7706,9 +7706,9 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
         // Conservative output capacity: columnar blocks are smaller than raw MBR6
         // entries except for 24-byte block headers + checkpoints + varint metaIds.
         const outBufCapacity = source.byteLength + (uniqueCount * 4) + 65536;
-        const baseScratchCapacity = (32768 * 4) + (16384 * 20) + (65536 * 12);
+        const baseScratchCapacity = (32768 * 4) + (16384 * 20) + (65536 * 12) + (16384 * 32);
         const scratchCapacity = compactDedup ?
-            (baseScratchCapacity + (65536 * 4) + (65536 * 4) + (16384 * 32)) :
+            (baseScratchCapacity + (65536 * 4) + (65536 * 4)) :
             baseScratchCapacity;
         const encodedTargetBytes = compactDedup ? ((targetBytes | 0x80000000) >>> 0) : (targetBytes >>> 0);
         const maxBlocks = Math.min(4096, uniqueCount + 1);

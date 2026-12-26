@@ -2093,6 +2093,16 @@ int32_t decodeCompactKana(
     uint32_t i = 0u;
     uint32_t out = 0u;
     while (i < src_len) {
+#if defined(__wasm_simd128__)
+        while (i + 16u <= src_len && out + 16u <= expected_dst_len) {
+            const v128_t v = wasm_v128_load(src + i);
+            if (wasm_i8x16_bitmask(v) != 0) { break; }
+            wasm_v128_store(dst + out, v);
+            i += 16u;
+            out += 16u;
+        }
+        if (i >= src_len) { break; }
+#endif
         const uint8_t b0 = src[i];
         if (b0 < 0x80u) {
             if (out >= expected_dst_len) { return 0; }
