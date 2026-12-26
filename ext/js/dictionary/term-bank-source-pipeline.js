@@ -723,7 +723,7 @@ export class RawZipPayloadReader {
         let extraSlack = 0;
         if (useContiguousWindow) {
             extraSlack = 256;
-        } else if (ranged && !provedWindow && prefetchedPayloadLength > 0) {
+        } else if ((ranged || useChunkedArchive) && !provedWindow && prefetchedPayloadLength > 0) {
             extraSlack = this._observedLocalExtraBytes;
         } else if (forceRanged && archiveSize <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES && compressedSize <= 64 * 1024) {
             extraSlack = 64;

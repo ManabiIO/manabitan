@@ -9519,14 +9519,16 @@ db.selectObjects(`
             !this._onlineContentPublicationRecoveryRequired &&
             typeof this._termContentStore.beginDirectReadSession === 'function'
         );
-        /** @type {(() => void)|null} */
-        let release = null;
-        if (canOpen) {
-            release = await this._termContentStore.beginDirectReadSession().catch(() => null);
-        }
+        // Kick off handle acquisition without blocking caller prep/lookup work.
+        // beginDirectReadSession increments its refcount synchronously so
+        // nested reads coalesce onto the same handle and finally always releases.
+        const opening = canOpen ?
+            this._termContentStore.beginDirectReadSession().catch(() => null) :
+            null;
         try {
             return await fn();
         } finally {
+            const release = opening !== null ? await opening : null;
             release?.();
         }
     }

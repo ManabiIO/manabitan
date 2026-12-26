@@ -893,6 +893,8 @@ export class DictionaryController {
         this._dictionaryEntries = [];
         /** @type {?import('core').TokenObject} */
         this._databaseStateToken = null;
+        /** @type {ReturnType<typeof setTimeout>|null} */
+        this._importDatabaseUpdateTimer = null;
         /** @type {import('core').TokenObject|null} */
         this._enabledRefreshToken = null;
         /** @type {?import('core').TokenObject} */
@@ -1348,6 +1350,20 @@ export class DictionaryController {
      * @returns {void}
      */
     _onDatabaseUpdatedEvent(details) {
+        if (details?.cause === 'import') {
+            if (this._importDatabaseUpdateTimer !== null) {
+                clearTimeout(this._importDatabaseUpdateTimer);
+            }
+            this._importDatabaseUpdateTimer = setTimeout(() => {
+                this._importDatabaseUpdateTimer = null;
+                void this._onDatabaseUpdated(details);
+            }, 100);
+            return;
+        }
+        if (this._importDatabaseUpdateTimer !== null) {
+            clearTimeout(this._importDatabaseUpdateTimer);
+            this._importDatabaseUpdateTimer = null;
+        }
         void this._onDatabaseUpdated(details);
     }
 
@@ -1355,6 +1371,10 @@ export class DictionaryController {
      * @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate]
      */
     async _onDatabaseUpdated(databaseUpdate) {
+        if (this._importDatabaseUpdateTimer !== null) {
+            clearTimeout(this._importDatabaseUpdateTimer);
+            this._importDatabaseUpdateTimer = null;
+        }
         /** @type {?import('core').TokenObject} */
         const token = {};
         const onDictionariesUpdate = this._onDictionariesUpdate;

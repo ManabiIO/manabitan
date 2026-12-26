@@ -14,7 +14,14 @@ import {ByteBoundedLruCache, TermContentBlockImportSession, TermContentBlockStor
 import {packColumnarContentBlocksNative} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES, writeCompressedTermContentBlockEnvelope} from '../ext/js/dictionary/term-content-block-envelope.js';
 import {TermContentIntegrityError, TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js';
-import {encodeRawTermContentBlockReference, encodeRawTermContentCompactBlockReference, RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES} from '../ext/js/dictionary/raw-term-content.js';
+import {
+    encodeRawTermContentBlockReference,
+    encodeRawTermContentCompactBlockReference,
+    RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES,
+    RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES,
+    RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES,
+    writeRawTermContentPackedBlockHeader,
+} from '../ext/js/dictionary/raw-term-content.js';
 import {beginCompressWrappedTermContentZstdSpansBatch, compressWrappedTermContentZstdBatch, compressWrappedTermContentZstdSpansBatch, decompressTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 
 vi.mock('../ext/js/dictionary/zstd-term-content.js', () => ({
@@ -2232,5 +2239,60 @@ describe('precompressed term content blocks', () => {
             expect(result.status === 'ok' ? result.bytes : null).toStrictEqual(rawEntries[requested[i]]);
         }
         expect(results[requested.length].status).toBe('corrupt');
+    });
+
+    test('reuses _packedBlockHeaderCache for packed-block lookups without redundant OPFS header reads', async () => {
+        const entryBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        const wrappedBlock = wrapCompressedTermContentBlock(entryBytes);
+        const headerOffset = 100;
+        const blockOffset = headerOffset + RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES + RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES;
+        const headerBytes = new Uint8Array(RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+        writeRawTermContentPackedBlockHeader(
+            new DataView(headerBytes.buffer),
+            0,
+            blockOffset,
+            wrappedBlock.byteLength,
+            entryBytes.byteLength,
+        );
+        const refOffset = headerOffset + RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES;
+        const refWord = new Uint8Array(RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES);
+        new DataView(refWord.buffer).setUint32(0, 0, true);
+        const sliceCalls = /** @type {Array<Array<{offset: number, length: number}>>} */ ([]);
+        const singleReadCalls = /** @type {Array<{offset: number, length: number}>} */ ([]);
+        const contentStore = /** @type {import('../ext/js/dictionary/term-content-opfs-store.js').TermContentOpfsStore} */ (/** @type {unknown} */ ({
+            readSlicesDetailed: vi.fn(async (/** @type {Array<{offset: number, length: number}>} */ spans) => {
+                sliceCalls.push(spans);
+                return spans.map(({offset, length}) => {
+                    if (offset === refOffset && length === RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES) {
+                        return {status: 'ok', bytes: refWord};
+                    }
+                    if (offset === blockOffset && length === wrappedBlock.byteLength) {
+                        return {status: 'ok', bytes: wrappedBlock};
+                    }
+                    return {status: 'unavailable'};
+                });
+            }),
+            readSlice: vi.fn(async (/** @type {number} */ offset, /** @type {number} */ length) => {
+                singleReadCalls.push({offset, length});
+                if (offset === blockOffset && length === wrappedBlock.byteLength) {
+                    return wrappedBlock;
+                }
+                return null;
+            }),
+        }));
+        const blockStore = new TermContentBlockStore(contentStore);
+        blockStore.cachePackedBlockHeader(headerOffset, headerBytes);
+        const results = await blockStore.readDetailedBatch([{
+            contentOffset: refOffset,
+            contentLength: entryBytes.byteLength,
+            contentDictName: 'raw-block-v3',
+        }]);
+        expect(results).toHaveLength(1);
+        expect(results[0]).toMatchObject({status: 'ok', bytes: entryBytes});
+        // Header offset 100 must never be requested from OPFS when cached.
+        for (const call of sliceCalls) {
+            expect(call.some((span) => span.offset === headerOffset)).toBe(false);
+        }
+        expect(singleReadCalls.some((span) => span.offset === headerOffset)).toBe(false);
     });
 });

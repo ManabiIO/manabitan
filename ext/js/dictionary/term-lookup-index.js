@@ -183,6 +183,7 @@ export function registerNativeLookupIndexAccelerators(accelerators) {
 }
 
 /** @typedef {Readonly<{baseLength: number, derivedLength: number, baseHash: number, derivedHash: number}>} NativeTermLookupEncodingProof */
+/** @typedef {{keyBytes: Uint8Array, keyOffsets: Uint32Array, firstKeyId: number}} DecodedSortedFcBucket */
 /** @type {WeakMap<Uint8Array, NativeTermLookupEncodingProof>} */
 const nativeTermLookupEncodings = new WeakMap();
 /** @type {WeakMap<Uint8Array, {offset: number, length: number, proof: NativeTermLookupEncodingProof}>} */
@@ -1191,7 +1192,7 @@ export function hasPersistedTermLookupWriterProof(bytes, chunk, baseHash, derive
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null] Optional exact query set for single-use exact lookup views.
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array>|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1309,7 +1310,7 @@ function undoV9BaseColumnDeltas(expressionKeys, readingKeys, sequenceRowKeys, se
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {boolean} [hasNativeWriterProof=false]
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null]
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array>|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -4442,17 +4443,103 @@ function parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength) {
 }
 
 /**
+ * Checks whether any `exactQueryKeys` exist inside already-decompressed
+ * `SORTED_FC` buckets, replacing raw `Uint8Array` entries in
+ * `predecodedBuckets` with decoded bucket objects so `querySortedFcBaseExact`
+ * reuses them without decoding twice.
+ * Returns `false` only when every needed bucket was cleanly decoded and zero
+ * query keys matched; returns `true` conservatively on any missing/parse error.
+ * @param {Uint8Array} bytes
+ * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
+ * @param {Map<number, Uint8Array|DecodedSortedFcBucket>} predecodedBuckets
+ * @returns {boolean}
+ */
+export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predecodedBuckets) {
+    if (
+        exactQueryKeys.length === 0 ||
+        bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES ||
+        (bytes.byteOffset & 3) !== 0
+    ) {
+        return true;
+    }
+    const containerHeader = new Uint32Array(bytes.buffer, bytes.byteOffset, CONTAINER_HEADER_U32_COUNT);
+    const baseLength = containerHeader[2];
+    const derivedLength = containerHeader[3];
+    if (
+        containerHeader[0] !== CONTAINER_MAGIC ||
+        containerHeader[1] !== COMPACT_V9_INDEX_FORMAT_VERSION ||
+        baseLength < BASE_HEADER_BYTES ||
+        (baseLength & 3) !== 0 ||
+        (derivedLength & 3) !== 0 ||
+        CONTAINER_HEADER_BYTES + baseLength + derivedLength !== bytes.byteLength
+    ) {
+        return true;
+    }
+    const baseOffset = CONTAINER_HEADER_BYTES;
+    const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + baseOffset, BASE_HEADER_U32_COUNT);
+    const keyCount = baseHeader[1];
+    const keyBytesLength = baseHeader[2];
+    const v9Flags = baseHeader[6];
+    if (
+        baseHeader[3] !== COMPACT_V9_INDEX_FORMAT_VERSION ||
+        (v9Flags & V9_FLAG_SORTED_FC_KEYS) === 0
+    ) {
+        return true;
+    }
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const storedKeyBytesLength = baseHeader[7];
+    const alignedKeyBytesLength = align4(storedKeyBytesLength);
+    if (BASE_HEADER_BYTES + alignedKeyBytesLength > baseLength) { return true; }
+    const storedKeyBytes = bytes.subarray(baseOffset + BASE_HEADER_BYTES, baseOffset + BASE_HEADER_BYTES + storedKeyBytesLength);
+    /** @type {ReturnType<typeof parseSortedFcKeyContainer>} */
+    let container;
+    try {
+        container = parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength);
+    } catch {
+        return true;
+    }
+    const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
+    for (let q = 0; q < exactQueryKeys.length; ++q) {
+        const qBytes = exactQueryKeys[q].bytes;
+        if (qBytes.byteLength === 0 || qBytes.byteLength > maxKeyLen) { continue; }
+        const b = findSortedFcBucketForQuery(container, qBytes);
+        if (b < 0) { continue; }
+        const cached = predecodedBuckets.get(b);
+        if (typeof cached === 'undefined') { return true; }
+        /** @type {DecodedSortedFcBucket} */
+        let decoded;
+        if (cached instanceof Uint8Array) {
+            try {
+                decoded = decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength, cached);
+            } catch {
+                return true;
+            }
+            predecodedBuckets.set(b, decoded);
+        } else {
+            decoded = cached;
+        }
+        if (findKeyInDecodedSortedBucket(decoded.keyBytes, decoded.keyOffsets, qBytes) >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Decompresses and decodes a single front-coded key bucket, strictly validating
  * prefix lengths, key bounds, first-key parity, and strict ascending order.
  * @param {ReturnType<typeof parseSortedFcKeyContainer>} container
  * @param {number} bucketIndex
  * @param {number} maxKeyLen
  * @param {number} maxTotalKeyBytes
- * @param {Uint8Array|null} [predecodedFc]
- * @returns {{keyBytes: Uint8Array, keyOffsets: Uint32Array, firstKeyId: number}}
+ * @param {Uint8Array|DecodedSortedFcBucket|null} [predecodedFc]
+ * @returns {DecodedSortedFcBucket}
  * @throws {Error} If the bucket payload is malformed or unsorted.
  */
 function decodeSortedFcBucket(container, bucketIndex, maxKeyLen, maxTotalKeyBytes, predecodedFc = null) {
+    if (predecodedFc !== null && !(predecodedFc instanceof Uint8Array)) {
+        return predecodedFc;
+    }
     const firstKeyId = container.bucketFirstKeyIds[bucketIndex];
     const bucketKeyCount = container.bucketFirstKeyIds[bucketIndex + 1] - firstKeyId;
     const rawLen = container.bucketRawLengths[bucketIndex];
@@ -4731,7 +4818,7 @@ function findSortedFcBucketForKeyId(bucketFirstKeyIds, bucketCount, keyId) {
  *   compactMatchedRowsOnly: boolean,
  *   sliceBaseColumns: (colsBuf: Uint8Array) => {keyLengths: Uint8Array|Uint16Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceRowKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, uniformSequence: number|null},
  *   predecodedBaseColumns?: Uint8Array|null,
- *   predecodedBuckets?: Map<number, Uint8Array>|null,
+ *   predecodedBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null,
  * }} params
  * @returns {{
  *   hasMatch: boolean,
@@ -4772,7 +4859,10 @@ function querySortedFcBaseExact({
     const getBucket = (b) => {
         let decoded = decodedBuckets.get(b);
         if (typeof decoded === 'undefined') {
-            decoded = decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength, predecodedBuckets?.get(b) ?? null);
+            const predecoded = predecodedBuckets?.get(b) ?? null;
+            decoded = (predecoded !== null && !(predecoded instanceof Uint8Array)) ?
+                predecoded :
+                decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength, predecoded);
             decodedBuckets.set(b, decoded);
         }
         return decoded;

@@ -1501,7 +1501,7 @@ export function createNativeSortedFcBucketDecoder(instance) {
         const hasNext = nextFirstKey !== null;
         const nextLen = hasNext ? nextFirstKey.byteLength : 0;
         if (bucketKeyCount <= 0 || maxKeyLen <= 0 || maxTotalKeyBytes <= 0 || fcLen <= 0) { return null; }
-        let outCap = Math.min(maxTotalKeyBytes, Math.max(4096, fcLen * 2));
+        let outCap = Math.min(maxTotalKeyBytes, Math.max(4096, fcLen * 3));
         for (let attempt = 0; attempt < 8; ++attempt) {
             const expPtr = baseStart + fcLen;
             const nextPtr = expPtr + expLen;

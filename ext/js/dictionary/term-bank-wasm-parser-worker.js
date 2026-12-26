@@ -49,7 +49,7 @@ const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 6;
-const COLUMNAR_SMALL_GROUP_MAX_BYTES = 256 * 1024;
+const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
@@ -280,7 +280,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
-            compactDedup: useMediumColumnarGroup,
+            compactDedup: useMediumColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
             uniqueLengths.fill(1);

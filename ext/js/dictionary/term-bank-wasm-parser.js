@@ -1519,7 +1519,11 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
         const normalizedInitialContentBytesPerRow = Number.isFinite(initialContentBytesPerRow) ? Math.max(16, Math.min(512, Math.trunc(initialContentBytesPerRow))) : 48;
         const contentOutCapacity = Math.min(
             0x7fffffff,
-            Math.max(1024 * 1024, initialMetaCapacity * Math.max(192, normalizedInitialContentBytesPerRow)),
+            Math.max(
+                1024 * 1024,
+                fusedMetaCapacity * Math.max(192, normalizedInitialContentBytesPerRow),
+                Math.min(jsonLength, 24 * 1024 * 1024),
+            ),
         );
         // Content remains the final bump allocation so native growth can extend
         // it in place. Escaped keys use unused interner storage, not new scratch.
@@ -2197,7 +2201,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         }
         if (
             isUniformSequence ||
-            (!compactStorageTarget && plan.stringsBuffer.byteLength >= 512 * 1024)
+            (!compactStorageTarget && plan.stringsBuffer.byteLength >= 256 * 1024)
         ) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
