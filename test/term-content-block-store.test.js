@@ -22,11 +22,13 @@ import {
     RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES,
     writeRawTermContentPackedBlockHeader,
 } from '../ext/js/dictionary/raw-term-content.js';
-import {beginCompressWrappedTermContentZstdSpansBatch, compressWrappedTermContentZstdBatch, compressWrappedTermContentZstdSpansBatch, decompressTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
+import {beginCompressWrappedTermContentZstdSpansBatch, compressWrappedTermContentZstdBatch, compressWrappedTermContentZstdSpansBatch, decompressTermContentZstd, dispatchTermContentZstdDecodeWorker, getReadyTermContentDecodeWorkerCount} from '../ext/js/dictionary/zstd-term-content.js';
 
 vi.mock('../ext/js/dictionary/zstd-term-content.js', () => ({
     resolveTermContentZstdDictName: () => 'jmdict',
     prewarmTermContentCompression: vi.fn(),
+    getReadyTermContentDecodeWorkerCount: vi.fn(() => 0),
+    dispatchTermContentZstdDecodeWorker: vi.fn(() => null),
     compressTermContentZstd: (/** @type {Uint8Array} */ bytes) => Uint8Array.from(bytes),
     compressWrappedTermContentZstdBatch: vi.fn(async (/** @type {Uint8Array[]} */ chunks) => ({
         chunks: chunks.map((bytes) => Uint8Array.from(bytes)),
@@ -2456,5 +2458,72 @@ describe('precompressed term content blocks', () => {
         expect(single).toHaveLength(1);
         expect(single[0].status).toBe('ok');
         expect(single[0].status === 'ok' ? single[0].bytes : null).toStrictEqual(rawEntries[0]);
+    });
+
+    test('pipelined cold-block read classifies transient direct-read rejections as temporarilyUnavailable and avoids unhandled rejections on partial null fallback', async () => {
+        const makeStore = (/** @type {Array<{offset: number, length: number}>} */ refs) => {
+            const refsBytes = refs.map(({offset, length}) => encodeRawTermContentBlockReference(
+                offset,
+                length,
+                200 * 1024,
+                0,
+                16,
+            ));
+            const transientError = new DOMException('OPFS temporarily unreadable', 'NotReadableError');
+            const store = {
+                tryReadDirectColdSpanFromFile: vi.fn(),
+                readSlicesDetailed: vi.fn(async (/** @type {Array<{offset: number, length: number}>} */ spans) => spans.map((span) => {
+                    if (span.length === RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES) {
+                        const idx = refs.findIndex((r, i) => span.offset === (i * 100));
+                        if (idx >= 0) {
+                            return {status: 'ok', bytes: refsBytes[idx]};
+                        }
+                    }
+                    return {status: 'error', error: transientError};
+                })),
+                readSliceDetailed: vi.fn(async () => ({status: 'error', error: transientError})),
+            };
+            return {store, transientError};
+        };
+
+        const mockedGetReady = vi.mocked(getReadyTermContentDecodeWorkerCount);
+        const mockedDispatch = vi.mocked(dispatchTermContentZstdDecodeWorker);
+        mockedGetReady.mockReturnValue(2);
+        mockedDispatch.mockReturnValue(null);
+        try {
+            // Test A: transient rejection from tryReadDirectColdSpanFromFile must
+            // fall back through _getOrLoadBlock and report temporarilyUnavailable,
+            // never corrupt, and must not deadlock waiting on remote dispatch.
+            const {store: storeA, transientError: errA} = makeStore([
+                {offset: 1000, length: 64},
+                {offset: 2000, length: 64},
+            ]);
+            storeA.tryReadDirectColdSpanFromFile.mockImplementation(() => Promise.reject(errA));
+            const blockStoreA = new TermContentBlockStore(/** @type {TermContentOpfsStore} */ (/** @type {unknown} */ (storeA)));
+            const resA = await blockStoreA.readDetailedBatch([
+                {contentOffset: 0, contentLength: 16, contentDictName: 'raw-block-v2:jmdict'},
+                {contentOffset: 100, contentLength: 16, contentDictName: 'raw-block-v2:jmdict'},
+            ]);
+            expect(resA.map((r) => r.status)).toEqual(['temporarilyUnavailable', 'temporarilyUnavailable']);
+
+            // Test B: partial null fallback (first promise rejects, second returns null)
+            // must not leave an unhandled rejection and must fall back cleanly.
+            const {store: storeB, transientError: errB} = makeStore([
+                {offset: 1000, length: 64},
+                {offset: 2000, length: 64},
+            ]);
+            let callIndex = 0;
+            storeB.tryReadDirectColdSpanFromFile.mockImplementation(() => (callIndex++ === 0 ? Promise.reject(errB) : null));
+            const blockStoreB = new TermContentBlockStore(/** @type {TermContentOpfsStore} */ (/** @type {unknown} */ (storeB)));
+            const resB = await blockStoreB.readDetailedBatch([
+                {contentOffset: 0, contentLength: 16, contentDictName: 'raw-block-v2:jmdict'},
+                {contentOffset: 100, contentLength: 16, contentDictName: 'raw-block-v2:jmdict'},
+            ]);
+            expect(resB.map((r) => r.status)).toEqual(['temporarilyUnavailable', 'temporarilyUnavailable']);
+            await new Promise((resolve) => { setTimeout(resolve, 0); });
+        } finally {
+            mockedGetReady.mockReturnValue(0);
+            mockedDispatch.mockReturnValue(null);
+        }
     });
 });
