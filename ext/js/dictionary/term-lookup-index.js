@@ -1141,7 +1141,7 @@ function parsePersistedTermLookupBase(base) {
  * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
  * @returns {boolean}
  */
-function anyExactQueryKeyBytesPresent(keyBytes, exactQueryKeys) {
+export function anyExactQueryKeyBytesPresent(keyBytes, exactQueryKeys) {
     const haystackLen = keyBytes.byteLength;
     for (let q = 0; q < exactQueryKeys.length; ++q) {
         const needle = exactQueryKeys[q].bytes;
@@ -1556,6 +1556,35 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     if (!useSortedFcKeys && omitDerived && exactQueryKeys !== null && useCompressedBaseColumns && compressedBaseColumns !== null && typeof nativeLookupAccelerators?.queryBaseExact === 'function') {
         const canFuseBaseChecksum = !baseChecksumVerified && !useZstdKeys && !useZstdBaseColumns;
         if (!canFuseBaseChecksum) { ensureBaseChecksumVerified(); }
+        if (
+            useZstdKeys &&
+            useCompactKanaKeys &&
+            useZstdBaseColumns &&
+            !useLz4Keys &&
+            hasNativeWriterProof &&
+            exactQueryKeys.length <= 64 &&
+            decodedZstdKeyBytes === null
+        ) {
+            const rawCompactKanaBytes = decompressTermContentZstd(storedKeyBytes, null, {maxOutputSize: keyBytesLength});
+            if (rawCompactKanaBytes.byteLength === 0 || rawCompactKanaBytes.byteLength > keyBytesLength) {
+                throw new Error('Invalid Zstd lookup key block');
+            }
+            /** @type {Array<{bytes: Uint8Array, hash: number}>} */
+            const compactQueryKeys = [];
+            for (let q = 0; q < exactQueryKeys.length; ++q) {
+                const enc = encodeCompactKanaUtf8(exactQueryKeys[q].bytes);
+                if (enc !== null) {
+                    compactQueryKeys.push({bytes: enc, hash: exactQueryKeys[q].hash});
+                }
+            }
+            if (!anyExactQueryKeyBytesPresent(rawCompactKanaBytes, compactQueryKeys)) {
+                return createExactOnlyPersistedTermLookupIndex({
+                    noReadings,
+                    exactOnlyMatches: [],
+                });
+            }
+            decodedZstdKeyBytes = decodeCompactKanaLookupKeys(rawCompactKanaBytes, keyBytesLength);
+        }
         const nativeKeyBytes = getNativeKeyBytes();
         if (
             useZstdBaseColumns &&
@@ -3622,7 +3651,7 @@ export function persistedTermLookupBaseUsesZstdKeys(base) {
  * @param {Uint8Array} bytes
  * @returns {Uint8Array|null}
  */
-function encodeCompactKanaUtf8(bytes) {
+export function encodeCompactKanaUtf8(bytes) {
     const len = bytes.byteLength;
     let outLen = 0;
     for (let i = 0; i < len;) {

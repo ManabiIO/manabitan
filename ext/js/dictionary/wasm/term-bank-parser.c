@@ -7562,27 +7562,48 @@ static int json_string_token_has_escape(
 
 static inline __attribute__((always_inline)) int copy_valid_utf8_cjk_fast(uint8_t* output, const uint8_t* bytes, uint32_t length) {
     uint32_t i = 0u;
+    while (length - i >= 12u) {
+        uint64_t w0;
+        uint32_t w1;
+        __builtin_memcpy(&w0, bytes + i, 8u);
+        __builtin_memcpy(&w1, bytes + i + 8u, 4u);
+        const uint32_t b0 = (uint32_t)(w0 & 0xffu);
+        const uint32_t b3 = (uint32_t)((w0 >> 24u) & 0xffu);
+        const uint32_t b6 = (uint32_t)((w0 >> 48u) & 0xffu);
+        const uint32_t b9 = (w1 >> 8u) & 0xffu;
+        if (
+            (uint32_t)(b0 - 0xe1u) > 0x0eu || b0 == 0xedu ||
+            (uint32_t)(b3 - 0xe1u) > 0x0eu || b3 == 0xedu ||
+            (uint32_t)(b6 - 0xe1u) > 0x0eu || b6 == 0xedu ||
+            (uint32_t)(b9 - 0xe1u) > 0x0eu || b9 == 0xedu
+        ) { break; }
+        if (
+            (w0 & UINT64_C(0xc000c0c000c0c000)) != UINT64_C(0x8000808000808000) ||
+            (w1 & 0xc0c000c0u) != 0x80800080u
+        ) { return -1; }
+        __builtin_memcpy(output + i, &w0, 8u);
+        __builtin_memcpy(output + i + 8u, &w1, 4u);
+        i += 12u;
+    }
     while (length - i >= 6u) {
-        const uint8_t b0 = bytes[i];
-        const uint8_t b3 = bytes[i + 3u];
-        if (b0 < 0xe1u || b0 > 0xefu || b0 == 0xedu ||
-            b3 < 0xe1u || b3 > 0xefu || b3 == 0xedu) { break; }
-        const uint8_t b1 = bytes[i + 1u];
-        const uint8_t b2 = bytes[i + 2u];
-        const uint8_t b4 = bytes[i + 4u];
-        const uint8_t b5 = bytes[i + 5u];
-        if ((((b1 & 0xc0u) ^ 0x80u) | ((b2 & 0xc0u) ^ 0x80u) |
-             ((b4 & 0xc0u) ^ 0x80u) | ((b5 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
         uint32_t w0;
+        uint16_t w1;
         __builtin_memcpy(&w0, bytes + i, 4u);
+        __builtin_memcpy(&w1, bytes + i + 4u, 2u);
+        const uint32_t b0 = w0 & 0xffu;
+        const uint32_t b3 = w0 >> 24u;
+        if (
+            (uint32_t)(b0 - 0xe1u) > 0x0eu || b0 == 0xedu ||
+            (uint32_t)(b3 - 0xe1u) > 0x0eu || b3 == 0xedu
+        ) { break; }
+        if ((w0 & 0x00c0c000u) != 0x00808000u || (w1 & 0xc0c0u) != 0x8080u) { return -1; }
         __builtin_memcpy(output + i, &w0, 4u);
-        output[i + 4u] = b4;
-        output[i + 5u] = b5;
+        __builtin_memcpy(output + i + 4u, &w1, 2u);
         i += 6u;
     }
     while (length - i >= 3u) {
         const uint8_t b0 = bytes[i];
-        if (b0 < 0xe1u || b0 > 0xefu || b0 == 0xedu) { break; }
+        if ((uint32_t)(b0 - 0xe1u) > 0x0eu || b0 == 0xedu) { break; }
         const uint8_t b1 = bytes[i + 1u];
         const uint8_t b2 = bytes[i + 2u];
         if ((((b1 & 0xc0u) ^ 0x80u) | ((b2 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
@@ -10997,60 +11018,71 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
     uint32_t i = 0u;
     uint32_t out = 0u;
     while (i < src_len) {
-#if defined(__wasm_simd128__)
-        while (i + 16u <= src_len) {
-            const v128_t v = wasm_v128_load(src + i);
-            if (wasm_i8x16_bitmask(v) != 0) { break; }
-            wasm_v128_store(dst + out, v);
-            i += 16u;
-            out += 16u;
-        }
-        if (i >= src_len) { break; }
-#endif
         const uint8_t b0 = src[i];
         if (b0 < 0x80u) {
-            dst[out++] = b0;
-            ++i;
+#if defined(__wasm_simd128__)
+            while (i + 16u <= src_len) {
+                const v128_t v = wasm_v128_load(src + i);
+                if (wasm_i8x16_bitmask(v) != 0) { break; }
+                wasm_v128_store(dst + out, v);
+                i += 16u;
+                out += 16u;
+            }
+#endif
+            while (i < src_len && src[i] < 0x80u) {
+                dst[out++] = src[i++];
+            }
             continue;
         }
         if (b0 == 0xe3u) {
-            if (src_len - i < 3u) { return -1; }
-            const uint8_t b1 = src[i + 1u];
-            const uint8_t b2 = src[i + 2u];
-            if ((b2 & 0xc0u) != 0x80u) { return -1; }
-            if (b1 == 0x81u) {
-                dst[out++] = b2;
+            while (src_len - i >= 3u && src[i] == 0xe3u) {
+                while (
+                    src_len - i >= 6u &&
+                    src[i] == 0xe3u && src[i + 1u] == 0x81u &&
+                    src[i + 3u] == 0xe3u && src[i + 4u] == 0x81u
+                ) {
+                    const uint8_t h0 = src[i + 2u];
+                    const uint8_t h1 = src[i + 5u];
+                    if ((((h0 & 0xc0u) ^ 0x80u) | ((h1 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
+                    dst[out] = h0;
+                    dst[out + 1u] = h1;
+                    out += 2u;
+                    i += 6u;
+                }
+                if (src_len - i < 3u || src[i] != 0xe3u) { break; }
+                const uint8_t b1 = src[i + 1u];
+                const uint8_t b2 = src[i + 2u];
+                if ((b2 & 0xc0u) != 0x80u) { return -1; }
+                if (b1 == 0x81u) {
+                    dst[out++] = b2;
+                } else if (b1 == 0x82u || b1 == 0x83u) {
+                    dst[out++] = b1 == 0x82u ? 0xc0u : 0xc1u;
+                    dst[out++] = b2;
+                } else if ((b1 & 0xc0u) == 0x80u) {
+                    dst[out++] = 0xe3u;
+                    dst[out++] = b1;
+                    dst[out++] = b2;
+                } else {
+                    return -1;
+                }
                 i += 3u;
-                continue;
             }
-            if (b1 == 0x82u) {
-                dst[out++] = 0xc0u;
-                dst[out++] = b2;
-                i += 3u;
-                continue;
-            }
-            if (b1 == 0x83u) {
-                dst[out++] = 0xc1u;
-                dst[out++] = b2;
-                i += 3u;
-                continue;
-            }
-            if ((b1 & 0xc0u) != 0x80u) { return -1; }
-            dst[out++] = b0;
-            dst[out++] = b1;
-            dst[out++] = b2;
-            i += 3u;
+            if (i < src_len && src[i] == 0xe3u) { return -1; }
             continue;
         }
         if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
-            if (src_len - i < 3u) { return -1; }
-            const uint8_t b1 = src[i + 1u];
-            const uint8_t b2 = src[i + 2u];
-            if ((((b1 & 0xc0u) ^ 0x80u) | ((b2 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
-            dst[out++] = b0;
-            dst[out++] = b1;
-            dst[out++] = b2;
-            i += 3u;
+            while (i < src_len) {
+                const uint8_t c0 = src[i];
+                if (c0 < 0xe1u || c0 > 0xefu || c0 == 0xedu || c0 == 0xe3u) { break; }
+                if (src_len - i < 3u) { return -1; }
+                const uint8_t c1 = src[i + 1u];
+                const uint8_t c2 = src[i + 2u];
+                if ((((c1 & 0xc0u) ^ 0x80u) | ((c2 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
+                dst[out++] = c0;
+                dst[out++] = c1;
+                dst[out++] = c2;
+                i += 3u;
+            }
             continue;
         }
         if (b0 == 0xe0u || b0 == 0xedu) {
