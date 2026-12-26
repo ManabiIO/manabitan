@@ -15,9 +15,11 @@ unbound health applies only to legacy summaries.
 
 New imports can store delta-coded inline block runs inside compressed MRF6
 records. Readers restore the original run offsets before validating MRF5 fields.
-Existing dictionaries remain readable without migration. If you downgrade to a
-build that predates the delta flag, you may need to reimport dictionaries written
-with that flag.
+V9 lookup indexes can also store zigzag-encoded row and sequence deltas in
+separate byte planes inside Zstd columns. The key-length prefix is unchanged.
+Readers restore the delta words before validation, exact lookup or index repair.
+Existing dictionaries remain readable without migration. Downgrading to a build
+that predates either flag may require reimporting dictionaries written with it.
 
 A recovered rollback whose journal cannot yet be removed remains a mutation
 barrier. Reads stay available, but dictionary deletion, title replacement and

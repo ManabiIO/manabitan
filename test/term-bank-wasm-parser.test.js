@@ -31,6 +31,7 @@ import {hashTermKeyBytes} from '../ext/js/dictionary/term-key-hash.js';
 import {prepareTermLookupIndexesFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index-preparation.js';
 import {buildTermLookupFilterFromBase} from '../ext/js/dictionary/term-lookup-route.js';
 import {
+    copyTermLookupWriterPayload,
     encodePersistedTermLookupIndexFromPreinternedPlan,
     findExactRows,
     findPrefixRows,
@@ -39,13 +40,22 @@ import {
     getPersistedTermKeyBytes,
     getPersistedTermSequence,
     hashTermLookupKeyBytes,
+    inspectPersistedTermLookupSortedFcZstdJobs,
+    inspectPersistedTermLookupZstdSections,
     parseChecksummedPersistedTermLookupIndex,
     parsePersistedTermLookupIndex,
+    planSortedFcPairedBucketJobs,
     rebuildPersistedTermLookupIndexFromBase,
     splitPersistedTermLookupIndex,
+    V9_FLAG_DELTA_PLANES,
+    V9_FLAG_DELTA_SEQUENCE_KEYS,
+    V9_FLAG_OMIT_DERIVED,
     V9_FLAG_SORTED_FC_KEYS,
+    V9_FLAG_ZSTD_BASE_COLUMNS,
+    V9_FLAG_ZSTD_KEYS,
 } from '../ext/js/dictionary/term-lookup-index.js';
-import {compressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
+import {loadNativeLookupChecks} from '../ext/js/dictionary/term-lookup-native-validation.js';
+import {compressTermContentZstd, decompressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js';
 import {encodePrecompressedPackedRecordFields} from '../ext/js/dictionary/term-record-packed-fields.js';
 import {
@@ -5475,8 +5485,11 @@ describe('term bank wide sequence parity', () => {
         expect(derived.byteLength).toBe(0);
         const baseHeader = new Uint32Array(base.buffer, base.byteOffset, 8);
         const v9Flags = baseHeader[6];
-        expect((v9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0).toBe(true);
-        expect((v9Flags & (32 | 128 | 256)) === (32 | 128 | 256)).toBe(true);
+        const expectedFlags = (
+            V9_FLAG_SORTED_FC_KEYS | V9_FLAG_OMIT_DERIVED | V9_FLAG_ZSTD_KEYS |
+            V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_DELTA_SEQUENCE_KEYS | V9_FLAG_DELTA_PLANES
+        );
+        expect(v9Flags & expectedFlags).toBe(expectedFlags);
         // Stored key container should be strictly smaller than raw key bytes.
         expect(baseHeader[7]).toBeLessThan(baseHeader[2]);
 
@@ -5537,6 +5550,7 @@ describe('term bank wide sequence parity', () => {
         const rebuiltParsed = parsePersistedTermLookupIndex(rebuilt);
         expect(findExactRows(rebuiltParsed, textEncoder.encode('日本'), 'expression')).toEqual([3]);
         expect(findExactRows(rebuiltParsed, textEncoder.encode(`${longPrefix270}_beta`), 'expression')).toEqual([1]);
+        expect(getPersistedTermSequence(rebuiltParsed, 3)).toBe(200);
         expect(buildTermLookupFilterFromBase(base, routeFilter)).toBe(routeFilter);
         expect(buildTermLookupFilterFromBase(base, null)).toBeNull();
 
@@ -5581,8 +5595,141 @@ describe('term bank wide sequence parity', () => {
 
         // 4f) Invalid flag combination (V9_FLAG_SORTED_FC_KEYS without V9_FLAG_ZSTD_KEYS) rejected.
         const badFlags = new Uint8Array(encoded);
-        new DataView(badFlags.buffer, badFlags.byteOffset + 16 + 24, 4).setUint32(0, v9Flags & ~128, true);
+        new DataView(badFlags.buffer, badFlags.byteOffset + 16 + 24, 4).setUint32(0, v9Flags & ~V9_FLAG_ZSTD_KEYS, true);
         expect(() => parsePersistedTermLookupIndex(badFlags)).toThrow();
+
+        // Start with only the expression bucket so the native planner finds the paired reading bucket.
+        expect(await loadNativeLookupChecks()).not.toBeNull();
+        const proof = getNativeTermLookupEncoding(encoded);
+        if (proof === null) { throw new Error('Expected native lookup writer proof'); }
+        const retained = new Uint8Array(40 + encoded.byteLength);
+        copyTermLookupWriterPayload(retained, 40, encoded, proof);
+        const payload = retained.subarray(40);
+        const writerEvidence = {chunk: retained, baseHash, derivedHash: 0};
+        const [query] = exactQueries;
+        const pairedQueries = [query];
+        const jobs = inspectPersistedTermLookupSortedFcZstdJobs(payload, pairedQueries);
+        expect(jobs?.buckets).toHaveLength(1);
+        if (!jobs?.baseColumns) { throw new Error('Expected compressed sorted lookup columns'); }
+        const predecodedColumns = decompressTermContentZstd(jobs.baseColumns.src, null, {maxOutputSize: jobs.baseColumns.maxOutputSize});
+        const originalColumns = new Uint8Array(predecodedColumns);
+        const predecodedBuckets = new Map(jobs.buckets.map(({bucketIndex, src, maxOutputSize}) => [
+            bucketIndex, decompressTermContentZstd(src, null, {maxOutputSize}),
+        ]));
+        const plan = planSortedFcPairedBucketJobs({
+            payload,
+            exactQueryKeys: pairedQueries,
+            predecodedBaseColumns: predecodedColumns,
+            predecodedBuckets,
+            skipRowValidation: true,
+        });
+        expect(plan?.pairedBuckets).toHaveLength(1);
+        const badUniform = new Uint8Array(payload);
+        new DataView(badUniform.buffer).setUint32(40, v9Flags | 2, true);
+        expect(planSortedFcPairedBucketJobs({
+            payload: badUniform,
+            exactQueryKeys: pairedQueries,
+            predecodedBaseColumns: predecodedColumns.subarray(0, (rows.length + baseHeader[4]) * 4),
+            predecodedBuckets,
+            skipRowValidation: true,
+        })).toBeNull();
+        if (!plan?.precomputedColumns?.nativeResult) { throw new Error('Expected native precomputed sorted lookup columns'); }
+        for (const {bucketIndex, src, maxOutputSize} of plan.pairedBuckets) {
+            predecodedBuckets.set(bucketIndex, decompressTermContentZstd(src, null, {maxOutputSize}));
+        }
+        for (const precomputed of [plan.precomputedColumns, null]) {
+            const matched = parseChecksummedPersistedTermLookupIndex(payload, null, writerEvidence, pairedQueries, {
+                compactMatchedRowsOnly: true,
+                predecodedZstdBaseColumns: predecodedColumns,
+                predecodedSortedFcBuckets: predecodedBuckets,
+                precomputedSortedFcColumns: precomputed,
+            });
+            expect(findExactRows(matched, query.bytes, 'expression', query.hash)).toEqual([0]);
+            expect(getPersistedTermKeyBytes(matched, 0, 'reading')).toEqual(getPersistedTermKeyBytes(full, 0, 'reading'));
+            expect(getPersistedTermSequence(matched, 0)).toBe(getPersistedTermSequence(full, 0));
+            expect(predecodedColumns).toEqual(originalColumns);
+        }
+    });
+
+    maybeTest('round-trips compact Zstd delta planes with odd rows, no readings, and large sequence IDs', async () => {
+        const zstdWasmBytes = await readFile(path.resolve(__dirname, '../ext/lib/zstd.wasm'));
+        const zstdModule = await WebAssembly.compile(zstdWasmBytes);
+        await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(0)}, {prewarmWorkers: false});
+
+        const sequenceIds = [2_147_483_647, 13, 2_147_000_000, 0, 1_073_741_824, -1];
+        const expressions = Array.from({length: 1025}, (_, i) => `term_${String(i).padStart(4, '0')}_entry`);
+        const rows = expressions.map((expression, i) => [expression, '', '', '', 0, ['definition'], sequenceIds[i % sequenceIds.length], '']);
+        /** @type {{bytes: Uint8Array|null}} */
+        const captured = {bytes: null};
+        await parseTermBankWithWasmColumnChunks([textEncoder.encode(JSON.stringify(rows))], 3, (chunk) => {
+            captured.bytes = chunk.preparedLookupIndexes?.values().next().value?.bytes ?? null;
+        }, 65534, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+            omitPreparedPlanStrings: true,
+            compactStorageTarget: true,
+            compressLookupKeys: (buf, _dict, level) => compressTermContentZstd(buf, null, level ?? 1),
+        });
+        const encoded = captured.bytes;
+        if (encoded === null) { throw new Error('Expected native compact lookup bytes'); }
+        expect(getNativeTermLookupEncoding(encoded)).not.toBeNull();
+        const v9Flags = new DataView(encoded.buffer, encoded.byteOffset).getUint32(40, true);
+        const expectedFlags = V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_DELTA_SEQUENCE_KEYS | V9_FLAG_DELTA_PLANES;
+        expect(v9Flags & expectedFlags).toBe(expectedFlags);
+        expect(v9Flags & V9_FLAG_SORTED_FC_KEYS).toBe(0);
+
+        const full = parsePersistedTermLookupIndex(encoded);
+        const {base} = splitPersistedTermLookupIndex(encoded);
+        const rebuilt = parsePersistedTermLookupIndex(rebuildPersistedTermLookupIndexFromBase(base));
+        for (const result of [full, rebuilt]) {
+            expect(result.expressionKeys).toHaveLength(rows.length);
+            expect(result.noReadings).toBe(true);
+            for (const i of [0, 1, 2, 3, 4, 5, rows.length - 1]) {
+                const sequence = sequenceIds[i % sequenceIds.length];
+                expect(getPersistedTermKeyBytes(result, i, 'expression')).toEqual(textEncoder.encode(expressions[i]));
+                expect(getPersistedTermSequence(result, i)).toBe(sequence < 0 ? null : sequence);
+            }
+        }
+
+        const sections = inspectPersistedTermLookupZstdSections(encoded);
+        if (!sections?.keyBytes || !sections.baseColumns) { throw new Error('Expected compressed compact lookup keys and columns'); }
+        const {keyBytes, baseColumns} = sections;
+        const predecodedKeys = decompressTermContentZstd(keyBytes.src, null, {maxOutputSize: keyBytes.maxOutputSize});
+        const predecodedColumns = decompressTermContentZstd(baseColumns.src, null, {maxOutputSize: baseColumns.maxOutputSize});
+        const originalKeys = new Uint8Array(predecodedKeys);
+        const originalColumns = new Uint8Array(predecodedColumns);
+        const queryRows = [0, rows.length - 1];
+        const exactQueries = queryRows.map((i) => {
+            const bytes = textEncoder.encode(expressions[i]);
+            return {bytes, hash: hashTermLookupKeyBytes(bytes)};
+        });
+        expect(await loadNativeLookupChecks()).not.toBeNull();
+        for (let attempt = 0; attempt < 2; ++attempt) {
+            const exact = parseChecksummedPersistedTermLookupIndex(encoded, null, null, exactQueries, {
+                compactMatchedRowsOnly: true,
+                predecodedZstdKeyBytes: predecodedKeys,
+                predecodedZstdBaseColumns: predecodedColumns,
+            });
+            for (const [queryIndex, {bytes, hash}] of exactQueries.entries()) {
+                const row = queryRows[queryIndex];
+                expect(findExactRows(exact, bytes, 'expression', hash)).toEqual([row]);
+                expect(getPersistedTermKeyBytes(exact, row, 'reading')).toBeNull();
+                expect(getPersistedTermSequence(exact, row)).toBe(sequenceIds[row % sequenceIds.length]);
+            }
+            expect(predecodedKeys).toEqual(originalKeys);
+            expect(predecodedColumns).toEqual(originalColumns);
+        }
+
+        for (const requiredFlag of [V9_FLAG_DELTA_SEQUENCE_KEYS, V9_FLAG_ZSTD_BASE_COLUMNS]) {
+            const badFlags = new Uint8Array(encoded);
+            new DataView(badFlags.buffer, badFlags.byteOffset).setUint32(40, v9Flags & ~requiredFlag, true);
+            expect(() => parsePersistedTermLookupIndex(badFlags)).toThrow('Invalid persisted term lookup index dimensions');
+            expect(() => rebuildPersistedTermLookupIndexFromBase(splitPersistedTermLookupIndex(badFlags).base))
+                .toThrow('Invalid persisted term lookup base dimensions');
+        }
     });
 
     maybeTest('keeps native lookup index capacity sufficient for high-key-ratio sorted-FC and <512-row tail chunks', async () => {

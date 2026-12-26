@@ -7154,7 +7154,8 @@ EMPTY_BYTES;
                                     ...(predecodedBaseVerified && predecodedZstd?.baseColumns instanceof Uint8Array ? {predecodedZstdBaseColumns: predecodedZstd.baseColumns} : {}),
                                     ...(predecodedBaseVerified && predecodedZstd?.sortedFcBuckets instanceof Map ? {predecodedSortedFcBuckets: predecodedZstd.sortedFcBuckets} : {}),
                                     ...(predecodedBaseVerified && predecodedZstd?.sortedFcBucketMatchCache instanceof Map ? {sortedFcBucketMatchCache: predecodedZstd.sortedFcBucketMatchCache} : {}),
-                                    ...(!canPopulateDecodedExactCache && predecodedBaseVerified && predecodedZstd?.precomputedSortedFcColumns !== null && typeof predecodedZstd?.precomputedSortedFcColumns !== 'undefined' ? {precomputedSortedFcColumns: predecodedZstd.precomputedSortedFcColumns} : {}),
+                                    // Sorted exact lookups always return compact rows, even on a second visit.
+                                    precomputedSortedFcColumns: predecodedBaseVerified ? predecodedZstd?.precomputedSortedFcColumns ?? null : null,
                                 },
                         );
                     } catch (error) {
@@ -7586,7 +7587,6 @@ EMPTY_BYTES;
             const bytes = this._textEncoder.encode(term);
             return {bytes, hash: hashTermLookupKeyBytes(bytes)};
         });
-        const hashes = [...new Set(queryKeys.map(({hash}) => hash))];
         /** @type {Uint32Array|null} */
         let keyOffsetScratch = null;
         /** @type {Map<TermRecordShardState, ExactLookupShardSelection>} */
@@ -7605,12 +7605,21 @@ EMPTY_BYTES;
                 const {firstId, count, start, end, header, filter, leadByteMask, bytes, payloadLength} = chunk;
                 recordRanges.push({firstId, count});
                 const hasLeadMask = leadByteMask instanceof Uint32Array && leadByteMask.length === 8;
-                const chunkQueryKeys = hasLeadMask ?
-                    queryKeys.filter((q) => q.bytes.byteLength === 0 || termLookupLeadByteMaskMayContain(leadByteMask, q.bytes)) :
-                    queryKeys;
-                if (chunkQueryKeys.length === 0) { continue; }
+                // Apply both filters once per key. Most chunks are misses, so
+                // only allocate a per-chunk query list on the first hit.
                 /** @type {Array<{bytes: Uint8Array, hash: number}>} */
-                let resolvedChunkQueryKeys = chunkQueryKeys;
+                let chunkQueryKeys = queryKeys;
+                if (hasLeadMask || filter !== null) {
+                    /** @type {Array<{bytes: Uint8Array, hash: number}>|null} */
+                    let matches = null;
+                    for (const q of queryKeys) {
+                        if (hasLeadMask && q.bytes.byteLength !== 0 && !termLookupLeadByteMaskMayContain(leadByteMask, q.bytes)) { continue; }
+                        if (filter !== null && !termLookupFilterMayContain(filter, q.hash)) { continue; }
+                        (matches ??= []).push(q);
+                    }
+                    if (matches === null) { continue; }
+                    chunkQueryKeys = matches;
+                }
                 if (filter === null) {
                     // Only this import's complete, immutable chunks can rule out a key.
                     if (bytes === null) { return null; }
@@ -7623,15 +7632,10 @@ EMPTY_BYTES;
                         void this._clearPrewarmedExactLookupRoute();
                         return null;
                     }
-                } else {
-                    const activeHashes = hasLeadMask ? chunkQueryKeys.map(({hash}) => hash) : hashes;
-                    if (!activeHashes.some((hash) => termLookupFilterMayContain(filter, hash))) { continue; }
-                    resolvedChunkQueryKeys = chunkQueryKeys.filter((q) => termLookupFilterMayContain(filter, q.hash));
-                    if (resolvedChunkQueryKeys.length === 0) { continue; }
                 }
                 selectedBytes += end - start;
                 if (selectedBytes > MAX_EXACT_LOOKUP_SELECTED_BYTES) { return null; }
-                chunks.push({firstId, count, start, end, header, bytes: chunk.bytes, ...((hasLeadMask || filter !== null) ? {queryKeys: resolvedChunkQueryKeys} : {})});
+                chunks.push({firstId, count, start, end, header, bytes, ...(chunkQueryKeys === queryKeys ? {} : {queryKeys: chunkQueryKeys})});
             }
             selection.set(state, {end: shard.end, generationId: shard.generationId, recordCount: shard.recordCount, chunkCount: shard.chunks.length, chunks, indexFileHandle: shard.indexFileHandle});
         }
