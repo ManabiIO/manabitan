@@ -25,7 +25,7 @@ import {crc32, deflateRawSync, inflateRawSync} from 'node:zlib';
 import {Uint8ArrayReader, Uint8ArrayWriter, ZipWriter} from '@zip.js/zip.js';
 import {preparePackedSourceZipMedia} from '../ext/js/dictionary/source-zip-media-pack.js';
 import {inflateCompressedTermBankSourcesWasm, setTermBankWasmModule} from '../ext/js/dictionary/term-bank-wasm-parser.js';
-import {AbortableZipReadPool, RawZipPayloadReader, TermBankSourcePipeline} from '../ext/js/dictionary/term-bank-source-pipeline.js';
+import {AbortableZipReadPool, isNativeReadableBlob, RawZipPayloadReader, TermBankSourcePipeline} from '../ext/js/dictionary/term-bank-source-pipeline.js';
 import {BlobReader, Uint8ArrayWriter as BundledUint8ArrayWriter, ZipReader} from '../ext/lib/zip.js';
 import {moveFixtureToTrash} from './util/move-fixture-to-trash.js';
 
@@ -1497,5 +1497,76 @@ describe('bounded large ZIP entry reads', () => {
             });
             sliceSpy.mockRestore();
         }
+    });
+
+    test('isNativeReadableBlob accepts native Blobs/Files and rejects subclasses or patched properties', () => {
+        const nativeBlob = new Blob([new Uint8Array(64)]);
+        expect(isNativeReadableBlob(nativeBlob)).toBe(true);
+        if (typeof File === 'function') {
+            expect(isNativeReadableBlob(new File([new Uint8Array(64)], 'dict.zip'))).toBe(true);
+        }
+        expect(isNativeReadableBlob(new Blob([new Uint8Array(10)]))).toBe(false);
+        expect(isNativeReadableBlob(new ArrayBuffer(64))).toBe(false);
+        expect(isNativeReadableBlob(new TrackedBlob([new Uint8Array(64)]))).toBe(false);
+        const patchedSlice = new Blob([new Uint8Array(64)]);
+        Object.defineProperty(patchedSlice, 'slice', {value: () => new Blob([])});
+        expect(isNativeReadableBlob(patchedSlice)).toBe(false);
+        const patchedArrayBuffer = new Blob([new Uint8Array(64)]);
+        Object.defineProperty(patchedArrayBuffer, 'arrayBuffer', {value: async () => new ArrayBuffer(0)});
+        expect(isNativeReadableBlob(patchedArrayBuffer)).toBe(false);
+        const patchedSize = new Blob([new Uint8Array(64)]);
+        Object.defineProperty(patchedSize, 'size', {value: 64});
+        expect(isNativeReadableBlob(patchedSize)).toBe(false);
+    });
+
+    test('TermBankSourcePipeline attaches directBlobSource only for large native Blobs with large average banks', () => {
+        const makeEntries = (/** @type {number} */ compressedSize) => {
+            const list = [0, 1, 2, 3].map((i) => ({
+                file: {
+                    filename: `term_bank_${i + 1}.json`,
+                    rawFilename: name,
+                    offset: i * (compressedSize + 64),
+                    compressionMethod: /** @type {0|8} */ (8),
+                    compressedSize,
+                    uncompressedSize: compressedSize * 2,
+                    signature: 0x12345678,
+                    getData: () => {},
+                },
+            }));
+            return list.map((item) => item.file);
+        };
+        const pad1MiB = new Uint8Array(1024 * 1024);
+        const pad64MiB = Array.from({length: 64}, () => pad1MiB);
+        const makePipeline = (/** @type {Blob} */ archive, /** @type {ReturnType<typeof makeEntries>} */ files) => new TermBankSourcePipeline({
+            termFiles: files,
+            enabled: true,
+            read: async () => new Uint8Array(),
+            readCompressed: async () => new Uint8Array(),
+            directArchive: archive,
+        });
+
+        // 1. Small native Blob (< 64 MiB) -> omitted.
+        const smallFiles = makeEntries(32);
+        const smallPlan = makePipeline(new Blob([pad1MiB]), smallFiles).createCompressedImportRunPlan(0);
+        expect(smallPlan?.directBlobSource).toBeUndefined();
+
+        // 2. Large native Blob (>= 64 MiB) with small banks (< 512 KiB/bank) -> omitted.
+        const largeSmallBanksFiles = makeEntries(32);
+        const largeSmallBanksPlan = makePipeline(new Blob(pad64MiB), largeSmallBanksFiles).createCompressedImportRunPlan(0);
+        expect(largeSmallBanksPlan?.directBlobSource).toBeUndefined();
+
+        // 3. Large native Blob (>= 64 MiB) with large banks (>= 512 KiB/bank) -> attached.
+        const largeFiles = makeEntries(512 * 1024);
+        const nativeArchive = new Blob(pad64MiB);
+        const directPlan = makePipeline(nativeArchive, largeFiles).createCompressedImportRunPlan(0);
+        expect(directPlan?.directBlobSource?.archive).toBe(nativeArchive);
+        expect(directPlan?.directBlobSource?.entries).toHaveLength(4);
+        expect(directPlan?.directBlobSource?.entries.map((e) => e.offset)).toEqual(largeFiles.map((f) => f.offset));
+
+        // 4. Large TrackedBlob subclass (>= 64 MiB, >= 512 KiB/bank) -> omitted.
+        const trackedLargeFiles = makeEntries(512 * 1024);
+        const trackedArchive = new TrackedBlob(pad64MiB);
+        const trackedPlan = makePipeline(trackedArchive, trackedLargeFiles).createCompressedImportRunPlan(0);
+        expect(trackedPlan?.directBlobSource).toBeUndefined();
     });
 });

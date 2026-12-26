@@ -619,4 +619,52 @@ describe('production import index worker', () => {
         expect(Reflect.get(store, '_rawTermBankSourceBytes')).toBeNull();
         expect(Reflect.get(store, '_writeCoalesceTargetBytes')).toBe(baselineCoalescing);
     });
+
+    test('openStrictEmpty writes >512 KiB in one call with no periodic flush and refuses non-empty without truncating', async () => {
+        vi.stubGlobal('Worker', NodeWorker);
+        const file = fixture();
+        const client = await createImportIndexWorkerClient();
+        if (client === null) { throw new Error('Production worker failed to start'); }
+        const writer = await client.openStrictEmpty(file.handle, {throwIfNonEmpty: true, maxWriteBytes: 16 * 1024 * 1024});
+        if (writer === null) { throw new Error('Worker failed to open strict empty file'); }
+        const payload = patternedBytes(2 * 1024 * 1024);
+        const expected = digest(payload);
+        await writer.writeOwnedChunks([payload], false);
+        expect(writer.position).toBe(2 * 1024 * 1024);
+        expect(Atomics.load(file.counters, 1)).toBe(1);
+        expect(Atomics.load(file.counters, 7)).toBe(2 * 1024 * 1024);
+        expect(Atomics.load(file.counters, 2)).toBe(0);
+        await writer.close();
+        expect(writer.handleReleased).toBe(true);
+        expect(Atomics.load(file.counters, 2)).toBe(1);
+        expect(Atomics.load(file.counters, 3)).toBe(1);
+        expect(digest(readFileSync(file.filePath))).toBe(expected);
+
+        await expect(client.openStrictEmpty(file.handle, {throwIfNonEmpty: true})).rejects.toThrow(/not empty under the lock/);
+        expect(await client.openStrictEmpty(file.handle, {throwIfNonEmpty: false})).toBeNull();
+        expect(digest(readFileSync(file.filePath))).toBe(expected);
+        client.dispose();
+    });
+
+    test('openStrictEmpty reports handleReleased on extent mismatch and confirmed close after write error', async () => {
+        vi.stubGlobal('Worker', NodeWorker);
+        const mismatchFile = fixture({extentMismatch: true});
+        const client = await createImportIndexWorkerClient();
+        if (client === null) { throw new Error('Production worker failed to start'); }
+        const writer = await client.openStrictEmpty(mismatchFile.handle, {throwIfNonEmpty: true});
+        if (writer === null) { throw new Error('Worker failed to open strict empty file'); }
+        await writer.writeOwnedChunks([Uint8Array.of(1, 2, 3)], false);
+        await expect(writer.close()).rejects.toThrow(/did not persist the expected extent/);
+        expect(writer.handleReleased).toBe(true);
+        expect(Atomics.load(mismatchFile.counters, 3)).toBe(1);
+
+        const errorFile = fixture({writeErrorAt: 1});
+        const errorWriter = await client.openStrictEmpty(errorFile.handle, {throwIfNonEmpty: true});
+        if (errorWriter === null) { throw new Error('Worker failed to open strict empty file'); }
+        await expect(errorWriter.writeOwnedChunks([Uint8Array.of(4, 5, 6)], false)).rejects.toThrow('Worker write witness');
+        await expect(errorWriter.abort()).rejects.toThrow('Worker write witness');
+        expect(errorWriter.handleReleased).toBe(true);
+        expect(Atomics.load(errorFile.counters, 3)).toBe(1);
+        client.dispose();
+    });
 });

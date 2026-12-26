@@ -2481,4 +2481,86 @@ describe('TermContentOpfsStore', () => {
         expect(Reflect.get(idleStore, '_importSessionActive')).toBe(false);
         expect(Reflect.get(idleStore, '_pendingWriteBytes')).toBe(0);
     });
+
+    test('worker-backed first legacy sync writer keeps overlay chunks undetached, transfers blobs, and disposes on endImportSession', async () => {
+        let storageBytes = new Uint8Array(0);
+        let terminated = 0;
+        let lastMaxWriteBytes = 0;
+        /** @type {Uint8Array[]} */
+        const receivedWrites = [];
+        class FakeIoWorker extends EventTarget {
+            constructor() {
+                super();
+                queueMicrotask(() => {
+                    this.dispatchEvent(new MessageEvent('message', {data: {type: 'ready'}}));
+                });
+            }
+
+            /** @param {{id: number, writerId: number, action: string, chunks?: Uint8Array[], maxWriteBytes?: number}} data */
+            postMessage(data) {
+                queueMicrotask(() => {
+                    if (data.action === 'openStrictEmpty') {
+                        lastMaxWriteBytes = data.maxWriteBytes ?? 0;
+                        this.dispatchEvent(new MessageEvent('message', {data: {id: data.id, result: 'opened'}}));
+                    } else if (data.action === 'writeChunks') {
+                        for (const chunk of data.chunks ?? []) {
+                            receivedWrites.push(new Uint8Array(chunk));
+                            const next = new Uint8Array(storageBytes.byteLength + chunk.byteLength);
+                            next.set(storageBytes, 0);
+                            next.set(chunk, storageBytes.byteLength);
+                            storageBytes = next;
+                        }
+                        this.dispatchEvent(new MessageEvent('message', {data: {id: data.id, result: void 0}}));
+                    } else {
+                        this.dispatchEvent(new MessageEvent('message', {data: {id: data.id, result: void 0}}));
+                    }
+                });
+            }
+
+            terminate() { ++terminated; }
+        }
+        vi.stubGlobal('Worker', FakeIoWorker);
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({
+            kind: 'file',
+            name: 'manabitan-term-content.bin',
+            getFile: async () => new File([storageBytes], 'manabitan-term-content.bin'),
+            createSyncAccessHandle: vi.fn(async () => {
+                throw new Error('Local createSyncAccessHandle should not be called when Worker is active');
+            }),
+            createWritable: vi.fn(async () => ({
+                truncate: vi.fn(async () => { storageBytes = new Uint8Array(0); }),
+                write: vi.fn(async () => {}),
+                close: vi.fn(async () => {}),
+                abort: vi.fn(async () => {}),
+            })),
+        }));
+        const root = /** @type {MutableDirectory} */ (/** @type {unknown} */ ({
+            getFileHandle: async () => fileHandle,
+            async *entries() { yield ['manabitan-term-content.bin', fileHandle]; },
+            removeEntry: async () => {},
+        }));
+        vi.stubGlobal('navigator', {storage: {getDirectory: vi.fn(async () => root)}});
+        const store = new TermContentOpfsStore();
+        await store.prepare();
+        const checkpoint = await store.createImportCheckpoint();
+        expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);
+        expect(lastMaxWriteBytes).toBe(16 * 1024 * 1024);
+        store.setQueueImportWritesEnabled(false);
+        await store.beginImportSession(checkpoint);
+        const first = Uint8Array.of(10, 20, 30);
+        const second = Uint8Array.of(40, 50, 60, 70);
+        await store.appendBatch([first, second]);
+        // Overlay chunks must remain undetached and readable during the import session.
+        expect(first.byteLength).toBe(3);
+        expect(second.byteLength).toBe(4);
+        expect(await store.readSlice(0, 7)).toStrictEqual(Uint8Array.of(10, 20, 30, 40, 50, 60, 70));
+        // Coalesced multi-chunk write should arrive in a single write payload.
+        expect(receivedWrites).toHaveLength(1);
+        const blobBytes = Uint8Array.from({length: 32}, (_, i) => i + 1);
+        await store.appendBlob(new Blob([blobBytes]));
+        await store.endImportSession();
+        expect(terminated).toBe(1);
+        expect(storageBytes.subarray(0, 7)).toStrictEqual(Uint8Array.of(10, 20, 30, 40, 50, 60, 70));
+        expect(storageBytes.subarray(7)).toStrictEqual(blobBytes);
+    });
 });

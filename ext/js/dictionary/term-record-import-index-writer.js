@@ -59,14 +59,81 @@ export async function openSyncImportIndexWriter(fileHandle, periodicFlush = fals
     return new SyncImportIndexWriter(access, periodicFlush, periodicFlushBytes);
 }
 
+/**
+ * Acquires a strictly empty fresh file under the exclusive sync access lock
+ * without truncating existing bytes. Used by term-content storage so non-empty
+ * unexpected state always fails safely without overwriting data.
+ * @param {{createSyncAccessHandle?: () => Promise<SyncAccessHandle & {getSize: () => number}>}} fileHandle
+ * @param {{throwIfNonEmpty?: boolean, maxWriteBytes?: number}} [options]
+ * @returns {Promise<{status: 'unsupported'|'non-empty'}|{status: 'opened', writer: SyncImportIndexWriter, isReleased: () => boolean}>}
+ */
+export async function openStrictEmptySyncWriter(fileHandle, {throwIfNonEmpty = true, maxWriteBytes = 16 * 1024 * 1024} = {}) {
+    if (typeof fileHandle.createSyncAccessHandle !== 'function') {
+        return {status: 'unsupported'};
+    }
+    let access;
+    try { access = await fileHandle.createSyncAccessHandle(); } catch (error) {
+        if (error instanceof Error && error.name === 'NotSupportedError') { return {status: 'unsupported'}; }
+        throw error;
+    }
+    let released = false;
+    /** @type {Error|null} */
+    let releaseError = null;
+    const closeAccess = () => {
+        if (releaseError !== null) { throw releaseError; }
+        try {
+            access.close();
+            released = true;
+        } catch (error) {
+            releaseError = toError(error);
+            throw releaseError;
+        }
+    };
+    let size;
+    try {
+        size = access.getSize();
+    } catch (error) {
+        try {
+            closeAccess();
+        } catch (closeError) {
+            throw new AggregateError([error, closeError], 'Could not safely abandon first content sync writer reservation');
+        }
+        throw error;
+    }
+    if (size !== 0) {
+        const nonEmptyError = new Error('Fresh term-content segment is not empty under the lock');
+        try {
+            closeAccess();
+        } catch (closeError) {
+            throw new AggregateError([nonEmptyError, closeError], 'Could not safely abandon first content sync writer reservation');
+        }
+        if (throwIfNonEmpty) { throw nonEmptyError; }
+        return {status: 'non-empty'};
+    }
+    /** @type {SyncImportIndexWriter} */
+    const writer = new SyncImportIndexWriter({
+        write: (bytes, options) => access.write(bytes, options),
+        truncate: () => { throw new Error('First content sync writer may not truncate'); },
+        flush: () => {
+            if (access.getSize() !== writer.position) {
+                throw new Error('First content sync writer did not persist the expected extent');
+            }
+            access.flush();
+        },
+        close: () => closeAccess(),
+    }, false, MAX_UNFLUSHED_BYTES, maxWriteBytes);
+    return {status: 'opened', writer, isReleased: () => released};
+}
+
 /** Ordered, bounded writes to an unpublished generation-bound index sidecar. */
 export class SyncImportIndexWriter {
     /**
      * @param {SyncAccessHandle} access
      * @param {boolean} [periodicFlush=false]
      * @param {number} [periodicFlushBytes]
+     * @param {number} [maxWriteBytes]
      */
-    constructor(access, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES) {
+    constructor(access, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES, maxWriteBytes = MAX_WRITE_BYTES) {
         /** @type {SyncAccessHandle} */
         this._access = access;
         /** @type {number} */
@@ -80,6 +147,12 @@ export class SyncImportIndexWriter {
             typeof periodicFlushBytes === 'number' && Number.isSafeInteger(periodicFlushBytes) && periodicFlushBytes > 0 ?
                 periodicFlushBytes :
                 MAX_UNFLUSHED_BYTES
+        );
+        /** @type {number} */
+        this._maxWriteBytes = (
+            typeof maxWriteBytes === 'number' && Number.isSafeInteger(maxWriteBytes) && maxWriteBytes > 0 ?
+                maxWriteBytes :
+                MAX_WRITE_BYTES
         );
         /** @type {boolean} */
         this._closing = false;
@@ -156,7 +229,7 @@ export class SyncImportIndexWriter {
             let sourceIndex = 0;
             let sourceOffset = 0;
             for (let completed = 0; completed < total;) {
-                const length = Math.min(MAX_WRITE_BYTES, total - completed);
+                const length = Math.min(this._maxWriteBytes, total - completed);
                 while (ownedChunks[sourceIndex].byteLength === sourceOffset) {
                     ++sourceIndex;
                     sourceOffset = 0;
@@ -168,7 +241,7 @@ export class SyncImportIndexWriter {
                     await this._writeBytes(first.subarray(sourceOffset, sourceOffset + length), allowYield);
                     sourceOffset += length;
                 } else {
-                    scratch ??= new Uint8Array(Math.min(MAX_WRITE_BYTES, total));
+                    scratch ??= new Uint8Array(Math.min(this._maxWriteBytes, total));
                     let filled = 0;
                     while (filled < length) {
                         const source = ownedChunks[sourceIndex];
@@ -372,7 +445,7 @@ export class SyncImportIndexWriter {
     async _writeBytes(bytes, allowYield = true) {
         this._validateWriteLength(bytes.byteLength);
         for (let offset = 0; offset < bytes.byteLength;) {
-            const view = bytes.subarray(offset, Math.min(bytes.byteLength, offset + MAX_WRITE_BYTES));
+            const view = bytes.subarray(offset, Math.min(bytes.byteLength, offset + this._maxWriteBytes));
             const written = this._access.write(view, {at: this._position});
             if (!Number.isSafeInteger(written) || written <= 0 || written > view.byteLength) {
                 throw new Error('Invalid import index write progress');

@@ -15,11 +15,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import {openSyncImportIndexWriter} from './term-record-import-index-writer.js';
+import {openStrictEmptySyncWriter, openSyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {serializeImportIndexWorkerError} from './term-record-import-index-worker-client.js';
 
 /** @type {Map<number, import('./term-record-import-index-writer.js').SyncImportIndexWriter>} */
 const writers = new Map();
+/** @type {Map<number, () => boolean>} */
+const writerReleaseChecks = new Map();
 /** @type {Set<number>} */
 const opening = new Set();
 /** @type {Map<Error, number>} */
@@ -30,8 +32,10 @@ self.postMessage({type: 'ready'});
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
+    let requestWriterId = -1;
+    let trackReleaseOnError = false;
     try {
         const writerId = data.writerId;
         if (
@@ -40,6 +44,7 @@ async function handleRequest(value) {
         ) {
             throw new TypeError('Invalid import index worker request');
         }
+        requestWriterId = writerId;
         let result;
         if (data.action === 'open') {
             if (writers.has(writerId) || opening.has(writerId)) { throw new Error('Import index writer already exists'); }
@@ -61,6 +66,27 @@ async function handleRequest(value) {
             } finally {
                 opening.delete(writerId);
             }
+        } else if (data.action === 'openStrictEmpty') {
+            if (writers.has(writerId) || opening.has(writerId)) { throw new Error('Import index writer already exists'); }
+            if (typeof data.fileHandle !== 'object' || data.fileHandle === null) { throw new TypeError('Missing import index file handle'); }
+            opening.add(writerId);
+            try {
+                const throwIfNonEmpty = data.throwIfNonEmpty !== false;
+                const maxWriteBytes = typeof data.maxWriteBytes === 'number' ? data.maxWriteBytes : void 0;
+                const opened = await openStrictEmptySyncWriter(
+                    /** @type {Parameters<typeof openStrictEmptySyncWriter>[0]} */ (data.fileHandle),
+                    {throwIfNonEmpty, maxWriteBytes},
+                );
+                if (opened.status === 'opened') {
+                    writers.set(writerId, opened.writer);
+                    writerReleaseChecks.set(writerId, opened.isReleased);
+                    result = 'opened';
+                } else {
+                    result = opened.status;
+                }
+            } finally {
+                opening.delete(writerId);
+            }
         } else {
             const writer = writers.get(writerId);
             if (typeof writer === 'undefined') { throw new Error('Import index writer is unavailable'); }
@@ -76,6 +102,7 @@ async function handleRequest(value) {
                         await writer.finalizeWithHeader(data.header);
                     } finally {
                         writers.delete(writerId);
+                        writerReleaseChecks.delete(writerId);
                     }
                     break;
                 case 'finalizeWithChunksAndHeader': {
@@ -98,6 +125,7 @@ async function handleRequest(value) {
                         );
                     } finally {
                         writers.delete(writerId);
+                        writerReleaseChecks.delete(writerId);
                     }
                     break;
                 }
@@ -112,6 +140,7 @@ async function handleRequest(value) {
                     break;
                 case 'close':
                 case 'abort':
+                    trackReleaseOnError = true;
                     try {
                         await (data.action === 'close' ? writer.close() : writer.abort());
                     } finally {
@@ -122,8 +151,19 @@ async function handleRequest(value) {
                     throw new TypeError('Unknown import index worker operation');
             }
         }
+        if (trackReleaseOnError) {
+            writerReleaseChecks.delete(requestWriterId);
+        }
         self.postMessage({id, result});
     } catch (error) {
-        self.postMessage({id, error: serializeImportIndexWorkerError(error, errors)});
+        const released = trackReleaseOnError && writerReleaseChecks.get(requestWriterId)?.() === true;
+        if (trackReleaseOnError) {
+            writerReleaseChecks.delete(requestWriterId);
+        }
+        self.postMessage({
+            id,
+            error: serializeImportIndexWorkerError(error, errors),
+            ...(released ? {released: true} : {}),
+        });
     }
 }
