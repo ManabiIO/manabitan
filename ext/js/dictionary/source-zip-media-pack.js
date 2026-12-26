@@ -20,7 +20,7 @@ import {DictionarySourceIntegrityError} from './dictionary-source-integrity-erro
 import {RAW_ZIP_BATCH_MAX_FILES, RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES, RAW_ZIP_BATCH_MAX_RANGE_BYTES} from './term-bank-source-pipeline.js';
 import {validateAndPackCompressedZipMediaBatchWasm, validateAndPackCompressedZipMediaBatchWebpCompactWasm, validateAndPackRawZipMediaBatchWasm, validateAndPackRawZipMediaBatchWebpCompactWasm, validateCompressedZipMediaBatchWasm} from './term-bank-wasm-parser.js';
 // eslint-disable-next-line @stylistic/semi
-import {createGenerationMediaCompactIndexWriter, createGenerationMediaIndexWriter, createGenerationMediaPathIndexWriter} from './dictionary-generation-media-store.js'
+import {createGenerationMediaCompactIndexWriter, createGenerationMediaIndexWriter, createGenerationMediaPathIndexWriter, createGenerationMediaV5IndexWriter} from './dictionary-generation-media-store.js'
 
 export const MIN_SOURCE_ZIP_IMAGE_COUNT = 8192;
 
@@ -176,24 +176,66 @@ function getNextMediaBatchEnd(files, start, limit) {
  * @param {Uint32Array} uncompressedSizes
  * @param {number} start
  * @param {number} count
+ * @param {Uint32Array|null} [blockIds=null]
  * @returns {{end: number, unpackedBytes: number}}
  */
-function getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, start, count) {
+function getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, start, count, blockIds = null) {
     let end = start;
     let packedBytes = 0;
     let unpackedBytes = 0;
+    if (blockIds === null) {
+        while (end < count && end - start < RAW_ZIP_BATCH_MAX_FILES) {
+            const cSize = compressedSizes[end];
+            const uSize = uncompressedSizes[end];
+            if (
+                packedBytes + cSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
+                unpackedBytes + uSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+            ) {
+                break;
+            }
+            packedBytes += cSize;
+            unpackedBytes += uSize;
+            ++end;
+        }
+        return {end, unpackedBytes};
+    }
     while (end < count && end - start < RAW_ZIP_BATCH_MAX_FILES) {
-        const cSize = compressedSizes[end];
-        const uSize = uncompressedSizes[end];
-        if (
-            packedBytes + cSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
-            unpackedBytes + uSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
-        ) {
+        const blockId = blockIds[end];
+        let blockEnd = end;
+        let blockPacked = 0;
+        let blockUnpacked = 0;
+        while (blockEnd < count && blockIds[blockEnd] === blockId) {
+            blockPacked += compressedSizes[blockEnd];
+            blockUnpacked += uncompressedSizes[blockEnd];
+            ++blockEnd;
+        }
+        const fits = (
+            blockEnd - start <= RAW_ZIP_BATCH_MAX_FILES &&
+            packedBytes + blockPacked <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES &&
+            unpackedBytes + blockUnpacked <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+        );
+        if (!fits) {
+            if (end === start) {
+                // Single block exceeds batch cap: split it normally as fallback.
+                while (end < blockEnd && end - start < RAW_ZIP_BATCH_MAX_FILES) {
+                    const cSize = compressedSizes[end];
+                    const uSize = uncompressedSizes[end];
+                    if (
+                        packedBytes + cSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
+                        unpackedBytes + uSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+                    ) {
+                        break;
+                    }
+                    packedBytes += cSize;
+                    unpackedBytes += uSize;
+                    ++end;
+                }
+            }
             break;
         }
-        packedBytes += cSize;
-        unpackedBytes += uSize;
-        ++end;
+        packedBytes += blockPacked;
+        unpackedBytes += blockUnpacked;
+        end = blockEnd;
     }
     return {end, unpackedBytes};
 }
@@ -254,16 +296,17 @@ function getCoalescedMediaWindow(files, start, limit, earlySpanEnd) {
  * @param {number} count
  * @param {boolean} isArchiveTail
  * @param {number} earlySpanEnd
+ * @param {Uint32Array|null} [blockIds=null]
  * @returns {{endIndex: number, windowEnd: number}|null}
  */
-function getCoalescedPackedSliceWindow(offsets, compressedSizes, uncompressedSizes, rawFilenameOffsets, start, count, isArchiveTail, earlySpanEnd) {
+function getCoalescedPackedSliceWindow(offsets, compressedSizes, uncompressedSizes, rawFilenameOffsets, start, count, isArchiveTail, earlySpanEnd, blockIds = null) {
     const startOffset = offsets[start];
     let nextOffset = startOffset;
     let endIndex = start;
     let batchCount = 0;
     let sawExtraGap = false;
     while (endIndex < count) {
-        const {end: batchEnd} = getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, endIndex, count);
+        const {end: batchEnd} = getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, endIndex, count, blockIds);
         if (batchEnd <= endIndex) { break; }
         let batchNextOffset = nextOffset;
         let fits = true;
@@ -328,6 +371,7 @@ function getCoalescedPackedSliceWindow(offsets, compressedSizes, uncompressedSiz
  *     compactBaseOffset?: number,
  *     compactTotalBytes?: number,
  *     elideWebpHeaders?: boolean,
+ *     blockIds?: Uint32Array,
  * }} PackedSourceZipMediaSliceRequest
  */
 /**
@@ -338,6 +382,8 @@ function getCoalescedPackedSliceWindow(offsets, compressedSizes, uncompressedSiz
  *     compressionMethods: Uint8Array,
  *     signatures: Uint32Array,
  *     webpModes?: Uint8Array,
+ *     blockTemplateIds?: Uint32Array,
+ *     blockTemplates?: Uint8Array,
  *     rangeEnd: number,
  *     readMs: number,
  *     validationMs: number,
@@ -362,9 +408,10 @@ function getCoalescedPackedSliceWindow(offsets, compressedSizes, uncompressedSiz
  * @param {number} [compactBaseOffset=0]
  * @param {number} [compactTotalBytes=0]
  * @param {boolean} [elideWebpHeaders=false]
+ * @param {Uint32Array|null} [blockIds=null]
  * @returns {PackedSourceZipMediaSliceRequest}
  */
-function packSourceZipMediaSlice(archive, files, start, end, rangeStart, earlySpanEnd, maxSpan, compactPayloads = false, compactBaseOffset = 0, compactTotalBytes = 0, elideWebpHeaders = false) {
+function packSourceZipMediaSlice(archive, files, start, end, rangeStart, earlySpanEnd, maxSpan, compactPayloads = false, compactBaseOffset = 0, compactTotalBytes = 0, elideWebpHeaders = false, blockIds = null) {
     const count = end - start;
     const offsets = new Float64Array(count);
     const compressedSizes = new Uint32Array(count);
@@ -415,6 +462,7 @@ function packSourceZipMediaSlice(archive, files, start, end, rangeStart, earlySp
         rawFilenameOffsets,
         ...(compactPayloads ? {compactPayloads: true, compactBaseOffset, compactTotalBytes} : {}),
         ...(elideWebpHeaders ? {elideWebpHeaders: true} : {}),
+        ...(blockIds !== null ? {blockIds} : {}),
     };
 }
 
@@ -458,6 +506,7 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
         compactBaseOffset = 0,
         compactTotalBytes = 0,
         elideWebpHeaders = false,
+        blockIds = null,
     } = request;
     const count = offsets.length;
     if (count === 0) { return null; }
@@ -468,6 +517,11 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
     const outMethods = new Uint8Array(count);
     const outSignatures = new Uint32Array(count);
     const webpModes = elideWebpHeaders ? new Uint8Array(count) : null;
+    const activeBlockIds = (elideWebpHeaders && blockIds instanceof Uint32Array && blockIds.length === count) ? blockIds : null;
+    /** @type {number[]} */
+    const collectedTemplateIds = [];
+    /** @type {Uint8Array[]} */
+    const collectedTemplates = [];
 
     let sliceRangeEnd = offsets[0];
     let emittedUpTo = offsets[0];
@@ -544,6 +598,7 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
                 count,
                 isArchiveTail,
                 earlySpanEnd,
+                activeBlockIds,
             );
             if (plan === null) {
                 prefetchEnabled = false;
@@ -583,7 +638,7 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
         fillPrefetchQueue();
         for (let start = 0; start < count;) {
             checkCancellation();
-            const {end, unpackedBytes} = getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, start, count);
+            const {end, unpackedBytes} = getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, start, count, activeBlockIds);
             if (end === start) { return null; }
 
             const readStart = Date.now();
@@ -721,6 +776,7 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
                             end,
                             targetBuffer: stagingTarget,
                             targetOffset: stagingWriteOffset,
+                            blockIds: activeBlockIds,
                         });
                         checkCancellation();
                         if (fused.status === 'retry-window' && usedWindow && attempt === 0) {
@@ -731,6 +787,12 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
                             readMs += Math.max(0, validationStart - readStart);
                             validationMs += Math.max(0, Date.now() - validationStart);
                             uncompressedBytes += unpackedBytes;
+                            if (fused.blockTemplateIds instanceof Uint32Array && fused.blockTemplates instanceof Uint8Array) {
+                                for (let t = 0; t < fused.blockTemplateIds.length; ++t) {
+                                    collectedTemplateIds.push(fused.blockTemplateIds[t]);
+                                }
+                                collectedTemplates.push(fused.blockTemplates);
+                            }
                             for (let k = 0; k < batchLen; ++k) {
                                 const idx = start + k;
                                 if (offsets[idx] < sliceRangeEnd) { return null; }
@@ -982,10 +1044,17 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
                         stagingWriteOffset = compactStagingLength;
                     }
                 }
-                const packed = await validateAndPackCompressedZipMediaBatchWebpCompactWasm(batchSources, stagingTarget, stagingWriteOffset);
+                const batchBlockIds = activeBlockIds !== null ? activeBlockIds.subarray(start, end) : null;
+                const packed = await validateAndPackCompressedZipMediaBatchWebpCompactWasm(batchSources, stagingTarget, stagingWriteOffset, batchBlockIds);
                 checkCancellation();
                 validationMs += Math.max(0, Date.now() - validationStart);
                 uncompressedBytes += unpackedBytes;
+                if (packed.blockTemplateIds instanceof Uint32Array && packed.blockTemplates instanceof Uint8Array) {
+                    for (let t = 0; t < packed.blockTemplateIds.length; ++t) {
+                        collectedTemplateIds.push(packed.blockTemplateIds[t]);
+                    }
+                    collectedTemplates.push(packed.blockTemplates);
+                }
                 for (let k = 0; k < batchLen; ++k) {
                     const idx = start + k;
                     if (offsets[idx] < sliceRangeEnd) { return null; }
@@ -1166,6 +1235,20 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
         await drainPrefetchQueue();
     }
 
+    /** @type {Uint32Array|null} */
+    let blockTemplateIds = null;
+    /** @type {Uint8Array|null} */
+    let blockTemplates = null;
+    if (collectedTemplateIds.length > 0) {
+        blockTemplateIds = Uint32Array.from(collectedTemplateIds);
+        blockTemplates = new Uint8Array(collectedTemplateIds.length * 48);
+        let tOff = 0;
+        for (const chunk of collectedTemplates) {
+            blockTemplates.set(chunk, tOff);
+            tOff += chunk.byteLength;
+        }
+    }
+
     return {
         packedOffsets,
         packedLengths,
@@ -1173,6 +1256,7 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
         compressionMethods: outMethods,
         signatures: outSignatures,
         ...(webpModes !== null ? {webpModes} : {}),
+        ...(blockTemplateIds !== null && blockTemplates !== null ? {blockTemplateIds, blockTemplates} : {}),
         rangeEnd: sliceRangeEnd,
         readMs,
         validationMs,
@@ -1560,16 +1644,61 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         }
         if (eligibleV4) { useCompactV4 = true }
     }
+    const isWebpIndex = indexFiles !== null && indexFiles[0].filename.toLowerCase().endsWith('.webp')
     const indexWriter = indexFiles === null ?
         null :
         (isPathV3 ?
             createGenerationMediaPathIndexWriter(indexFiles.length, (i) => indexFiles[i].filename) :
-            ((useCompactV4 ? createGenerationMediaCompactIndexWriter(indexFiles.length, (i) => indexFiles[i].filename) : null) ??
-            createGenerationMediaIndexWriter(indexFiles.length, (i) => indexFiles[i].filename)))
+            ((useCompactV4 ?
+                (isWebpIndex ?
+                    createGenerationMediaV5IndexWriter(indexFiles.length, (i) => indexFiles[i].filename) :
+                    createGenerationMediaCompactIndexWriter(indexFiles.length, (i) => indexFiles[i].filename)) :
+                null) ??
+                createGenerationMediaIndexWriter(indexFiles.length, (i) => indexFiles[i].filename)))
     if (indexFiles !== null && indexWriter === null) { return null }
     const indexGeometry = indexWriter?.geometry() ?? null
-    if (indexGeometry !== null && (indexGeometry.version === 2 || indexGeometry.version === 4) && indexGeometry.prefix.startsWith('mdict-media/')) { return null }
-    const elideWebpHeaders = indexGeometry !== null && indexGeometry.version === 4 && indexGeometry.suffix.toLowerCase() === '.webp'
+    if (indexGeometry !== null && (indexGeometry.version === 2 || indexGeometry.version === 4 || indexGeometry.version === 5) && indexGeometry.prefix.startsWith('mdict-media/')) { return null }
+    const elideWebpHeaders = indexGeometry !== null && (indexGeometry.version === 4 || indexGeometry.version === 5) && indexGeometry.suffix.toLowerCase() === '.webp'
+    const compactWebpBlockHeaders = elideWebpHeaders && indexGeometry.version === 5
+    /**
+     * @param {number} start
+     * @param {number} end
+     * @returns {Uint32Array|null}
+     */
+    const makeV5BlockIds = (start, end) => {
+        if (!compactWebpBlockHeaders || indexFiles === null || indexGeometry === null || indexGeometry.version !== 5) {
+            return null;
+        }
+        const count = end - start;
+        const firstId = indexGeometry.firstId;
+        const prefixLen = indexGeometry.prefix.length;
+        const suffixLen = indexGeometry.suffix.length;
+        const ids = new Uint32Array(count);
+        for (let i = 0; i < count; ++i) {
+            ids[i] = (parseV4EntryId(indexFiles[start + i].filename, prefixLen, suffixLen) - firstId) >>> 6;
+        }
+        return ids;
+    };
+    /**
+     * @param {PackedSourceZipMediaSliceResult} sliceResult
+     * @returns {boolean}
+     */
+    const applyV5BlockTemplates = (sliceResult) => {
+        if (!compactWebpBlockHeaders || indexWriter === null) { return true; }
+        const tIds = sliceResult.blockTemplateIds;
+        const tBytes = sliceResult.blockTemplates;
+        if (!(tIds instanceof Uint32Array) || !(tBytes instanceof Uint8Array) || tIds.length === 0) { return true; }
+        if (tBytes.byteLength !== tIds.length * 48) { return false; }
+        const setTemplateFn = /** @type {unknown} */ (Reflect.get(indexWriter, 'setBlockTemplate'));
+        if (typeof setTemplateFn !== 'function') { return false; }
+        const callSetTemplate = /** @type {(blockIndex: number, templateBytes: Uint8Array) => boolean} */ (setTemplateFn);
+        for (let t = 0; t < tIds.length; ++t) {
+            if (!callSetTemplate(tIds[t], tBytes.subarray(t * 48, (t + 1) * 48))) {
+                return false;
+            }
+        }
+        return true;
+    };
     const records = []
     const paths = indexFiles === null ? new Set() : null
     let previousOffset = -1
@@ -1738,6 +1867,27 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
             }
             sliceBounds[s] = cursor;
         }
+        if (compactWebpBlockHeaders && indexGeometry !== null && indexGeometry.version === 5) {
+            const firstId = indexGeometry.firstId;
+            const prefixLen = indexGeometry.prefix.length;
+            const suffixLen = indexGeometry.suffix.length;
+            for (let s = 1; s < activeSliceCount; ++s) {
+                let bound = sliceBounds[s];
+                if (bound <= sliceBounds[s - 1]) { bound = sliceBounds[s - 1] + 1; }
+                const maxBound = fileCount - (activeSliceCount - s);
+                if (bound > maxBound) { bound = maxBound; }
+                if (bound > 0 && bound < fileCount) {
+                    const prevBlock = (parseV4EntryId(indexFiles[bound - 1].filename, prefixLen, suffixLen) - firstId) >>> 6;
+                    while (
+                        bound < maxBound &&
+                        ((parseV4EntryId(indexFiles[bound].filename, prefixLen, suffixLen) - firstId) >>> 6) === prevBlock
+                    ) {
+                        ++bound;
+                    }
+                }
+                sliceBounds[s] = bound;
+            }
+        }
     }
     const firstSliceEnd = activeSliceCount > 1 ? sliceBounds[1] : fileCount;
     /** @type {Array<{start: number, end: number, compactStart: number, emittedRange: boolean, emittedEnd: number, bufferedChunks: Array<Blob|Uint8Array>, promise: Promise<PackedSourceZipMediaSliceResult|null>}>} */
@@ -1767,6 +1917,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         ) {
             return false;
         }
+        if (!applyV5BlockTemplates(sliceResult)) { return false; }
         const writeFn = /** @type {(index: number, path: string, offset: number, length: number, outputLength: number, method: number, signature: number, webpMode?: number) => boolean} */ (indexWriter.write);
         for (let i = 0; i < sliceCount; ++i) {
             const ok = elideWebpHeaders ?
@@ -1816,7 +1967,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     ) {
         /** @type {Array<{start: number, end: number, compactStart: number}>} */
         const units = [];
-        if (elideWebpHeaders && indexGeometry.version === 4) {
+        if (elideWebpHeaders && (indexGeometry.version === 4 || indexGeometry.version === 5)) {
             const firstId = indexGeometry.firstId;
             const prefixLen = indexGeometry.prefix.length;
             const suffixLen = indexGeometry.suffix.length;
@@ -1977,6 +2128,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                     elideWebpHeaders ? 0 : unit.compactStart,
                     elideWebpHeaders ? 0 : compactTotal,
                     elideWebpHeaders,
+                    makeV5BlockIds(unit.start, unit.end),
                 );
             };
 
@@ -2255,6 +2407,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                 elideWebpHeaders ? 0 : sliceCompactStart,
                 elideWebpHeaders ? 0 : compactTotal,
                 elideWebpHeaders,
+                makeV5BlockIds(sliceStart, sliceEnd),
             );
             const onSliceRange = streamValidatedWindows && onRangeReady !== void 0 && indexGeometry !== null ?
                 (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ data, /** @type {number} */ total) => {
@@ -2510,6 +2663,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                 0,
                 elideWebpHeaders ? 0 : compactTotal,
                 elideWebpHeaders,
+                makeV5BlockIds(0, firstSliceEnd),
             );
             const onPrimaryRange = streamValidatedWindows && onRangeReady !== void 0 && indexGeometry !== null ?
                 (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ data, /** @type {number} */ total) => {
@@ -2558,6 +2712,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         ) {
             return false;
         }
+        if (!applyV5BlockTemplates(sliceResult)) { return false; }
         const writeFn = /** @type {(index: number, path: string, offset: number, length: number, outputLength: number, method: number, signature: number, webpMode?: number) => boolean} */ (indexWriter.write);
         for (let i = 0; i < sliceCount; ++i) {
             const ok = elideWebpHeaders ?
@@ -2676,6 +2831,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                     elideWebpHeaders ? 0 : sliceInfo.compactStart,
                     elideWebpHeaders ? 0 : compactTotal,
                     elideWebpHeaders,
+                    makeV5BlockIds(sliceInfo.start, sliceInfo.end),
                 );
                 const onFallbackRange = streamValidatedWindows && onRangeReady !== void 0 && indexGeometry !== null ?
                     (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ data, /** @type {number} */ total) => {

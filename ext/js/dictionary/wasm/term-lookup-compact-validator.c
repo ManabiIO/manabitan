@@ -1543,8 +1543,10 @@ enum {
     MRF5_FLAG_OFFSET_RUNS_C = 8u,
     MRF5_FLAG_U8_LENGTHS_C = 16u,
     MRF5_FLAG_INLINE_BLOCK_RUNS_C = 32u,
-    MRF5_VALID_FLAGS_C = 63u,
+    MRF5_FLAG_UNIT_LENGTHS_C = 64u,
+    MRF5_VALID_FLAGS_C = 127u,
     MRF5_INLINE_BLOCK_RUN_MAX_LEN_C = 256u,
+    MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN_C = 65536u,
     MRF5_INLINE_BLOCK_OFFSET_MASK_C = 0xfffffu,
     MRF5_U32_NULL = 0xffffffffu,
     MRF5_MAX_OFFSET_DELTA = 0xfffffffeu,
@@ -1590,10 +1592,12 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
     uint32_t* const delta_offsets = (uint32_t*)(uintptr_t)req->scratch_ptr;
     uint16_t* const score_keys = (uint16_t*)(delta_offsets + ref_count);
 
+    uint32_t min_len = 0xffffffffu;
     uint32_t max_len = 0u;
     for (uint32_t u = 0u; u < ref_count; ++u) {
         const uint32_t len = resolved_lengths[u];
         if (len >= 0xffffu) { return 0; }
+        if (len < min_len) { min_len = len; }
         if (len > max_len) { max_len = len; }
         const double raw = resolved_offsets[u];
         if (raw < 0.0) {
@@ -1673,10 +1677,11 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
     }
 
     const uint32_t max_byte_length = compact_byte_length < req->max_packed_cap ? compact_byte_length : req->max_packed_cap;
-    const uint32_t use_u8_lengths = max_len <= 255u ? 1u : 0u;
+    const uint32_t use_unit_lengths = (min_len == 1u && max_len == 1u) ? 1u : 0u;
+    const uint32_t use_u8_lengths = (use_unit_lengths == 0u && max_len <= 255u) ? 1u : 0u;
     const uint32_t uniform_score_flag = score_count == 1u ? 1u : 0u;
     const uint32_t u8_scores = (!uniform_score_flag && score_count <= 256u) ? 1u : 0u;
-    const uint32_t lengths_bytes = mrf5_align4(use_u8_lengths ? count : count * 2u);
+    const uint32_t lengths_bytes = use_unit_lengths != 0u ? 0u : mrf5_align4(use_u8_lengths ? count : count * 2u);
     const uint32_t score_key_bytes = uniform_score_flag ? 0u : mrf5_align4(u8_scores ? count : count * 2u);
     const uint32_t base_bytes = MRF5_HEADER_BYTES + score_count * 4u + lengths_bytes + score_key_bytes;
     if (max_byte_length <= base_bytes + 1u) { return 0; }
@@ -1718,7 +1723,7 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
 
     const uint32_t flags =
         MRF5_FLAG_OFFSET_RUNS_C |
-        (use_u8_lengths ? MRF5_FLAG_U8_LENGTHS_C : 0u) |
+        (use_unit_lengths != 0u ? MRF5_FLAG_UNIT_LENGTHS_C : (use_u8_lengths ? MRF5_FLAG_U8_LENGTHS_C : 0u)) |
         (uniform_score_flag ? MRF5_FLAG_UNIFORM_SCORE_C : (u8_scores ? MRF5_FLAG_U8_SCORE_KEYS_C : 0u));
 
     uint32_t* const header = (uint32_t*)out;
@@ -1734,20 +1739,22 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
     for (uint32_t s = 0u; s < score_count; ++s) { out_scores[s] = mrf5_scores_buf[s]; }
 
     uint32_t cursor = MRF5_HEADER_BYTES + score_count * 4u + run_count * 8u;
-    if (use_u8_lengths) {
-        uint8_t* const dst_len = out + cursor;
-        for (uint32_t r = 0u; r < count; ++r) {
-            dst_len[r] = (uint8_t)resolved_lengths[unique_index_list[r]];
+    if (use_unit_lengths == 0u) {
+        if (use_u8_lengths) {
+            uint8_t* const dst_len = out + cursor;
+            for (uint32_t r = 0u; r < count; ++r) {
+                dst_len[r] = (uint8_t)resolved_lengths[unique_index_list[r]];
+            }
+            for (uint32_t p = count; p < lengths_bytes; ++p) { dst_len[p] = 0u; }
+        } else {
+            uint16_t* const dst_len = (uint16_t*)(out + cursor);
+            for (uint32_t r = 0u; r < count; ++r) {
+                dst_len[r] = (uint16_t)resolved_lengths[unique_index_list[r]];
+            }
+            for (uint32_t p = count * 2u; p < lengths_bytes; ++p) { out[cursor + p] = 0u; }
         }
-        for (uint32_t p = count; p < lengths_bytes; ++p) { dst_len[p] = 0u; }
-    } else {
-        uint16_t* const dst_len = (uint16_t*)(out + cursor);
-        for (uint32_t r = 0u; r < count; ++r) {
-            dst_len[r] = (uint16_t)resolved_lengths[unique_index_list[r]];
-        }
-        for (uint32_t p = count * 2u; p < lengths_bytes; ++p) { out[cursor + p] = 0u; }
+        cursor += lengths_bytes;
     }
-    cursor += lengths_bytes;
 
     if (!uniform_score_flag) {
         if (u8_scores) {
@@ -1792,12 +1799,14 @@ int32_t validatePackedRecordFields(
     const uint32_t offset_runs = (flags & MRF5_FLAG_OFFSET_RUNS_C) != 0u;
     const uint32_t u8_lengths = (flags & MRF5_FLAG_U8_LENGTHS_C) != 0u;
     const uint32_t inline_block_runs = (flags & MRF5_FLAG_INLINE_BLOCK_RUNS_C) != 0u;
+    const uint32_t unit_lengths = (flags & MRF5_FLAG_UNIT_LENGTHS_C) != 0u;
     if (
         (uniform_score && u8_scores) ||
         (uniform_score && score_count != 1u) ||
         (u8_scores && score_count > 256u) ||
         ref_runs == offset_runs ||
         (u8_lengths && !offset_runs) ||
+        (unit_lengths && (!offset_runs || u8_lengths)) ||
         (inline_block_runs && !offset_runs) ||
         (ref_runs && (table_count == 0u || table_count >= 0xffffu)) ||
         (!ref_runs && table_count != 0u) ||
@@ -1805,9 +1814,10 @@ int32_t validatePackedRecordFields(
     ) { return 0; }
 
     const uint64_t count_u64 = (uint64_t)count;
+    const uint64_t offset_lengths_bytes = unit_lengths ? 0ull : mrf5_align4_u64(u8_lengths ? count_u64 : count_u64 * 2ull);
     const uint64_t body_bytes = ref_runs ?
         ((uint64_t)table_count * 4ull + mrf5_align4_u64((uint64_t)table_count * 2ull) + (uint64_t)run_count * 4ull) :
-        ((uint64_t)run_count * 8ull + mrf5_align4_u64(u8_lengths ? count_u64 : count_u64 * 2ull));
+        ((uint64_t)run_count * 8ull + offset_lengths_bytes);
     const uint64_t score_key_bytes = uniform_score ? 0ull : mrf5_align4_u64(u8_scores ? count_u64 : count_u64 * 2ull);
     const uint64_t expected_len = (uint64_t)MRF5_HEADER_BYTES + (uint64_t)score_count * 4ull + body_bytes + score_key_bytes;
     if (expected_len != (uint64_t)byte_len) { return 0; }
@@ -1834,8 +1844,8 @@ int32_t validatePackedRecordFields(
     } else {
         const uint32_t* const runs = (const uint32_t*)(bytes + cursor);
         cursor += run_count * 8u;
-        const uint8_t* const len_u8 = u8_lengths ? (bytes + cursor) : (const uint8_t*)0;
-        const uint16_t* const len_u16 = u8_lengths ? (const uint16_t*)0 : (const uint16_t*)(bytes + cursor);
+        const uint8_t* const len_u8 = (!unit_lengths && u8_lengths) ? (bytes + cursor) : (const uint8_t*)0;
+        const uint16_t* const len_u16 = (!unit_lengths && !u8_lengths) ? (const uint16_t*)(bytes + cursor) : (const uint16_t*)0;
         for (uint32_t r = 0u; r < run_count; ++r) {
             const uint32_t start_delta = runs[r * 2u];
             const uint32_t meta = runs[r * 2u + 1u];
@@ -1844,18 +1854,27 @@ int32_t validatePackedRecordFields(
             if (run_len > count - row_cursor) { return 0; }
             if (mode != 0u) {
                 if (inline_block_runs != 0u) {
-                    if (start_delta == MRF5_U32_NULL || run_len > MRF5_INLINE_BLOCK_RUN_MAX_LEN_C) { return 0; }
-                    uint64_t sum = 0ull;
-                    const uint32_t last_idx = row_cursor + run_len - 1u;
-                    if (u8_lengths != 0u) {
-                        for (uint32_t k = row_cursor; k < last_idx; ++k) { sum += (uint64_t)len_u8[k]; }
+                    if (unit_lengths != 0u) {
+                        if (
+                            start_delta == MRF5_U32_NULL ||
+                            run_len > MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN_C ||
+                            (uint64_t)(start_delta & MRF5_INLINE_BLOCK_OFFSET_MASK_C) + (uint64_t)(run_len - 1u) > (uint64_t)MRF5_INLINE_BLOCK_OFFSET_MASK_C ||
+                            (uint64_t)start_delta + (uint64_t)(run_len - 1u) > (uint64_t)MRF5_MAX_OFFSET_DELTA
+                        ) { return 0; }
                     } else {
-                        for (uint32_t k = row_cursor; k < last_idx; ++k) { sum += (uint64_t)len_u16[k]; }
+                        if (start_delta == MRF5_U32_NULL || run_len > MRF5_INLINE_BLOCK_RUN_MAX_LEN_C) { return 0; }
+                        uint64_t sum = 0ull;
+                        const uint32_t last_idx = row_cursor + run_len - 1u;
+                        if (u8_lengths != 0u) {
+                            for (uint32_t k = row_cursor; k < last_idx; ++k) { sum += (uint64_t)len_u8[k]; }
+                        } else {
+                            for (uint32_t k = row_cursor; k < last_idx; ++k) { sum += (uint64_t)len_u16[k]; }
+                        }
+                        if (
+                            (uint64_t)(start_delta & MRF5_INLINE_BLOCK_OFFSET_MASK_C) + sum > (uint64_t)MRF5_INLINE_BLOCK_OFFSET_MASK_C ||
+                            (uint64_t)start_delta + sum > (uint64_t)MRF5_MAX_OFFSET_DELTA
+                        ) { return 0; }
                     }
-                    if (
-                        (uint64_t)(start_delta & MRF5_INLINE_BLOCK_OFFSET_MASK_C) + sum > (uint64_t)MRF5_INLINE_BLOCK_OFFSET_MASK_C ||
-                        (uint64_t)start_delta + sum > (uint64_t)MRF5_MAX_OFFSET_DELTA
-                    ) { return 0; }
                 } else if (start_delta == MRF5_U32_NULL || run_len - 1u > (MRF5_MAX_OFFSET_DELTA - start_delta) / 4u) {
                     return 0;
                 }
@@ -1863,10 +1882,12 @@ int32_t validatePackedRecordFields(
             row_cursor += run_len;
             run_ends_out[r] = row_cursor;
         }
-        const uint32_t raw_len_bytes = u8_lengths ? count : count * 2u;
-        const uint32_t padded_len_bytes = mrf5_align4(raw_len_bytes);
-        if (!mrf5_zero_padded(bytes, cursor + raw_len_bytes, cursor + padded_len_bytes)) { return 0; }
-        cursor += padded_len_bytes;
+        if (unit_lengths == 0u) {
+            const uint32_t raw_len_bytes = u8_lengths ? count : count * 2u;
+            const uint32_t padded_len_bytes = mrf5_align4(raw_len_bytes);
+            if (!mrf5_zero_padded(bytes, cursor + raw_len_bytes, cursor + padded_len_bytes)) { return 0; }
+            cursor += padded_len_bytes;
+        }
     }
     if (row_cursor != count) { return 0; }
 

@@ -8442,4 +8442,75 @@ describe('TermRecordOpfsStore persisted reference-table fields', () => {
         // Ensure checkPredecodedSortedFcBucketMatch stays exported and conservative on empty/non-v9 inputs.
         expect(checkPredecodedSortedFcBucketMatch(new Uint8Array(8), [], new Map())).toBe(true);
     });
+
+    test('round-trips MRF5_FLAG_UNIT_LENGTHS inline block runs > 256 and rejects invalid flag combinations', async () => {
+        const textEncoder = new TextEncoder();
+        const dir = createFakeDirectoryHandle(new Map());
+        const store = new TermRecordOpfsStore();
+        Reflect.set(store, '_recordsDirectoryHandle', dir);
+        const rowCount = 700;
+        const expressionBytesList = Array.from({length: rowCount}, (_, i) => textEncoder.encode(`u${i}`));
+        const readingBytesList = Array.from({length: rowCount}, () => new Uint8Array(0));
+        const readingEqualsExpressionList = new Uint8Array(rowCount).fill(1);
+        const scoreList = new Int32Array(rowCount);
+        const sequenceList = new Int32Array(rowCount);
+        const resolvedOffsets = [];
+        const resolvedLengths = [];
+        for (let i = 0; i < rowCount; ++i) {
+            scoreList[i] = i % 2;
+            sequenceList[i] = i + 1;
+            resolvedOffsets.push((1 << 20) | i);
+            resolvedLengths.push(1);
+        }
+        await store.appendBatchFromArtifactChunkResolvedContent(
+            {
+                dictionary: 'UnitLengthsDict',
+                dictionaryTotalRows: rowCount,
+                rowCount,
+                expressionBytesList,
+                readingBytesList,
+                readingEqualsExpressionList,
+                scoreList,
+                sequenceList,
+            },
+            resolvedOffsets,
+            resolvedLengths,
+            'raw-block-v5',
+        );
+        const firstIds = store.findTermIds('UnitLengthsDict', 'u0', 'expression');
+        const midIds = store.findTermIds('UnitLengthsDict', 'u512', 'expression');
+        const lastIds = store.findTermIds('UnitLengthsDict', `u${rowCount - 1}`, 'expression');
+        expect(firstIds).toHaveLength(1);
+        expect(midIds).toHaveLength(1);
+        expect(lastIds).toHaveLength(1);
+        const records = await store.getByIdsAsync([...firstIds, ...midIds, ...lastIds]);
+        expect(records.get(firstIds[0])?.entryContentOffset).toBe((1 << 20) | 0);
+        expect(records.get(firstIds[0])?.entryContentLength).toBe(1);
+        expect(records.get(midIds[0])?.entryContentOffset).toBe((1 << 20) | 512);
+        expect(records.get(midIds[0])?.entryContentLength).toBe(1);
+        expect(records.get(lastIds[0])?.entryContentOffset).toBe((1 << 20) | (rowCount - 1));
+        expect(records.get(lastIds[0])?.entryContentLength).toBe(1);
+
+        // Dual UNIT_LENGTHS | U8_LENGTHS and UNIT_LENGTHS | REF_RUNS must be rejected by the native MRF5 validator.
+        const badU8 = new Uint8Array(28);
+        const badU8View = new DataView(badU8.buffer);
+        badU8View.setUint32(0, 0x3546524d, true);
+        badU8View.setUint32(4, 512, true);
+        badU8View.setUint32(8, 1, true);
+        badU8View.setUint32(12, 5, true);
+        badU8View.setUint32(16, 1 | 8 | 16 | 64, true);
+        badU8View.setUint32(20, 0, true);
+        badU8View.setUint32(24, 1, true);
+        const {readFile} = await import('node:fs/promises');
+        const {createNativePackedRecordFieldsValidator} = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+        const validatorBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const validatorInstance = await WebAssembly.instantiate(await WebAssembly.compile(validatorBytes), {});
+        const validateNative = createNativePackedRecordFieldsValidator(validatorInstance);
+        expect(validateNative).not.toBeNull();
+        expect(validateNative?.(badU8, 512, 1)).toBeNull();
+        const badRef = Uint8Array.from(badU8);
+        new DataView(badRef.buffer).setUint32(16, 1 | 4 | 64, true);
+        new DataView(badRef.buffer).setUint32(20, 1, true);
+        expect(validateNative?.(badRef, 512, 1)).toBeNull();
+    });
 });

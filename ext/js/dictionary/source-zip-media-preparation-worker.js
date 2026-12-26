@@ -147,6 +147,12 @@ function handleValidateSlicePool(port) {
                 if (result.webpModes instanceof Uint8Array) {
                     transferSet.add(result.webpModes.buffer);
                 }
+                if (result.blockTemplateIds instanceof Uint32Array) {
+                    transferSet.add(result.blockTemplateIds.buffer);
+                }
+                if (result.blockTemplates instanceof Uint8Array) {
+                    transferSet.add(result.blockTemplates.buffer);
+                }
                 if (collectPayload) {
                     /** @type {Uint8Array[]} */
                     const payloadChunks = [];
@@ -211,6 +217,8 @@ async function handleValidateSlice(request, streamRanges) {
             result.compressionMethods.buffer,
             result.signatures.buffer,
             ...(result.webpModes instanceof Uint8Array ? [result.webpModes.buffer] : []),
+            ...(result.blockTemplateIds instanceof Uint32Array ? [result.blockTemplateIds.buffer] : []),
+            ...(result.blockTemplates instanceof Uint8Array ? [result.blockTemplates.buffer] : []),
         ]);
     } catch (error) {
         self.postMessage({
@@ -333,6 +341,7 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
                 request.signatures.buffer,
                 request.rawFilenamesData.buffer,
                 request.rawFilenameOffsets.buffer,
+                ...(request.blockIds instanceof Uint32Array ? [request.blockIds.buffer] : []),
             ]);
         } catch (_) {
             cleanup();
@@ -491,6 +500,7 @@ function createHelperWorkerSession(signal) {
                             request.signatures.buffer,
                             request.rawFilenamesData.buffer,
                             request.rawFilenameOffsets.buffer,
+                            ...(request.blockIds instanceof Uint32Array ? [request.blockIds.buffer] : []),
                         ],
                     );
                 } catch (_) {
