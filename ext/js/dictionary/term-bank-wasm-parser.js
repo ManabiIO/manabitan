@@ -2416,7 +2416,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             let zstdColsBytes = null;
             try {
                 const keyLevel = compactStorageTarget ?
-                    (keyBytesLength <= 1280 * 1024 ? 6 : 3) :
+                    (keyBytesLength <= 1280 * 1024 ? 5 : 3) :
                     1;
                 const compressedKeys = compressFn(plan.stringsBuffer, null, keyLevel);
                 if (
@@ -2428,7 +2428,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 }
                 const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
                 const colsLevel = compactStorageTarget ?
-                    (expectedCompactColsLen <= 1280 * 1024 ? 6 : 3) :
+                    (expectedCompactColsLen <= 1280 * 1024 ? 5 : 3) :
                     1;
                 const compressedCols = compressFn(deltaColsView, null, colsLevel);
                 if (
@@ -6777,7 +6777,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
         if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
             try {
-                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 5 : 1);
+                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 4 : 1);
                 const compressedByteLength = compressed.byteLength;
                 const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
                 if (

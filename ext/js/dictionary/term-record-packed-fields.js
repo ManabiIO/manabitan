@@ -549,7 +549,7 @@ export function encodePrecompressedPackedRecordFields(params) {
     let format = LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
     if (mrf5.byteLength >= PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
         try {
-            const compressed = compressTermContentZstd(mrf5, null, compactStorageTarget ? 5 : 1);
+            const compressed = compressTermContentZstd(mrf5, null, compactStorageTarget ? 4 : 1);
             const compressedByteLength = compressed.byteLength;
             const totalLength = PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + align4Bytes(compressedByteLength);
             if (
