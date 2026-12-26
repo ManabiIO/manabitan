@@ -8453,7 +8453,7 @@ db.selectObjects(`
      * Begin a journal-owned media range write before source CRC validation
      * completes. Publication still requires the completed validated index.
      * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
-     * @returns {{appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, beginSeal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => void, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
+     * @returns {{appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, acquireDirectWritePort: () => ({port: MessagePort, payloadOffset: number, maxDataBytes: number}|null), recordDirectRange: (offset: number, size: number, expectedTotalBytes?: number) => void, beginSeal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => void, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
      * @throws {Error} If there is no active journal-owned media import.
      */
     stageGenerationMediaPayloadRanges(geometry) {
@@ -8481,6 +8481,8 @@ db.selectObjects(`
         };
         return {
             appendRange: staged.appendRange,
+            acquireDirectWritePort: staged.acquireDirectWritePort,
+            recordDirectRange: staged.recordDirectRange,
             getTimings: staged.getTimings,
             beginSeal,
             seal: async (selectedPlan) => {

@@ -532,6 +532,49 @@ export class WorkerImportIndexWriter {
         await this._closePromise;
     }
 
+    /**
+     * Attaches a direct MessagePort for worker-to-worker `writeAt` range delivery.
+     * @param {MessagePort} port
+     * @param {number} minOffset
+     * @param {number} maxEnd
+     * @returns {Promise<void>}
+     */
+    async attachDirectWritePort(port, minOffset, maxEnd) {
+        if (!(port instanceof MessagePort)) { throw new TypeError('Direct import index port requires MessagePort'); }
+        this._validatePosition(minOffset);
+        this._validatePosition(maxEnd);
+        if (maxEnd < minOffset) { throw new RangeError('Invalid direct import index port bounds'); }
+        await this._enqueue('attachDirectWritePort', {port, minOffset, maxEnd}, [port]);
+    }
+
+    /**
+     * Waits until the attached direct-write port has received and completed at
+     * least `expectedCount` writes, returning the writer's known file size.
+     * @param {number} expectedCount
+     * @returns {Promise<{knownSize: number}>}
+     */
+    async drainDirectWrites(expectedCount) {
+        if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) {
+            throw new RangeError('Invalid direct import index expected write count');
+        }
+        if (this._failure !== null) { throw this._failure; }
+        if (this._closing) { throw new Error('Import index writer is closed'); }
+        const promise = this._client.request(this._writerId, 'drainDirectWrites', {expectedCount})
+            .then((raw) => {
+                const knownSize = raw !== null && typeof raw === 'object' ? /** @type {unknown} */ (Reflect.get(raw, 'knownSize')) : void 0;
+                if (typeof knownSize !== 'number' || !Number.isSafeInteger(knownSize) || knownSize < 0) {
+                    throw new Error('Import index worker returned invalid direct write drain result');
+                }
+                return {knownSize};
+            }, (error) => {
+                this._failure = toError(error);
+                throw this._failure;
+            });
+        void promise.catch(() => {});
+        this._queue = this._queue.then(() => promise).then(() => {}, () => {});
+        return await promise;
+    }
+
     /** @returns {Promise<void>} */
     async flush() {
         await this._enqueue('flush', {});

@@ -24,6 +24,8 @@ export const TERM_BANK_PARSER_WORKER_FILE = 'js/dictionary/term-bank-wasm-parser
 
 export const SOURCE_ZIP_MEDIA_WORKER_FILE = 'js/dictionary/source-zip-media-preparation-worker.js';
 
+export const SOURCE_ZIP_MEDIA_SLICE_WORKER_FILE = 'js/dictionary/source-zip-media-slice-worker.js';
+
 /**
  * Generates the packaged worker at its original URL. The unpacked source
  * target continues to load the same worker's source modules directly.
@@ -41,6 +43,15 @@ export async function bundleTermBankParserWorker(extensionDirectory) {
  */
 export async function bundleSourceZipMediaWorker(extensionDirectory) {
     return await bundleWorker(extensionDirectory, SOURCE_ZIP_MEDIA_WORKER_FILE, '.source-zip-media-worker.js');
+}
+
+/**
+ * Generates the packaged lightweight media slice worker.
+ * @param {string} extensionDirectory
+ * @returns {Promise<Uint8Array>}
+ */
+export async function bundleSourceZipMediaSliceWorker(extensionDirectory) {
+    return await bundleWorker(extensionDirectory, SOURCE_ZIP_MEDIA_SLICE_WORKER_FILE, '.source-zip-media-slice-worker.js');
 }
 
 /**

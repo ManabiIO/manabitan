@@ -1693,7 +1693,7 @@ export class DictionaryGenerationMediaStore {
      * dedicated I/O worker writer is active.
      * @param {string} generationId
      * @param {GenerationMediaGeometry} geometry
-     * @returns {{promise: Promise<void>, appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
+     * @returns {{promise: Promise<void>, appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, acquireDirectWritePort: () => ({port: MessagePort, payloadOffset: number, maxDataBytes: number}|null), recordDirectRange: (offset: number, size: number, expectedTotalBytes?: number) => void, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
      * @throws {Error} If the staging geometry is invalid.
      */
     stageRanges(generationId, geometry) {
@@ -1718,8 +1718,26 @@ export class DictionaryGenerationMediaStore {
         let workerWriter = /** @type {import('./term-record-import-index-worker-client.js').WorkerImportIndexWriter|null} */ (null);
         let workerTruncatedSize = 0;
         let closed = false;
+        let directPortAcquired = false;
+        let directPortForWorker = /** @type {MessagePort|null} */ (null);
+        let directWriteAttachedToWorker = false;
+        let directWriteCount = 0;
+        let fallbackDirectReceived = 0;
+        let fallbackDirectEnded = false;
+        let fallbackDirectError = /** @type {Error|null} */ (null);
+        let wakeFallbackDirect = /** @type {(() => void)|null} */ (null);
+        const closeUnboundDirectPort = () => {
+            if (directPortForWorker === null) { return; }
+            const port = directPortForWorker;
+            directPortForWorker = null;
+            port.onmessage = null;
+            try { port.close(); } catch (_) { /* ignore */ }
+        };
         const abortWriter = async (/** @type {unknown} */ reason) => {
             cancelled = true;
+            closeUnboundDirectPort();
+            fallbackDirectEnded = true;
+            wakeFallbackDirect?.();
             if (closed) { return; }
             if (workerWriter !== null) {
                 closed = true;
@@ -1806,6 +1824,7 @@ export class DictionaryGenerationMediaStore {
                     }
                     workerWriter = opened;
                     setupDone = true;
+                    bindDirectPortToWorker();
                     metrics.setupMs = safePerformance.now() - startedAt;
                     return;
                 }
@@ -1840,6 +1859,7 @@ export class DictionaryGenerationMediaStore {
                 writable = opened;
             }
             setupDone = true;
+            bindDirectPortFallback();
             metrics.setupMs = safePerformance.now() - startedAt;
         });
         // Setup starts before callers know whether range staging is usable. Keep
@@ -1861,6 +1881,144 @@ export class DictionaryGenerationMediaStore {
                 if (result.status === 'rejected') { throw result.reason; }
             }
         });
+        /**
+         * Transfers the direct-write MessagePort to the OPFS I/O worker once open.
+         */
+        function bindDirectPortToWorker() {
+            if (!setupDone || workerWriter === null || directPortForWorker === null || cancelled || closed) { return; }
+            const port = directPortForWorker;
+            directPortForWorker = null;
+            directWriteAttachedToWorker = true;
+            const attached = workerWriter.attachDirectWritePort(port, payloadOffset, payloadOffset + maxDataBytes);
+            void attached.catch(() => {});
+            const previousChain = writeChain;
+            writeChain = joinWriteChain(previousChain, attached);
+            void writeChain.catch(() => {});
+        }
+        /**
+         * Fallback receiver when SyncAccessHandle worker is unavailable (e.g.
+         * WritableFileStream or test doubles). Writes stay ordered on writeChain.
+         */
+        function bindDirectPortFallback() {
+            if (!setupDone || workerWriter !== null || directPortForWorker === null || cancelled || closed) { return; }
+            const port = directPortForWorker;
+            port.onmessage = (event) => {
+                const raw = /** @type {unknown} */ (event.data);
+                if (raw === null || typeof raw !== 'object') {
+                    fallbackDirectError ??= new TypeError('Invalid direct generation media write message');
+                    wakeFallbackDirect?.();
+                    return;
+                }
+                const msgType = /** @type {unknown} */ (Reflect.get(raw, 'type'));
+                if (msgType === 'direct-write-end') {
+                    fallbackDirectEnded = true;
+                    closeUnboundDirectPort();
+                    wakeFallbackDirect?.();
+                    return;
+                }
+                if (msgType !== 'writeAt') { return; }
+                const absOffset = /** @type {unknown} */ (Reflect.get(raw, 'offset'));
+                const chunk = /** @type {unknown} */ (Reflect.get(raw, 'chunk'));
+                const rawMinSize = /** @type {unknown} */ (Reflect.get(raw, 'minSize'));
+                const minSize = typeof rawMinSize === 'number' ? rawMinSize : 0;
+                const maxEnd = payloadOffset + maxDataBytes;
+                if (
+                    typeof absOffset !== 'number' || !Number.isSafeInteger(absOffset) || absOffset < payloadOffset ||
+                    !(chunk instanceof Uint8Array) || chunk.byteLength <= 0 || absOffset + chunk.byteLength > maxEnd ||
+                    !Number.isSafeInteger(minSize) || (minSize !== 0 && (minSize < payloadOffset || minSize > maxEnd))
+                ) {
+                    fallbackDirectError ??= new RangeError('Invalid direct generation media write range');
+                    wakeFallbackDirect?.();
+                    return;
+                }
+                ++fallbackDirectReceived;
+                ++pendingQueuedDispatches;
+                const queued = dispatchChain.then(async () => {
+                    try {
+                        if (cancelled || closed) { return; }
+                        if (syncAccess !== null) {
+                            const start = safePerformance.now();
+                            const desiredEnd = Math.max(absOffset + chunk.byteLength, minSize, payloadOffset + preallocatedTotalBytes);
+                            if (syncAccess.getSize() < desiredEnd) {
+                                syncAccess.truncate(desiredEnd);
+                            }
+                            writeAllSync(syncAccess, chunk, absOffset);
+                            metrics.payloadWriteMs += safePerformance.now() - start;
+                            return;
+                        }
+                        if (writable === null) { throw new Error('Generation media range writer is unavailable'); }
+                        const start = safePerformance.now();
+                        await writable.write({type: 'write', position: absOffset, data: chunk});
+                        metrics.payloadWriteMs += safePerformance.now() - start;
+                    } catch (error) {
+                        fallbackDirectError ??= error instanceof Error ? error : new Error(String(error));
+                        throw error;
+                    } finally {
+                        --pendingQueuedDispatches;
+                    }
+                });
+                dispatchChain = queued;
+                const previousChain = writeChain;
+                writeChain = joinWriteChain(previousChain, queued);
+                void writeChain.catch(() => {});
+                wakeFallbackDirect?.();
+            };
+            port.start?.();
+        }
+        /**
+         * Validates and merges a byte interval into `writtenRanges`.
+         * @param {number} offset
+         * @param {number} size
+         * @param {number} [expectedTotalBytes]
+         * @returns {{end: number, allowDisjoint: boolean, payloadComplete: boolean}}
+         * @throws {Error} If the source range is invalid or overlaps an existing range.
+         */
+        const registerWrittenRange = (offset, size, expectedTotalBytes) => {
+            const allowDisjoint = typeof expectedTotalBytes === 'number' && Number.isSafeInteger(expectedTotalBytes) && expectedTotalBytes > 0 && expectedTotalBytes <= maxDataBytes;
+            if (
+                cancelled || selected || !Number.isSafeInteger(offset) || offset < 0 ||
+                size <= 0 || offset + size > maxDataBytes ||
+                (!allowDisjoint && offset !== expectedOffset) ||
+                (allowDisjoint && offset + size > expectedTotalBytes)
+            ) {
+                throw new Error('Invalid generation media source range');
+            }
+            const end = offset + size;
+            let insertAt = writtenRanges.length;
+            for (let i = 0; i < writtenRanges.length; ++i) {
+                if (end <= writtenRanges[i].start) {
+                    insertAt = i;
+                    break;
+                }
+                if (offset < writtenRanges[i].end) {
+                    throw new Error('Invalid generation media source range');
+                }
+            }
+            const mergePrev = insertAt > 0 && writtenRanges[insertAt - 1].end === offset;
+            const mergeNext = insertAt < writtenRanges.length && writtenRanges[insertAt].start === end;
+            if (mergePrev && mergeNext) {
+                writtenRanges[insertAt - 1].end = writtenRanges[insertAt].end;
+                writtenRanges.splice(insertAt, 1);
+            } else if (mergePrev) {
+                writtenRanges[insertAt - 1].end = end;
+            } else if (mergeNext) {
+                writtenRanges[insertAt].start = offset;
+            } else {
+                writtenRanges.splice(insertAt, 0, {start: offset, end});
+            }
+            if (!allowDisjoint) {
+                expectedOffset = end;
+            } else if (expectedTotalBytes > preallocatedTotalBytes) {
+                preallocatedTotalBytes = expectedTotalBytes;
+            }
+            const payloadComplete = (
+                allowDisjoint &&
+                writtenRanges.length === 1 &&
+                writtenRanges[0].start === 0 &&
+                writtenRanges[0].end === preallocatedTotalBytes
+            );
+            return {end, allowDisjoint, payloadComplete};
+        };
         /**
          * Dispatches a single Uint8Array range directly onto the active workerWriter FIFO.
          * @param {number} offset
@@ -1914,50 +2072,17 @@ export class DictionaryGenerationMediaStore {
         const appendRange = (offset, data, expectedTotalBytes) => {
             const isBlob = data instanceof Blob;
             const isBytes = data instanceof Uint8Array && data.buffer instanceof ArrayBuffer && Reflect.get(data.buffer, 'resizable') !== true;
-            const allowDisjoint = typeof expectedTotalBytes === 'number' && Number.isSafeInteger(expectedTotalBytes) && expectedTotalBytes > 0 && expectedTotalBytes <= maxDataBytes;
             const size = isBlob ? data.size : (isBytes ? data.byteLength : 0);
-            if (
-                cancelled || selected || !Number.isSafeInteger(offset) || offset < 0 ||
-                (!isBlob && !isBytes) || size <= 0 || offset + size > maxDataBytes ||
-                (!allowDisjoint && offset !== expectedOffset) ||
-                (allowDisjoint && offset + size > expectedTotalBytes)
-            ) {
+            if (!isBlob && !isBytes) {
                 return Promise.reject(new Error('Invalid generation media source range'));
             }
-            const end = offset + size;
-            let insertAt = writtenRanges.length;
-            for (let i = 0; i < writtenRanges.length; ++i) {
-                if (end <= writtenRanges[i].start) {
-                    insertAt = i;
-                    break;
-                }
-                if (offset < writtenRanges[i].end) {
-                    return Promise.reject(new Error('Invalid generation media source range'));
-                }
+            let registered;
+            try {
+                registered = registerWrittenRange(offset, size, expectedTotalBytes);
+            } catch (error) {
+                return Promise.reject(error);
             }
-            const mergePrev = insertAt > 0 && writtenRanges[insertAt - 1].end === offset;
-            const mergeNext = insertAt < writtenRanges.length && writtenRanges[insertAt].start === end;
-            if (mergePrev && mergeNext) {
-                writtenRanges[insertAt - 1].end = writtenRanges[insertAt].end;
-                writtenRanges.splice(insertAt, 1);
-            } else if (mergePrev) {
-                writtenRanges[insertAt - 1].end = end;
-            } else if (mergeNext) {
-                writtenRanges[insertAt].start = offset;
-            } else {
-                writtenRanges.splice(insertAt, 0, {start: offset, end});
-            }
-            if (!allowDisjoint) {
-                expectedOffset = end;
-            } else if (expectedTotalBytes > preallocatedTotalBytes) {
-                preallocatedTotalBytes = expectedTotalBytes;
-            }
-            const payloadComplete = (
-                allowDisjoint &&
-                writtenRanges.length === 1 &&
-                writtenRanges[0].start === 0 &&
-                writtenRanges[0].end === preallocatedTotalBytes
-            );
+            const {end, payloadComplete} = registered;
             if (isBytes && setupDone && workerWriter !== null && pendingQueuedDispatches === 0) {
                 const completion = dispatchWorkerBytes(offset, end, data, payloadComplete);
                 const previousChain = writeChain;
@@ -2073,6 +2198,30 @@ export class DictionaryGenerationMediaStore {
                 }
                 await writeChain;
                 if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                if (directWriteAttachedToWorker && workerWriter !== null) {
+                    const drained = await workerWriter.drainDirectWrites(directWriteCount);
+                    if (drained.knownSize > workerTruncatedSize) {
+                        workerTruncatedSize = drained.knownSize;
+                    }
+                } else if (directWriteCount > 0) {
+                    while (
+                        !cancelled &&
+                        fallbackDirectError === null &&
+                        fallbackDirectReceived < directWriteCount &&
+                        !fallbackDirectEnded
+                    ) {
+                        await new Promise((resolve) => { wakeFallbackDirect = () => resolve(void 0); });
+                        wakeFallbackDirect = null;
+                    }
+                    closeUnboundDirectPort();
+                    if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                    if (fallbackDirectError !== null) { throw fallbackDirectError; }
+                    if (fallbackDirectReceived < directWriteCount) {
+                        throw new Error('Direct generation media write stream ended before all ranges arrived');
+                    }
+                    await writeChain;
+                }
+                if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
                 const coversExactSpan = (
                     writtenRanges.length === 1 &&
                     writtenRanges[0].start === 0 &&
@@ -2185,13 +2334,47 @@ export class DictionaryGenerationMediaStore {
             selection.resolve({descriptor: {...next}, descriptorKey, prefixBytes});
             return descriptorKey;
         };
+        /**
+         * Creates a MessageChannel pair so validated Uint8Array media ranges can
+         * transfer directly from the preparation worker to the OPFS I/O worker.
+         * @returns {{port: MessagePort, payloadOffset: number, maxDataBytes: number}|null}
+         */
+        const acquireDirectWritePort = () => {
+            if (directPortAcquired || cancelled || selected || typeof MessageChannel !== 'function') { return null; }
+            directPortAcquired = true;
+            const channel = new MessageChannel();
+            directPortForWorker = channel.port1;
+            if (setupDone && !cancelled && !closed) {
+                if (workerWriter !== null) {
+                    bindDirectPortToWorker();
+                } else {
+                    bindDirectPortFallback();
+                }
+            }
+            return {port: channel.port2, payloadOffset, maxDataBytes};
+        };
+        /**
+         * Records metadata for a validated range delivered over the direct write port.
+         * @param {number} offset
+         * @param {number} size
+         * @param {number} [expectedTotalBytes]
+         */
+        const recordDirectRange = (offset, size, expectedTotalBytes) => {
+            registerWrittenRange(offset, size, expectedTotalBytes);
+            ++directWriteCount;
+        };
         return {
             promise,
             appendRange,
+            acquireDirectWritePort,
+            recordDirectRange,
             select,
             getTimings: () => ({...metrics}),
             cancel: () => {
                 cancelled = true;
+                closeUnboundDirectPort();
+                fallbackDirectEnded = true;
+                wakeFallbackDirect?.();
                 selection.resolve(null);
             },
         };

@@ -667,4 +667,110 @@ describe('production import index worker', () => {
         expect(Atomics.load(errorFile.counters, 3)).toBe(1);
         client.dispose();
     });
+
+    test('attachDirectWritePort and drainDirectWrites handle out-of-order writes, bounds rejection, shortfall, and abort', async () => {
+        const file = fixture();
+        /** @type {((event: {data: unknown}) => void)|null} */
+        let workerListener = null;
+        /** @type {Map<number, {resolve: (val: Record<string, unknown>) => void}>} */
+        const replies = new Map();
+        const originalSelf = Reflect.get(globalThis, 'self');
+        Reflect.set(globalThis, 'self', {
+            /**
+             * @param {string} type
+             * @param {(event: {data: unknown}) => void} listener
+             */
+            addEventListener(type, listener) {
+                if (type === 'message') { workerListener = listener; }
+            },
+            /** @param {Record<string, unknown>} msg */
+            postMessage(msg) {
+                const id = typeof msg.id === 'number' ? msg.id : -1;
+                replies.get(id)?.resolve(msg);
+                replies.delete(id);
+            },
+        });
+        const send = (/** @type {Record<string, unknown>} */ msg) => new Promise((resolve) => {
+            const id = typeof msg.id === 'number' ? msg.id : -1;
+            replies.set(id, {resolve});
+            workerListener?.({data: msg});
+        });
+        const makeHandle = () => ({
+            async createSyncAccessHandle() {
+                const {closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, writeSync} = await import('node:fs');
+                const fd = openSync(file.filePath, 'r+');
+                return {
+                    /**
+                     * @param {Uint8Array} bytes
+                     * @param {{at?: number}} [position]
+                     * @returns {number}
+                     */
+                    write(bytes, {at = 0} = {}) {
+                        return writeSync(fd, bytes, 0, bytes.byteLength, at);
+                    },
+                    /** @param {number} size */
+                    truncate(size) { ftruncateSync(fd, size); },
+                    getSize() { return fstatSync(fd).size; },
+                    flush() { fsyncSync(fd); },
+                    close() { closeSync(fd); },
+                };
+            },
+        });
+        try {
+            vi.resetModules();
+            await import('../ext/js/dictionary/term-record-import-index-worker.js');
+            const opened = /** @type {Record<string, unknown>} */ (await send({id: 1, writerId: 1, action: 'open', fileHandle: makeHandle()}));
+            expect(opened.result).toBe('opened');
+
+            const ch1 = new globalThis.MessageChannel();
+            const attached = /** @type {Record<string, unknown>} */ (await send({id: 2, writerId: 1, action: 'attachDirectWritePort', port: ch1.port1, minOffset: 16, maxEnd: 32}));
+            expect(attached.error).toBeUndefined();
+
+            const partB = Uint8Array.from([5, 6, 7, 8]);
+            const partA = Uint8Array.from([1, 2, 3, 4]);
+            ch1.port2.postMessage({type: 'writeAt', offset: 20, chunk: partB, minSize: 24}, [partB.buffer]);
+            ch1.port2.postMessage({type: 'writeAt', offset: 16, chunk: partA, minSize: 24}, [partA.buffer]);
+            ch1.port2.postMessage({type: 'direct-write-end', count: 2});
+            ch1.port2.close();
+            const drained = /** @type {Record<string, unknown>} */ (await send({id: 3, writerId: 1, action: 'drainDirectWrites', expectedCount: 2}));
+            expect(drained.result).toEqual({knownSize: 24});
+            const bytes = readFileSync(file.filePath);
+            expect([...bytes.subarray(16, 24)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+            await send({id: 4, writerId: 1, action: 'close'});
+
+            // Out-of-bounds chunk rejects on drainDirectWrites.
+            await send({id: 5, writerId: 2, action: 'open', fileHandle: makeHandle()});
+            const ch2 = new globalThis.MessageChannel();
+            await send({id: 6, writerId: 2, action: 'attachDirectWritePort', port: ch2.port1, minOffset: 16, maxEnd: 20});
+            const badChunk = Uint8Array.from([9, 9]);
+            ch2.port2.postMessage({type: 'writeAt', offset: 15, chunk: badChunk, minSize: 0}, [badChunk.buffer]);
+            ch2.port2.close();
+            const badDrain = /** @type {Record<string, unknown>} */ (await send({id: 7, writerId: 2, action: 'drainDirectWrites', expectedCount: 1}));
+            expect(badDrain.error).toBeDefined();
+            await send({id: 8, writerId: 2, action: 'abort'});
+
+            // Early direct-write-end with fewer chunks rejects cleanly.
+            await send({id: 9, writerId: 3, action: 'open', fileHandle: makeHandle()});
+            const ch3 = new globalThis.MessageChannel();
+            await send({id: 10, writerId: 3, action: 'attachDirectWritePort', port: ch3.port1, minOffset: 0, maxEnd: 64});
+            ch3.port2.postMessage({type: 'direct-write-end', count: 0});
+            ch3.port2.close();
+            const shortDrain = /** @type {Record<string, unknown>} */ (await send({id: 11, writerId: 3, action: 'drainDirectWrites', expectedCount: 1}));
+            expect(shortDrain.error).toBeDefined();
+            await send({id: 12, writerId: 3, action: 'abort'});
+
+            // Abort while drainDirectWrites is waiting settles cleanly without hanging.
+            await send({id: 13, writerId: 4, action: 'open', fileHandle: makeHandle()});
+            const ch4 = new globalThis.MessageChannel();
+            await send({id: 14, writerId: 4, action: 'attachDirectWritePort', port: ch4.port1, minOffset: 0, maxEnd: 64});
+            const pendingDrain = send({id: 15, writerId: 4, action: 'drainDirectWrites', expectedCount: 1});
+            await send({id: 16, writerId: 4, action: 'abort'});
+            ch4.port2.close();
+            const abortedDrain = /** @type {Record<string, unknown>} */ (await pendingDrain);
+            expect(abortedDrain.error).toBeDefined();
+        } finally {
+            Reflect.set(globalThis, 'self', originalSelf);
+            vi.resetModules();
+        }
+    });
 });

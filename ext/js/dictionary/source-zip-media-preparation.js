@@ -36,9 +36,10 @@ const CHECK_CANCEL_MS = 50;
  * @param {boolean} [allowGenerationMedia=true]
  * @param {boolean} [allowPathGenerationMedia]
  * @param {WebAssembly.Module|null} [wasmModule=null]
- * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void, boost: () => void}|null}
+ * @param {{onGeometryReady?: (geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry) => void, onDirectPayloadRange?: (geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, offset: number, size: number, expectedTotalBytes?: number) => void}|null} [directCallbacks=null]
+ * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void, boost: () => void, attachDirectWritePort: (port: MessagePort, payloadOffset: number, maxDataBytes: number, geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry) => boolean}|null}
  */
-export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null, allowExternalMedia = false, allowGenerationMedia = true, allowPathGenerationMedia = allowGenerationMedia && (compactDirectory !== null || allowExternalMedia), wasmModule = null) {
+export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null, allowExternalMedia = false, allowGenerationMedia = true, allowPathGenerationMedia = allowGenerationMedia && (compactDirectory !== null || allowExternalMedia), wasmModule = null, directCallbacks = null) {
     if (typeof Worker !== 'function') { return null; }
     /** @type {Worker} */
     let worker;
@@ -86,13 +87,77 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
             // Worker already closed or terminated.
         }
     }
+    /**
+     * Transfers a dedicated MessagePort so validated Uint8Array media ranges can
+     * bypass the main thread and go straight to the OPFS I/O worker.
+     * @param {MessagePort} port
+     * @param {number} payloadOffset
+     * @param {number} maxDataBytes
+     * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+     * @returns {boolean}
+     */
+    function attachDirectWritePort(port, payloadOffset, maxDataBytes, geometry) {
+        if (settled || boostPort === null) {
+            try { port.close(); } catch (_) { /* ignore */ }
+            return false;
+        }
+        try {
+            boostPort.postMessage({type: 'direct-write-port', port, payloadOffset, maxDataBytes, geometry}, [port]);
+            return true;
+        } catch (_error) {
+            try { port.close(); } catch (_closeError) { /* ignore */ }
+            return false;
+        }
+    }
+    /** @param {MessagePort} port */
+    function listenOnBoostPort(port) {
+        if (typeof directCallbacks?.onGeometryReady !== 'function') { return; }
+        port.addEventListener('message', (event) => {
+            if (settled) { return; }
+            const raw = /** @type {unknown} */ (event.data);
+            if (raw === null || typeof raw !== 'object') { return; }
+            if (Reflect.get(raw, 'type') !== 'geometry-ready') { return; }
+            const geometry = /** @type {unknown} */ (Reflect.get(raw, 'geometry'));
+            if (geometry === null || typeof geometry !== 'object') { return; }
+            try {
+                directCallbacks.onGeometryReady?.(
+                    /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} */ (geometry),
+                );
+            } catch (_) {
+                // Early staging failure falls back to ordinary range staging.
+            }
+        });
+        port.start?.();
+    }
     worker.onmessage = (event) => {
         const data = /** @type {unknown} */ (event.data);
         if (data === null || typeof data !== 'object') {
             finish(null);
             return;
         }
-        const message = /** @type {{type?: unknown, value?: unknown, geometry?: unknown, offset?: unknown, blob?: unknown, bytes?: unknown, expectedTotalBytes?: unknown}} */ (data);
+        const message = /** @type {{type?: unknown, value?: unknown, geometry?: unknown, offset?: unknown, size?: unknown, blob?: unknown, bytes?: unknown, expectedTotalBytes?: unknown}} */ (data);
+        if (message.type === 'payload-range-direct') {
+            const expectedTotalBytes = typeof message.expectedTotalBytes === 'number' && Number.isSafeInteger(message.expectedTotalBytes) && message.expectedTotalBytes > 0 ?
+                message.expectedTotalBytes :
+                void 0;
+            if (
+                typeof message.offset === 'number' && Number.isSafeInteger(message.offset) && message.offset >= 0 &&
+                typeof message.size === 'number' && Number.isSafeInteger(message.size) && message.size > 0 &&
+                typeof directCallbacks?.onDirectPayloadRange === 'function'
+            ) {
+                try {
+                    directCallbacks.onDirectPayloadRange(
+                        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} */ (message.geometry),
+                        message.offset,
+                        message.size,
+                        expectedTotalBytes,
+                    );
+                } catch (_) {
+                    // Range validation failure is recorded by the callback owner.
+                }
+            }
+            return;
+        }
         if (message.type === 'payload-range') {
             const payload = message.bytes instanceof Uint8Array ? message.bytes : (message.blob instanceof Blob ? message.blob : null);
             const expectedTotalBytes = typeof message.expectedTotalBytes === 'number' && Number.isSafeInteger(message.expectedTotalBytes) && message.expectedTotalBytes > 0 ?
@@ -171,7 +236,10 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
         const usePathGenerationMedia = allowGenerationMedia && allowPathGenerationMedia;
         if (compactDirectory !== null) {
             const boostChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
-            if (boostChannel !== null) { boostPort = boostChannel.port1; }
+            if (boostChannel !== null) {
+                boostPort = boostChannel.port1;
+                listenOnBoostPort(boostPort);
+            }
             /** @type {Transferable[]} */
             const transfer = [compactDirectory.metadata.buffer, compactDirectory.filenames.buffer];
             if (boostChannel !== null) { transfer.push(boostChannel.port2); }
@@ -189,7 +257,10 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
             );
         } else if (allowExternalMedia || !allowGenerationMedia || usePathGenerationMedia || wasmModule instanceof WebAssembly.Module) {
             const boostChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
-            if (boostChannel !== null) { boostPort = boostChannel.port1; }
+            if (boostChannel !== null) {
+                boostPort = boostChannel.port1;
+                listenOnBoostPort(boostPort);
+            }
             /** @type {Transferable[]} */
             const transfer = boostChannel !== null ? [boostChannel.port2] : [];
             worker.postMessage(
@@ -209,5 +280,5 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
     } catch (_) {
         finish(null);
     }
-    return {result, cancel: () => finish(null), boost};
+    return {result, cancel: () => finish(null), boost, attachDirectWritePort};
 }

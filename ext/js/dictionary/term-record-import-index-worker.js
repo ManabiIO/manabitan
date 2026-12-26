@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {toError} from '../core/to-error.js';
 import {openStrictEmptySyncWriter, openSyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {serializeImportIndexWorkerError} from './term-record-import-index-worker-client.js';
 
@@ -22,17 +23,40 @@ import {serializeImportIndexWorkerError} from './term-record-import-index-worker
 const writers = new Map();
 /** @type {Map<number, () => boolean>} */
 const writerReleaseChecks = new Map();
+/** @type {Map<number, {port: MessagePort, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}>} */
+const directPorts = new Map();
 /** @type {Set<number>} */
 const opening = new Set();
 /** @type {Map<Error, number>} */
 const errors = new Map();
+
+/**
+ * Closes and detaches any direct-write MessagePort associated with `writerId`.
+ * @param {number} writerId
+ * @param {Error|null} [abortError=null]
+ */
+function closeDirectPort(writerId, abortError = null) {
+    const state = directPorts.get(writerId);
+    if (typeof state === 'undefined') { return; }
+    directPorts.delete(writerId);
+    state.port.onmessage = null;
+    try { state.port.close(); } catch (_) { /* ignore */ }
+    const waiters = state.drainWaiters.splice(0);
+    for (const waiter of waiters) {
+        if (abortError !== null) {
+            waiter.reject(abortError);
+        } else {
+            waiter.resolve();
+        }
+    }
+}
 
 self.addEventListener('message', (event) => { void handleRequest(event.data); });
 self.postMessage({type: 'ready'});
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     /** @type {(() => boolean)|null} */
     let releaseCheck = null;
@@ -103,13 +127,115 @@ async function handleRequest(value) {
                         data.allowYield !== false,
                     );
                     break;
+                case 'attachDirectWritePort': {
+                    const port = data.port;
+                    const minOffset = data.minOffset;
+                    const maxEnd = data.maxEnd;
+                    if (
+                        !(port instanceof MessagePort) ||
+                        typeof minOffset !== 'number' || !Number.isSafeInteger(minOffset) || minOffset < 0 ||
+                        typeof maxEnd !== 'number' || !Number.isSafeInteger(maxEnd) || maxEnd < minOffset ||
+                        directPorts.has(writerId)
+                    ) {
+                        if (port instanceof MessagePort) {
+                            try { port.close(); } catch (_) { /* ignore */ }
+                        }
+                        throw new TypeError('Invalid direct import index write port attachment');
+                    }
+                    /** @type {{port: MessagePort, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
+                    const state = {port, minOffset, maxEnd, receivedCount: 0, endCount: -1, error: null, drainWaiters: []};
+                    directPorts.set(writerId, state);
+                    const notifyWaiters = () => {
+                        for (let i = state.drainWaiters.length - 1; i >= 0; --i) {
+                            const waiter = state.drainWaiters[i];
+                            if (state.error !== null || state.receivedCount >= waiter.expectedCount || state.endCount >= 0) {
+                                state.drainWaiters.splice(i, 1);
+                                waiter.resolve();
+                            }
+                        }
+                    };
+                    port.onmessage = (event) => {
+                        const raw = /** @type {unknown} */ (event.data);
+                        if (raw === null || typeof raw !== 'object') {
+                            state.error ??= new TypeError('Invalid direct import index write message');
+                            notifyWaiters();
+                            return;
+                        }
+                        const msgType = /** @type {unknown} */ (Reflect.get(raw, 'type'));
+                        if (msgType === 'writeAt') {
+                            const offset = /** @type {unknown} */ (Reflect.get(raw, 'offset'));
+                            const chunk = /** @type {unknown} */ (Reflect.get(raw, 'chunk'));
+                            const rawMinSize = /** @type {unknown} */ (Reflect.get(raw, 'minSize'));
+                            const minSize = typeof rawMinSize === 'number' ? rawMinSize : 0;
+                            if (
+                                typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < state.minOffset ||
+                                !(chunk instanceof Uint8Array) || chunk.byteLength <= 0 ||
+                                offset + chunk.byteLength > state.maxEnd ||
+                                !Number.isSafeInteger(minSize) || (minSize !== 0 && (minSize < state.minOffset || minSize > state.maxEnd))
+                            ) {
+                                state.error ??= new RangeError('Invalid direct import index write range');
+                                notifyWaiters();
+                                return;
+                            }
+                            ++state.receivedCount;
+                            void writer.writeChunksAt(offset, [chunk], minSize, false).catch((error) => {
+                                state.error ??= toError(error);
+                                notifyWaiters();
+                            });
+                            notifyWaiters();
+                            return;
+                        }
+                        if (msgType === 'direct-write-end') {
+                            const rawCount = /** @type {unknown} */ (Reflect.get(raw, 'count'));
+                            state.endCount = (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0) ?
+                                rawCount :
+                                state.receivedCount;
+                            port.onmessage = null;
+                            try { port.close(); } catch (_) { /* ignore */ }
+                            notifyWaiters();
+                        }
+                    };
+                    port.start?.();
+                    break;
+                }
+                case 'drainDirectWrites': {
+                    const expectedCount = data.expectedCount;
+                    if (typeof expectedCount !== 'number' || !Number.isSafeInteger(expectedCount) || expectedCount < 0) {
+                        throw new TypeError('Invalid direct import index expected write count');
+                    }
+                    if (expectedCount === 0) {
+                        closeDirectPort(writerId);
+                        await writer.waitQueued();
+                        result = {knownSize: writer.knownSize};
+                        break;
+                    }
+                    const state = directPorts.get(writerId);
+                    if (typeof state === 'undefined') {
+                        throw new Error('Direct import index write port is unavailable');
+                    }
+                    while (state.error === null && state.receivedCount < expectedCount && state.endCount < 0) {
+                        await new Promise((resolve, reject) => {
+                            state.drainWaiters.push({expectedCount, resolve: () => resolve(void 0), reject});
+                        });
+                    }
+                    closeDirectPort(writerId);
+                    if (state.error !== null) { throw state.error; }
+                    if (state.receivedCount < expectedCount) {
+                        throw new Error('Direct import index write stream ended before all expected ranges arrived');
+                    }
+                    await writer.waitQueued();
+                    result = {knownSize: writer.knownSize};
+                    break;
+                }
                 case 'finalizeWithHeader':
                     if (!(data.header instanceof Uint8Array)) {
                         throw new TypeError('Import index header requires Uint8Array');
                     }
                     try {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
                         await writer.finalizeWithHeader(data.header);
                     } finally {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
                         writers.delete(writerId);
                         writerReleaseChecks.delete(writerId);
                     }
@@ -127,12 +253,14 @@ async function handleRequest(value) {
                         chunks.push(item);
                     }
                     try {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
                         await writer.finalizeWithChunksAndHeader(
                             chunks,
                             data.header,
                             data.allowYield === true,
                         );
                     } finally {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
                         writers.delete(writerId);
                         writerReleaseChecks.delete(writerId);
                     }
@@ -152,8 +280,10 @@ async function handleRequest(value) {
                     const candidateCheck = writerReleaseChecks.get(writerId);
                     releaseCheck = typeof candidateCheck === 'function' ? candidateCheck : null;
                     try {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
                         await (data.action === 'close' ? writer.close() : writer.abort());
                     } finally {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
                         writers.delete(writerId);
                         writerReleaseChecks.delete(writerId);
                     }

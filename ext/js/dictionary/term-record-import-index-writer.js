@@ -186,6 +186,23 @@ export class SyncImportIndexWriter {
         return this._position;
     }
 
+    /**
+     * Current known file extent after all settled writes and truncates.
+     * @returns {number}
+     */
+    get knownSize() {
+        return this._knownSize;
+    }
+
+    /**
+     * Waits for all already-queued writes to finish and surfaces any failure.
+     * @returns {Promise<void>}
+     */
+    async waitQueued() {
+        await this._queue;
+        if (this._failure !== null) { throw this._failure; }
+    }
+
     /** @param {number} offset */
     async seek(offset) {
         this._validatePosition(offset);

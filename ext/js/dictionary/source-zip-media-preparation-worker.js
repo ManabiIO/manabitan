@@ -26,10 +26,9 @@ import {
     preparePackedExternalSourceZipMedia,
     preparePackedSourceZipMediaIndex,
     preparePackedSourceZipMediaPathIndex,
-    validatePackedSourceZipMediaSlice,
 } from './source-zip-media-pack.js';
 import {RawZipPayloadReader} from './term-bank-source-pipeline.js';
-import {compileTermBankWasmModule, setTermBankWasmModule} from './term-bank-wasm-parser.js';
+import {compileMediaWasmModule, setMediaWasmModule} from './zip-media-wasm-validator.js';
 
 const PARALLEL_EXTERNAL_SOURCE_ZIP_MEDIA_MIN_COUNT = 4096;
 
@@ -37,197 +36,7 @@ self.addEventListener('message', (event) => { void handleMessage(event.data); },
 
 /** @param {unknown} data */
 async function handleMessage(data) {
-    if (data !== null && typeof data === 'object' && Reflect.get(data, 'type') === 'validate-slice') {
-        const rawRequest = /** @type {unknown} */ (Reflect.get(data, 'request'));
-        const streamRanges = Reflect.get(data, 'streamRanges') === true;
-        const wasmModule = /** @type {unknown} */ (Reflect.get(data, 'wasmModule'));
-        if (wasmModule instanceof WebAssembly.Module) {
-            try { setTermBankWasmModule(wasmModule); } catch (_) { /* ignore */ }
-        }
-        await handleValidateSlice(
-            /** @type {import('./source-zip-media-pack.js').PackedSourceZipMediaSliceRequest} */ (rawRequest),
-            streamRanges,
-        );
-        return;
-    }
-    if (data !== null && typeof data === 'object' && Reflect.get(data, 'type') === 'validate-slice-pool') {
-        const port = /** @type {unknown} */ (Reflect.get(data, 'port'));
-        const wasmModule = /** @type {unknown} */ (Reflect.get(data, 'wasmModule'));
-        if (wasmModule instanceof WebAssembly.Module) {
-            try { setTermBankWasmModule(wasmModule); } catch (_) { /* ignore */ }
-        }
-        if (port instanceof MessagePort) {
-            handleValidateSlicePool(port);
-        }
-        return;
-    }
     await prepare(data);
-}
-
-/**
- * Converts a validated media range payload into an independently owned
- * transferable Uint8Array buffer for single-message worker return.
- * @param {Blob|Uint8Array} payload
- * @returns {Promise<Uint8Array>}
- */
-async function toOwnedTransferChunk(payload) {
-    if (payload instanceof Uint8Array) {
-        const buffer = payload.buffer;
-        if (
-            buffer instanceof ArrayBuffer &&
-            Reflect.get(buffer, 'resizable') !== true &&
-            payload.byteOffset === 0 &&
-            payload.byteLength === buffer.byteLength
-        ) {
-            return payload;
-        }
-        return Uint8Array.from(payload);
-    }
-    return new Uint8Array(await payload.arrayBuffer());
-}
-
-/**
- * Handles reusable work-stealing media slice requests over a dedicated MessagePort
- * so the worker's top-level `{once: true}` message listener remains unchanged.
- * @param {MessagePort} port
- */
-function handleValidateSlicePool(port) {
-    port.addEventListener('message', (event) => {
-        const data = /** @type {unknown} */ (event.data);
-        if (data === null || typeof data !== 'object') { return; }
-        const messageType = /** @type {unknown} */ (Reflect.get(data, 'type'));
-        if (messageType === 'shutdown') {
-            try { port.close(); } catch (_) { /* ignore */ }
-            self.close();
-            return;
-        }
-        if (messageType !== 'run-unit') { return; }
-        const unitId = /** @type {unknown} */ (Reflect.get(data, 'unitId'));
-        if (typeof unitId !== 'number' || !Number.isSafeInteger(unitId)) { return; }
-        const rawRequest = /** @type {unknown} */ (Reflect.get(data, 'request'));
-        const request = /** @type {import('./source-zip-media-pack.js').PackedSourceZipMediaSliceRequest} */ (rawRequest);
-        const streamRanges = Reflect.get(data, 'streamRanges') === true;
-        const collectPayload = Reflect.get(data, 'collectPayload') === true;
-        void (async () => {
-            try {
-                /** @type {Array<Blob|Uint8Array>} */
-                const collectedRaw = [];
-                const onValidatedRange = streamRanges ?
-                    (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ payload, /** @type {number} */ expectedTotalBytes) => {
-                        if (collectPayload) {
-                            collectedRaw.push(payload);
-                            return;
-                        }
-                        if (
-                            payload instanceof Uint8Array &&
-                            payload.buffer instanceof ArrayBuffer &&
-                            payload.byteOffset === 0 &&
-                            payload.byteLength === payload.buffer.byteLength
-                        ) {
-                            port.postMessage({type: 'unit-range', unitId, offset, bytes: payload, expectedTotalBytes}, [payload.buffer]);
-                        } else {
-                            const blob = payload instanceof Blob ? payload : new Blob([new Uint8Array(payload)]);
-                            port.postMessage({type: 'unit-range', unitId, offset, blob, expectedTotalBytes});
-                        }
-                    } :
-                    void 0;
-                const result = await validatePackedSourceZipMediaSlice(request, void 0, onValidatedRange);
-                if (result === null) {
-                    port.postMessage({type: 'unit-result', unitId, value: null});
-                    return;
-                }
-                /** @type {Set<ArrayBuffer>} */
-                const transferSet = new Set([
-                    result.packedOffsets.buffer,
-                    result.packedLengths.buffer,
-                    result.uncompressedLengths.buffer,
-                    result.compressionMethods.buffer,
-                    result.signatures.buffer,
-                ]);
-                if (result.webpModes instanceof Uint8Array) {
-                    transferSet.add(result.webpModes.buffer);
-                }
-                if (result.blockTemplateIds instanceof Uint32Array) {
-                    transferSet.add(result.blockTemplateIds.buffer);
-                }
-                if (result.blockTemplates instanceof Uint8Array) {
-                    transferSet.add(result.blockTemplates.buffer);
-                }
-                if (collectPayload) {
-                    /** @type {Uint8Array[]} */
-                    const payloadChunks = [];
-                    for (const item of collectedRaw) {
-                        const owned = await toOwnedTransferChunk(item);
-                        if (owned.byteLength > 0 && owned.buffer instanceof ArrayBuffer && !transferSet.has(owned.buffer)) {
-                            transferSet.add(owned.buffer);
-                            payloadChunks.push(owned);
-                        } else if (owned.byteLength > 0) {
-                            const copy = Uint8Array.from(owned);
-                            transferSet.add(copy.buffer);
-                            payloadChunks.push(copy);
-                        }
-                    }
-                    port.postMessage({type: 'unit-result', unitId, value: result, payloadChunks}, [...transferSet]);
-                    return;
-                }
-                port.postMessage({type: 'unit-result', unitId, value: result}, [...transferSet]);
-            } catch (error) {
-                port.postMessage({
-                    type: 'unit-error',
-                    unitId,
-                    name: error instanceof Error ? error.name : 'Error',
-                    message: error instanceof Error ? error.message : String(error),
-                });
-            }
-        })();
-    });
-    port.start?.();
-    port.postMessage({type: 'pool-ready'});
-}
-
-/**
- * @param {import('./source-zip-media-pack.js').PackedSourceZipMediaSliceRequest} request
- * @param {boolean} streamRanges
- */
-async function handleValidateSlice(request, streamRanges) {
-    try {
-        const onValidatedRange = streamRanges ?
-            (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ payload, /** @type {number} */ expectedTotalBytes) => {
-                if (
-                    payload instanceof Uint8Array &&
-                    payload.buffer instanceof ArrayBuffer &&
-                    payload.byteOffset === 0 &&
-                    payload.byteLength === payload.buffer.byteLength
-                ) {
-                    self.postMessage({type: 'slice-range', offset, bytes: payload, expectedTotalBytes}, [payload.buffer]);
-                } else {
-                    const blob = payload instanceof Blob ? payload : new Blob([new Uint8Array(payload)]);
-                    self.postMessage({type: 'slice-range', offset, blob, expectedTotalBytes});
-                }
-            } :
-            void 0;
-        const result = await validatePackedSourceZipMediaSlice(request, void 0, onValidatedRange);
-        if (result === null) {
-            self.postMessage({type: 'slice-result', value: null});
-            return;
-        }
-        self.postMessage({type: 'slice-result', value: result}, [
-            result.packedOffsets.buffer,
-            result.packedLengths.buffer,
-            result.uncompressedLengths.buffer,
-            result.compressionMethods.buffer,
-            result.signatures.buffer,
-            ...(result.webpModes instanceof Uint8Array ? [result.webpModes.buffer] : []),
-            ...(result.blockTemplateIds instanceof Uint32Array ? [result.blockTemplateIds.buffer] : []),
-            ...(result.blockTemplates instanceof Uint8Array ? [result.blockTemplates.buffer] : []),
-        ]);
-    } catch (error) {
-        self.postMessage({
-            type: 'slice-error',
-            name: error instanceof Error ? error.name : 'Error',
-            message: error instanceof Error ? error.message : String(error),
-        });
-    }
 }
 
 /** @type {Promise<WebAssembly.Module|null>|null} */
@@ -235,7 +44,7 @@ let cachedHelperWasmModulePromise = null;
 
 /** @returns {Promise<WebAssembly.Module|null>} */
 function getHelperWasmModule() {
-    cachedHelperWasmModulePromise ??= compileTermBankWasmModule().catch(() => null);
+    cachedHelperWasmModulePromise ??= compileMediaWasmModule().catch(() => null);
     return cachedHelperWasmModulePromise;
 }
 
@@ -257,7 +66,7 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
         /** @type {Worker|null} */
         let helper = null;
         try {
-            helper = new Worker(new URL('source-zip-media-preparation-worker.js', import.meta.url), {type: 'module'});
+            helper = new Worker(new URL('source-zip-media-slice-worker.js', import.meta.url), {type: 'module'});
         } catch (_) {
             resolve(null);
             return;
@@ -409,7 +218,7 @@ function createHelperWorkerSession(signal) {
         readyPromise ??= getHelperWasmModule().then((wasmModule) => {
             if (disposed || typeof MessageChannel !== 'function') { return null; }
             try {
-                helper = new Worker(new URL('source-zip-media-preparation-worker.js', import.meta.url), {type: 'module'});
+                helper = new Worker(new URL('source-zip-media-slice-worker.js', import.meta.url), {type: 'module'});
             } catch (_) {
                 dispose();
                 return null;
@@ -707,6 +516,7 @@ function materializeEntriesFromCatalog(catalog) {
 async function prepare(payload) {
     /** @type {MessagePort|null} */
     let boostPort = null;
+    let closeDirectWritePort = () => {};
     try {
         const payloadObject = !(payload instanceof Blob) && payload !== null && typeof payload === 'object' ? payload : null;
         /** @type {unknown} */
@@ -730,16 +540,86 @@ async function prepare(payload) {
         let boosted = false;
         /** @type {Set<() => void>} */
         const boostListeners = new Set();
+        /** @type {MessagePort|null} */
+        let directWritePort = null;
+        let directPayloadOffset = 0;
+        let directMaxDataBytes = 0;
+        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
+        let directWriteGeometry = null;
+        let directWriteCount = 0;
+        closeDirectWritePort = () => {
+            if (directWritePort === null) { return; }
+            const port = directWritePort;
+            directWritePort = null;
+            try { port.postMessage({type: 'direct-write-end', count: directWriteCount}); } catch (_) { /* ignore */ }
+            try { port.close(); } catch (_) { /* ignore */ }
+        };
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         * @returns {boolean}
+         */
+        const geometryMatchesDirect = (geometry) => {
+            if (directWriteGeometry === null) { return false; }
+            if (
+                geometry.version !== directWriteGeometry.version ||
+                geometry.slotCount !== directWriteGeometry.slotCount ||
+                geometry.count !== directWriteGeometry.count
+            ) {
+                return false;
+            }
+            if (geometry.version === 3) {
+                return directWriteGeometry.version === 3 && geometry.indexBytes === directWriteGeometry.indexBytes;
+            }
+            return (
+                directWriteGeometry.version !== 3 &&
+                geometry.prefix === directWriteGeometry.prefix &&
+                geometry.suffix === directWriteGeometry.suffix &&
+                geometry.firstId === directWriteGeometry.firstId
+            );
+        };
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
+         */
+        const emitGeometryReady = (geometry) => {
+            if (boostPort === null) { return; }
+            try {
+                boostPort.postMessage({type: 'geometry-ready', geometry});
+            } catch (_) {
+                // Main thread already closed or terminated.
+            }
+        };
         if (rawBoostPort instanceof MessagePort) {
             boostPort = rawBoostPort;
             boostPort.addEventListener('message', (event) => {
                 const msg = /** @type {unknown} */ (event.data);
-                if (msg !== null && typeof msg === 'object' && Reflect.get(msg, 'type') === 'boost' && !boosted) {
+                if (msg === null || typeof msg !== 'object') { return; }
+                const msgType = /** @type {unknown} */ (Reflect.get(msg, 'type'));
+                if (msgType === 'boost' && !boosted) {
                     boosted = true;
                     for (const listener of boostListeners) {
                         if (typeof listener === 'function') { listener(); }
                     }
                     boostListeners.clear();
+                    return;
+                }
+                if (msgType === 'direct-write-port' && directWritePort === null) {
+                    const port = /** @type {unknown} */ (Reflect.get(msg, 'port'));
+                    const payloadOffset = /** @type {unknown} */ (Reflect.get(msg, 'payloadOffset'));
+                    const maxDataBytes = /** @type {unknown} */ (Reflect.get(msg, 'maxDataBytes'));
+                    const geometry = /** @type {unknown} */ (Reflect.get(msg, 'geometry'));
+                    if (
+                        port instanceof MessagePort &&
+                        typeof payloadOffset === 'number' && Number.isSafeInteger(payloadOffset) && payloadOffset >= 0 &&
+                        typeof maxDataBytes === 'number' && Number.isSafeInteger(maxDataBytes) && maxDataBytes > 0 &&
+                        geometry !== null && typeof geometry === 'object'
+                    ) {
+                        directWritePort = port;
+                        directPayloadOffset = payloadOffset;
+                        directMaxDataBytes = maxDataBytes;
+                        directWriteGeometry = /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} */ (geometry);
+                    } else if (port instanceof MessagePort) {
+                        try { port.close(); } catch (_) { /* ignore */ }
+                    }
                 }
             });
             boostPort.start?.();
@@ -747,7 +627,7 @@ async function prepare(payload) {
         /** @type {unknown} */
         const suppliedWasmModule = payloadObject !== null ? Reflect.get(payloadObject, 'wasmModule') : null;
         if (suppliedWasmModule instanceof WebAssembly.Module) {
-            setTermBankWasmModule(suppliedWasmModule);
+            setMediaWasmModule(suppliedWasmModule);
             cachedHelperWasmModulePromise = Promise.resolve(suppliedWasmModule);
         }
         const imageCatalog = buildImageCatalogFromCompactDirectory(compactDirectory);
@@ -807,6 +687,40 @@ async function prepare(payload) {
          */
         const emitPayloadRange = (geometry, offset, rangeData, expectedTotalBytes) => {
             if (
+                directWritePort !== null &&
+                rangeData instanceof Uint8Array &&
+                rangeData.buffer instanceof ArrayBuffer &&
+                Reflect.get(rangeData.buffer, 'resizable') !== true &&
+                rangeData.byteOffset === 0 &&
+                rangeData.byteLength === rangeData.buffer.byteLength &&
+                rangeData.byteLength > 0 &&
+                offset + rangeData.byteLength <= directMaxDataBytes &&
+                geometryMatchesDirect(geometry)
+            ) {
+                const size = rangeData.byteLength
+                const minSize = (
+                    typeof expectedTotalBytes === 'number' &&
+                    Number.isSafeInteger(expectedTotalBytes) &&
+                    expectedTotalBytes > 0 &&
+                    expectedTotalBytes <= directMaxDataBytes
+                ) ?
+                    (directPayloadOffset + expectedTotalBytes) :
+                    0
+                directWritePort.postMessage(
+                    {type: 'writeAt', offset: directPayloadOffset + offset, chunk: rangeData, minSize},
+                    [rangeData.buffer],
+                )
+                ++directWriteCount
+                self.postMessage({
+                    type: 'payload-range-direct',
+                    geometry,
+                    offset,
+                    size,
+                    ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {}),
+                })
+                return
+            }
+            if (
                 rangeData instanceof Uint8Array &&
                 rangeData.buffer instanceof ArrayBuffer &&
                 rangeData.byteOffset === 0 &&
@@ -843,6 +757,7 @@ async function prepare(payload) {
                 true,
                 parallelSliceCount,
                 canSplitValidation ? parallelScaling : void 0,
+                emitGeometryReady,
             ) :
             null
         if (packed === null && allowPathGenerationMedia && imageCount >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
@@ -861,6 +776,7 @@ async function prepare(payload) {
                 true,
                 parallelSliceCount,
                 canSplitPathValidation ? parallelScaling : void 0,
+                emittedV2Range ? void 0 : emitGeometryReady,
             )
         }
         /* eslint-enable @stylistic/semi */
@@ -915,14 +831,17 @@ async function prepare(payload) {
             self.postMessage({type: 'result', value: null});
             return;
         }
+        closeDirectWritePort();
         // eslint-disable-next-line @stylistic/semi
         const {blob, plan, ...metrics} = packed
         self.postMessage({type: 'result', value: {blob, plan, metrics}}, [plan.index.buffer]);
     } catch (_) {
         // A malformed or unreferenced image declines speculative preparation.
         // The importer can still resolve the actually referenced entries.
+        closeDirectWritePort();
         self.postMessage({type: 'result', value: null});
     } finally {
+        closeDirectWritePort();
         if (boostPort !== null) {
             try { boostPort.close(); } catch (_) { /* ignore */ }
             boostPort = null;

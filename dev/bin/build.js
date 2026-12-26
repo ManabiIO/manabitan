@@ -28,8 +28,10 @@ import {buildLibs} from '../build-libs.js';
 import {
     TERM_BANK_PARSER_WORKER_FILE,
     SOURCE_ZIP_MEDIA_WORKER_FILE,
+    SOURCE_ZIP_MEDIA_SLICE_WORKER_FILE,
     bundleTermBankParserWorker,
     bundleSourceZipMediaWorker,
+    bundleSourceZipMediaSliceWorker,
 } from '../bundle-term-bank-parser-worker.js';
 import {ManifestUtil} from '../manifest-util.js';
 import {getAllFiles} from '../util.js';
@@ -462,6 +464,7 @@ export async function main(argv = process.argv.slice(2)) {
             const fileOverrides = new Map([
                 [TERM_BANK_PARSER_WORKER_FILE, await bundleTermBankParserWorker(extDir)],
                 [SOURCE_ZIP_MEDIA_WORKER_FILE, await bundleSourceZipMediaWorker(extDir)],
+                [SOURCE_ZIP_MEDIA_SLICE_WORKER_FILE, await bundleSourceZipMediaSliceWorker(extDir)],
             ]);
             await build(buildDir, extDir, manifestUtil, variantNames, manifestPath, dryRun, dryRunBuildZip, yomitanVersion, fileOverrides);
         }
