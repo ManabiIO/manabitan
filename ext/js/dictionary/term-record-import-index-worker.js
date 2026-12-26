@@ -34,8 +34,8 @@ self.postMessage({type: 'ready'});
 async function handleRequest(value) {
     const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
-    let requestWriterId = -1;
-    let trackReleaseOnError = false;
+    /** @type {(() => boolean)|null} */
+    let releaseCheck = null;
     try {
         const writerId = data.writerId;
         if (
@@ -44,7 +44,6 @@ async function handleRequest(value) {
         ) {
             throw new TypeError('Invalid import index worker request');
         }
-        requestWriterId = writerId;
         let result;
         if (data.action === 'open') {
             if (writers.has(writerId) || opening.has(writerId)) { throw new Error('Import index writer already exists'); }
@@ -139,27 +138,24 @@ async function handleRequest(value) {
                     await writer.flush();
                     break;
                 case 'close':
-                case 'abort':
-                    trackReleaseOnError = true;
+                case 'abort': {
+                    const candidateCheck = writerReleaseChecks.get(writerId);
+                    releaseCheck = typeof candidateCheck === 'function' ? candidateCheck : null;
                     try {
                         await (data.action === 'close' ? writer.close() : writer.abort());
                     } finally {
                         writers.delete(writerId);
+                        writerReleaseChecks.delete(writerId);
                     }
                     break;
+                }
                 default:
                     throw new TypeError('Unknown import index worker operation');
             }
         }
-        if (trackReleaseOnError) {
-            writerReleaseChecks.delete(requestWriterId);
-        }
         self.postMessage({id, result});
     } catch (error) {
-        const released = trackReleaseOnError && writerReleaseChecks.get(requestWriterId)?.() === true;
-        if (trackReleaseOnError) {
-            writerReleaseChecks.delete(requestWriterId);
-        }
+        const released = typeof releaseCheck === 'function' ? releaseCheck() === true : false;
         self.postMessage({
             id,
             error: serializeImportIndexWorkerError(error, errors),
