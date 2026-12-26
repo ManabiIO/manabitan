@@ -47,8 +47,8 @@ const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 768 * 1024;
 const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 6;
+const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 4 * 1024 * 1024;
+const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 5;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
@@ -281,6 +281,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
             compactDedup: useMediumColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
+            compactKana: true,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
             uniqueLengths.fill(1);

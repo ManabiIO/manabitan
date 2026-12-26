@@ -51,6 +51,7 @@ import {
     hasPersistedTermLookupWriterProof,
     hashTermLookupKeyBytes,
     checkPredecodedSortedFcBucketMatch,
+    decodeCompactKanaLookupKeys,
     inspectPersistedTermLookupSortedFcZstdJobs,
     inspectPersistedTermLookupZstdSections,
     ownedTermLookupIndexHasAnyKey,
@@ -6491,7 +6492,7 @@ EMPTY_BYTES;
                         await Promise.all(pendingRangeReads);
                         if (!isCurrent()) { return null; }
                     }
-                    /** @typedef {{chunkIndex: number, kind: 'keyBytes'|'baseColumns'|'sortedFcBucket'|'recordFields', bucketIndex?: number, baseHash: number, recordFieldsHash?: number, hasChunkWriterProof?: boolean, content: Uint8Array, dictName: null, verifyEnvelope: false, maxOutputSize: number}} PredecodeZstdJob */
+                    /** @typedef {{chunkIndex: number, kind: 'keyBytes'|'baseColumns'|'sortedFcBucket'|'recordFields', bucketIndex?: number, baseHash: number, recordFieldsHash?: number, hasChunkWriterProof?: boolean, isCompactKana?: boolean, content: Uint8Array, dictName: null, verifyEnvelope: false, maxOutputSize: number}} PredecodeZstdJob */
                     /** @type {PredecodeZstdJob[]} */
                     const sortedFcBucketJobs = [];
                     /** @type {PredecodeZstdJob[]} */
@@ -6590,6 +6591,7 @@ EMPTY_BYTES;
                                     chunkIndex: i,
                                     kind: 'keyBytes',
                                     baseHash,
+                                    isCompactKana: zstdInfo.keyBytes.isCompactKana === true,
                                     content: zstdInfo.keyBytes.src,
                                     dictName: null,
                                     verifyEnvelope: false,
@@ -6645,7 +6647,17 @@ EMPTY_BYTES;
                      * @param {Uint8Array} value
                      */
                     const recordPredecoded = (job, value) => {
-                        if (value.byteLength !== job.maxOutputSize) { return; }
+                        let resolvedValue = value;
+                        if (job.kind === 'keyBytes' && job.isCompactKana === true) {
+                            if (value.byteLength === 0 || value.byteLength > job.maxOutputSize) { return; }
+                            try {
+                                resolvedValue = decodeCompactKanaLookupKeys(value, job.maxOutputSize);
+                            } catch {
+                                return;
+                            }
+                        } else if (value.byteLength !== job.maxOutputSize) {
+                            return;
+                        }
                         predecodedZstdState.map ??= new Map();
                         let entry = predecodedZstdState.map.get(job.chunkIndex);
                         if (typeof entry === 'undefined') {
@@ -6653,17 +6665,17 @@ EMPTY_BYTES;
                             predecodedZstdState.map.set(job.chunkIndex, entry);
                         }
                         if (job.kind === 'keyBytes') {
-                            entry.keyBytes = value;
+                            entry.keyBytes = resolvedValue;
                         } else if (job.kind === 'baseColumns') {
-                            entry.baseColumns = value;
+                            entry.baseColumns = resolvedValue;
                         } else if (job.kind === 'sortedFcBucket' && typeof job.bucketIndex === 'number') {
                             entry.sortedFcBuckets ??= new Map();
-                            entry.sortedFcBuckets.set(job.bucketIndex, value);
+                            entry.sortedFcBuckets.set(job.bucketIndex, resolvedValue);
                         } else if (
                             job.kind === 'recordFields' &&
                             typeof job.recordFieldsHash === 'number'
                         ) {
-                            entry.recordFieldsBytes = value;
+                            entry.recordFieldsBytes = resolvedValue;
                             entry.recordFieldsHash = job.recordFieldsHash;
                             entry.recordFieldsVerified = true;
                         }

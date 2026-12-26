@@ -28,6 +28,7 @@ import {safePerformance} from '../core/safe-performance.js';
 import {createTermRecordPreinternedPlanBuilder} from './term-record-preinterned-plan.js';
 import {createRetiredLookupScratchAllocator} from './term-lookup-scratch.js';
 import {
+    V9_FLAG_COMPACT_KANA_KEYS,
     V9_FLAG_LZ4_BASE_COLUMNS,
     V9_FLAG_LZ4_KEYS,
     V9_FLAG_OMIT_DERIVED,
@@ -155,7 +156,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, getReadyWorkers?: () => Worker[]|null, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -373,6 +374,8 @@ async function getWasm() {
             encode_precompressed_packed_record_fields_lz4: typeof exports.encode_precompressed_packed_record_fields_lz4 === 'function' ? exports.encode_precompressed_packed_record_fields_lz4 : void 0,
             pack_precompressed_content_spans: typeof exports.pack_precompressed_content_spans === 'function' ? exports.pack_precompressed_content_spans : void 0,
             pack_columnar_content_blocks: typeof exports.pack_columnar_content_blocks === 'function' ? exports.pack_columnar_content_blocks : void 0,
+            encode_compact_kana_utf8: typeof exports.encode_compact_kana_utf8 === 'function' ? exports.encode_compact_kana_utf8 : void 0,
+            compact_kana_encode_string_plan: typeof exports.compact_kana_encode_string_plan === 'function' ? exports.compact_kana_encode_string_plan : void 0,
             encode_term_content: exports.encode_term_content,
             encode_term_content_no_hash: exports.encode_term_content_no_hash,
             encode_term_content_token_binary: exports.encode_term_content_token_binary,
@@ -2535,25 +2538,76 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
             const bucketTargetBytes = isUniformSequence ? 524288 : 262144;
-            const prepStatus = wasm.prepare_sorted_fc_term_lookup_keys(
-                plan.stringsBuffer.byteOffset,
-                keyBytesLength,
-                plan.stringLengths.byteOffset,
-                plan.stringOffsets.byteOffset,
-                keyCount,
-                plan.expressionIndexes.byteOffset,
-                plan.readingIndexes.byteOffset,
-                readingEqualsPtr,
-                sequenceValuesPtr,
-                rowCount,
-                bucketTargetBytes,
-                scratch.outputPtr,
-                scratch.outputCapacity,
-                scratch.sequenceKeysPtr,
-                scratch.sequenceKeyByRowPtr,
-                scratch.sequenceSlotsPtr,
-                scratch.sequenceSlotsCount,
-            );
+            let useCompactKanaSortedFc = false;
+            let hasCanonicalKeyOver255 = false;
+            let prepStringsPtr = plan.stringsBuffer.byteOffset;
+            let prepStringsLen = keyBytesLength;
+            let prepLengthsPtr = plan.stringLengths.byteOffset;
+            let prepOffsetsPtr = plan.stringOffsets.byteOffset;
+            const savedHeapForCk = (
+                typeof wasm.compact_kana_encode_string_plan === 'function' &&
+                typeof wasm.wasm_get_heap_ptr === 'function' &&
+                typeof wasm.wasm_set_heap_ptr === 'function' &&
+                typeof wasm.wasm_alloc_no_grow === 'function'
+            ) ?
+                wasm.wasm_get_heap_ptr() :
+                null;
+            let prepStatus = 0;
+            try {
+                if (savedHeapForCk !== null && typeof wasm.compact_kana_encode_string_plan === 'function' && typeof wasm.wasm_alloc_no_grow === 'function') {
+                    const ckStrPtr = wasm.wasm_alloc_no_grow(keyBytesLength) >>> 0;
+                    const ckLenPtr = wasm.wasm_alloc_no_grow(keyCount * 2) >>> 0;
+                    const ckOffPtr = wasm.wasm_alloc_no_grow(keyCount * 4) >>> 0;
+                    if (ckStrPtr !== 0 && ckLenPtr !== 0 && ckOffPtr !== 0) {
+                        const ckTotal = wasm.compact_kana_encode_string_plan(
+                            plan.stringsBuffer.byteOffset,
+                            keyBytesLength,
+                            plan.stringLengths.byteOffset,
+                            plan.stringOffsets.byteOffset,
+                            keyCount,
+                            ckStrPtr,
+                            ckLenPtr,
+                            ckOffPtr,
+                        );
+                        if (ckTotal > 0 && ckTotal < keyBytesLength) {
+                            useCompactKanaSortedFc = true;
+                            prepStringsPtr = ckStrPtr;
+                            prepStringsLen = ckTotal;
+                            prepLengthsPtr = ckLenPtr;
+                            prepOffsetsPtr = ckOffPtr;
+                            for (let k = 0; k < keyCount; ++k) {
+                                if (plan.stringLengths[k] > 255) {
+                                    hasCanonicalKeyOver255 = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                prepStatus = wasm.prepare_sorted_fc_term_lookup_keys(
+                    prepStringsPtr,
+                    prepStringsLen,
+                    prepLengthsPtr,
+                    prepOffsetsPtr,
+                    keyCount,
+                    plan.expressionIndexes.byteOffset,
+                    plan.readingIndexes.byteOffset,
+                    readingEqualsPtr,
+                    sequenceValuesPtr,
+                    rowCount,
+                    bucketTargetBytes,
+                    scratch.outputPtr,
+                    scratch.outputCapacity,
+                    scratch.sequenceKeysPtr,
+                    scratch.sequenceKeyByRowPtr,
+                    scratch.sequenceSlotsPtr,
+                    scratch.sequenceSlotsCount,
+                );
+            } finally {
+                if (savedHeapForCk !== null && typeof wasm.wasm_set_heap_ptr === 'function') {
+                    wasm.wasm_set_heap_ptr(savedHeapForCk);
+                }
+            }
             if (prepStatus === 1) {
                 const compressFn = /** @type {(content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array} */ (compressLookupKeys);
                 const mem = wasm.memory.buffer;
@@ -2640,7 +2694,12 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         outDv.setUint32(16 + 12, 9, true);
                         outDv.setUint32(16 + 16, sequenceKeyCount, true);
                         outDv.setUint32(16 + 20, readingPostingCount, true);
-                        outDv.setUint32(16 + 24, v9Flags | 128 | 256 | 512, true);
+                        const finalSortedFcFlags = (
+                            (hasCanonicalKeyOver255 ? (v9Flags & ~8) : v9Flags) |
+                            128 | 256 | 512 |
+                            (useCompactKanaSortedFc ? V9_FLAG_COMPACT_KANA_KEYS : 0)
+                        );
+                        outDv.setUint32(16 + 24, finalSortedFcFlags, true);
                         outDv.setUint32(16 + 28, storedKeyBytesLen, true);
 
                         let pos = 48;
@@ -2748,11 +2807,29 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             let zstdKeyBytes = null;
             /** @type {Uint8Array|null} */
             let zstdColsBytes = null;
+            let useCompactKanaKeys = false;
             try {
-                const keyLevel = compactStorageTarget ?
-                    (keyBytesLength <= 1280 * 1024 ? 5 : 3) :
-                    1;
-                const compressedKeys = compressFn(plan.stringsBuffer, null, keyLevel);
+                let keyInputBytes = plan.stringsBuffer;
+                const ckScratchOffset = (48 + expectedCompactColsLen + 3) & ~3;
+                if (
+                    typeof wasm.encode_compact_kana_utf8 === 'function' &&
+                    ckScratchOffset + keyBytesLength <= scratch.outputCapacity
+                ) {
+                    const ckLen = wasm.encode_compact_kana_utf8(
+                        plan.stringsBuffer.byteOffset,
+                        keyBytesLength,
+                        scratch.outputPtr + ckScratchOffset,
+                    );
+                    if (ckLen > 0 && ckLen * 100 <= keyBytesLength * 96) {
+                        keyInputBytes = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + ckScratchOffset, ckLen);
+                        useCompactKanaKeys = true;
+                    }
+                }
+                let keyLevel = 1;
+                if (compactStorageTarget) {
+                    keyLevel = (!useCompactKanaKeys && keyBytesLength <= 1280 * 1024) ? 5 : 3;
+                }
+                const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
                     compressedKeys.byteLength < keyBytesLength &&
@@ -2775,6 +2852,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             } catch (_) {
                 zstdKeyBytes = null;
                 zstdColsBytes = null;
+                useCompactKanaKeys = false;
             }
             if (zstdKeyBytes !== null && zstdColsBytes !== null) {
                 const alignedZstdKeys = (zstdKeyBytes.byteLength + 3) & ~3;
@@ -2785,7 +2863,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     const outView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, totalLength);
                     const outDv = new DataView(wasm.memory.buffer, scratch.outputPtr, totalLength);
                     outDv.setUint32(8, newBaseLength, true);
-                    outDv.setUint32(16 + 24, v9Flags | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS, true);
+                    outDv.setUint32(16 + 24, v9Flags | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | (useCompactKanaKeys ? V9_FLAG_COMPACT_KANA_KEYS : 0), true);
                     outDv.setUint32(16 + 28, zstdKeyBytes.byteLength, true);
                     outView.set(zstdKeyBytes, 48);
                     if (alignedZstdKeys > zstdKeyBytes.byteLength) {
@@ -7470,6 +7548,8 @@ export function packPrecompressedContentSpansNative(wasm, params) {
  *   useUniqueMeta: boolean,
  *   targetBytes: number,
  *   compactDedup?: boolean,
+ *   noNulGuaranteed?: boolean,
+ *   compactKana?: boolean,
  * }} params
  * @param {(packed: {
  *   packedBuffer: Uint8Array,
@@ -7492,7 +7572,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
     ) {
         return null;
     }
-    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes, compactDedup = false} = params;
+    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes, compactDedup = false, noNulGuaranteed = false, compactKana = false} = params;
     if (
         uniqueCount <= 0 ||
         source.byteLength <= 0 ||
@@ -7562,6 +7642,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
         ) {
             return null;
         }
+        const useUniqueMetaFlags = (useUniqueMeta ? 1 : 0) | (noNulGuaranteed ? 2 : 0) | (compactKana ? 4 : 0);
         const ok = wasm.pack_columnar_content_blocks(
             sourcePtr,
             source.byteLength,
@@ -7569,7 +7650,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
             contentMeta.length,
             uniqueRowIndexesPtr,
             uniqueCount,
-            useUniqueMeta ? 1 : 0,
+            useUniqueMetaFlags,
             encodedTargetBytes,
             outBufPtr,
             outBufCapacity,
@@ -7629,6 +7710,8 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
  *   useUniqueMeta: boolean,
  *   targetBytes: number,
  *   compactDedup?: boolean,
+ *   noNulGuaranteed?: boolean,
+ *   compactKana?: boolean,
  * }} params
  * @returns {{
  *   packedBuffer: Uint8Array,

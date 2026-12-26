@@ -2295,4 +2295,93 @@ describe('precompressed term content blocks', () => {
         }
         expect(singleReadCalls.some((span) => span.offset === headerOffset)).toBe(false);
     });
+
+    test('round-trips MBC5_FLAG_COMPACT_KANA with Hiragana, Katakana, Kanji, Emoji, and delta>=128 backrefs', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasmBytes, {});
+        const exports = /** @type {Record<string, unknown>} */ (instance.exports);
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (exports);
+        const encoder = new TextEncoder();
+        const repeatedGlossary = '["にほんごのじしょ・カタカナテスト🎉漢字かな混じり文"]';
+        const rawEntries = Array.from({length: 160}, (_, idx) => {
+            const gloss = (idx === 0 || idx === 150) ?
+                repeatedGlossary :
+                `["ひらがな${idx}カタカナアイウエオ漢字🍣"]`;
+            return encoder.encode(`MBR6r${idx}\0d0\0t0\0${gloss}`);
+        });
+        const totalBytes = rawEntries.reduce((sum, e) => sum + e.byteLength, 0);
+        const source = new Uint8Array(totalBytes);
+        const contentMeta = new Uint32Array(rawEntries.length * 4);
+        let pos = 0;
+        for (let i = 0; i < rawEntries.length; ++i) {
+            source.set(rawEntries[i], pos);
+            contentMeta[i * 4] = pos;
+            contentMeta[i * 4 + 1] = rawEntries[i].byteLength;
+            contentMeta[i * 4 + 2] = i + 1;
+            contentMeta[i * 4 + 3] = (i + 1) * 7;
+            pos += rawEntries[i].byteLength;
+        }
+        const packed = packColumnarContentBlocksNative(wasm, {
+            source,
+            contentMeta,
+            uniqueRowIndexes: new Uint32Array(0),
+            uniqueCount: rawEntries.length,
+            useUniqueMeta: true,
+            targetBytes: 2 * 1024 * 1024,
+            compactDedup: true,
+            compactKana: true,
+        });
+        expect(packed).not.toBeNull();
+        if (packed === null) { return; }
+        const block0 = packed.packedBuffer.subarray(packed.blockOffsets[0], packed.blockOffsets[0] + packed.blockUncompressedLengths[0]);
+        const flagsWord = new DataView(block0.buffer, block0.byteOffset + 20, 4).getUint32(0, true);
+        expect((flagsWord & 0x20000000) !== 0).toBe(true);
+        expect(block0.byteLength).toBeLessThan(totalBytes);
+        const unpacked = unpackColumnarContentBlocksToEntries([block0], packed.blockStartIndexes, rawEntries.length);
+        for (let i = 0; i < rawEntries.length; ++i) {
+            expect(unpacked.buffer.subarray(unpacked.offsets[i], unpacked.offsets[i] + unpacked.lengths[i])).toStrictEqual(rawEntries[i]);
+        }
+        // Single and batch readDetailedBatch paths must also match byte-for-byte.
+        const wrappedBlock = wrapCompressedTermContentBlock(block0);
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const persisted = await session.appendPrecompressedBlocks('jmdict', {
+            compressionDictName: null,
+            blockBatches: [wrappedBlock],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrappedBlock.byteLength]),
+            blockUncompressedLengths: packed.blockUncompressedLengths,
+            blockStartIndexes: packed.blockStartIndexes,
+            uniqueLengths: new Uint32Array(rawEntries.length).fill(1),
+            uniqueHash1s: packed.uniqueHash1s,
+            uniqueHash2s: packed.uniqueHash2s,
+            uncompressedBytes: block0.byteLength,
+            compressedBytes: wrappedBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+            columnarBlocks: true,
+        });
+        session.close();
+        expect(persisted).not.toBeNull();
+        if (persisted === null) { return; }
+        blockStore.clearCache();
+        const single = await blockStore.readDetailed(persisted.contentOffsets[150], 1, 'raw-block-v5');
+        expect(single.status).toBe('ok');
+        expect(single.status === 'ok' ? single.bytes : null).toStrictEqual(rawEntries[150]);
+        const batch = await blockStore.readDetailedBatch([0, 1, 75, 150, 159].map((idx) => ({
+            contentOffset: persisted.contentOffsets[idx],
+            contentLength: 1,
+            contentDictName: 'raw-block-v5',
+        })));
+        for (const [ri, idx] of [0, 1, 75, 150, 159].entries()) {
+            expect(batch[ri].status).toBe('ok');
+            expect(batch[ri].status === 'ok' ? batch[ri].bytes : null).toStrictEqual(rawEntries[idx]);
+        }
+        // Corrupt a compact-kana glossary byte to 0xf8 (invalid lead) and confirm rejection.
+        const corrupt = new Uint8Array(block0);
+        corrupt[corrupt.byteLength - 2] = 0xf8;
+        expect(() => unpackColumnarContentBlocksToEntries([corrupt], packed.blockStartIndexes, rawEntries.length)).toThrow(/compact kana/i);
+    });
 });

@@ -185,6 +185,9 @@ const CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
     /* 0x24 */ ',"tag":"a"}',
     /* 0x25 */ ',"style":{"fontSize":"130%"}',
     /* 0x26 */ '&wildcards=off"',
+    /* 0x27 */ '\\u0026wildcards=off","lang":"ja","tag":"a"}',
+    /* 0x28 */ '\\u0026wildcards=off"',
+    /* 0x29 */ '{"content":["see: ",{"content":"',
 ]);
 
 const SPACED_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([

@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "bda2773c634941724698e1b54f8ebe4e4db3aa42d6e56df2d7edcbb8ec10d910",
+    "sourceDigest": "d11e8f5818ddae28dbc83b229e2e28e71fb0297ae3a949052eb30950fb856808",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -79,13 +79,15 @@
                 "-Wl,--export=encode_precompressed_packed_record_fields_lz4",
                 "-Wl,--export=pack_precompressed_content_spans",
                 "-Wl,--export=pack_columnar_content_blocks",
+                "-Wl,--export=encode_compact_kana_utf8",
+                "-Wl,--export=compact_kana_encode_string_plan",
                 "-Wl,--export=encode_term_content",
                 "-Wl,--export=encode_term_content_no_hash",
                 "-Wl,--export=encode_term_content_token_binary",
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "6a44bbce234b2433f6e4bd7977f46a3c736737db8911efc01e19c48c3483dade"
+            "sha256": "889330614bec121af60ae3f8e8f072c4347125f28cce04d0e063b75bd60476bd"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
@@ -117,11 +119,13 @@
                 "-Wl,--export=validatePackedLz4RecordFields",
                 "-Wl,--export=decodeSortedFcBucket",
                 "-Wl,--export=querySortedFcColumns",
+                "-Wl,--export=decodeCompactKana",
+                "-Wl,--export=querySortedFcBucketExact",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "3b5abf1f2e2ee38cf37d83fac0da365b00b0673f7f389163dca427e2706f5b92"
+            "sha256": "9f4a5737bf581af4e18e526237cc7c983fe8a52555f5f410a0ec33a4283e4bdb"
         }
     ]
 }
