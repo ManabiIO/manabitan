@@ -2715,7 +2715,7 @@ export class DictionaryImportController {
                     if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, false); }
                     this._setModifying(false);
                     this._showErrors(errors);
-                    this._triggerStorageChanged();
+                    setTimeout(() => { this._triggerStorageChanged(); }, 150);
                     if (onImportDone) {
                         try {
                             await onImportDone({

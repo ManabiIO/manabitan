@@ -57,6 +57,7 @@ import {
     consumeLastTermBankWasmParseProfile,
     disposeParallelTermBankParser,
     flushPrestartedParallelTermBankDispatch,
+    getCompiledTermBankWasmModule,
     inflateCompressedZipMediaBatchWasm,
     parseTermBankWithWasmChunks,
     parseTermBankWithWasmColumnChunks,
@@ -1549,7 +1550,8 @@ export class DictionaryImporter {
         const rawTermBankSourceBytes = useTermArtifactFiles || usePackedTermArtifact ? null : this._getRawTermBankSourceBytes(termFiles);
         const allowNativeImageProjection = isNativeImageProjectionSourceSizeEligible(rawTermBankSourceBytes);
         this._prepareExactLookupRoute = (rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES;
-        /** @type {import('dictionary-importer').ImportExperiments & {termContentStorageMode: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows: number|null, queueTermContentWrites: boolean}} */
+        const earlyArchiveHasImageMediaFiles = this._archiveHasImageMediaFiles(fileMap);
+        /** @type {import('dictionary-importer').ImportExperiments & {termContentStorageMode: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows: number|null, queueTermContentWrites: boolean, mediaHintFastScan?: boolean}} */
         const importOptimizationOptions = {
             ...snapshotTermBankExperiments(details),
             termContentStorageMode: effectiveTermContentStorageMode,
@@ -1564,6 +1566,9 @@ export class DictionaryImporter {
         }
         if (rawTermBankSourceBytes !== null) {
             importOptimizationOptions.rawTermBankSourceBytes = rawTermBankSourceBytes;
+        }
+        if (!this._skipMediaImport && earlyArchiveHasImageMediaFiles) {
+            importOptimizationOptions.mediaHintFastScan = true;
         }
         dictionaryDatabase.setImportOptimizationFlags(importOptimizationOptions);
         /** @type {Array<import('@zip.js/zip.js').Entry|{filename: string}>} */
@@ -1685,7 +1690,6 @@ export class DictionaryImporter {
             termArtifactManifest.packedMediaEntriesComplete &&
             (packedMediaArtifactBytes !== null || packedMediaArtifactBlob !== null)
         );
-        const earlyArchiveHasImageMediaFiles = this._archiveHasImageMediaFiles(fileMap);
         const hasUnpreloadedArchiveMedia = (
             !this._skipMediaImport &&
             (
@@ -1821,6 +1825,7 @@ export class DictionaryImporter {
                         canWriteExternalMediaBlobEarly,
                         canWriteGenerationMediaEarly,
                         canWriteGenerationMediaEarly,
+                        getCompiledTermBankWasmModule(),
                     );
                 }
             } catch (error) {
@@ -3450,7 +3455,6 @@ export class DictionaryImporter {
                     typeof dictionaryDatabase.bulkAddExternalMediaRows === 'function' &&
                     typeof dictionaryDatabase.flushMediaContentImportWrites === 'function'
                 );
-                let wroteExternalDeferredMedia = false;
                 mediaCount += await this._importDeferredMediaRequirements(
                     (generationMediaPlan === null && !externalPackedMediaHandled) ? deferredNoMetadataMediaRequirements : [],
                     prefetchedNoMetadataMedia,
@@ -3466,9 +3470,7 @@ export class DictionaryImporter {
                                 height: 0,
                                 bytes: item.bytes,
                             }));
-                            if (await this._writeExternalMediaRows(dictionaryDatabase, items)) {
-                                wroteExternalDeferredMedia = true;
-                            } else {
+                            if (!(await this._writeExternalMediaRows(dictionaryDatabase, items))) {
                                 await bulkAdd('media', rawDirectItems.map((item) => ({
                                     dictionary: item.dictionary,
                                     path: item.path,
@@ -3488,9 +3490,7 @@ export class DictionaryImporter {
                                 height: item.height,
                                 bytes: new Uint8Array(item.content),
                             }));
-                            if (await this._writeExternalMediaRows(dictionaryDatabase, items)) {
-                                wroteExternalDeferredMedia = true;
-                            } else {
+                            if (!(await this._writeExternalMediaRows(dictionaryDatabase, items))) {
                                 await bulkAdd('media', media, {trackProgress: false});
                             }
                         } else if (media.length > 0) {
@@ -3508,11 +3508,8 @@ export class DictionaryImporter {
                     step4TimingBreakdown,
                     useExternalDeferredMedia,
                 );
-                if (wroteExternalDeferredMedia || wroteExternalCachedMedia) {
-                    const tFlushStart = Date.now();
-                    await dictionaryDatabase.flushMediaContentImportWrites();
-                    mediaWriteMs += Math.max(0, Date.now() - tFlushStart);
-                }
+                // endImportSession() flushes all term-content OPFS writes before
+                // SQLite COMMIT; avoid stalling mid-import on a synchronous drain.
                 const mediaTotalMs = Math.max(0, Date.now() - tMediaResolveStart);
                 step4TimingBreakdown.mediaResolveMs += Math.max(0, mediaTotalMs - mediaWriteMs);
                 step4TimingBreakdown.mediaWriteMs += mediaWriteMs;
@@ -3943,8 +3940,11 @@ export class DictionaryImporter {
         const zipReader = /** @type {import('@zip.js/zip.js').ZipReader<import('@zip.js/zip.js').BlobReader|import('@zip.js/zip.js').Uint8ArrayReader>} */ (new ZipReader(zipFileReader));
         try {
             if (archiveContent instanceof Blob) {
+                const activeReader = this._activeRawZipPayloadReader;
                 /** @type {RawZipPayloadReader|null} */
-                let rawReader = null;
+                let rawReader = (activeReader !== null && activeReader.matchesArchive(archiveContent)) ?
+                    activeReader :
+                    null;
                 const textDecoder = new TextDecoder();
                 /** @type {Promise<Map<string, import('@zip.js/zip.js').Entry>>|null} */
                 let fallback = null;

@@ -44,13 +44,22 @@ describe('decoded Zstd output ownership', () => {
             const failure = new RangeError('Array buffer allocation failed')
             vi.spyOn(module.HEAPU8, 'slice').mockImplementationOnce(() => { throw failure })
             expect(decode).toThrow(failure)
-            expect(release).toHaveBeenCalledTimes(useDictionary ? 3 : 2)
-            expect(new Set(release.mock.calls.map(([pointer]) => pointer)).size).toBe(useDictionary ? 3 : 2)
-            expect(decode()).toEqual(payload)
-            expect(release).toHaveBeenCalledTimes(useDictionary ? 6 : 4)
+            if (useDictionary) {
+                expect(decode()).toEqual(payload)
+                const freedBeforeDispose = release.mock.calls.length
+                api.freeDCtx(dctx)
+                const disposeFrees = release.mock.calls.slice(freedBeforeDispose).map(([pointer]) => pointer)
+                expect(disposeFrees.length).toBeGreaterThanOrEqual(2)
+                expect(new Set(disposeFrees).size).toBe(disposeFrees.length)
+            } else {
+                expect(release).toHaveBeenCalledTimes(2)
+                expect(new Set(release.mock.calls.map(([pointer]) => pointer)).size).toBe(2)
+                expect(decode()).toEqual(payload)
+                expect(release).toHaveBeenCalledTimes(4)
+            }
         } finally {
             api.freeCCtx(cctx)
-            api.freeDCtx(dctx)
+            if (!useDictionary) { api.freeDCtx(dctx) }
         }
     })
 

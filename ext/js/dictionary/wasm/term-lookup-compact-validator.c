@@ -1936,3 +1936,127 @@ int32_t validatePackedLz4RecordFields(
     if (validatePackedRecordFields(out_mrf5, raw_len, count, out_run_ends, out_run_ends_cap) != 1) { return 0; }
     return (int32_t)((const uint32_t*)out_mrf5)[6];
 }
+
+static inline void fc_copy_bytes(uint8_t* dst, const uint8_t* src, uint32_t len) {
+    uint32_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t word;
+        __builtin_memcpy(&word, src + i, sizeof(word));
+        __builtin_memcpy(dst + i, &word, sizeof(word));
+        i += 8u;
+    }
+    while (i < len) {
+        dst[i] = src[i];
+        ++i;
+    }
+}
+
+static inline int fc_compare_bytes(
+    const uint8_t* a,
+    uint32_t a_len,
+    const uint8_t* b,
+    uint32_t b_len
+) {
+    const uint32_t common = a_len < b_len ? a_len : b_len;
+    uint32_t i = 0u;
+    while (i + 8u <= common) {
+        uint64_t wa;
+        uint64_t wb;
+        __builtin_memcpy(&wa, a + i, sizeof(wa));
+        __builtin_memcpy(&wb, b + i, sizeof(wb));
+        if (wa != wb) {
+            const uint64_t diff = wa ^ wb;
+            const uint32_t byte_idx = (uint32_t)(__builtin_ctzll(diff) >> 3u);
+            return (int)a[i + byte_idx] - (int)b[i + byte_idx];
+        }
+        i += 8u;
+    }
+    while (i < common) {
+        if (a[i] != b[i]) {
+            return (int)a[i] - (int)b[i];
+        }
+        ++i;
+    }
+    return a_len < b_len ? -1 : (a_len > b_len ? 1 : 0);
+}
+
+/* Decodes and strictly validates one front-coded sorted key bucket.
+ * Returns total decoded byte length (>= 0) on success, -2 if out_keys_cap is
+ * insufficient (caller may grow and retry), or -1 on any malformed input. */
+int32_t decodeSortedFcBucket(
+    const uint8_t* fc,
+    uint32_t fc_len,
+    uint32_t bucket_key_count,
+    uint32_t max_key_len,
+    const uint8_t* expected_first_key,
+    uint32_t expected_first_key_len,
+    const uint8_t* next_first_key,
+    uint32_t next_first_key_len,
+    uint32_t has_next_bucket,
+    uint8_t* out_keys,
+    uint32_t out_keys_cap,
+    uint32_t* out_offsets
+) {
+    uint32_t out_pos = 0u;
+    uint32_t fc_pos = 0u;
+    uint32_t prev_start = 0u;
+    uint32_t prev_len = 0u;
+    for (uint32_t i = 0u; i < bucket_key_count; ++i) {
+        if (fc_pos >= fc_len) { return -1; }
+        const uint32_t shared = fc[fc_pos++];
+        if (i == 0u ? shared != 0u : shared > prev_len) { return -1; }
+        uint32_t suffix_len = 0u;
+        uint32_t shift = 0u;
+        for (;;) {
+            if (fc_pos >= fc_len || shift > 21u) { return -1; }
+            const uint32_t byte = fc[fc_pos++];
+            suffix_len |= (byte & 0x7fu) << shift;
+            if ((byte & 0x80u) == 0u) { break; }
+            shift += 7u;
+        }
+        const uint32_t key_len = shared + suffix_len;
+        if (key_len < shared || key_len == 0u || key_len > max_key_len || suffix_len > fc_len - fc_pos) {
+            return -1;
+        }
+        if (key_len > out_keys_cap - out_pos) {
+            return -2;
+        }
+        out_offsets[i] = out_pos;
+        if (shared > 0u) {
+            fc_copy_bytes(out_keys + out_pos, out_keys + prev_start, shared);
+        }
+        if (suffix_len > 0u) {
+            fc_copy_bytes(out_keys + out_pos + shared, fc + fc_pos, suffix_len);
+            fc_pos += suffix_len;
+        }
+        if (i == 0u) {
+            if (
+                key_len != expected_first_key_len ||
+                fc_compare_bytes(out_keys + out_pos, key_len, expected_first_key, expected_first_key_len) != 0
+            ) {
+                return -1;
+            }
+        } else {
+            int strictly_greater;
+            if (shared == 255u) {
+                strictly_greater = fc_compare_bytes(out_keys + prev_start, prev_len, out_keys + out_pos, key_len) < 0;
+            } else if (shared == prev_len) {
+                strictly_greater = suffix_len > 0u;
+            } else {
+                strictly_greater = suffix_len > 0u && out_keys[out_pos + shared] > out_keys[prev_start + shared];
+            }
+            if (!strictly_greater) { return -1; }
+        }
+        prev_start = out_pos;
+        prev_len = key_len;
+        out_pos += key_len;
+    }
+    if (fc_pos != fc_len) { return -1; }
+    if (has_next_bucket != 0u) {
+        if (fc_compare_bytes(out_keys + prev_start, prev_len, next_first_key, next_first_key_len) >= 0) {
+            return -1;
+        }
+    }
+    out_offsets[bucket_key_count] = out_pos;
+    return (int32_t)out_pos;
+}

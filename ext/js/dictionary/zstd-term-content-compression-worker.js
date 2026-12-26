@@ -28,7 +28,7 @@ void modulePromise.catch(() => {})
 let initialization = null
 self.addEventListener('message', (event) => {
     const rawData = /** @type {unknown} */ (event.data)
-    const data = /** @type {{type?: unknown, module?: unknown, dictionary?: unknown}|null} */ (rawData)
+    const data = /** @type {{type?: unknown, role?: unknown, module?: unknown, dictionary?: unknown}|null} */ (rawData)
     if (data?.type === 'initialize') {
         if (initialization !== null) { return }
         initialization = (async () => {
@@ -39,7 +39,10 @@ self.addEventListener('message', (event) => {
                 throw new TypeError('Compression worker dictionary is invalid')
             }
             const {initializeTermContentZstd} = await modulePromise
-            await initializeTermContentZstd({module: data.module, dictionary: data.dictionary})
+            await initializeTermContentZstd(
+                {module: data.module, dictionary: data.dictionary},
+                {prewarmWorkers: true, initializeDecoder: data.role === 'decode'},
+            )
         })()
         void initialization.then(
             () => { self.postMessage({type: 'ready'}) },
@@ -47,9 +50,60 @@ self.addEventListener('message', (event) => {
         )
         return
     }
+    if (data?.type === 'decompress') {
+        void decompressContent(event)
+        return
+    }
     void compressContent(event)
 })
 /* eslint-enable @stylistic/semi */
+
+/** @param {MessageEvent} event */
+async function decompressContent(event) {
+    const rawData = /** @type {unknown} */ (event.data);
+    const data = /** @type {{id?: unknown, content?: unknown, dictName?: unknown, verifyEnvelope?: unknown, defaultHeapSize?: unknown, maxOutputSize?: unknown, codecSource?: unknown}} */ (rawData);
+    const id = typeof data?.id === 'number' ? data.id : -1;
+    try {
+        // eslint-disable-next-line @stylistic/semi
+        if (initialization === null) { throw new Error('Compression worker is not initialized') }
+        const {decompressEnvelopedTermContentZstd, decompressTermContentZstd} = await modulePromise;
+        await initialization;
+        if (!(data.content instanceof Uint8Array)) {
+            throw new TypeError('Decompression worker input is not a Uint8Array');
+        }
+        const dictName = typeof data.dictName === 'string' ? data.dictName : null;
+        /** @type {{defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout'}} */
+        const options = {};
+        if (typeof data.defaultHeapSize === 'number') { options.defaultHeapSize = data.defaultHeapSize; }
+        if (typeof data.maxOutputSize === 'number') { options.maxOutputSize = data.maxOutputSize; }
+        if (data.codecSource === 'immutable-layout') { options.codecSource = 'immutable-layout'; }
+        const decodedBytes = data.verifyEnvelope === true ?
+            decompressEnvelopedTermContentZstd(data.content, dictName, options) :
+            decompressTermContentZstd(data.content, dictName, options);
+        const decoded = (
+            decodedBytes.buffer instanceof ArrayBuffer &&
+            decodedBytes.byteOffset === 0 &&
+            decodedBytes.byteLength === decodedBytes.buffer.byteLength
+        ) ?
+            decodedBytes.buffer :
+            Uint8Array.from(decodedBytes).buffer;
+        self.postMessage({id, decoded}, [decoded]);
+    } catch (error) {
+        const envelopeError = error instanceof Error ? /** @type {unknown} */ (Reflect.get(error, 'envelopeError')) : void 0;
+        /** @type {Record<string, unknown>} */
+        const payload = {id, error: `${error}`, errorName: error instanceof Error ? error.name : ''};
+        if (typeof envelopeError === 'string') {
+            payload.envelopeError = envelopeError;
+            if (envelopeError === 'checksum-mismatch' && error instanceof Error) {
+                payload.expectedHash1 = Reflect.get(error, 'expectedHash1');
+                payload.expectedHash2 = Reflect.get(error, 'expectedHash2');
+                payload.actualHash1 = Reflect.get(error, 'actualHash1');
+                payload.actualHash2 = Reflect.get(error, 'actualHash2');
+            }
+        }
+        self.postMessage(payload);
+    }
+}
 
 /** @param {MessageEvent} event */
 async function compressContent(event) {

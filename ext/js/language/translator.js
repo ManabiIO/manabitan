@@ -88,6 +88,7 @@ export class Translator {
      */
     prepare() {
         this._multiLanguageTransformer.prepare();
+        this._stringComparer.compare('a', 'b');
         for (const {iso, textPreprocessors = [], textPostprocessors = []} of getAllLanguageTextProcessors()) {
             this._textProcessors.set(iso, {textPreprocessors, textPostprocessors});
         }

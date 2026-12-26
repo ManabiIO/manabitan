@@ -587,6 +587,27 @@ have_decode_tables:
 		 * overrun.  FASTLOOP_MAX_BYTES_WRITTEN needs to be updated if
 		 * the maximum possible overrun here is changed.
 		 */
+#if defined(__wasm_simd128__)
+		if (offset >= 16) {
+			wasm_v128_store(dst, wasm_v128_load(src));
+			if (unlikely(dst + 16 < out_next)) {
+				wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
+				store_word_unaligned(load_word_unaligned(src + 32), dst + 32);
+				src += 40;
+				dst += 40;
+				while (dst < out_next) {
+					wasm_v128_store(dst, wasm_v128_load(src));
+					wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
+					store_word_unaligned(load_word_unaligned(src + 32), dst + 32);
+					src += 40;
+					dst += 40;
+				}
+			} else {
+				src += 16;
+				dst += 16;
+			}
+		} else
+#endif
 		if (UNALIGNED_ACCESS_IS_FAST && offset >= WORDBYTES) {
 			store_word_unaligned(load_word_unaligned(src), dst);
 			src += WORDBYTES;
@@ -621,6 +642,22 @@ have_decode_tables:
 				dst += WORDBYTES;
 			}
 		} else if (UNALIGNED_ACCESS_IS_FAST && offset == 1) {
+#if defined(__wasm_simd128__)
+			const v128_t v = wasm_i8x16_splat((int8_t)src[0]);
+
+			wasm_v128_store(dst, v);
+			if (unlikely(dst + 16 < out_next)) {
+				wasm_v128_store(dst + 16, v);
+				dst += 32;
+				while (dst < out_next) {
+					wasm_v128_store(dst, v);
+					wasm_v128_store(dst + 16, v);
+					dst += 32;
+				}
+			} else {
+				dst += 16;
+			}
+#else
 			machine_word_t v;
 
 			/*
@@ -646,6 +683,7 @@ have_decode_tables:
 				store_word_unaligned(v, dst);
 				dst += WORDBYTES;
 			}
+#endif
 		} else if (UNALIGNED_ACCESS_IS_FAST) {
 			store_word_unaligned(load_word_unaligned(src), dst);
 			src += offset;

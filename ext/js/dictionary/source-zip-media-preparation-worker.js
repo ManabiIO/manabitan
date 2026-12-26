@@ -29,6 +29,7 @@ import {
     validatePackedSourceZipMediaSlice,
 } from './source-zip-media-pack.js';
 import {RawZipPayloadReader} from './term-bank-source-pipeline.js';
+import {compileTermBankWasmModule, setTermBankWasmModule} from './term-bank-wasm-parser.js';
 
 const PARALLEL_EXTERNAL_SOURCE_ZIP_MEDIA_MIN_COUNT = 4096;
 
@@ -39,6 +40,10 @@ async function handleMessage(data) {
     if (data !== null && typeof data === 'object' && Reflect.get(data, 'type') === 'validate-slice') {
         const rawRequest = /** @type {unknown} */ (Reflect.get(data, 'request'));
         const streamRanges = Reflect.get(data, 'streamRanges') === true;
+        const wasmModule = /** @type {unknown} */ (Reflect.get(data, 'wasmModule'));
+        if (wasmModule instanceof WebAssembly.Module) {
+            try { setTermBankWasmModule(wasmModule); } catch (_) { /* ignore */ }
+        }
         await handleValidateSlice(
             /** @type {import('./source-zip-media-pack.js').PackedSourceZipMediaSliceRequest} */ (rawRequest),
             streamRanges,
@@ -91,6 +96,15 @@ async function handleValidateSlice(request, streamRanges) {
     }
 }
 
+/** @type {Promise<WebAssembly.Module|null>|null} */
+let cachedHelperWasmModulePromise = null;
+
+/** @returns {Promise<WebAssembly.Module|null>} */
+function getHelperWasmModule() {
+    cachedHelperWasmModulePromise ??= compileTermBankWasmModule().catch(() => null);
+    return cachedHelperWasmModulePromise;
+}
+
 /**
  * Validates the second half of a large dense media archive on a nested module
  * worker so Blob reads and WASM DEFLATE+CRC32 verification overlap in parallel.
@@ -101,7 +115,11 @@ async function handleValidateSlice(request, streamRanges) {
  */
 function validateSliceInHelperWorker(request, onValidatedRange, signal) {
     if (signal?.aborted === true) { return Promise.resolve(null); }
-    return new Promise((resolve, reject) => {
+    return getHelperWasmModule().then((wasmModule) => new Promise((resolve, reject) => {
+        if (signal?.aborted === true) {
+            resolve(null);
+            return;
+        }
         /** @type {Worker|null} */
         let helper = null;
         try {
@@ -177,7 +195,12 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
         helper.addEventListener('error', onError, {once: true});
         helper.addEventListener('messageerror', onError, {once: true});
         try {
-            helper.postMessage({type: 'validate-slice', request, streamRanges: typeof onValidatedRange === 'function'}, [
+            helper.postMessage({
+                type: 'validate-slice',
+                request,
+                streamRanges: typeof onValidatedRange === 'function',
+                ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
+            }, [
                 request.offsets.buffer,
                 request.compressedSizes.buffer,
                 request.uncompressedSizes.buffer,
@@ -190,7 +213,7 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
             cleanup();
             resolve(null);
         }
-    });
+    }));
 }
 
 const COMPACT_METADATA_WORDS = 6;
@@ -279,6 +302,12 @@ async function prepare(payload) {
             payloadObject !== null &&
             (Reflect.get(payloadObject, 'allowPathGenerationMedia') === true || allowExternalMedia)
         );
+        /** @type {unknown} */
+        const suppliedWasmModule = payloadObject !== null ? Reflect.get(payloadObject, 'wasmModule') : null;
+        if (suppliedWasmModule instanceof WebAssembly.Module) {
+            setTermBankWasmModule(suppliedWasmModule);
+            cachedHelperWasmModulePromise = Promise.resolve(suppliedWasmModule);
+        }
         let imageEntries = buildImageEntriesFromCompactDirectory(compactDirectory);
         if (imageEntries === null) {
             const entries = await readDenseZipDirectory(archive);
@@ -299,7 +328,7 @@ async function prepare(payload) {
             imageEntries.length >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
             typeof Worker === 'function'
         )
-        const parallelSliceCount = hardwareConcurrency >= 10 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
+        const parallelSliceCount = hardwareConcurrency >= 8 ? 3 : 2
         const rawReader = new RawZipPayloadReader(archive)
         /**
          * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry

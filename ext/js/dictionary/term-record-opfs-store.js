@@ -49,6 +49,8 @@ import {
     getPersistedTermSequence,
     getNativeTermLookupEncoding,
     hashTermLookupKeyBytes,
+    inspectPersistedTermLookupSortedFcZstdJobs,
+    inspectPersistedTermLookupZstdSections,
     ownedTermLookupIndexHasAnyKey,
     parseChecksummedPersistedTermLookupIndex,
     persistedTermLookupBaseUsesZstdKeys,
@@ -58,6 +60,7 @@ import {
     warmPersistedTermPrefixIndex,
 } from './term-lookup-index.js';
 import {wrapCompressedTermContentBlock} from './term-content-block-envelope.js';
+import * as zstdTermContent from './zstd-term-content.js';
 import {compressTermContentZstd, decompressEnvelopedTermContentZstd, decompressTermContentZstd, initializeTermContentZstd, isTermContentZstdInitialized} from './zstd-term-content.js';
 import {
     hasCompletePreparedTermLookupIndexes,
@@ -160,7 +163,7 @@ const COMPACT_SCORE_TABLE_MIN_ROWS = 64;
 const COMPACT_SCORE_HASH_CAPACITY = 4096;
 const COMPACT_SCORE_HASH_MASK = COMPACT_SCORE_HASH_CAPACITY - 1;
 const COMPACT_SCORE_HASH_MAX_LOAD = 2048;
-const LOOKUP_INDEX_FLUSH_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const LOOKUP_INDEX_FLUSH_THRESHOLD_BYTES = 2 * 1024 * 1024;
 const EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES = 512 * 1024;
 const MIN_INDEX_WORKER_QUEUED_BYTES = 2 * 1024 * 1024;
 const MIN_INDEX_WORKER_SOURCE_BYTES = 1024 * 1024 * 1024;
@@ -2053,6 +2056,8 @@ class DenseIdRecordStore {
  * @property {FileSystemFileHandle} fileHandle
  * @property {Promise<FileSystemFileHandle>|null} fileHandlePromise
  * @property {Promise<FileSystemSyncAccessHandle|null>|null} freshSyncAccessPromise
+ * @property {Promise<void>|null} freshHeaderFlushPromise
+ * @property {boolean} freshHeaderFlushed
  * @property {FileSystemWritableFileStream|null} writable
  * @property {number} fileLength
  * @property {number} pendingWriteBytes
@@ -2764,6 +2769,9 @@ export class TermRecordOpfsStore {
             }
             if (state.freshSyncAccessPromise !== null) {
                 queuedWrites.push(this._releasePreopenedFreshSyncAccess(state));
+            }
+            if (state.freshHeaderFlushPromise !== null && typeof state.freshHeaderFlushPromise !== 'undefined') {
+                queuedWrites.push(state.freshHeaderFlushPromise.catch(() => {}));
             }
             if (state.queuedWritePromise !== null) {
                 queuedWrites.push(state.queuedWritePromise);
@@ -6452,6 +6460,147 @@ EMPTY_BYTES;
                     validateCompact = checks?.validate ?? null;
                     checksum = checks?.checksum ?? hashLookupIndexBytes;
                 }
+                /** @type {Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array>, baseHash: number, baseVerified: true}>|null} */
+                let predecodedZstdByChunkIndex = null;
+                if (
+                    exactQueryKeys !== null &&
+                    readChunkCount >= 2 &&
+                    (hasPartialCachedSelection || prefetchedUncachedRanges !== null) &&
+                    isTermContentZstdInitialized() &&
+                    Object.hasOwn(zstdTermContent, 'getReadyTermContentDecodeWorkerCount') &&
+                    Object.hasOwn(zstdTermContent, 'decompressTermContentZstdBatchParallel') &&
+                    typeof zstdTermContent.getReadyTermContentDecodeWorkerCount === 'function' &&
+                    typeof zstdTermContent.decompressTermContentZstdBatchParallel === 'function' &&
+                    zstdTermContent.getReadyTermContentDecodeWorkerCount() > 0 &&
+                    typeof selectedShard !== 'undefined'
+                ) {
+                    /** @type {Array<Uint8Array|null>} */
+                    const resolvedChunkBytes = new Array(readChunkCount).fill(null);
+                    /** @type {Array<Promise<void>>} */
+                    const pendingRangeReads = [];
+                    for (let i = 0; i < readChunkCount; ++i) {
+                        const chunk = selectedShard.chunks[i];
+                        if (typeof chunk === 'undefined') { continue; }
+                        if (
+                            chunk.bytes instanceof Uint8Array &&
+                            chunk.end - chunk.start === chunk.bytes.byteLength
+                        ) {
+                            resolvedChunkBytes[i] = chunk.bytes;
+                            continue;
+                        }
+                        const rangeKey = `${chunk.start}:${chunk.end}`;
+                        const rangePromise = prefetchedUncachedRanges?.get(rangeKey);
+                        if (typeof rangePromise !== 'undefined') {
+                            pendingRangeReads.push(rangePromise.then((bytes) => {
+                                if (bytes instanceof Uint8Array && chunk.end - chunk.start === bytes.byteLength) {
+                                    resolvedChunkBytes[i] = bytes;
+                                }
+                            }).catch(() => {}));
+                        }
+                    }
+                    if (pendingRangeReads.length > 0) {
+                        await Promise.all(pendingRangeReads);
+                        if (!isCurrent()) { return null; }
+                    }
+                    /** @type {Array<{chunkIndex: number, kind: 'keyBytes'|'baseColumns'|'sortedFcBucket', bucketIndex?: number, baseHash: number, content: Uint8Array, dictName: null, verifyEnvelope: false, maxOutputSize: number}>} */
+                    const jobs = [];
+                    let totalCompressedBytes = 0;
+                    for (let i = 0; i < readChunkCount; ++i) {
+                        const chunk = selectedShard.chunks[i];
+                        const chunkBytes = resolvedChunkBytes[i];
+                        if (
+                            typeof chunk === 'undefined' ||
+                            !(chunkBytes instanceof Uint8Array) ||
+                            chunkBytes.byteLength < LOOKUP_INDEX_CHUNK_HEADER_BYTES ||
+                            chunk.end - chunk.start !== chunkBytes.byteLength
+                        ) {
+                            continue;
+                        }
+                        const view = new DataView(chunkBytes.buffer, chunkBytes.byteOffset, LOOKUP_INDEX_CHUNK_HEADER_BYTES);
+                        const payloadLength = view.getUint32(16, true);
+                        const payloadEnd = LOOKUP_INDEX_CHUNK_HEADER_BYTES + payloadLength;
+                        if (payloadEnd > chunkBytes.byteLength) { continue; }
+                        const payloadSlice = chunkBytes.subarray(LOOKUP_INDEX_CHUNK_HEADER_BYTES, payloadEnd);
+                        let sections;
+                        try {
+                            sections = splitPersistedTermLookupIndex(payloadSlice);
+                        } catch {
+                            continue;
+                        }
+                        const baseLength = view.getUint32(20, true);
+                        const baseHash = view.getUint32(24, true);
+                        if (sections.base.byteLength !== baseLength || checksum(sections.base) !== baseHash) {
+                            continue;
+                        }
+                        const zstdInfo = inspectPersistedTermLookupZstdSections(payloadSlice);
+                        if (zstdInfo?.keyBytes !== null && typeof zstdInfo?.keyBytes !== 'undefined') {
+                            totalCompressedBytes += zstdInfo.keyBytes.src.byteLength;
+                            jobs.push({
+                                chunkIndex: i,
+                                kind: 'keyBytes',
+                                baseHash,
+                                content: zstdInfo.keyBytes.src,
+                                dictName: null,
+                                verifyEnvelope: false,
+                                maxOutputSize: zstdInfo.keyBytes.maxOutputSize,
+                            });
+                            continue;
+                        }
+                        const sortedFcInfo = inspectPersistedTermLookupSortedFcZstdJobs(payloadSlice, exactQueryKeys);
+                        if (sortedFcInfo !== null) {
+                            for (const bucketJob of sortedFcInfo.buckets) {
+                                totalCompressedBytes += bucketJob.src.byteLength;
+                                jobs.push({
+                                    chunkIndex: i,
+                                    kind: 'sortedFcBucket',
+                                    bucketIndex: bucketJob.bucketIndex,
+                                    baseHash,
+                                    content: bucketJob.src,
+                                    dictName: null,
+                                    verifyEnvelope: false,
+                                    maxOutputSize: bucketJob.maxOutputSize,
+                                });
+                            }
+                            if (sortedFcInfo.baseColumns !== null) {
+                                totalCompressedBytes += sortedFcInfo.baseColumns.src.byteLength;
+                                jobs.push({
+                                    chunkIndex: i,
+                                    kind: 'baseColumns',
+                                    baseHash,
+                                    content: sortedFcInfo.baseColumns.src,
+                                    dictName: null,
+                                    verifyEnvelope: false,
+                                    maxOutputSize: sortedFcInfo.baseColumns.maxOutputSize,
+                                });
+                            }
+                        }
+                    }
+                    if (jobs.length >= 4 && totalCompressedBytes >= 256 * 1024) {
+                        const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(jobs);
+                        if (!isCurrent()) { return null; }
+                        predecodedZstdByChunkIndex = new Map();
+                        for (let j = 0; j < jobs.length; ++j) {
+                            const res = settled[j];
+                            const job = jobs[j];
+                            if (res.status !== 'fulfilled' || res.value.byteLength !== job.maxOutputSize) {
+                                continue;
+                            }
+                            let entry = predecodedZstdByChunkIndex.get(job.chunkIndex);
+                            if (typeof entry === 'undefined') {
+                                entry = {baseHash: job.baseHash, baseVerified: true};
+                                predecodedZstdByChunkIndex.set(job.chunkIndex, entry);
+                            }
+                            if (job.kind === 'keyBytes') {
+                                entry.keyBytes = res.value;
+                            } else if (job.kind === 'baseColumns') {
+                                entry.baseColumns = res.value;
+                            } else if (job.kind === 'sortedFcBucket' && typeof job.bucketIndex === 'number') {
+                                entry.sortedFcBuckets ??= new Map();
+                                entry.sortedFcBuckets.set(job.bucketIndex, res.value);
+                            }
+                        }
+                    }
+                }
                 for (let chunkIndex = 0; chunkIndex < readChunkCount; ++chunkIndex) {
                     const selectedChunk = selectedShard?.chunks[chunkIndex];
                     selectedChunkEnd = selectedChunk?.end ?? 0;
@@ -6569,12 +6718,14 @@ EMPTY_BYTES;
                         exactQueryKeys !== null &&
                         decodedExactCache.has(decodedCacheKey)
                     );
+                    const predecodedZstd = predecodedZstdByChunkIndex?.get(chunkIndex) ?? null;
+                    const predecodedBaseVerified = predecodedZstd?.baseVerified === true && predecodedZstd.baseHash === baseHash;
                     const canFuseExactBaseChecksum = (
                         exactQueryKeys !== null &&
                         sections.derived.byteLength === 0 &&
                         !hasDecodedCacheEntry
                     );
-                    if (!canFuseExactBaseChecksum && checksum(sections.base) !== baseHash) {
+                    if (!canFuseExactBaseChecksum && !predecodedBaseVerified && checksum(sections.base) !== baseHash) {
                         throw new PersistentLookupIndexError('invalid', `Lookup index authoritative base checksum failed for ${state.fileName}`);
                     }
                     if ((sections.derived.byteLength === 0 ? 0 : checksum(sections.derived)) !== derivedHash) {
@@ -6649,7 +6800,10 @@ EMPTY_BYTES;
                                 null :
                                 {
                                     compactMatchedRowsOnly: !canPopulateDecodedExactCache,
-                                    ...(canFuseExactBaseChecksum ? {expectedBaseHash: baseHash, baseChecksumFn: checksum} : {}),
+                                    ...(canFuseExactBaseChecksum && !predecodedBaseVerified ? {expectedBaseHash: baseHash, baseChecksumFn: checksum} : {}),
+                                    ...(predecodedBaseVerified && predecodedZstd?.keyBytes instanceof Uint8Array ? {predecodedZstdKeyBytes: predecodedZstd.keyBytes} : {}),
+                                    ...(predecodedBaseVerified && predecodedZstd?.baseColumns instanceof Uint8Array ? {predecodedZstdBaseColumns: predecodedZstd.baseColumns} : {}),
+                                    ...(predecodedBaseVerified && predecodedZstd?.sortedFcBuckets instanceof Map ? {predecodedSortedFcBuckets: predecodedZstd.sortedFcBuckets} : {}),
                                 },
                         );
                     } catch (error) {
@@ -6678,14 +6832,13 @@ EMPTY_BYTES;
                     let compactRecordFields = null;
                     if (
                         isEmptyExactOnly &&
-                        retained !== null &&
                         (
                             formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD ||
                             formatFlags === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4
                         ) &&
                         contentOffsetBase <= Number.MAX_SAFE_INTEGER - MAX_CONTENT_OFFSET_DELTA
                     ) {
-                        if (canFuseLz4RecordFieldsChecksum && checksum(recordFields) !== recordFieldsHash) {
+                        if ((retained === null || canFuseLz4RecordFieldsChecksum) && checksum(recordFields) !== recordFieldsHash) {
                             throw new PersistentLookupIndexError('invalid', `Lookup index record fields checksum failed for ${state.fileName}`);
                         }
                         if (
@@ -9081,6 +9234,73 @@ view.chunks :
         state.pendingWriteBytes += totalBytes;
         state.fileLength += totalBytes;
         if (
+            binaryHeader !== null &&
+            this._importSessionActive &&
+            state.initialFileLength === 0 &&
+            (state.freshHeaderFlushPromise === null || typeof state.freshHeaderFlushPromise === 'undefined') &&
+            state.freshSyncAccessPromise !== null &&
+            typeof state.freshSyncAccessPromise !== 'undefined' &&
+            state.fileHandle !== null &&
+            typeof state.fileHandle.createSyncAccessHandle === 'function'
+        ) {
+            state.pendingWriteChunks = [];
+            state.pendingWriteBytes = 0;
+            const headerCopy = binaryHeader;
+            state.freshHeaderFlushPromise = (async () => {
+                /** @type {FileSystemSyncAccessHandle|null} */
+                let access = null;
+                let writeError = /** @type {Error|null} */ (null);
+                let wroteAny = false;
+                try {
+                    const preopenedPromise = state.freshSyncAccessPromise;
+                    state.freshSyncAccessPromise = null;
+                    access = preopenedPromise !== null ? await preopenedPromise : null;
+                    if (access === null) {
+                        access = await /** @type {FileSystemFileHandle} */ (state.fileHandle).createSyncAccessHandle();
+                    }
+                    if (access.getSize() !== 0) {
+                        throw new Error(`Unexpected non-empty fresh shard ${state.fileName}`);
+                    }
+                    state.importWriteStarted = true;
+                    let off = 0;
+                    while (off < headerCopy.byteLength) {
+                        const view = off === 0 ? headerCopy : headerCopy.subarray(off);
+                        wroteAny = true;
+                        const written = access.write(view, {at: off});
+                        if (!Number.isSafeInteger(written) || written <= 0 || written > view.byteLength) {
+                            throw new Error(`Short SyncAccessHandle header write for ${state.fileName}`);
+                        }
+                        off += written;
+                    }
+                    access.flush();
+                    state.freshHeaderFlushed = true;
+                } catch (error) {
+                    writeError = error instanceof Error ? error : new Error(String(error));
+                    if (wroteAny && access !== null) {
+                        try {
+                            access.truncate(0);
+                            access.flush();
+                        } catch (_) { /* Best-effort cleanup of partial fresh shard header. */ }
+                    }
+                } finally {
+                    if (access !== null) {
+                        try {
+                            access.close();
+                        } catch (closeError) {
+                            if (writeError === null) {
+                                writeError = closeError instanceof Error ? closeError : new Error(String(closeError));
+                            }
+                        }
+                    }
+                }
+                if (writeError !== null) {
+                    state.pendingWriteChunks.unshift(headerCopy);
+                    state.pendingWriteBytes += headerCopy.byteLength;
+                    throw writeError;
+                }
+            })().catch(() => {});
+        }
+        if (
             state.initialFileLength === 0 &&
             lookupIndexBytes instanceof Uint8Array &&
             lookupIndexBytes.byteLength > 0
@@ -9185,6 +9405,7 @@ null;
                 await this._flushPendingLookupIndexChunks(state, !this._importSessionActive);
             } else if (
                 this._importSessionActive &&
+                (this._rawTermBankSourceBytes ?? 0) < MIN_INDEX_WORKER_SOURCE_BYTES &&
                 state.lookupIndexChunkCount === 0 &&
                 state.lookupIndexWritePromise === null &&
                 state.pendingLookupIndexBytes >= EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES
@@ -9771,6 +9992,13 @@ null,
      * @returns {Promise<void>}
      */
     async _finalizeShardWritable(state) {
+        if (state.freshHeaderFlushPromise !== null && typeof state.freshHeaderFlushPromise !== 'undefined') {
+            await state.freshHeaderFlushPromise;
+            state.freshHeaderFlushPromise = null;
+            if (state.freshHeaderFlushed && state.pendingWriteChunks.length === 0 && state.pendingWriteBytes === 0) {
+                return;
+            }
+        }
         if (await this._tryFinalizeFreshShardWithSyncAccess(state)) {
             return;
         }
@@ -10718,6 +10946,8 @@ null,
             fileHandle,
             fileHandlePromise,
             freshSyncAccessPromise: null,
+            freshHeaderFlushPromise: null,
+            freshHeaderFlushed: false,
             writable: null,
             fileLength,
             pendingWriteBytes: 0,

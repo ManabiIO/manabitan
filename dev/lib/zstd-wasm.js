@@ -733,7 +733,11 @@ export function finishPreparedBatchSpanCompression(prepared) {
     const destinationEnd = buffers.destination + buffers.destinationCapacity;
     let sourceCursor = sourcePointer;
     let destinationCursor = buffers.destination;
-    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level);
+    let maxBlockLength = 0;
+    for (let i = 0; i < blockLengths.length; ++i) {
+        if (blockLengths[i] > maxBlockLength) { maxBlockLength = blockLengths[i]; }
+    }
+    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level, maxBlockLength);
     if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
     for (let i = 0; i < blockLengths.length; ++i) {
         const blockLength = blockLengths[i];
@@ -815,7 +819,7 @@ export function finishPreparedSpanCompression(prepared) {
         ensureContextBuffers(context, 0, 0, dictionaryBytes);
         module.HEAPU8.set(dictionary, buffers.dictionary);
     }
-    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level);
+    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level, contentBytes);
     if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
     let size;
     if (cdict !== 0) {
@@ -917,7 +921,6 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
         throw new Error('Native Zstd block envelope verification is unavailable');
     }
     const useRetainedBuffers = (
-        verifyEnvelope &&
         context !== 0 &&
         typeof module._ZSTD_decompress_usingDDict === 'function' &&
         content.byteLength <= MAX_RETAINED_DECODE_BUFFER_BYTES
@@ -1034,13 +1037,13 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
         }
         let dictionaryPointer = 0;
         try {
-            const ddict = verifyEnvelope && context !== 0 ? getOrCreateDDict(module, dictionary) : 0;
+            const ddict = context !== 0 ? getOrCreateDDict(module, dictionary) : 0;
             let size;
             if (ddict !== 0) {
                 size = /** @type {NonNullable<typeof module._ZSTD_decompress_usingDDict>} */ (
                     module._ZSTD_decompress_usingDDict
                 )(context, destination, outputSize, frameSource, frameLength, ddict);
-            } else if (verifyEnvelope && dictionary === null && context !== 0 && typeof module._ZSTD_decompressDCtx === 'function') {
+            } else if (dictionary === null && context !== 0 && typeof module._ZSTD_decompressDCtx === 'function') {
                 size = module._ZSTD_decompressDCtx(context, destination, outputSize, frameSource, frameLength);
             } else if (dictionary === null && context === 0) {
                 size = module._ZSTD_decompress(destination, outputSize, frameSource, frameLength);

@@ -9,6 +9,9 @@
  * are synchronous and non-reentrant, as for the parser's existing heap arena.
  */
 #define FREESTANDING
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 #include "vendor/libdeflate/lib/deflate_decompress.c"
 
 /* Zero initialization satisfies the upstream decompressor construction

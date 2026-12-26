@@ -31,7 +31,7 @@ const ZIP_LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
 const RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES = 128 * 1024 * 1024;
 const CHUNKED_ARCHIVE_MIN_BYTES = 8 * 1024 * 1024;
 const CHUNKED_ARCHIVE_SLICE_BYTES = 4 * 1024 * 1024;
-const CHUNKED_ARCHIVE_HIGH_CAPABILITY_PREFETCH_CONCURRENCY = 6;
+const CHUNKED_ARCHIVE_HIGH_CAPABILITY_PREFETCH_CONCURRENCY = 8;
 const CHUNKED_ARCHIVE_LOW_CAPABILITY_PREFETCH_CONCURRENCY = 2;
 
 export const RAW_ZIP_BATCH_MAX_RANGE_BYTES = 16 * 1024 * 1024;
@@ -124,6 +124,15 @@ export class RawZipPayloadReader {
         const size = archiveContent instanceof Blob ? archiveContent.size : archiveContent.byteLength;
         return Number.isSafeInteger(size) && size >= ZIP_LOCAL_FILE_HEADER_LENGTH &&
         (archiveContent instanceof Blob || size <= RAW_ZIP_WHOLE_ARCHIVE_MAX_BYTES);
+    }
+
+    /**
+     * Reports whether this reader owns the supplied archive instance.
+     * @param {ArrayBuffer|Blob} archiveContent
+     * @returns {boolean}
+     */
+    matchesArchive(archiveContent) {
+        return this._archiveContent === archiveContent;
     }
 
     /** @returns {boolean} */
@@ -392,7 +401,7 @@ export class RawZipPayloadReader {
             return false;
         }
         const lowCapability = isLowCapabilityHost();
-        const maxWindowTargetBytes = lowCapability ? 4 * 1024 * 1024 : 8 * 1024 * 1024;
+        const maxWindowTargetBytes = lowCapability ? 4 * 1024 * 1024 : 16 * 1024 * 1024;
         // Start with a 2 MiB leading window for fast first-worker startup, then
         // scale to 8 MiB (8-deep on high-capability hosts) to keep parallel
         // parser workers fed alongside concurrent media validation.
@@ -489,7 +498,7 @@ export class RawZipPayloadReader {
             windows.push({startOffset: currentStart, length: currentLength + tailSlack, remaining: currentCount, promise: null, started: false, physicalSettled: false, released: false, suppressPump: false});
         }
         const maxPrefetch = lowCapability ? 1 : 8;
-        const maxShuffledWindows = lowCapability ? 2 : maxPrefetch;
+        const maxShuffledWindows = lowCapability ? 2 : 24;
         const maxShuffledCompressedBytes = lowCapability ? 8 * 1024 * 1024 : 96 * 1024 * 1024;
         if (
             windows.length === 0 ||

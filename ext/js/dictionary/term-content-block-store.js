@@ -1637,6 +1637,8 @@ export class TermContentBlockStore {
         this._inFlightBlocks = new Map();
         /** @type {((identity: TermContentFrameIdentity) => Promise<TermContentResolvedFrame|null>)|null} */
         this._onlineFrameResolver = null;
+        /** @type {(() => boolean)|null} */
+        this._isLegacyRoot = null;
         /** @type {(() => TermContentReadContext|null)|null} */
         this._readContextProvider = null;
         /** @type {number} */
@@ -1662,14 +1664,27 @@ export class TermContentBlockStore {
     }
 
     /**
+     * Registers a predicate reporting whether the database currently serves
+     * the legacy (non-online-compaction) root so parallel cold block decode
+     * remains safe when an online frame resolver is also attached.
+     * @param {(() => boolean)|null} checker
+     */
+    setLegacyRootChecker(checker) {
+        this._isLegacyRoot = checker;
+    }
+
+    /**
      * Caches a validated 16-byte packed block header for generation-scoped reuse
      * when no immutable online-compaction root is active.
      * @param {number} headerOffset
      * @param {Uint8Array} headerBytes
      */
     cachePackedBlockHeader(headerOffset, headerBytes) {
-        if (this._packedBlockHeaderCache.size >= 4096) {
-            this._packedBlockHeaderCache.clear();
+        if (this._packedBlockHeaderCache.size >= 65536) {
+            const oldestKey = this._packedBlockHeaderCache.keys().next().value;
+            if (typeof oldestKey !== 'undefined') {
+                this._packedBlockHeaderCache.delete(oldestKey);
+            }
         }
         const owned = (
             headerBytes.byteOffset === 0 &&
@@ -2231,7 +2246,197 @@ export class TermContentBlockStore {
         }
 
         const groupList = [...groups.values()];
-        const [groupSettled, legacySettled, rawResults] = await Promise.all([Promise.allSettled(groupList.map(async ({cacheKey, reference, compressionDictName, context}) => {
+        /** @type {Array<PromiseSettledResult<Uint8Array>>|null} */
+        let preloadedGroupSettled = null;
+        const hasParallelDecode = (
+            Object.hasOwn(zstdTermContent, 'getReadyTermContentDecodeWorkerCount') &&
+            typeof zstdTermContent.getReadyTermContentDecodeWorkerCount === 'function' &&
+            zstdTermContent.getReadyTermContentDecodeWorkerCount() > 0 &&
+            Object.hasOwn(zstdTermContent, 'decompressTermContentZstdBatchParallel') &&
+            typeof zstdTermContent.decompressTermContentZstdBatchParallel === 'function'
+        );
+        const hasLocalEnvelopeDecode = (
+            Object.hasOwn(zstdTermContent, 'decompressEnvelopedTermContentZstd') &&
+            typeof zstdTermContent.decompressEnvelopedTermContentZstd === 'function'
+        );
+        if (
+            readContext === null &&
+            (this._onlineFrameResolver === null || (typeof this._isLegacyRoot === 'function' && this._isLegacyRoot())) &&
+            groupList.length >= 2 &&
+            (hasParallelDecode || hasLocalEnvelopeDecode)
+        ) {
+            /** @type {number[]} */
+            const coldGroupIndices = [];
+            /** @type {Array<PromiseSettledResult<Uint8Array>>} */
+            const settled = new Array(groupList.length);
+            for (let i = 0; i < groupList.length; ++i) {
+                const {cacheKey} = groupList[i];
+                const cached = this._cache.get(cacheKey);
+                if (typeof cached !== 'undefined') {
+                    settled[i] = {status: 'fulfilled', value: cached};
+                } else if (!this._inFlightBlocks.has(`legacy:${cacheKey}`)) {
+                    coldGroupIndices.push(i);
+                }
+            }
+            if (coldGroupIndices.length >= 2) {
+                /** @type {Array<{key: string, promise: Promise<Uint8Array|null>, resolve: (value: Uint8Array|null) => void, resolvedValue: Uint8Array|null}>} */
+                const registeredFlights = [];
+                for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                    const {cacheKey} = groupList[coldGroupIndices[ci]];
+                    const flightKey = `legacy:${cacheKey}`;
+                    /** @type {(value: Uint8Array|null) => void} */
+                    let resolveFlight = () => {};
+                    /** @type {Promise<Uint8Array|null>} */
+                    const flightPromise = new Promise((resolve) => { resolveFlight = resolve; });
+                    this._inFlightBlocks.set(flightKey, flightPromise);
+                    registeredFlights.push({key: flightKey, promise: flightPromise, resolve: resolveFlight, resolvedValue: null});
+                }
+                try {
+                    /** @type {Array<Uint8Array|null>} */
+                    const rawSlices = new Array(coldGroupIndices.length).fill(null);
+                    /** @type {number[]} */
+                    const asyncPositions = [];
+                    /** @type {Array<{offset: number, length: number}>} */
+                    const asyncSpans = [];
+                    const canReadSync = typeof this._contentStore.tryReadSliceSync === 'function';
+                    for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                        const {reference} = groupList[coldGroupIndices[ci]];
+                        const syncBytes = canReadSync ?
+                            this._contentStore.tryReadSliceSync(reference.blockOffset, reference.blockCompressedLength) :
+                            null;
+                        if (syncBytes instanceof Uint8Array) {
+                            rawSlices[ci] = syncBytes;
+                        } else {
+                            asyncPositions.push(ci);
+                            asyncSpans.push({offset: reference.blockOffset, length: reference.blockCompressedLength});
+                        }
+                    }
+                    if (asyncSpans.length > 0 && typeof this._contentStore.readSlicesDetailed === 'function') {
+                        const asyncResults = await this._contentStore.readSlicesDetailed(asyncSpans, {bypassPageCache: true, preferExactFrame: true});
+                        if (generation !== this._cacheGeneration) {
+                            return requests.map(() => this._createInvalidatedReadFailure());
+                        }
+                        for (let ai = 0; ai < asyncPositions.length; ++ai) {
+                            const res = asyncResults[ai];
+                            if (res?.status === 'ok') {
+                                rawSlices[asyncPositions[ai]] = res.bytes;
+                            }
+                        }
+                    }
+                    /** @type {number[]} */
+                    const decodePositions = [];
+                    /** @type {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, transfer?: boolean}>} */
+                    const decodeRequests = [];
+                    let totalUncompressedBytes = 0;
+                    for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                        const storedBlock = rawSlices[ci];
+                        if (!(storedBlock instanceof Uint8Array)) { continue; }
+                        const {reference, compressionDictName} = groupList[coldGroupIndices[ci]];
+                        totalUncompressedBytes += reference.blockUncompressedLength;
+                        decodePositions.push(ci);
+                        decodeRequests.push({
+                            content: storedBlock,
+                            dictName: compressionDictName,
+                            verifyEnvelope: true,
+                            defaultHeapSize: reference.blockUncompressedLength,
+                            maxOutputSize: reference.blockUncompressedLength,
+                            transfer: true,
+                        });
+                    }
+                    /** @type {Array<PromiseSettledResult<Uint8Array>>|null} */
+                    let decodeResults = null;
+                    if (
+                        hasParallelDecode &&
+                        decodeRequests.length >= 2 &&
+                        totalUncompressedBytes >= 5 * 1024 * 1024
+                    ) {
+                        decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
+                        if (generation !== this._cacheGeneration) {
+                            return requests.map(() => this._createInvalidatedReadFailure());
+                        }
+                    } else if (decodeRequests.length > 0 && hasLocalEnvelopeDecode) {
+                        decodeResults = decodeRequests.map((req) => {
+                            try {
+                                const value = zstdTermContent.decompressEnvelopedTermContentZstd(req.content, req.dictName, {
+                                    defaultHeapSize: req.defaultHeapSize,
+                                    maxOutputSize: req.maxOutputSize,
+                                });
+                                return /** @type {PromiseFulfilledResult<Uint8Array>} */ ({status: 'fulfilled', value});
+                            } catch (error) {
+                                return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                            }
+                        });
+                    }
+                    if (decodeResults !== null) {
+                        for (let di = 0; di < decodePositions.length; ++di) {
+                            const ci = decodePositions[di];
+                            const groupIndex = coldGroupIndices[ci];
+                            const {cacheKey, reference, context} = groupList[groupIndex];
+                            const decodedResult = decodeResults[di];
+                            if (decodedResult.status === 'fulfilled') {
+                                const block = decodedResult.value;
+                                if (block instanceof Uint8Array && block.byteLength === reference.blockUncompressedLength) {
+                                    this._lastError = null;
+                                    this._cache.set(cacheKey, block);
+                                    registeredFlights[ci].resolvedValue = block;
+                                    settled[groupIndex] = {status: 'fulfilled', value: block};
+                                } else {
+                                    settled[groupIndex] = {
+                                        status: 'rejected',
+                                        reason: new TermContentReadError('corrupt', 'Term content block decoded length does not match its reference'),
+                                    };
+                                }
+                            } else {
+                                const error = /** @type {unknown} */ (decodedResult.reason);
+                                const envelopeError = error instanceof Error ? /** @type {unknown} */ (Reflect.get(error, 'envelopeError')) : void 0;
+                                if (envelopeError === 'invalid') {
+                                    settled[groupIndex] = {
+                                        status: 'rejected',
+                                        reason: new TermContentReadError('corrupt', 'Term content block checksum envelope is invalid'),
+                                    };
+                                } else if (envelopeError === 'checksum-mismatch' && error instanceof Error) {
+                                    this._recordError('term-content-block-checksum-mismatch', {
+                                        contentDictName: context.contentDictName,
+                                        blockOffset: reference.blockOffset,
+                                        expectedHash1: Reflect.get(error, 'expectedHash1'),
+                                        expectedHash2: Reflect.get(error, 'expectedHash2'),
+                                        actualHash1: Reflect.get(error, 'actualHash1'),
+                                        actualHash2: Reflect.get(error, 'actualHash2'),
+                                    });
+                                    settled[groupIndex] = {
+                                        status: 'rejected',
+                                        reason: new TermContentReadError('corrupt', 'Term content block checksum does not match its stored payload'),
+                                    };
+                                } else {
+                                    settled[groupIndex] = {
+                                        status: 'rejected',
+                                        reason: new TermContentReadError(
+                                            isZstdResourceError(error) ? 'temporarilyUnavailable' : 'corrupt',
+                                            'Term content block decompression failed',
+                                            {cause: error},
+                                        ),
+                                    };
+                                }
+                            }
+                        }
+                        preloadedGroupSettled = settled;
+                    }
+                } finally {
+                    for (const flight of registeredFlights) {
+                        if (this._inFlightBlocks.get(flight.key) === flight.promise) {
+                            this._inFlightBlocks.delete(flight.key);
+                        }
+                        flight.resolve(flight.resolvedValue);
+                    }
+                }
+            }
+        }
+        const [groupSettled, legacySettled, rawResults] = await Promise.all([Promise.allSettled(groupList.map(async ({cacheKey, reference, compressionDictName, context}, i) => {
+            const preloaded = preloadedGroupSettled?.[i];
+            if (typeof preloaded !== 'undefined') {
+                if (preloaded.status === 'fulfilled') { return preloaded.value; }
+                throw preloaded.reason;
+            }
             const cached = this._cache.get(cacheKey);
             if (typeof cached !== 'undefined') { return cached; }
             const block = await this._getOrLoadBlock(cacheKey, reference, compressionDictName, context, readContext);

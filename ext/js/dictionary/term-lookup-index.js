@@ -140,7 +140,15 @@ const HASH_SLOT_TARGET_LOAD = 4;
  *     decodedBaseColumns?: Uint8Array|null,
  *     exactOnlyMatches: Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>,
  *     exactMatchedRows?: Map<number, {expressionBytes: Uint8Array, readingBytes: Uint8Array|null, sequence: number|null}>|null,
- *   }|null
+ *   }|null,
+ *   decodeSortedFcBucket?: (params: {
+ *     fc: Uint8Array,
+ *     bucketKeyCount: number,
+ *     maxKeyLen: number,
+ *     maxTotalKeyBytes: number,
+ *     expectedFirstKey: Uint8Array,
+ *     nextFirstKey: Uint8Array|null,
+ *   }) => {keyBytes: Uint8Array, keyOffsets: Uint32Array}|null
  * }} NativeLookupIndexAccelerators
  */
 /** @type {NativeLookupIndexAccelerators|null} */
@@ -1144,7 +1152,7 @@ export function parsePersistedTermLookupIndex(bytes) {
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null] Optional exact query set for single-use exact lookup views.
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array>|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1265,7 +1273,7 @@ function undoV9BaseColumnDeltas(expressionKeys, readingKeys, sequenceRowKeys, se
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {boolean} [hasNativeWriterProof=false]
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null]
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array>|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1429,7 +1437,12 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         baseChecksumVerified = true;
     };
     /** @type {Uint8Array|null} */
-    let decodedZstdKeyBytes = null;
+    let decodedZstdKeyBytes = (
+        exactOptions?.predecodedZstdKeyBytes instanceof Uint8Array &&
+        exactOptions.predecodedZstdKeyBytes.byteLength === keyBytesLength
+    ) ?
+        exactOptions.predecodedZstdKeyBytes :
+        null;
     const getNativeKeyBytes = () => {
         if (!useZstdKeys) { return storedKeyBytes; }
         decodedZstdKeyBytes ??= decodeCompressedLookupKeys(storedKeyBytes, keyBytesLength, true);
@@ -1437,6 +1450,12 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
     };
     if (useSortedFcKeys && exactQueryKeys !== null && compressedBaseColumns !== null) {
         ensureBaseChecksumVerified();
+        const predecodedBaseColumns = (
+            exactOptions?.predecodedZstdBaseColumns instanceof Uint8Array &&
+            exactOptions.predecodedZstdBaseColumns.byteLength === rawColsByteLength
+        ) ?
+            exactOptions.predecodedZstdBaseColumns :
+            null;
         const sortedExact = querySortedFcBaseExact({
             storedKeyBytes,
             keyCount,
@@ -1454,6 +1473,8 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             skipRowValidation: hasNativeWriterProof,
             compactMatchedRowsOnly: true,
             sliceBaseColumns,
+            predecodedBaseColumns,
+            predecodedBuckets: exactOptions?.predecodedSortedFcBuckets ?? null,
         });
         return createExactOnlyPersistedTermLookupIndex({
             noReadings,
@@ -1462,7 +1483,12 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
         });
     }
     /** @type {Uint8Array|null} */
-    let decodedZstdBaseColumns = null;
+    let decodedZstdBaseColumns = (
+        exactOptions?.predecodedZstdBaseColumns instanceof Uint8Array &&
+        exactOptions.predecodedZstdBaseColumns.byteLength === rawColsByteLength
+    ) ?
+        exactOptions.predecodedZstdBaseColumns :
+        null;
     if (!useSortedFcKeys && omitDerived && exactQueryKeys !== null && useCompressedBaseColumns && compressedBaseColumns !== null && typeof nativeLookupAccelerators?.queryBaseExact === 'function') {
         const canFuseBaseChecksum = !baseChecksumVerified && !useZstdKeys && !useZstdBaseColumns;
         if (!canFuseBaseChecksum) { ensureBaseChecksumVerified(); }
@@ -1480,7 +1506,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             });
         }
         const nativeBaseColumns = useZstdBaseColumns ?
-            (decodedZstdBaseColumns = decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true)) :
+            (decodedZstdBaseColumns ??= decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true)) :
             compressedBaseColumns;
         const nativeExact = nativeLookupAccelerators.queryBaseExact({
             storedKeyBytes: nativeKeyBytes,
@@ -3321,7 +3347,188 @@ function lz4DecompressLookupKeysJs(src, uncompressedLength) {
 }
 
 /**
- * Checks whether a persisted v9 lookup index base section uses Zstd-compressed key bytes.
+ * Inspects a `V9_FLAG_SORTED_FC_KEYS` chunk payload and returns the compressed
+ * slices for the exact-query key buckets and base columns so callers can batch
+ * decompress them in parallel across decode workers.
+ * @param {Uint8Array} bytes
+ * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
+ * @returns {{buckets: Array<{bucketIndex: number, src: Uint8Array, maxOutputSize: number}>, baseColumns: {src: Uint8Array, maxOutputSize: number}|null}|null}
+ */
+export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys) {
+    if (
+        exactQueryKeys.length === 0 ||
+        bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES ||
+        (bytes.byteOffset & 3) !== 0
+    ) {
+        return null;
+    }
+    const containerHeader = new Uint32Array(bytes.buffer, bytes.byteOffset, CONTAINER_HEADER_U32_COUNT);
+    const baseLength = containerHeader[2];
+    const derivedLength = containerHeader[3];
+    if (
+        containerHeader[0] !== CONTAINER_MAGIC ||
+        containerHeader[1] !== COMPACT_V9_INDEX_FORMAT_VERSION ||
+        baseLength < BASE_HEADER_BYTES ||
+        (baseLength & 3) !== 0 ||
+        (derivedLength & 3) !== 0 ||
+        CONTAINER_HEADER_BYTES + baseLength + derivedLength !== bytes.byteLength
+    ) {
+        return null;
+    }
+    const baseOffset = CONTAINER_HEADER_BYTES;
+    const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + baseOffset, BASE_HEADER_U32_COUNT);
+    const rowCount = baseHeader[0];
+    const keyCount = baseHeader[1];
+    const keyBytesLength = baseHeader[2];
+    const sequenceKeyCount = baseHeader[4];
+    const v9Flags = baseHeader[6];
+    if (
+        baseHeader[3] !== COMPACT_V9_INDEX_FORMAT_VERSION ||
+        (v9Flags & V9_FLAG_SORTED_FC_KEYS) === 0
+    ) {
+        return null;
+    }
+    const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
+    const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const storedKeyBytesLength = baseHeader[7];
+    const alignedKeyBytesLength = align4(storedKeyBytesLength);
+    if (BASE_HEADER_BYTES + alignedKeyBytesLength > baseLength) { return null; }
+    const storedKeyBytes = bytes.subarray(baseOffset + BASE_HEADER_BYTES, baseOffset + BASE_HEADER_BYTES + storedKeyBytesLength);
+    /** @type {ReturnType<typeof parseSortedFcKeyContainer>} */
+    let container;
+    try {
+        container = parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength);
+    } catch {
+        return null;
+    }
+    const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
+    /** @type {Set<number>} */
+    const neededBuckets = new Set();
+    /** @type {Array<{bucketIndex: number, src: Uint8Array, maxOutputSize: number}>} */
+    const buckets = [];
+    for (let q = 0; q < exactQueryKeys.length; ++q) {
+        const qBytes = exactQueryKeys[q].bytes;
+        if (qBytes.byteLength === 0 || qBytes.byteLength > maxKeyLen) { continue; }
+        const b = findSortedFcBucketForQuery(container, qBytes);
+        if (b < 0 || neededBuckets.has(b)) { continue; }
+        neededBuckets.add(b);
+        buckets.push({
+            bucketIndex: b,
+            src: container.compPayload.subarray(container.bucketCompOffsets[b], container.bucketCompOffsets[b + 1]),
+            maxOutputSize: container.bucketRawLengths[b],
+        });
+    }
+    /** @type {{src: Uint8Array, maxOutputSize: number}|null} */
+    let baseColumns = null;
+    if ((v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0) {
+        const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+        const keyLengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
+        const rawColsByteLength = align4(keyLengthsBytes + (rowCount * baseRowColumns * 2)) + (sequenceKeyCount * 4);
+        const colsStartRelative = BASE_HEADER_BYTES + alignedKeyBytesLength;
+        if (colsStartRelative + 4 <= baseLength) {
+            const compressedColsLength = new DataView(bytes.buffer, bytes.byteOffset + baseOffset + colsStartRelative, 4).getUint32(0, true);
+            if (
+                compressedColsLength > 0 &&
+                compressedColsLength < rawColsByteLength &&
+                colsStartRelative + 4 + align4(compressedColsLength) <= baseLength
+            ) {
+                baseColumns = {
+                    src: bytes.subarray(baseOffset + colsStartRelative + 4, baseOffset + colsStartRelative + 4 + compressedColsLength),
+                    maxOutputSize: rawColsByteLength,
+                };
+            }
+        }
+    }
+    return buckets.length === 0 && baseColumns === null ? null : {buckets, baseColumns};
+}
+
+/**
+ * Extracts Zstd-compressed keyBytes and delta baseColumns slices from a
+ * validated non-`SORTED_FC` v9 persisted lookup index payload so callers can
+ * decompress multiple cached chunks in parallel across decode workers.
+ * @param {Uint8Array} bytes
+ * @returns {{keyBytes: {src: Uint8Array, maxOutputSize: number}|null, baseColumns: {src: Uint8Array, maxOutputSize: number}|null}|null}
+ */
+export function inspectPersistedTermLookupZstdSections(bytes) {
+    if (bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES || (bytes.byteOffset & 3) !== 0) {
+        return null;
+    }
+    const containerHeader = new Uint32Array(bytes.buffer, bytes.byteOffset, CONTAINER_HEADER_U32_COUNT);
+    const formatVersion = containerHeader[1];
+    const baseLength = containerHeader[2];
+    const derivedLength = containerHeader[3];
+    if (
+        containerHeader[0] !== CONTAINER_MAGIC ||
+        formatVersion !== COMPACT_V9_INDEX_FORMAT_VERSION ||
+        baseLength < BASE_HEADER_BYTES ||
+        (baseLength & 3) !== 0 ||
+        (derivedLength & 3) !== 0 ||
+        CONTAINER_HEADER_BYTES + baseLength + derivedLength !== bytes.byteLength
+    ) {
+        return null;
+    }
+    const baseOffset = CONTAINER_HEADER_BYTES;
+    const baseHeader = new Uint32Array(bytes.buffer, bytes.byteOffset + baseOffset, BASE_HEADER_U32_COUNT);
+    const rowCount = baseHeader[0];
+    const keyCount = baseHeader[1];
+    const keyBytesLength = baseHeader[2];
+    const sequenceKeyCount = baseHeader[4];
+    const v9Flags = baseHeader[6];
+    if (
+        baseHeader[3] !== COMPACT_V9_INDEX_FORMAT_VERSION ||
+        (v9Flags & V9_FLAG_SORTED_FC_KEYS) !== 0 ||
+        (v9Flags & (V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS)) === 0
+    ) {
+        return null;
+    }
+    const useUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
+    const noReadings = (v9Flags & V9_FLAG_NO_READINGS) !== 0;
+    const useU8KeyLengths = (v9Flags & V9_FLAG_U8_KEY_LENGTHS) !== 0;
+    const useLz4Keys = (v9Flags & V9_FLAG_LZ4_KEYS) !== 0;
+    const useZstdKeys = (v9Flags & V9_FLAG_ZSTD_KEYS) !== 0;
+    const useZstdBaseColumns = (v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0;
+    const storedKeyBytesLength = (useLz4Keys || useZstdKeys) ? baseHeader[7] : keyBytesLength;
+    const alignedKeyBytesLength = align4(storedKeyBytesLength);
+    if (BASE_HEADER_BYTES + alignedKeyBytesLength > baseLength) { return null; }
+    /** @type {{src: Uint8Array, maxOutputSize: number}|null} */
+    let keyBytes = null;
+    if (useZstdKeys && storedKeyBytesLength > 0 && storedKeyBytesLength < keyBytesLength) {
+        keyBytes = {
+            src: bytes.subarray(baseOffset + BASE_HEADER_BYTES, baseOffset + BASE_HEADER_BYTES + storedKeyBytesLength),
+            maxOutputSize: keyBytesLength,
+        };
+    }
+    /** @type {{src: Uint8Array, maxOutputSize: number}|null} */
+    let baseColumns = null;
+    if (useZstdBaseColumns) {
+        const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+        const keyLengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
+        const rawColsByteLength = align4(keyLengthsBytes + (rowCount * baseRowColumns * 2)) + (sequenceKeyCount * 4);
+        const colsStartRelative = BASE_HEADER_BYTES + alignedKeyBytesLength;
+        if (colsStartRelative + 4 <= baseLength) {
+            const compressedColsLength = new DataView(bytes.buffer, bytes.byteOffset + baseOffset + colsStartRelative, 4).getUint32(0, true);
+            if (
+                compressedColsLength > 0 &&
+                compressedColsLength < rawColsByteLength &&
+                baseLength === colsStartRelative + 4 + align4(compressedColsLength)
+            ) {
+                baseColumns = {
+                    src: bytes.subarray(
+                        baseOffset + colsStartRelative + 4,
+                        baseOffset + colsStartRelative + 4 + compressedColsLength,
+                    ),
+                    maxOutputSize: rawColsByteLength,
+                };
+            }
+        }
+    }
+    return (keyBytes !== null || baseColumns !== null) ? {keyBytes, baseColumns} : null;
+}
+
+/**
+ * Checks whether a persisted v9 lookup index base uses Zstd-compressed keys
+ * or columns so callers can ensure the Zstd decoder is initialized first.
  * @param {Uint8Array} base
  * @returns {boolean}
  */
@@ -4201,18 +4408,43 @@ function parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength) {
  * @param {number} bucketIndex
  * @param {number} maxKeyLen
  * @param {number} maxTotalKeyBytes
+ * @param {Uint8Array|null} [predecodedFc]
  * @returns {{keyBytes: Uint8Array, keyOffsets: Uint32Array, firstKeyId: number}}
  * @throws {Error} If the bucket payload is malformed or unsorted.
  */
-function decodeSortedFcBucket(container, bucketIndex, maxKeyLen, maxTotalKeyBytes) {
+function decodeSortedFcBucket(container, bucketIndex, maxKeyLen, maxTotalKeyBytes, predecodedFc = null) {
     const firstKeyId = container.bucketFirstKeyIds[bucketIndex];
     const bucketKeyCount = container.bucketFirstKeyIds[bucketIndex + 1] - firstKeyId;
     const rawLen = container.bucketRawLengths[bucketIndex];
-    const compSlice = container.compPayload.subarray(
-        container.bucketCompOffsets[bucketIndex],
-        container.bucketCompOffsets[bucketIndex + 1],
-    );
-    const fc = decodeCompressedLookupKeys(compSlice, rawLen, true);
+    const fc = (predecodedFc instanceof Uint8Array && predecodedFc.byteLength === rawLen) ?
+        predecodedFc :
+        decodeCompressedLookupKeys(
+            container.compPayload.subarray(
+                container.bucketCompOffsets[bucketIndex],
+                container.bucketCompOffsets[bucketIndex + 1],
+            ),
+            rawLen,
+            true,
+        );
+    const expectedFkStart = container.bucketFirstKeyByteOffsets[bucketIndex];
+    const expectedFkEnd = container.bucketFirstKeyByteOffsets[bucketIndex + 1];
+    const expectedFkLen = expectedFkEnd - expectedFkStart;
+    if (typeof nativeLookupAccelerators?.decodeSortedFcBucket === 'function') {
+        const hasNext = bucketIndex + 1 < container.bucketCount;
+        const nextFkStart = hasNext ? container.bucketFirstKeyByteOffsets[bucketIndex + 1] : 0;
+        const nextFkEnd = hasNext ? container.bucketFirstKeyByteOffsets[bucketIndex + 2] : 0;
+        const native = nativeLookupAccelerators.decodeSortedFcBucket({
+            fc,
+            bucketKeyCount,
+            maxKeyLen,
+            maxTotalKeyBytes,
+            expectedFirstKey: container.firstKeysBytes.subarray(expectedFkStart, expectedFkEnd),
+            nextFirstKey: hasNext ? container.firstKeysBytes.subarray(nextFkStart, nextFkEnd) : null,
+        });
+        if (native !== null) {
+            return {keyBytes: native.keyBytes, keyOffsets: native.keyOffsets, firstKeyId};
+        }
+    }
     const keyOffsets = new Uint32Array(bucketKeyCount + 1);
     let outCap = Math.min(maxTotalKeyBytes, Math.max(4096, rawLen * 2));
     let out = new Uint8Array(outCap);
@@ -4220,9 +4452,6 @@ function decodeSortedFcBucket(container, bucketIndex, maxKeyLen, maxTotalKeyByte
     let fcPos = 0;
     let prevStart = 0;
     let prevLen = 0;
-    const expectedFkStart = container.bucketFirstKeyByteOffsets[bucketIndex];
-    const expectedFkEnd = container.bucketFirstKeyByteOffsets[bucketIndex + 1];
-    const expectedFkLen = expectedFkEnd - expectedFkStart;
     for (let i = 0; i < bucketKeyCount; ++i) {
         if (fcPos >= rawLen) {
             throw new Error('Truncated front-coded lookup key bucket');
@@ -4461,6 +4690,8 @@ function findSortedFcBucketForKeyId(bucketFirstKeyIds, bucketCount, keyId) {
  *   skipRowValidation: boolean,
  *   compactMatchedRowsOnly: boolean,
  *   sliceBaseColumns: (colsBuf: Uint8Array) => {keyLengths: Uint8Array|Uint16Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceRowKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, uniformSequence: number|null},
+ *   predecodedBaseColumns?: Uint8Array|null,
+ *   predecodedBuckets?: Map<number, Uint8Array>|null,
  * }} params
  * @returns {{
  *   hasMatch: boolean,
@@ -4487,6 +4718,8 @@ function querySortedFcBaseExact({
     skipRowValidation,
     compactMatchedRowsOnly,
     sliceBaseColumns,
+    predecodedBaseColumns = null,
+    predecodedBuckets = null,
 }) {
     const container = parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength);
     const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
@@ -4499,7 +4732,7 @@ function querySortedFcBaseExact({
     const getBucket = (b) => {
         let decoded = decodedBuckets.get(b);
         if (typeof decoded === 'undefined') {
-            decoded = decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength);
+            decoded = decodeSortedFcBucket(container, b, maxKeyLen, keyBytesLength, predecodedBuckets?.get(b) ?? null);
             decodedBuckets.set(b, decoded);
         }
         return decoded;
@@ -4558,7 +4791,9 @@ function querySortedFcBaseExact({
         return {hasMatch: false, exactOnlyMatches, exactMatchedRows: null, cols: null};
     }
 
-    const colsBuf = decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true);
+    const colsBuf = predecodedBaseColumns !== null ?
+        predecodedBaseColumns :
+        decodeCompressedLookupKeys(compressedBaseColumns, rawColsByteLength, true);
     const cols = sliceBaseColumns(colsBuf);
     const {expressionKeys, readingKeys, sequenceRowKeys, sequenceKeys, uniformSequence} = cols;
     undoV9BaseColumnDeltas(
@@ -4575,14 +4810,27 @@ function querySortedFcBaseExact({
                 throw new Error('Invalid persisted term lookup uniform sequence key');
             }
         } else {
-            /** @type {Set<number>} */
-            const seenSeq = new Set();
-            for (let k = 0; k < sequenceKeyCount; ++k) {
-                const value = sequenceKeys[k];
-                if (value < 0 || seenSeq.has(value)) {
-                    throw new Error('Invalid persisted term lookup sequence key');
+            let strictlyIncreasing = sequenceKeyCount > 0 && sequenceKeys[0] >= 0;
+            if (strictlyIncreasing && deltaSequenceKeys) {
+                for (let k = 1; k < sequenceKeyCount; ++k) {
+                    if (sequenceKeys[k] <= sequenceKeys[k - 1]) {
+                        strictlyIncreasing = false;
+                        break;
+                    }
                 }
-                seenSeq.add(value);
+            } else {
+                strictlyIncreasing = false;
+            }
+            if (!strictlyIncreasing) {
+                /** @type {Set<number>} */
+                const seenSeq = new Set();
+                for (let k = 0; k < sequenceKeyCount; ++k) {
+                    const value = sequenceKeys[k];
+                    if (value < 0 || seenSeq.has(value)) {
+                        throw new Error('Invalid persisted term lookup sequence key');
+                    }
+                    seenSeq.add(value);
+                }
             }
         }
     }

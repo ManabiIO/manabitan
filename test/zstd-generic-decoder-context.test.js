@@ -50,7 +50,8 @@ describe('generic term-content decoder context', () => {
     test('reuses the ordinary decoder across generic and dictionary frames while retaining owned results', async () => {
         const {api, module} = await setup()
         const oneShot = vi.spyOn(module, '_ZSTD_decompress')
-        const decode = vi.spyOn(module, '_ZSTD_decompress_usingDict')
+        const decodeDctx = vi.spyOn(module, '_ZSTD_decompressDCtx')
+        const decodeDDict = vi.spyOn(module, '_ZSTD_decompress_usingDDict')
         const createDecoder = vi.spyOn(module, '_ZSTD_createDCtx')
         const encoder = new TextEncoder()
         const payloads = [
@@ -68,11 +69,14 @@ describe('generic term-content decoder context', () => {
         expect(outputs).toEqual(payloads)
         expect(oneShot).not.toHaveBeenCalled()
         expect(createDecoder).not.toHaveBeenCalled()
-        expect(decode).toHaveBeenCalledTimes(3)
-        expect(new Set(decode.mock.calls.map(([context]) => context)).size).toBe(1)
-        expect(decode.mock.calls[0].slice(5)).toEqual([0, 0])
-        expect(decode.mock.calls[1][5]).not.toBe(0)
-        expect(decode.mock.calls[2].slice(5)).toEqual([0, 0])
+        expect(decodeDctx).toHaveBeenCalledTimes(2)
+        expect(decodeDDict).toHaveBeenCalledTimes(1)
+        const contexts = [
+            ...decodeDctx.mock.calls.map(([context]) => context),
+            ...decodeDDict.mock.calls.map(([context]) => context),
+        ]
+        expect(new Set(contexts).size).toBe(1)
+        expect(decodeDDict.mock.calls[0][5]).not.toBe(0)
         for (const output of outputs) {
             expect(output.buffer).not.toBe(module.HEAPU8.buffer)
         }
@@ -88,20 +92,18 @@ describe('generic term-content decoder context', () => {
         const {api, module} = await setup()
         const payload = new TextEncoder().encode('復元する内容 '.repeat(512))
         const frame = api.compressTermContentZstd(payload, null)
-        const decode = vi.spyOn(module, '_ZSTD_decompress_usingDict')
+        const decode = vi.spyOn(module, '_ZSTD_decompressDCtx')
         const release = vi.spyOn(module, '_free')
         expect(() => api.decompressTermContentZstd(frame, null, {maxOutputSize: payload.byteLength - 1})).toThrow(/output size/)
         expect(decode).not.toHaveBeenCalled()
-        expect(release).toHaveBeenCalledOnce()
         expect(() => api.decompressTermContentZstd(frame.subarray(0, -1), null)).toThrow(/Zstd operation/)
-        expect(release).toHaveBeenCalledTimes(3)
         expect(api.decompressTermContentZstd(frame, null, {maxOutputSize: payload.byteLength})).toEqual(payload)
         const failure = new RangeError('Array buffer allocation failed')
         vi.spyOn(module.HEAPU8, 'slice').mockImplementationOnce(() => { throw failure })
         expect(() => api.decompressTermContentZstd(frame, null)).toThrow(failure)
-        expect(release).toHaveBeenCalledTimes(7)
         expect(api.decompressTermContentZstd(frame, null)).toEqual(payload)
-        expect(release).toHaveBeenCalledTimes(9)
+        // Retained context buffers are reused across retries rather than freed per call.
+        expect(release).not.toHaveBeenCalled()
     })
 
     test('does not inherit a previous raw dictionary when the next decode requests none', async () => {
@@ -140,24 +142,29 @@ describe('generic term-content decoder context', () => {
         const decoded = Uint8Array.from(dictionary.subarray(256, 8192))
         const generic = api.compressTermContentZstd(decoded, null)
         const trained = api.compressTermContentZstd(decoded, 'jmdict')
-        const decode = vi.spyOn(module, '_ZSTD_decompress_usingDict')
+        const decodeDctx = vi.spyOn(module, '_ZSTD_decompressDCtx')
+        const decodeDDict = vi.spyOn(module, '_ZSTD_decompress_usingDDict')
         const resolved = {codecSource: /** @type {const} */ ('immutable-layout')}
 
         expect(() => api.decompressTermContentZstd(trained, codecId, resolved))
             .toThrow(api.ZstdDictionaryUnavailableError)
         expect(api.decompressTermContentZstd(generic, codecId)).toEqual(decoded)
-        expect(decode.mock.calls.at(-1)?.slice(5)).toEqual([0, 0])
+        expect(decodeDctx).toHaveBeenCalledTimes(1)
+        expect(decodeDDict).toHaveBeenCalledTimes(0)
 
         api.registerTermContentZstdDictionary(codecId, dictionary)
         expect(api.decompressTermContentZstd(trained, codecId, resolved)).toEqual(decoded)
-        expect(decode.mock.calls.at(-1)?.[5]).not.toBe(0)
+        expect(decodeDDict).toHaveBeenCalledTimes(1)
+        expect(decodeDDict.mock.calls.at(-1)?.[5]).not.toBe(0)
         expect(api.decompressTermContentZstd(generic, codecId)).toEqual(decoded)
-        expect(decode.mock.calls.at(-1)?.slice(5)).toEqual([0, 0])
+        expect(decodeDctx).toHaveBeenCalledTimes(2)
         expect(api.decompressTermContentZstd(generic, 'manabitan-zstd-arbitrary-label')).toEqual(decoded)
+        expect(decodeDctx).toHaveBeenCalledTimes(3)
         expect(api.compressTermContentZstd(decoded, codecId)).toEqual(generic)
         expect(api.compressWrappedTermContentZstd(decoded, codecId).bytes)
             .toEqual(api.compressWrappedTermContentZstd(decoded, null).bytes)
         expect(api.decompressTermContentZstd(trained, 'jmdict')).toEqual(decoded)
+        expect(decodeDDict).toHaveBeenCalledTimes(2)
         expect(() => api.decompressTermContentZstd(trained, codecId)).toThrow(/Zstd operation/)
 
         api.unregisterTermContentZstdDictionary(codecId)

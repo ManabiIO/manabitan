@@ -139,6 +139,8 @@ export class TermContentOpfsStore {
         this._detachGeneration = 0;
         /** @type {{generation: number, promise: Promise<void>}|null} */
         this._ensureLoadedForReadOperation = null;
+        /** @type {Promise<void>|null} */
+        this._prewarmFilesPromise = null;
         /** @type {Map<string, Uint8Array>} */
         this._readPageCache = new Map();
         /** @type {Map<string, {generation: number, promise: Promise<Uint8Array|null>}>} */
@@ -1173,36 +1175,65 @@ export class TermContentOpfsStore {
                 };
                 this._clearImportReadOverlay();
                 this._invalidateReadState();
-                // Reuse the finalized physical snapshot when the logical map is
-                // still exactly one legacy segment. Mutations invalidate it normally.
-                const segment = this._segmentStates.length === 1 ? this._segmentStates[0] : null;
-                if (
-                    this._committedRoot === null && segment !== null && segment.fileHandle === this._fileHandle &&
-                    segment.startOffset === this._logicalBase && segment.fileLength === persistedLengthAfterClose &&
-                    segment.startOffset + persistedLengthAfterClose === logicalLengthAfterClose && persistedLengthAfterClose > 0
-                ) {
-                    if (typeof File !== 'undefined' && persistedFile instanceof File) {
-                        segment.readFile = persistedFile;
+                // Reuse finalized physical snapshots across all legacy segments
+                // so cold first lookups can use parallel File.slice reads without
+                // opening read-only OPFS sync handles.
+                const states = this._segmentStates;
+                let expectedOffset = this._logicalBase;
+                let segmentsContiguous = this._committedRoot === null && states.length > 0;
+                for (let i = 0; i < states.length && segmentsContiguous; ++i) {
+                    const seg = states[i];
+                    if (seg.startOffset !== expectedOffset || seg.fileLength <= 0) {
+                        segmentsContiguous = false;
+                        break;
+                    }
+                    expectedOffset += seg.fileLength;
+                }
+                if (segmentsContiguous && expectedOffset === logicalLengthAfterClose) {
+                    if (
+                        states.length === 1 &&
+                        states[0].fileHandle === this._fileHandle &&
+                        states[0].fileLength === persistedLengthAfterClose &&
+                        typeof File !== 'undefined' && persistedFile instanceof File
+                    ) {
+                        states[0].readFile = persistedFile;
                         this._loadedForRead = true;
-                    } else if (usedFirstLegacySyncWriter && this._fileHandle !== null) {
-                        // Prewarm the single-segment File snapshot off the COMMIT critical path.
+                    } else if (states.every((seg) => seg.fileHandle !== null)) {
                         const expectedGeneration = this._readStateGeneration;
-                        const targetHandle = this._fileHandle;
-                        void targetHandle.getFile().then((file) => {
+                        const capturedStates = [...states];
+                        const capturedHandles = capturedStates.map((seg) => seg.fileHandle);
+                        const capturedLengths = capturedStates.map((seg) => seg.fileLength);
+                        const prewarmPromise = Promise.all(capturedHandles.map((handle) => handle.getFile())).then((files) => {
                             if (
-                                this._readStateGeneration === expectedGeneration &&
-                                this._committedRoot === null &&
-                                !this._importSessionActive &&
-                                this._segmentStates.length === 1 &&
-                                this._segmentStates[0] === segment &&
-                                segment.fileHandle === targetHandle &&
-                                typeof File !== 'undefined' && file instanceof File &&
-                                file.size === logicalLengthAfterClose
+                                this._readStateGeneration !== expectedGeneration ||
+                                this._committedRoot !== null ||
+                                this._importSessionActive ||
+                                this._segmentStates !== states ||
+                                typeof File === 'undefined'
                             ) {
-                                segment.readFile = file;
-                                this._loadedForRead = true;
+                                return;
                             }
-                        }).catch(() => {});
+                            for (let i = 0; i < capturedStates.length; ++i) {
+                                const file = files[i];
+                                if (
+                                    !(file instanceof File) ||
+                                    capturedStates[i].fileHandle !== capturedHandles[i] ||
+                                    file.size !== capturedLengths[i]
+                                ) {
+                                    return;
+                                }
+                            }
+                            for (let i = 0; i < capturedStates.length; ++i) {
+                                capturedStates[i].readFile = files[i];
+                            }
+                            this._loadedForRead = true;
+                        }).catch(() => {})
+                            .finally(() => {
+                                if (this._prewarmFilesPromise === prewarmPromise) {
+                                    this._prewarmFilesPromise = null;
+                                }
+                            });
+                        this._prewarmFilesPromise = prewarmPromise;
                     }
                 }
             } finally {
@@ -1804,6 +1835,11 @@ export class TermContentOpfsStore {
         }
         if (generation !== this._readStateGeneration) { return; }
         if (this._loadedForRead) { return; }
+        if (this._prewarmFilesPromise !== null) {
+            await this._prewarmFilesPromise;
+            if (generation !== this._readStateGeneration) { return; }
+            if (this._loadedForRead) { return; }
+        }
         if (this._fileHandle === null) {
             // Non-OPFS environments rely on in-memory chunks only.
             this._loadedForRead = true;
@@ -1815,12 +1851,13 @@ export class TermContentOpfsStore {
         }
         try {
             const states = this._segmentStates;
+            const files = await Promise.all(states.map((state) => state.fileHandle.getFile()));
             /** @type {Array<{state: {index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}, file: File, startOffset: number}>} */
             const snapshots = [];
             let startOffset = this._logicalBase;
-            for (const state of states) {
-                const file = await state.fileHandle.getFile();
-                snapshots.push({state, file, startOffset});
+            for (let i = 0; i < states.length; ++i) {
+                const file = files[i];
+                snapshots.push({state: states[i], file, startOffset});
                 startOffset = addSafeByteLength(startOffset, file.size);
             }
             if (generation !== this._readStateGeneration || states !== this._segmentStates) { return; }
@@ -2238,8 +2275,50 @@ export class TermContentOpfsStore {
      * @param {Array<{offset: number, length: number}>} spans
      * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'unavailable'}|{status: 'error', error: unknown}>>}
      */
-    async readSlicesDetailed(spans) {
+    /**
+     * Reads one cold legacy span straight from its File snapshot without
+     * copying through the 64 KiB page cache. Returns null when unavailable,
+     * cross-segment, or invalidated so callers fall back to `readSlice`.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array|null>|null}
+     */
+    _tryReadDirectColdSpanFromFile(offset, length) {
+        if (
+            this._importSessionActive ||
+            this._committedRoot !== null ||
+            this._importReadOverlayChunks.length > 0 ||
+            typeof File === 'undefined' ||
+            length <= 0 ||
+            length > 8 * 1024 * 1024
+        ) {
+            return null;
+        }
+        const state = this._findSegmentStateForOffset(offset);
+        if (state === null || !(state.readFile instanceof File)) { return null; }
+        const file = state.readFile;
+        const start = offset - state.startOffset;
+        const end = start + length;
+        if (start < 0 || end > state.fileLength || end > file.size) { return null; }
+        const generation = this._readStateGeneration;
+        return file.slice(start, end).arrayBuffer().then((buffer) => {
+            if (generation !== this._readStateGeneration) { return null; }
+            if (buffer.byteLength !== length) {
+                throw new TermContentIntegrityError('Truncated term-content frame');
+            }
+            return new Uint8Array(buffer);
+        });
+    }
+
+    /**
+     * @param {Array<{offset: number, length: number}>} spans
+     * @param {{preferExactFrame?: boolean, bypassPageCache?: boolean}} [options]
+     * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'unavailable'}|{status: 'error', error: unknown}>>}
+     */
+    async readSlicesDetailed(spans, options = {}) {
         if (this._committedRoot !== null) { return spans.map(() => ({status: /** @type {const} */ ('unavailable')})); }
+        const preferExactFrame = options.preferExactFrame === true;
+        const bypassPageCache = options.bypassPageCache === true;
         const results = new Array(spans.length);
         const pending = [];
         for (let index = 0; index < spans.length; ++index) {
@@ -2250,7 +2329,7 @@ export class TermContentOpfsStore {
             }
             const end = offset + length;
             if (!Number.isSafeInteger(end) || end > this._length) {
-                pending.push({index, operation: this.readSlice(offset, length)});
+                pending.push({index, operation: this.readSlice(offset, length, preferExactFrame)});
                 continue;
             }
             const overlay = this._readSliceFromImportOverlay(offset, length);
@@ -2263,7 +2342,17 @@ export class TermContentOpfsStore {
                 results[index] = bytes === null ? {status: 'unavailable'} : {status: 'ok', bytes};
                 continue;
             }
-            pending.push({index, operation: this.readSlice(offset, length)});
+            if (bypassPageCache) {
+                const direct = this._tryReadDirectColdSpanFromFile(offset, length);
+                if (direct !== null) {
+                    pending.push({
+                        index,
+                        operation: direct.then((bytes) => (bytes !== null ? bytes : this.readSlice(offset, length, true))),
+                    });
+                    continue;
+                }
+            }
+            pending.push({index, operation: this.readSlice(offset, length, preferExactFrame)});
         }
         const settled = await Promise.allSettled(pending.map(({operation}) => operation));
         for (let i = 0; i < pending.length; ++i) {
@@ -2955,11 +3044,30 @@ export class TermContentOpfsStore {
         return Math.max(0, Math.min(low, this._chunks.length - 1));
     }
 
+    /**
+     * Reports whether multi-segment legacy File snapshots are ready or
+     * prewarming so cold exact lookups can use parallel File.slice reads
+     * without opening a read-only OPFS sync access handle. Single-segment
+     * stores keep overlapped read-only SyncAccessHandle (beginDirectReadSession)
+     * for synchronous pread.
+     * @returns {boolean}
+     */
+    hasPendingOrReadyFileSnapshots() {
+        return (
+            !this._importSessionActive &&
+            this._committedRoot === null &&
+            this._importReadOverlayChunks.length === 0 &&
+            this._segmentStates.length > 1 &&
+            (this._loadedForRead || this._prewarmFilesPromise !== null)
+        );
+    }
+
     /** */
     _invalidateReadState() {
         ++this._readStateGeneration;
         this._closeDirectReadHandles();
         this._loadedForRead = false;
+        this._prewarmFilesPromise = null;
         for (const state of this._segmentStates) {
             state.readFile = null;
         }

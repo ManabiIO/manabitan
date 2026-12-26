@@ -22,12 +22,12 @@ import {
     encodePrecompressedPackedRecordFieldsNative,
     inflateCompressedTermBankSourcesWasm,
     initializeTermBankWasmParser,
-    packColumnarContentBlocksNative,
     packPrecompressedContentSpansNative,
     parseTermBankWithWasmColumnChunks,
     estimateDenseFormBankRows,
     setTermBankWasmModule,
     TermBankWasmResourceError,
+    withColumnarContentBlocksNative,
 } from './term-bank-wasm-parser.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
@@ -49,8 +49,8 @@ const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 7;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 256 * 1024;
-const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 7;
-const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 3;
+const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
+const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
 const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
 const PRECOMPRESS_MAX_GROUP_ROWS = 262_144;
@@ -168,8 +168,101 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
     // removing the 1 MiB byte-offset cap and eliminating MRF5 length columns.
     const useMediumColumnarGroup = compactStorageTarget && sourceByteLength >= COLUMNAR_MEDIUM_GROUP_MIN_BYTES && sourceByteLength <= COLUMNAR_MEDIUM_GROUP_MAX_BYTES;
     const columnarTargetBytes = useMediumColumnarGroup ? COLUMNAR_MEDIUM_GROUP_TARGET_BYTES : Math.max(targetBytes, 1024 * 1024);
-    const columnarPacked = sourceByteLength >= COLUMNAR_BLOCK_MIN_SOURCE_BYTES ?
-        packColumnarContentBlocksNative(wasm, {
+    /** @type {Uint8Array[]} */
+    const blockBatches = [];
+    /** @type {number[]} */
+    const blockBatchCountsList = [];
+    /** @type {Uint32Array|null} */
+    let blockCompressedLengths = null;
+    let compressedBytes = 0;
+    let envelopeMs = 0;
+    let packMs = 0;
+    let compressMs = 0;
+    let columnarBlocks = false;
+    /** @type {Uint32Array|null} */
+    let uniqueLengths = null;
+    /** @type {Uint32Array|null} */
+    let uniqueRawLengths = null;
+    /** @type {Uint32Array|null} */
+    let uniqueHash1s = null;
+    /** @type {Uint32Array|null} */
+    let uniqueHash2s = null;
+    /** @type {Uint32Array|null} */
+    let blockUncompressedLengths = null;
+    /** @type {Uint32Array|null} */
+    let blockStartIndexes = null;
+    /** @type {Uint32Array|null} */
+    let spanOffsets = null;
+    /** @type {Uint32Array|null} */
+    let spanLengths = null;
+    /** @type {Uint32Array|null} */
+    let spanBlockStarts = null;
+    let uncompressedBytes = 0;
+    const compressFromSource = (
+        /** @type {Uint8Array} */ compressSource,
+        /** @type {Uint32Array} */ localSpanOffsets,
+        /** @type {Uint32Array} */ localSpanLengths,
+        /** @type {Uint32Array} */ localSpanBlockStarts,
+        /** @type {Uint32Array} */ localBlockUncompressedLengths,
+        /** @type {boolean} */ isColumnar,
+    ) => {
+        const blockCount = localBlockUncompressedLengths.length;
+        let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
+        if (useMediumColumnarGroup) {
+            defaultColumnarLevel = COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
+        } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
+            defaultColumnarLevel = COLUMNAR_SMALL_GROUP_ZSTD_LEVEL;
+        }
+        const effectiveCompressionLevel = compressionLevel ?? (isColumnar ? defaultColumnarLevel : DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL);
+        const tCompressStart = safePerformance.now();
+        try {
+            for (let wStart = 0; wStart < blockCount;) {
+                let wEnd = wStart + 1;
+                let windowBytes = localBlockUncompressedLengths[wStart];
+                while (wEnd < blockCount && windowBytes + localBlockUncompressedLengths[wEnd] <= PRECOMPRESS_WINDOW_MAX_BYTES) {
+                    windowBytes += localBlockUncompressedLengths[wEnd];
+                    ++wEnd;
+                }
+                const spanStart = localSpanBlockStarts[wStart];
+                const spanEnd = localSpanBlockStarts[wEnd];
+                const prepared = prepareWrappedTermContentZstdSpansBatch(
+                    compressSource,
+                    localSpanOffsets.subarray(spanStart, spanEnd),
+                    localSpanLengths.subarray(spanStart, spanEnd),
+                    localBlockUncompressedLengths.subarray(wStart, wEnd),
+                    null,
+                    experiments,
+                    effectiveCompressionLevel,
+                );
+                const result = finishWrappedTermContentZstdSpansBatch(prepared);
+                const ownedBytes = (
+                    result.bytes.buffer instanceof ArrayBuffer &&
+                    result.bytes.byteOffset === 0 &&
+                    result.bytes.byteLength === result.bytes.buffer.byteLength
+                ) ?
+                    result.bytes :
+                    new Uint8Array(result.bytes);
+                blockBatches.push(ownedBytes);
+                blockBatchCountsList.push(wEnd - wStart);
+                compressedBytes += ownedBytes.byteLength;
+                envelopeMs += result.envelopeMs;
+                if (wStart === 0 && wEnd === blockCount) {
+                    blockCompressedLengths = result.blockCompressedLengths;
+                } else {
+                    blockCompressedLengths ??= new Uint32Array(blockCount);
+                    blockCompressedLengths.set(result.blockCompressedLengths, wStart);
+                }
+                wStart = wEnd;
+            }
+        } catch (_) {
+            return false;
+        }
+        compressMs = Math.max(0, safePerformance.now() - tCompressStart - envelopeMs);
+        return blockCompressedLengths !== null && compressedBytes > 0 && compressedBytes < uncompressedBytes;
+    };
+    /** @type {boolean|null} */
+    const columnarResult = sourceByteLength >= COLUMNAR_BLOCK_MIN_SOURCE_BYTES ?
+        withColumnarContentBlocksNative(wasm, {
             source,
             contentMeta,
             uniqueRowIndexes,
@@ -177,54 +270,45 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
             compactDedup: useMediumColumnarGroup,
+        }, (columnarPacked) => {
+            uniqueLengths = new Uint32Array(uniqueCount);
+            uniqueLengths.fill(1);
+            uniqueRawLengths = new Uint32Array(uniqueCount);
+            if (useUniqueMeta) {
+                for (let u = 0, m = 1; u < uniqueCount; ++u, m += 4) {
+                    uniqueRawLengths[u] = contentMeta[m];
+                }
+            } else {
+                for (let u = 0; u < uniqueCount; ++u) {
+                    uniqueRawLengths[u] = contentMeta[uniqueRowIndexes[u] * 4 + 1];
+                }
+            }
+            uniqueHash1s = columnarPacked.uniqueHash1s;
+            uniqueHash2s = columnarPacked.uniqueHash2s;
+            blockStartIndexes = columnarPacked.blockStartIndexes;
+            blockUncompressedLengths = columnarPacked.blockUncompressedLengths;
+            spanOffsets = columnarPacked.blockOffsets;
+            spanLengths = columnarPacked.blockUncompressedLengths;
+            const bc = blockUncompressedLengths.length;
+            spanBlockStarts = new Uint32Array(bc + 1);
+            for (let b = 0; b <= bc; ++b) { spanBlockStarts[b] = b; }
+            uncompressedBytes = columnarPacked.packedBuffer.byteLength;
+            packMs = Math.max(0, safePerformance.now() - tPackStart);
+            columnarBlocks = true;
+            return compressFromSource(
+                columnarPacked.packedBuffer,
+                spanOffsets,
+                spanLengths,
+                spanBlockStarts,
+                blockUncompressedLengths,
+                true,
+            );
         }) :
         null;
-    const columnarBlocks = columnarPacked !== null;
-    /** @type {Uint8Array} */
-    const compressSource = columnarPacked !== null ? columnarPacked.packedBuffer : source;
-    /** @type {Uint32Array} */
-    let uniqueLengths;
-    /** @type {Uint32Array|null} */
-    let uniqueRawLengths = null;
-    /** @type {Uint32Array} */
-    let uniqueHash1s;
-    /** @type {Uint32Array} */
-    let uniqueHash2s;
-    /** @type {Uint32Array} */
-    let blockUncompressedLengths;
-    /** @type {Uint32Array} */
-    let blockStartIndexes;
-    /** @type {Uint32Array} */
-    let spanOffsets;
-    /** @type {Uint32Array} */
-    let spanLengths;
-    /** @type {Uint32Array} */
-    let spanBlockStarts;
-    let uncompressedBytes = 0;
-    if (columnarPacked !== null) {
-        uniqueLengths = new Uint32Array(uniqueCount);
-        uniqueLengths.fill(1);
-        uniqueRawLengths = new Uint32Array(uniqueCount);
-        if (useUniqueMeta) {
-            for (let u = 0, m = 1; u < uniqueCount; ++u, m += 4) {
-                uniqueRawLengths[u] = contentMeta[m];
-            }
-        } else {
-            for (let u = 0; u < uniqueCount; ++u) {
-                uniqueRawLengths[u] = contentMeta[uniqueRowIndexes[u] * 4 + 1];
-            }
-        }
-        uniqueHash1s = columnarPacked.uniqueHash1s;
-        uniqueHash2s = columnarPacked.uniqueHash2s;
-        blockStartIndexes = columnarPacked.blockStartIndexes;
-        blockUncompressedLengths = columnarPacked.blockUncompressedLengths;
-        spanOffsets = columnarPacked.blockOffsets;
-        spanLengths = columnarPacked.blockUncompressedLengths;
-        const bc = blockUncompressedLengths.length;
-        spanBlockStarts = new Uint32Array(bc + 1);
-        for (let b = 0; b <= bc; ++b) { spanBlockStarts[b] = b; }
-        uncompressedBytes = columnarPacked.packedBuffer.byteLength;
-    } else {
+    if (columnarResult === false) {
+        return null;
+    }
+    if (columnarResult !== true) {
         const runCapacity = Math.min(MAX_COALESCED_CONTENT_RUNS, Math.floor(uniqueCount / MIN_CONTENT_SPANS_PER_COALESCED_RUN));
         const nativePacked = packPrecompressedContentSpansNative(wasm, {
             contentMeta,
@@ -332,71 +416,21 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             spanLengths = runLengths !== null ? runLengths.subarray(0, runCount) : uniqueLengths;
             spanBlockStarts = runBlockStartIndexes !== null ? Uint32Array.from(runBlockStartIndexes) : blockStartIndexes;
         }
-    }
-    const blockCount = blockUncompressedLengths.length;
-    const packMs = Math.max(0, safePerformance.now() - tPackStart);
-    let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
-    if (useMediumColumnarGroup) {
-        defaultColumnarLevel = COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
-    } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
-        defaultColumnarLevel = COLUMNAR_SMALL_GROUP_ZSTD_LEVEL;
-    }
-    const effectiveCompressionLevel = compressionLevel ?? (columnarBlocks ? defaultColumnarLevel : DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL);
-    const tCompressStart = safePerformance.now();
-    /** @type {Uint8Array[]} */
-    const blockBatches = [];
-    /** @type {number[]} */
-    const blockBatchCountsList = [];
-    /** @type {Uint32Array|null} */
-    let blockCompressedLengths = null;
-    let compressedBytes = 0;
-    let envelopeMs = 0;
-    try {
-        for (let wStart = 0; wStart < blockCount;) {
-            let wEnd = wStart + 1;
-            let windowBytes = blockUncompressedLengths[wStart];
-            while (wEnd < blockCount && windowBytes + blockUncompressedLengths[wEnd] <= PRECOMPRESS_WINDOW_MAX_BYTES) {
-                windowBytes += blockUncompressedLengths[wEnd];
-                ++wEnd;
-            }
-            const spanStart = spanBlockStarts[wStart];
-            const spanEnd = spanBlockStarts[wEnd];
-            const prepared = prepareWrappedTermContentZstdSpansBatch(
-                compressSource,
-                spanOffsets.subarray(spanStart, spanEnd),
-                spanLengths.subarray(spanStart, spanEnd),
-                blockUncompressedLengths.subarray(wStart, wEnd),
-                null,
-                experiments,
-                effectiveCompressionLevel,
-            );
-            const result = finishWrappedTermContentZstdSpansBatch(prepared);
-            const ownedBytes = (
-                result.bytes.buffer instanceof ArrayBuffer &&
-                result.bytes.byteOffset === 0 &&
-                result.bytes.byteLength === result.bytes.buffer.byteLength
-            ) ?
-                result.bytes :
-                new Uint8Array(result.bytes);
-            blockBatches.push(ownedBytes);
-            blockBatchCountsList.push(wEnd - wStart);
-            compressedBytes += ownedBytes.byteLength;
-            envelopeMs += result.envelopeMs;
-            if (wStart === 0 && wEnd === blockCount) {
-                blockCompressedLengths = result.blockCompressedLengths;
-            } else {
-                blockCompressedLengths ??= new Uint32Array(blockCount);
-                blockCompressedLengths.set(result.blockCompressedLengths, wStart);
-            }
-            wStart = wEnd;
+        packMs = Math.max(0, safePerformance.now() - tPackStart);
+        if (!compressFromSource(source, spanOffsets, spanLengths, spanBlockStarts, blockUncompressedLengths, false)) {
+            return null;
         }
-    } catch (_) {
+    }
+    if (
+        blockCompressedLengths === null ||
+        blockUncompressedLengths === null ||
+        blockStartIndexes === null ||
+        uniqueLengths === null ||
+        uniqueHash1s === null ||
+        uniqueHash2s === null
+    ) {
         return null;
     }
-    if (blockCompressedLengths === null || compressedBytes <= 0 || compressedBytes >= uncompressedBytes) {
-        return null;
-    }
-    const compressMs = Math.max(0, safePerformance.now() - tCompressStart - envelopeMs);
     const inlineBlockOffsets = blockStartIndexes.length - 1 <= RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS;
     /** @type {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} */
     let recordFields = null;
@@ -422,6 +456,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     blockUncompressedLengths,
                     scoreList: chunk.scoreList.subarray(segStart, segStart + segRows),
                     inlineBlockOffsets,
+                    compactStorageTarget,
                 };
                 const encoded = encodePrecompressedPackedRecordFieldsNative(wasm, segParams) ?? encodePrecompressedPackedRecordFields(segParams);
                 if (encoded !== null) {
@@ -440,6 +475,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                 blockUncompressedLengths,
                 scoreList: chunk.scoreList,
                 inlineBlockOffsets,
+                compactStorageTarget,
             };
             recordFields = encodePrecompressedPackedRecordFieldsNative(wasm, recordFieldParams) ?? encodePrecompressedPackedRecordFields(recordFieldParams);
         }

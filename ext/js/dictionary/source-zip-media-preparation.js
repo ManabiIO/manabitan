@@ -35,9 +35,10 @@ const CHECK_CANCEL_MS = 50;
  * @param {boolean} [allowExternalMedia=false]
  * @param {boolean} [allowGenerationMedia=true]
  * @param {boolean} [allowPathGenerationMedia]
+ * @param {WebAssembly.Module|null} [wasmModule=null]
  * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void}|null}
  */
-export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null, allowExternalMedia = false, allowGenerationMedia = true, allowPathGenerationMedia = allowGenerationMedia && (compactDirectory !== null || allowExternalMedia)) {
+export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null, allowExternalMedia = false, allowGenerationMedia = true, allowPathGenerationMedia = allowGenerationMedia && (compactDirectory !== null || allowExternalMedia), wasmModule = null) {
     if (typeof Worker !== 'function') { return null; }
     /** @type {Worker} */
     let worker;
@@ -159,15 +160,17 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
                     ...(allowExternalMedia ? {allowExternalMedia: true} : {}),
                     ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
                     ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
+                    ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
                 },
                 [compactDirectory.metadata.buffer, compactDirectory.filenames.buffer],
             );
-        } else if (allowExternalMedia || !allowGenerationMedia || usePathGenerationMedia) {
+        } else if (allowExternalMedia || !allowGenerationMedia || usePathGenerationMedia || wasmModule instanceof WebAssembly.Module) {
             worker.postMessage({
                 archive,
                 ...(allowExternalMedia ? {allowExternalMedia: true} : {}),
                 ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
                 ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
+                ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
             });
         } else {
             worker.postMessage(archive);
