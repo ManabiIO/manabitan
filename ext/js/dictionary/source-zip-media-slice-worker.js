@@ -80,6 +80,8 @@ function handleValidateSlicePool(port) {
     let directSubPort = null;
     let directPayloadOffset = 0;
     let directMaxDataBytes = 0;
+    let shuttingDown = false;
+    let unitQueue = Promise.resolve();
     const closeDirectSubPort = () => {
         if (directSubPort === null) { return; }
         const target = directSubPort;
@@ -92,6 +94,7 @@ function handleValidateSlicePool(port) {
         if (data === null || typeof data !== 'object') { return; }
         const messageType = /** @type {unknown} */ (Reflect.get(data, 'type'));
         if (messageType === 'shutdown') {
+            shuttingDown = true;
             closeDirectSubPort();
             try { port.close(); } catch (_) { /* ignore */ }
             self.close();
@@ -124,7 +127,8 @@ function handleValidateSlicePool(port) {
         const streamRanges = Reflect.get(data, 'streamRanges') === true;
         const collectPayload = Reflect.get(data, 'collectPayload') === true;
         const allowDirectSubPort = Reflect.get(data, 'allowDirectSubPort') === true;
-        void (async () => {
+        const runQueuedUnit = async () => {
+            if (shuttingDown) { return; }
             try {
                 /** @type {Array<Blob|Uint8Array>} */
                 const collectedRaw = [];
@@ -224,7 +228,8 @@ function handleValidateSlicePool(port) {
                     message: error instanceof Error ? error.message : String(error),
                 });
             }
-        })();
+        };
+        unitQueue = unitQueue.then(runQueuedUnit, runQueuedUnit);
     });
     port.start?.();
     port.postMessage({type: 'pool-ready'});

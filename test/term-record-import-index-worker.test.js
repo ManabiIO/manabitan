@@ -893,6 +893,37 @@ describe('production import index worker', () => {
             const shortDrain = /** @type {Record<string, unknown>} */ (await shortDrainPromise);
             expect(shortDrain.error).toBeDefined();
             await send({id: 13, writerId: 4, action: 'abort'});
+
+            // abortSubPorts unblocks drainDirectWrites when the coordinator exits abnormally.
+            const fileF = fixture();
+            const primary3 = new globalThis.MessageChannel();
+            const sub3 = new globalThis.MessageChannel();
+            await send({id: 14, writerId: 5, action: 'open', fileHandle: makeHandle(fileF.filePath)});
+            await send({id: 15, writerId: 5, action: 'attachDirectWritePort', port: primary3.port1, minOffset: 0, maxEnd: 32});
+            primary3.port2.postMessage({type: 'attach-sub-port', port: sub3.port1, subPortId: 99}, [sub3.port1]);
+            const abortSubDrainPromise = send({id: 16, writerId: 5, action: 'drainDirectWrites', expectedCount: 1});
+            primary3.port2.postMessage({type: 'direct-write-end', count: 0, abortSubPorts: true});
+            primary3.port2.close();
+            sub3.port2.close();
+            const abortSubDrain = /** @type {{error?: {message?: string}}} */ (await abortSubDrainPromise);
+            expect(abortSubDrain.error?.message).toContain('ended before all expected ranges arrived');
+            await send({id: 17, writerId: 5, action: 'abort'});
+
+            // detach-sub-port unblocks drainDirectWrites when a helper aborts before sending direct-sub-port-end.
+            const fileG = fixture();
+            const primary4 = new globalThis.MessageChannel();
+            const sub4 = new globalThis.MessageChannel();
+            await send({id: 18, writerId: 6, action: 'open', fileHandle: makeHandle(fileG.filePath)});
+            await send({id: 19, writerId: 6, action: 'attachDirectWritePort', port: primary4.port1, minOffset: 0, maxEnd: 32});
+            primary4.port2.postMessage({type: 'attach-sub-port', port: sub4.port1, subPortId: 7}, [sub4.port1]);
+            const detachOnlyDrainPromise = send({id: 20, writerId: 6, action: 'drainDirectWrites', expectedCount: 1});
+            primary4.port2.postMessage({type: 'detach-sub-port', subPortId: 7});
+            primary4.port2.postMessage({type: 'direct-write-end', count: 0});
+            primary4.port2.close();
+            sub4.port2.close();
+            const detachOnlyDrain = /** @type {{error?: {message?: string}}} */ (await detachOnlyDrainPromise);
+            expect(detachOnlyDrain.error?.message).toContain('ended before all expected ranges arrived');
+            await send({id: 21, writerId: 6, action: 'abort'});
         } finally {
             Reflect.set(globalThis, 'self', originalSelf);
             vi.resetModules();
