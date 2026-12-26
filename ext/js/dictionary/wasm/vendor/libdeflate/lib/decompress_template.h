@@ -592,22 +592,125 @@ have_decode_tables:
 			wasm_v128_store(dst, wasm_v128_load(src));
 			if (unlikely(dst + 16 < out_next)) {
 				wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
-				store_word_unaligned(load_word_unaligned(src + 32), dst + 32);
-				src += 40;
-				dst += 40;
+				src += 32;
+				dst += 32;
 				while (dst < out_next) {
 					wasm_v128_store(dst, wasm_v128_load(src));
 					wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
-					store_word_unaligned(load_word_unaligned(src + 32), dst + 32);
-					src += 40;
-					dst += 40;
+					src += 32;
+					dst += 32;
 				}
 			} else {
 				src += 16;
 				dst += 16;
 			}
-		} else
-#endif
+		} else if (offset == 1) {
+			const v128_t v = wasm_i8x16_splat((int8_t)src[0]);
+
+			wasm_v128_store(dst, v);
+			if (unlikely(dst + 16 < out_next)) {
+				wasm_v128_store(dst + 16, v);
+				dst += 32;
+				while (dst < out_next) {
+					wasm_v128_store(dst, v);
+					wasm_v128_store(dst + 16, v);
+					dst += 32;
+				}
+			} else {
+				dst += 16;
+			}
+		} else if (offset == 2) {
+			u16 pat;
+			v128_t v;
+
+			memcpy(&pat, src, sizeof(pat));
+			v = wasm_i16x8_splat((int16_t)pat);
+			wasm_v128_store(dst, v);
+			if (unlikely(dst + 16 < out_next)) {
+				wasm_v128_store(dst + 16, v);
+				dst += 32;
+				while (dst < out_next) {
+					wasm_v128_store(dst, v);
+					wasm_v128_store(dst + 16, v);
+					dst += 32;
+				}
+			} else {
+				dst += 16;
+			}
+		} else if (offset == 4) {
+			u32 pat;
+			v128_t v;
+
+			memcpy(&pat, src, sizeof(pat));
+			v = wasm_i32x4_splat((int32_t)pat);
+			wasm_v128_store(dst, v);
+			if (unlikely(dst + 16 < out_next)) {
+				wasm_v128_store(dst + 16, v);
+				dst += 32;
+				while (dst < out_next) {
+					wasm_v128_store(dst, v);
+					wasm_v128_store(dst + 16, v);
+					dst += 32;
+				}
+			} else {
+				dst += 16;
+			}
+		} else if (offset == 8) {
+			const v128_t v = wasm_i64x2_splat((int64_t)load_word_unaligned(src));
+
+			wasm_v128_store(dst, v);
+			if (unlikely(dst + 16 < out_next)) {
+				wasm_v128_store(dst + 16, v);
+				dst += 32;
+				while (dst < out_next) {
+					wasm_v128_store(dst, v);
+					wasm_v128_store(dst + 16, v);
+					dst += 32;
+				}
+			} else {
+				dst += 16;
+			}
+		} else if (offset >= 9) {
+			/* offset in [9, 15]: write 16 bytes with exact offset-period, then overlap-safe v128 step by offset */
+			u8 *base = dst;
+
+			store_word_unaligned(load_word_unaligned(src), dst);
+			store_word_unaligned(load_word_unaligned(src + 8), dst + 8);
+			dst += offset;
+			if (unlikely(dst < out_next)) {
+				src = base;
+				do {
+					wasm_v128_store(dst, wasm_v128_load(src));
+					src += offset;
+					dst += offset;
+				} while (dst < out_next);
+			}
+		} else {
+			/* offset in {3, 5, 6, 7}: double until filled >= 16 (multiple of offset), max overrun <= 25 <= 39 */
+			size_t filled = offset;
+			u8 *base = dst;
+
+			do {
+				dst[0] = src[0];
+				dst++;
+				src++;
+			} while (--filled != 0);
+			filled = offset;
+			while (filled < 16) {
+				size_t k;
+				for (k = 0; k < filled; k++)
+					base[filled + k] = base[k];
+				filled <<= 1;
+			}
+			src = base;
+			dst = base + filled;
+			while (dst < out_next) {
+				wasm_v128_store(dst, wasm_v128_load(src));
+				src += 16;
+				dst += 16;
+			}
+		}
+#else
 		if (UNALIGNED_ACCESS_IS_FAST && offset >= WORDBYTES) {
 			store_word_unaligned(load_word_unaligned(src), dst);
 			src += WORDBYTES;
@@ -706,6 +809,7 @@ have_decode_tables:
 				*dst++ = *src++;
 			} while (dst < out_next);
 		}
+#endif
 	} while (in_next < in_fastloop_end && out_next < out_fastloop_end);
 
 	/*

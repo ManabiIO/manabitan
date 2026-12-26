@@ -311,6 +311,36 @@ static __attribute__((noinline)) void crc32_simd_step32(
     st[4] = b0; st[5] = b1; st[6] = b2; st[7] = b3;
 }
 
+static uint32_t crc32_simd_fold_long(
+    uint32_t crc, const uint8_t* chunk, uint32_t lane_len
+) {
+    const v128_t ff = wasm_i8x16_splat((int8_t)0xff);
+    v128_t st[8] = {ff, ff, ff, ff, ff, ff, ff, ff};
+    const uint8_t* pa = chunk;
+    const uint8_t* pb = chunk + 16u * lane_len;
+    for (uint32_t off = 0u; off < lane_len; off += 64u) {
+        crc32_simd_transpose16(pa + off, lane_len, 4u, crc32_simd_tile_a);
+        crc32_simd_transpose16(pb + off, lane_len, 4u, crc32_simd_tile_b);
+        crc32_simd_step32(st, crc32_simd_tile_a, crc32_simd_tile_b, 64u);
+    }
+    Crc32Shift shift;
+    crc32_prepare_shift(&shift, lane_len);
+    uint8_t out[8][16];
+    for (uint32_t i = 0u; i < 8u; ++i) { wasm_v128_store(out[i], st[i]); }
+    for (uint32_t g = 0u; g < 2u; ++g) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t lane_crc = ~(
+                (uint32_t)out[g * 4u][j] |
+                ((uint32_t)out[g * 4u + 1u][j] << 8u) |
+                ((uint32_t)out[g * 4u + 2u][j] << 16u) |
+                ((uint32_t)out[g * 4u + 3u][j] << 24u)
+            );
+            crc = crc32_shift(&shift, crc) ^ lane_crc;
+        }
+    }
+    return crc;
+}
+
 static uint32_t crc32_simd_fold_chunk(
     uint32_t crc, const uint8_t* chunk, uint32_t lane_len, const Crc32Shift* shift
 ) {
@@ -400,6 +430,15 @@ static uint32_t crc32_update_bytes(uint32_t crc, const uint8_t* data, uint32_t l
 #if defined(__wasm_simd128__)
     if (length >= 1024u) {
         crc32_ensure_simd_tables();
+        if (length >= 65536u) {
+            uint32_t lane_len = (length / 32u) & ~63u;
+            /* Avoid power-of-2 / 256B-aligned row strides that alias L1D sets. */
+            if (lane_len > 64u && (lane_len & 255u) == 0u) { lane_len -= 64u; }
+            if (lane_len >= 1024u) {
+                crc = crc32_simd_fold_long(crc, data, lane_len);
+                pos = lane_len * 32u;
+            }
+        }
         while (length - pos >= 32768u) {
             crc = crc32_simd_fold_chunk(crc, data + pos, 1024u, &crc32_shift_1024);
             pos += 32768u;
@@ -877,11 +916,11 @@ typedef struct {
 
 /* Both source verifiers combine nonempty glossary spans with the same
  * polynomial. Only lengths participate in this instance-local cache. */
-static Crc32Shift source_crc_shifts[512];
+static Crc32Shift source_crc_shifts[64];
 
 static Crc32Shift* source_crc_shift_for_length(Crc32Shift* previous, uint32_t length) {
     if (previous->length == length) { return previous; }
-    Crc32Shift* slot = &source_crc_shifts[length & 511u];
+    Crc32Shift* slot = &source_crc_shifts[length & 63u];
     if (slot->length != length) { crc32_prepare_shift(slot, length); }
     return slot;
 }
@@ -1022,6 +1061,76 @@ static void source_crc_add_row(
     state->cursor = start + length;
     /* Read a distance-window witness before replacing the same modulo slot. */
     state->ring[index % SOURCE_CRC_RING_SIZE] = (SourceCrcRingEntry){index, length, glossary_crc};
+}
+
+/* Compute deferred bank CRCs after the hot parse loop finishes so witness
+ * lookups and shift-table probes never thrash L1D during JSON parsing.
+ * When no witnesses occurred, hash each bank contiguously with SIMD128.
+ * Never mutates witnesses[] (required for receipt-mode contract). */
+static __attribute__((noinline)) int source_crc_compute_post_parse(
+    const uint8_t* src, uint32_t length,
+    const uint32_t* spans, uint32_t bank_count, uint32_t* results,
+    const TermRowMeta* rows, const uint32_t* witnesses, uint32_t row_count,
+    uint32_t total_witness_hits,
+    uint32_t* out_reused_bytes, uint32_t* out_reused_glossaries
+) {
+    if (spans == 0 || bank_count == 0u || results == 0 || row_count == 0u) { return 0; }
+    if (total_witness_hits == 0u) {
+        uint32_t end = 0u;
+        for (uint32_t bank = 0u; bank < bank_count; ++bank) {
+            const uint32_t start = spans[bank * 2u];
+            const uint32_t size = spans[bank * 2u + 1u];
+            if (start != end || start > length || size > length - start) { return 0; }
+            results[bank * 3u] = start;
+            results[bank * 3u + 1u] = size;
+            end = start + size;
+        }
+        if (end != length) { return 0; }
+        for (uint32_t bank = 0u; bank < bank_count; ++bank) {
+            results[bank * 3u + 2u] = crc32_bytes(src + results[bank * 3u], results[bank * 3u + 1u]);
+        }
+        *out_reused_bytes = 0u;
+        *out_reused_glossaries = 0u;
+        return 1;
+    }
+    SourceCrcAccumulator state;
+    source_crc_begin(&state, src, length, spans, bank_count, results);
+    if (state.active == 0u) { return 0; }
+    uint32_t prev_end = 0u;
+    uint32_t check_bank = 0u;
+    uint32_t check_bank_end = results[1];
+    for (uint32_t r = 0u; r < row_count; ++r) {
+        const uint32_t start = rows[r].glossary_start;
+        const uint32_t glen = rows[r].glossary_length;
+        while (check_bank < bank_count && start >= check_bank_end) {
+            ++check_bank;
+            if (check_bank < bank_count) {
+                check_bank_end = results[check_bank * 3u] + results[check_bank * 3u + 1u];
+            }
+        }
+        if (check_bank == bank_count || start < prev_end || glen == 0u || glen > check_bank_end - start) {
+            return 0;
+        }
+        prev_end = start + glen;
+        const uint32_t witness = witnesses[r];
+        if (witness == 0xffffffffu) {
+            int referenced = 0;
+            const uint32_t limit = row_count - r - 1u < SOURCE_CRC_RING_SIZE ? row_count : r + 1u + SOURCE_CRC_RING_SIZE;
+            for (uint32_t k = r + 1u; k < limit; ++k) {
+                if (witnesses[k] == r) {
+                    referenced = 1;
+                    break;
+                }
+            }
+            if (!referenced) { continue; }
+        }
+        source_crc_add_row(&state, &rows[r], r, witness);
+        if (state.active == 0u) { return 0; }
+    }
+    while (state.bank < state.bank_count) { source_crc_finish_bank(&state); }
+    *out_reused_bytes = state.reused_bytes;
+    *out_reused_glossaries = state.reused_glossaries;
+    return 1;
 }
 
 #if defined(TERM_BANK_CRC_TEST)
@@ -1378,16 +1487,9 @@ static int is_hex_digit(uint8_t value) {
         (value >= 'A' && value <= 'F');
 }
 
-static __attribute__((always_inline)) inline int parse_string_span_with_escape(
-    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, uint32_t* out_has_escape
+static __attribute__((noinline)) int parse_string_span_slow(
+    const uint8_t* src, uint32_t len, uint32_t i, uint32_t* out_end, uint32_t* out_has_escape
 ) {
-    if (start >= len || src[start] != '"') { return 0; }
-    uint32_t i = start + 1u;
-    if (i < len && src[i] == '"') {
-        *out_end = i + 1u;
-        if (out_has_escape != 0) { *out_has_escape = 0u; }
-        return 1;
-    }
     uint32_t has_escape = 0u;
 #if defined(__wasm_simd128__)
     const v128_t v_quote = wasm_i8x16_splat('"');
@@ -1403,14 +1505,8 @@ static __attribute__((always_inline)) inline int parse_string_span_with_escape(
                 wasm_u8x16_lt(chunk, v_space)
             );
             if (wasm_v128_any_true(special)) {
-                const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(special);
-                i += (uint32_t)__builtin_ctz(mask);
-                if (src[i] == '"') {
-                    *out_end = i + 1u;
-                    if (out_has_escape != 0) { *out_has_escape = has_escape; }
-                    return 1;
-                }
-                goto handle_special;
+                i += (uint32_t)__builtin_ctz((uint32_t)wasm_i8x16_bitmask(special));
+                break;
             }
             i += 16u;
         }
@@ -1423,17 +1519,12 @@ static __attribute__((always_inline)) inline int parse_string_span_with_escape(
                 has_zero_byte64(word ^ UINT64_C(0x5c5c5c5c5c5c5c5c)) |
                 has_control_byte64(word);
             if (special != 0u) {
-                // On little-endian WASM the first marked byte is exact, even
-                // when subtraction borrows mark a later byte spuriously.
                 i += (uint32_t)__builtin_ctzll(special) / 8u;
                 break;
             }
             i += 8u;
         }
         if (i >= len) { break; }
-#if defined(__wasm_simd128__)
-    handle_special:;
-#endif
         uint8_t c = src[i];
         if (c == '"') {
             *out_end = i + 1u;
@@ -1464,6 +1555,42 @@ static __attribute__((always_inline)) inline int parse_string_span_with_escape(
         ++i;
     }
     return 0;
+}
+
+static __attribute__((always_inline)) inline int parse_string_span_with_escape(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end, uint32_t* out_has_escape
+) {
+    if (start >= len || src[start] != '"') { return 0; }
+    uint32_t i = start + 1u;
+    if (i < len && src[i] == '"') {
+        *out_end = i + 1u;
+        if (out_has_escape != 0) { *out_has_escape = 0u; }
+        return 1;
+    }
+#if defined(__wasm_simd128__)
+    const v128_t v_quote = wasm_i8x16_splat('"');
+    const v128_t v_backslash = wasm_i8x16_splat('\\');
+    const v128_t v_space = wasm_i8x16_splat(0x20);
+    while (i + 16u <= len) {
+        const v128_t chunk = wasm_v128_load(src + i);
+        const v128_t special = wasm_v128_or(
+            wasm_v128_or(wasm_i8x16_eq(chunk, v_quote), wasm_i8x16_eq(chunk, v_backslash)),
+            wasm_u8x16_lt(chunk, v_space)
+        );
+        if (wasm_v128_any_true(special)) {
+            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(special);
+            i += (uint32_t)__builtin_ctz(mask);
+            if (src[i] == '"') {
+                *out_end = i + 1u;
+                if (out_has_escape != 0) { *out_has_escape = 0u; }
+                return 1;
+            }
+            return parse_string_span_slow(src, len, i, out_end, out_has_escape);
+        }
+        i += 16u;
+    }
+#endif
+    return parse_string_span_slow(src, len, i, out_end, out_has_escape);
 }
 
 static __attribute__((always_inline)) inline int parse_string_span(const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end) {
@@ -2417,6 +2544,74 @@ static int try_consume_spaced_styled_leaf(
     if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
     *out_end = ce + 1u;
     return 1;
+}
+
+static int try_consume_compact_img_object(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_end,
+    uint32_t* out_path_start,
+    uint32_t* out_path_len
+) {
+    static const char img_path_open[] = "{\"tag\":\"img\",\"path\":";
+    uint32_t p = start;
+    if (!consume_glossary_literal(src, len, &p, img_path_open, sizeof(img_path_open) - 1u)) {
+        return 0;
+    }
+    if (p >= len || src[p] != '"') { return 0; }
+    const uint32_t path_start = p;
+    uint32_t path_end = 0u;
+    if (!parse_string_span(src, len, path_start, &path_end)) { return 0; }
+    p = path_end;
+    for (uint32_t attr = 0u; attr < 16u; ++attr) {
+        if (p >= len) { return 0; }
+        if (src[p] == '}') {
+            if (out_path_start != 0) { *out_path_start = path_start; }
+            if (out_path_len != 0) { *out_path_len = path_end - path_start; }
+            *out_end = p + 1u;
+            return 1;
+        }
+        if (p + 1u >= len || src[p] != ',' || src[p + 1u] != '"') {
+            return 0;
+        }
+        const uint32_t kp = p + 1u;
+        uint32_t ke = 0u;
+        if (!parse_string_span(src, len, kp, &ke)) { return 0; }
+        const uint32_t klen = ke - kp;
+        const uint8_t kf = src[kp + 1u];
+        if (
+            kf == '\\' ||
+            (klen == 5u && kf == 't') ||
+            (klen == 6u && (kf == 'p' || kf == 't')) ||
+            (klen == 9u && kf == 'c')
+        ) {
+            return 0;
+        }
+        if (ke >= len || src[ke] != ':') { return 0; }
+        uint32_t vp = ke + 1u;
+        if (vp >= len) { return 0; }
+        const uint8_t vc = src[vp];
+        if (vc == '"') {
+            if (!parse_string_span(src, len, vp, &p)) { return 0; }
+        } else if (vc == 'f') {
+            if (!consume_glossary_literal(src, len, &vp, "false", 5u)) { return 0; }
+            p = vp;
+        } else if (vc == 't') {
+            if (!consume_glossary_literal(src, len, &vp, "true", 4u)) { return 0; }
+            p = vp;
+        } else if (vc == 'n') {
+            if (!consume_glossary_literal(src, len, &vp, "null", 4u)) { return 0; }
+            p = vp;
+        } else if (vc >= '1' && vc <= '9') {
+            while (vp < len && src[vp] >= '0' && src[vp] <= '9') { ++vp; }
+            if (vp >= len || (src[vp] != ',' && src[vp] != '}')) { return 0; }
+            p = vp;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
 }
 
 static int try_consume_spaced_img_object(
@@ -3502,22 +3697,80 @@ static int project_glossary_image_value(
         role == MEDIA_STRUCTURED_CONTENT &&
         start + 12u < len &&
         src[start + 1u] == '"' &&
-        src[start + 2u] == 't' &&
-        src[start + 7u] == ' '
+        src[start + 2u] == 't'
     ) {
-        const uint8_t tag_ch = src[start + 9u];
-        if ((tag_ch == 'd' || tag_ch == 's') && depth + 2u <= MAX_JSON_NESTING) {
-            uint32_t leaf_end = 0u;
-            if (try_consume_spaced_styled_leaf(src, len, start, &leaf_end, 0)) {
-                *out = (GlossaryImagePath){0u, 0u, 0u};
-                *out_end = leaf_end;
-                return 1;
+        if (src[start + 7u] == ' ') {
+            const uint8_t tag_ch = src[start + 9u];
+            if ((tag_ch == 'd' || tag_ch == 's') && depth + 2u <= MAX_JSON_NESTING) {
+                uint32_t leaf_end = 0u;
+                if (
+                    try_consume_spaced_styled_leaf(src, len, start, &leaf_end, 0) ||
+                    (tag_ch == 's' && try_consume_spaced_leaf_span(src, len, start, &leaf_end, 0))
+                ) {
+                    *out = (GlossaryImagePath){0u, 0u, 0u};
+                    *out_end = leaf_end;
+                    return 1;
+                }
+            } else if (tag_ch == 'r' && depth + 2u <= MAX_JSON_NESTING) {
+                uint32_t ruby_end = 0u;
+                if (try_consume_spaced_ruby(src, len, start, &ruby_end, 0)) {
+                    *out = (GlossaryImagePath){0u, 0u, 0u};
+                    *out_end = ruby_end;
+                    return 1;
+                }
+            } else if (tag_ch == 'l') {
+                static const char spaced_li_open[] = "{\"tag\": \"li\", \"content\": ";
+                uint32_t p = start;
+                if (consume_glossary_literal(src, len, &p, spaced_li_open, sizeof(spaced_li_open) - 1u) &&
+                    p < len && src[p] == '"') {
+                    uint32_t s_end = 0u;
+                    if (parse_string_span(src, len, p, &s_end) && s_end < len && src[s_end] == '}') {
+                        *out = (GlossaryImagePath){0u, 0u, 0u};
+                        *out_end = s_end + 1u;
+                        return 1;
+                    }
+                }
+            } else if (tag_ch == 'i' && depth + 1u <= MAX_JSON_NESTING) {
+                uint32_t img_end = 0u;
+                uint32_t path_start = 0u;
+                uint32_t path_len = 0u;
+                if (try_consume_spaced_img_object(src, len, start, &img_end, 0, &path_start, &path_len)) {
+                    *out = (GlossaryImagePath){1u, path_start, path_len};
+                    *out_end = img_end;
+                    return 1;
+                }
             }
-        } else if (tag_ch == 'i' && depth + 1u <= MAX_JSON_NESTING) {
+            if ((tag_ch == 'd' || tag_ch == 'u') && depth + 1u <= MAX_JSON_NESTING) {
+                uint32_t value_start = 0u;
+                if (try_consume_spaced_div_or_ul_prefix(src, len, start, &value_start, 0)) {
+                    uint32_t value_end = 0u;
+                    GlossaryImagePath child = {0u, 0u, 0u};
+                    uint32_t child_unsafe = 0u;
+                    if (value_start < len && src[value_start] == '"') {
+                        if (parse_string_span(src, len, value_start, &value_end) &&
+                            value_end < len && src[value_end] == '}') {
+                            *out = (GlossaryImagePath){0u, 0u, 0u};
+                            *out_end = value_end + 1u;
+                            return 1;
+                        }
+                    } else if (
+                        project_glossary_image_value(src, len, value_start, MEDIA_STRUCTURED_CONTENT,
+                            depth + 1u, &value_end, &child, has_unsafe != 0 ? &child_unsafe : 0) &&
+                        value_end < len && src[value_end] == '}'
+                    ) {
+                        if (has_unsafe != 0 && child_unsafe != 0u) { *has_unsafe = 1u; }
+                        *out = child;
+                        *out_end = value_end + 1u;
+                        return 1;
+                    }
+                    /* Fall through to the general object parser for trailing whitespace or extra keys. */
+                }
+            }
+        } else if (src[start + 7u] == '"' && src[start + 8u] == 'i' && depth + 1u <= MAX_JSON_NESTING) {
             uint32_t img_end = 0u;
             uint32_t path_start = 0u;
             uint32_t path_len = 0u;
-            if (try_consume_spaced_img_object(src, len, start, &img_end, 0, &path_start, &path_len)) {
+            if (try_consume_compact_img_object(src, len, start, &img_end, &path_start, &path_len)) {
                 *out = (GlossaryImagePath){1u, path_start, path_len};
                 *out_end = img_end;
                 return 1;
@@ -8211,18 +8464,19 @@ static void term_lookup_u64_radix_sort(uint64_t* arr, uint32_t lo, uint32_t hi, 
     }
     uint32_t counts[256];
     memset(counts, 0, sizeof(counts));
+    uint32_t min_b = 255u;
+    uint32_t max_b = 0u;
     for (uint32_t i = lo; i < hi; ++i) {
-        ++counts[(uint32_t)((arr[i] >> shift) & 0xffu)];
+        const uint32_t b = (uint32_t)((arr[i] >> shift) & 0xffu);
+        ++counts[b];
+        if (b < min_b) { min_b = b; }
+        if (b > max_b) { max_b = b; }
     }
-    uint32_t non_empty = 0u;
-    for (uint32_t b = 0u; b < 256u; ++b) {
-        if (counts[b] > 0u) { ++non_empty; }
-    }
-    if (non_empty > 1u) {
+    if (min_b != max_b) {
         if (scratch != 0 && scratch_cap >= len) {
             uint32_t dst_pos[256];
             uint32_t out_pos = 0u;
-            for (uint32_t b = 0u; b < 256u; ++b) {
+            for (uint32_t b = min_b; b <= max_b; ++b) {
                 dst_pos[b] = out_pos;
                 out_pos += counts[b];
             }
@@ -8232,24 +8486,27 @@ static void term_lookup_u64_radix_sort(uint64_t* arr, uint32_t lo, uint32_t hi, 
             }
             if (shift > 16u) {
                 uint32_t start = lo;
-                for (uint32_t b = 0u; b < 256u; ++b) {
+                for (uint32_t b = min_b; b <= max_b; ++b) {
                     const uint32_t c = counts[b];
                     if (c >= 128u) {
                         const uint32_t s_lo = start - lo;
                         uint32_t sub_counts[256] = {0};
                         const uint32_t next_shift = shift - 8u;
+                        uint32_t smin = 255u;
+                        uint32_t smax = 0u;
                         for (uint32_t i = s_lo; i < s_lo + c; ++i) {
-                            ++sub_counts[(uint32_t)((scratch[i] >> next_shift) & 0xffu)];
+                            const uint32_t sb = (uint32_t)((scratch[i] >> next_shift) & 0xffu);
+                            ++sub_counts[sb];
+                            if (sb < smin) { smin = sb; }
+                            if (sb > smax) { smax = sb; }
                         }
-                        uint32_t sub_pos[256];
-                        uint32_t sp = start;
-                        uint32_t sub_non_empty = 0u;
-                        for (uint32_t sb = 0u; sb < 256u; ++sb) {
-                            sub_pos[sb] = sp;
-                            sp += sub_counts[sb];
-                            if (sub_counts[sb] > 0u) { ++sub_non_empty; }
-                        }
-                        if (sub_non_empty > 1u) {
+                        if (smin != smax) {
+                            uint32_t sub_pos[256];
+                            uint32_t sp = start;
+                            for (uint32_t sb = smin; sb <= smax; ++sb) {
+                                sub_pos[sb] = sp;
+                                sp += sub_counts[sb];
+                            }
                             for (uint32_t i = s_lo; i < s_lo + c; ++i) {
                                 const uint64_t v = scratch[i];
                                 arr[sub_pos[(uint32_t)((v >> next_shift) & 0xffu)]++] = v;
@@ -8258,7 +8515,7 @@ static void term_lookup_u64_radix_sort(uint64_t* arr, uint32_t lo, uint32_t hi, 
                             __builtin_memcpy(arr + start, scratch + s_lo, (unsigned long)c * sizeof(uint64_t));
                         }
                         uint32_t sub_start = start;
-                        for (uint32_t sb = 0u; sb < 256u; ++sb) {
+                        for (uint32_t sb = smin; sb <= smax; ++sb) {
                             const uint32_t sc = sub_counts[sb];
                             if (sc > 1u) {
                                 if (sc <= 16u) {
@@ -8294,12 +8551,12 @@ static void term_lookup_u64_radix_sort(uint64_t* arr, uint32_t lo, uint32_t hi, 
             uint32_t next[256];
             uint32_t ends[256];
             uint32_t pos = lo;
-            for (uint32_t b = 0u; b < 256u; ++b) {
+            for (uint32_t b = min_b; b <= max_b; ++b) {
                 next[b] = pos;
                 pos += counts[b];
                 ends[b] = pos;
             }
-            for (uint32_t b = 0u; b < 256u; ++b) {
+            for (uint32_t b = min_b; b <= max_b; ++b) {
                 while (next[b] < ends[b]) {
                     uint64_t val = arr[next[b]];
                     uint32_t dst_b = (uint32_t)((val >> shift) & 0xffu);
@@ -8316,7 +8573,7 @@ static void term_lookup_u64_radix_sort(uint64_t* arr, uint32_t lo, uint32_t hi, 
         }
     }
     uint32_t start = lo;
-    for (uint32_t b = 0u; b < 256u; ++b) {
+    for (uint32_t b = min_b; b <= max_b; ++b) {
         const uint32_t c = counts[b];
         if (c > 1u) {
             if (c <= 16u) {
@@ -8369,7 +8626,7 @@ static void term_lookup_sort_packed_range(
         } else {
             const int has_zero = (((prefix - 0x010101010101ull) & ~prefix & 0x808080808080ull) != 0ull);
             const uint32_t next_offset = has_zero ? offset : (offset + 6u);
-            if (!has_zero && run_len > 16u && next_offset < 96u) {
+            if (!has_zero && run_len > 64u && next_offset < 96u) {
                 for (uint32_t k = i; k < j; ++k) {
                     const uint32_t key_id = (uint32_t)(packed[k] & 0xffffu);
                     packed[k] = term_lookup_pack_prefix6(strings, string_offsets, string_lengths, key_id, next_offset);
@@ -8443,7 +8700,7 @@ int32_t prepare_sorted_fc_term_lookup_keys(
         row_count < TERM_LOOKUP_MIN_V9_OMIT_DERIVED_ROWS || row_count >= TERM_LOOKUP_U16_NULL ||
         key_count < 64u || key_count >= TERM_LOOKUP_U16_NULL ||
         strings_length < TERM_LOOKUP_MIN_V9_LZ4_KEY_BYTES ||
-        bucket_target_bytes < 1024u || bucket_target_bytes > 262144u ||
+        bucket_target_bytes < 1024u || bucket_target_bytes > 524288u ||
         sequence_slots_count < row_count ||
         (sequence_slots_count & (sequence_slots_count - 1u)) != 0u
     ) {
@@ -8640,7 +8897,7 @@ int32_t prepare_sorted_fc_term_lookup_keys(
             const uint32_t prospective_entry_bytes = 1u + prospective_varint + prospective_suffix;
             if (
                 cur_bucket_fc_bytes + prospective_entry_bytes > bucket_target_bytes ||
-                cur_bucket_fc_bytes + prospective_entry_bytes > 262144u
+                cur_bucket_fc_bytes + prospective_entry_bytes > 524288u
             ) {
                 start_new_bucket = 1;
             }
@@ -8657,7 +8914,7 @@ int32_t prepare_sorted_fc_term_lookup_keys(
         const uint32_t suffix_len = cur_len - shared;
         const uint32_t varint_bytes = suffix_len < 128u ? 1u : (suffix_len < 16384u ? 2u : 3u);
         const uint32_t entry_bytes = 1u + varint_bytes + suffix_len;
-        if (entry_bytes > fc_capacity - fc_pos || cur_bucket_fc_bytes + entry_bytes > 262144u) {
+        if (entry_bytes > fc_capacity - fc_pos || cur_bucket_fc_bytes + entry_bytes > 524288u) {
             return -4;
         }
         fc_out[fc_pos++] = (uint8_t)shared;
@@ -8983,12 +9240,12 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
 
     TermBankCursor source = {src, (const uint32_t*)(uintptr_t)bank_spans_ptr,
         json_len, bank_count == 0u ? 1u : bank_count, 0u, 0u, 0u};
-    SourceCrcAccumulator source_crc;
-    source_crc.active = 0u;
-    if (glossary_witnesses_ptr != 0u && source_crc_signatures_ptr != 0u) {
-        source_crc_begin(&source_crc, src, json_len, source.spans, bank_count,
-            (uint32_t*)(uintptr_t)source_crc_results_ptr);
-    }
+    const int defer_source_crc = (
+        glossary_witnesses_ptr != 0u &&
+        source_crc_signatures_ptr != 0u &&
+        source_crc_results_ptr != 0u
+    );
+    uint32_t total_witness_hits = 0u;
     int status = next_term_bank(&source);
     while (status > 0) {
         if (row_count >= metas_capacity) {
@@ -9031,8 +9288,10 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             return -1;
         }
         if (glossary_witnesses != 0) { glossary_witnesses[row_count] = glossary_witness; }
-        if (source_crc.active != 0u) { source_crc_add_row(&source_crc, &rows[row_count], row_count, glossary_witness); }
-        if (glossary_witness != 0xffffffffu && experiment_stats != 0) { ++experiment_stats[1]; }
+        if (glossary_witness != 0xffffffffu) {
+            ++total_witness_hits;
+            if (experiment_stats != 0) { ++experiment_stats[1]; }
+        }
         if (validated_glossary_reuse_enabled && row_count > 0u) {
             if (glossary_witness != 0xffffffffu) {
                 glossary_reuse_probe_budget = VALIDATED_GLOSSARY_REUSE_PROBE_BUDGET;
@@ -9340,16 +9599,24 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     if (media_hint_present_ptr != 0u) {
         *(uint32_t*)(uintptr_t)media_hint_present_ptr = media_hint_present;
     }
-    if (source_crc.active != 0u && row_count != 0u) {
-        while (source_crc.bank < source_crc.bank_count) { source_crc_finish_bank(&source_crc); }
-        source_crc_receipt = (SourceCrcReceipt){
-            source_crc_epoch, json_ptr, json_len, bank_spans_ptr, bank_count,
-            source_crc_signatures_ptr, metas_ptr, row_count, glossary_witnesses_ptr,
-            source_crc_results_ptr, source_crc.reused_bytes, source_crc.reused_glossaries
-        };
-        /* Publish last: partial parsing, output traps, and tail failures must
-         * leave the ordinary full-source verifier available. */
-        source_crc_receipt_ready = 1u;
+    if (defer_source_crc && row_count != 0u) {
+        uint32_t reused_bytes = 0u;
+        uint32_t reused_glossaries = 0u;
+        if (source_crc_compute_post_parse(
+            src, json_len, source.spans, bank_count,
+            (uint32_t*)(uintptr_t)source_crc_results_ptr,
+            rows, glossary_witnesses, row_count, total_witness_hits,
+            &reused_bytes, &reused_glossaries
+        )) {
+            source_crc_receipt = (SourceCrcReceipt){
+                source_crc_epoch, json_ptr, json_len, bank_spans_ptr, bank_count,
+                source_crc_signatures_ptr, metas_ptr, row_count, glossary_witnesses_ptr,
+                source_crc_results_ptr, reused_bytes, reused_glossaries
+            };
+            /* Publish last: partial parsing, output traps, and tail failures must
+             * leave the ordinary full-source verifier available. */
+            source_crc_receipt_ready = 1u;
+        }
     }
     return (int32_t)cursor;
 }

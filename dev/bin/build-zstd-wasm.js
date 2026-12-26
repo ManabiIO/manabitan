@@ -351,7 +351,33 @@ function patchZstdSourceForWasmSimd(filePath) {
         'ZSTD_decodeSequence_fse',
     );
 
-    // 5. huf_compress.c: 64-bit HUF_CStream_t with unchanged 32-bit HUF_CElt.
+    // 5. huf.h + huf_compress.c: 64-bit HUF_CStream_t and 64-bit HUF_CElt on wasm32
+    // so HUF_addBits uses pre-shifted codewords directly with kFast = 1.
+    replaceOnce(
+        'typedef size_t HUF_CElt;   /* consider it an incomplete type */',
+        '#if defined(__wasm__)\ntypedef U64 HUF_CElt;   /* consider it an incomplete type */\n#else\ntypedef size_t HUF_CElt;   /* consider it an incomplete type */\n#endif',
+        'HUF_CElt',
+    );
+    replaceOnce(
+        '#define HUF_CTABLE_SIZE(maxSymbolValue)       (HUF_CTABLE_SIZE_ST(maxSymbolValue) * sizeof(size_t))',
+        '#define HUF_CTABLE_SIZE(maxSymbolValue)       (HUF_CTABLE_SIZE_ST(maxSymbolValue) * sizeof(HUF_CElt))',
+        'HUF_CTABLE_SIZE',
+    );
+    replaceOnce(
+        'typedef struct {\n    BYTE tableLog;\n    BYTE maxSymbolValue;\n    BYTE unused[sizeof(size_t) - 2];\n} HUF_CTableHeader;',
+        'typedef struct {\n    BYTE tableLog;\n    BYTE maxSymbolValue;\n    BYTE unused[sizeof(HUF_CElt) - 2];\n} HUF_CTableHeader;',
+        'HUF_CTableHeader',
+    );
+    replaceOnce(
+        'static size_t HUF_getNbBits(HUF_CElt elt)\n{\n    return elt & 0xFF;\n}\n\nstatic size_t HUF_getNbBitsFast(HUF_CElt elt)\n{\n    return elt;\n}\n\nstatic size_t HUF_getValue(HUF_CElt elt)\n{\n    return elt & ~(size_t)0xFF;\n}\n\nstatic size_t HUF_getValueFast(HUF_CElt elt)\n{\n    return elt;\n}\n\nstatic void HUF_setNbBits(HUF_CElt* elt, size_t nbBits)\n{\n    assert(nbBits <= HUF_TABLELOG_ABSOLUTEMAX);\n    *elt = nbBits;\n}\n\nstatic void HUF_setValue(HUF_CElt* elt, size_t value)\n{\n    size_t const nbBits = HUF_getNbBits(*elt);\n    if (nbBits > 0) {\n        assert((value >> nbBits) == 0);\n        *elt |= value << (sizeof(HUF_CElt) * 8 - nbBits);\n    }\n}',
+        'static size_t HUF_getNbBits(HUF_CElt elt)\n{\n    return (size_t)(elt & 0xFF);\n}\n\nstatic size_t HUF_getNbBitsFast(HUF_CElt elt)\n{\n    return (size_t)elt;\n}\n\nstatic HUF_CElt HUF_getValue(HUF_CElt elt)\n{\n    return elt & ~(HUF_CElt)0xFF;\n}\n\nstatic HUF_CElt HUF_getValueFast(HUF_CElt elt)\n{\n    return elt;\n}\n\nstatic void HUF_setNbBits(HUF_CElt* elt, size_t nbBits)\n{\n    assert(nbBits <= HUF_TABLELOG_ABSOLUTEMAX);\n    *elt = nbBits;\n}\n\nstatic void HUF_setValue(HUF_CElt* elt, size_t value)\n{\n    size_t const nbBits = HUF_getNbBits(*elt);\n    if (nbBits > 0) {\n        assert((value >> nbBits) == 0);\n        *elt |= ((HUF_CElt)value) << (sizeof(HUF_CElt) * 8 - nbBits);\n    }\n}',
+        'HUF_CElt_accessors',
+    );
+    replaceOnce(
+        '    HUF_compress_tables_t* const table = (HUF_compress_tables_t*)HUF_alignUpWorkspace(workSpace, &wkspSize, ZSTD_ALIGNOF(size_t));',
+        '    HUF_compress_tables_t* const table = (HUF_compress_tables_t*)HUF_alignUpWorkspace(workSpace, &wkspSize, ZSTD_ALIGNOF(HUF_CElt));',
+        'HUF_compress_internal_align',
+    );
     replaceOnce(
         '#define HUF_BITS_IN_CONTAINER (sizeof(size_t) * 8)',
         '#define HUF_BITS_IN_CONTAINER (sizeof(BitContainerType) * 8)',
@@ -361,11 +387,6 @@ function patchZstdSourceForWasmSimd(filePath) {
         'typedef struct {\n    size_t bitContainer[2];\n    size_t bitPos[2];',
         'typedef struct {\n    BitContainerType bitContainer[2];\n    size_t bitPos[2];',
         'HUF_CStream_t',
-    );
-    replaceOnce(
-        '    bitC->bitContainer[idx] >>= HUF_getNbBits(elt);\n    bitC->bitContainer[idx] |= kFast ? HUF_getValueFast(elt) : HUF_getValue(elt);',
-        '    bitC->bitContainer[idx] >>= HUF_getNbBits(elt);\n#if defined(__wasm__)\n    (void)kFast;\n    bitC->bitContainer[idx] |= ((BitContainerType)HUF_getValue(elt)) << (HUF_BITS_IN_CONTAINER - sizeof(HUF_CElt) * 8);\n#else\n    bitC->bitContainer[idx] |= kFast ? HUF_getValueFast(elt) : HUF_getValue(elt);\n#endif',
-        'HUF_addBits',
     );
     replaceOnce(
         '    size_t const bitContainer = bitC->bitContainer[0] >> (HUF_BITS_IN_CONTAINER - nbBits);\n' +
