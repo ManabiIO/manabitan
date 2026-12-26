@@ -157,16 +157,19 @@ const MRF5_FLAG_REF_RUNS = 4;
 const MRF5_FLAG_OFFSET_RUNS = 8;
 const MRF5_FLAG_U8_LENGTHS = 16;
 const MRF5_FLAG_INLINE_BLOCK_RUNS = 32;
+const MRF5_FLAG_UNIT_LENGTHS = 64;
 const MRF5_VALID_FLAGS_MASK = (
     MRF5_FLAG_UNIFORM_SCORE |
     MRF5_FLAG_U8_SCORE_KEYS |
     MRF5_FLAG_REF_RUNS |
     MRF5_FLAG_OFFSET_RUNS |
     MRF5_FLAG_U8_LENGTHS |
-    MRF5_FLAG_INLINE_BLOCK_RUNS
+    MRF5_FLAG_INLINE_BLOCK_RUNS |
+    MRF5_FLAG_UNIT_LENGTHS
 );
 const MRF5_REF_RUN_MAX_LEN = 32768;
 const MRF5_INLINE_BLOCK_RUN_MAX_LEN = 256;
+const MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN = 65536;
 const MRF5_INLINE_BLOCK_OFFSET_MASK = 0xfffff;
 const MRF5_OFFSET_RUN_MAX_LEN = 0x7fffffff;
 const COMPACT_SCORE_TABLE_RADIUS = 256;
@@ -356,12 +359,14 @@ function getRecordFieldsByteLength(content, offset, count, format) {
         const offsetRuns = (flags & MRF5_FLAG_OFFSET_RUNS) !== 0;
         const u8Lengths = (flags & MRF5_FLAG_U8_LENGTHS) !== 0;
         const inlineBlockRuns = (flags & MRF5_FLAG_INLINE_BLOCK_RUNS) !== 0;
+        const unitLengths = (flags & MRF5_FLAG_UNIT_LENGTHS) !== 0;
         if (
             (uniformScore && u8Scores) ||
             (uniformScore && scoreCount !== 1) ||
             (u8Scores && scoreCount > 256) ||
             refRuns === offsetRuns ||
             (u8Lengths && !offsetRuns) ||
+            (unitLengths && (!offsetRuns || u8Lengths)) ||
             (inlineBlockRuns && !offsetRuns) ||
             (refRuns && (tableCount === 0 || tableCount >= U16_NULL)) ||
             (!refRuns && tableCount !== 0) ||
@@ -370,9 +375,10 @@ function getRecordFieldsByteLength(content, offset, count, format) {
         ) {
             throw new Error('Invalid packed term-record fields flags');
         }
+        const offsetLengthsBytes = unitLengths ? 0 : align4Bytes(u8Lengths ? count : count * 2);
         const bodyBytes = refRuns ?
             (tableCount * 4) + align4Bytes(tableCount * 2) + (runCount * 4) :
-            (runCount * 8) + align4Bytes(u8Lengths ? count : count * 2);
+            (runCount * 8) + offsetLengthsBytes;
         const scoreKeyBytes = uniformScore ? 0 : align4Bytes(u8Scores ? count : count * 2);
         const byteLength = PACKED_RECORD_FIELDS_HEADER_BYTES + (scoreCount * 4) + bodyBytes + scoreKeyBytes;
         if (!Number.isSafeInteger(byteLength)) {
@@ -429,6 +435,7 @@ function getRecordFieldsByteLength(content, offset, count, format) {
  *   refRuns: Uint32Array|null,
  *   offsetRuns: Uint32Array|null,
  *   inlineBlockRuns: boolean,
+ *   unitLengths: boolean,
  *   runEnds: Uint32Array|null,
  * }} CompactRecordFields
  */
@@ -451,6 +458,7 @@ function buildCompactRecordFieldsFromValidatedMrf5(bytes, count, runEnds) {
     const useRefRuns = (flags & MRF5_FLAG_REF_RUNS) !== 0;
     const useU8Lengths = (flags & MRF5_FLAG_U8_LENGTHS) !== 0;
     const inlineBlockRuns = (flags & MRF5_FLAG_INLINE_BLOCK_RUNS) !== 0;
+    const unitLengths = (flags & MRF5_FLAG_UNIT_LENGTHS) !== 0;
     let cursor = PACKED_RECORD_FIELDS_HEADER_BYTES;
     const scores = new Int32Array(bytes.buffer, bytes.byteOffset + cursor, scoreCount);
     cursor += scoreCount * 4;
@@ -474,12 +482,14 @@ function buildCompactRecordFieldsFromValidatedMrf5(bytes, count, runEnds) {
     } else {
         offsetRuns = new Uint32Array(bytes.buffer, bytes.byteOffset + cursor, runCount * 2);
         cursor += runCount * 8;
-        if (useU8Lengths) {
-            lengthsU8 = bytes.subarray(cursor, cursor + count);
-            cursor += align4Bytes(count);
-        } else {
-            lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
-            cursor += align4Bytes(count * 2);
+        if (!unitLengths) {
+            if (useU8Lengths) {
+                lengthsU8 = bytes.subarray(cursor, cursor + count);
+                cursor += align4Bytes(count);
+            } else {
+                lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
+                cursor += align4Bytes(count * 2);
+            }
         }
     }
     /** @type {Uint16Array|null} */
@@ -493,7 +503,7 @@ function buildCompactRecordFieldsFromValidatedMrf5(bytes, count, runEnds) {
             scoreKeys = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
         }
     }
-    return {offsets, lengths, lengthsU8, referenceKeys: null, scoreKeys, scoreKeysU8, scores, refRuns, offsetRuns, inlineBlockRuns, runEnds};
+    return {offsets, lengths, lengthsU8, referenceKeys: null, scoreKeys, scoreKeysU8, scores, refRuns, offsetRuns, inlineBlockRuns, unitLengths, runEnds};
 }
 
 /**
@@ -556,6 +566,7 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         const useRefRuns = (flags & MRF5_FLAG_REF_RUNS) !== 0;
         const useU8Lengths = (flags & MRF5_FLAG_U8_LENGTHS) !== 0;
         const inlineBlockRuns = (flags & MRF5_FLAG_INLINE_BLOCK_RUNS) !== 0;
+        const unitLengths = (flags & MRF5_FLAG_UNIT_LENGTHS) !== 0;
         const nativeValidate = resolvedNativeLookupChecks?.validatePackedRecordFields ?? null;
         if (nativeValidate !== null) {
             const nativeRunEnds = nativeValidate(bytes, count, runCount);
@@ -604,16 +615,18 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         } else {
             offsetRuns = new Uint32Array(bytes.buffer, bytes.byteOffset + cursor, runCount * 2);
             cursor += runCount * 8;
-            if (useU8Lengths) {
-                lengthsU8 = bytes.subarray(cursor, cursor + count);
-                const padded = align4Bytes(count);
-                assertZeroPadding(bytes, cursor + count, cursor + padded);
-                cursor += padded;
-            } else {
-                lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
-                const padded = align4Bytes(count * 2);
-                assertZeroPadding(bytes, cursor + count * 2, cursor + padded);
-                cursor += padded;
+            if (!unitLengths) {
+                if (useU8Lengths) {
+                    lengthsU8 = bytes.subarray(cursor, cursor + count);
+                    const padded = align4Bytes(count);
+                    assertZeroPadding(bytes, cursor + count, cursor + padded);
+                    cursor += padded;
+                } else {
+                    lengths = new Uint16Array(bytes.buffer, bytes.byteOffset + cursor, count);
+                    const padded = align4Bytes(count * 2);
+                    assertZeroPadding(bytes, cursor + count * 2, cursor + padded);
+                    cursor += padded;
+                }
             }
             for (let r = 0; r < runCount; ++r) {
                 const startDelta = offsetRuns[r * 2];
@@ -625,22 +638,33 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
                 }
                 if (mode !== 0) {
                     if (inlineBlockRuns) {
-                        if (startDelta === U32_NULL || runLen > MRF5_INLINE_BLOCK_RUN_MAX_LEN) {
-                            throw new Error('Packed term-record inline block run is invalid');
-                        }
-                        let sum = 0;
-                        const lastIdx = rowCursor + runLen - 1;
-                        if (lengthsU8 !== null) {
-                            for (let k = rowCursor; k < lastIdx; ++k) { sum += lengthsU8[k]; }
+                        if (unitLengths) {
+                            if (
+                                startDelta === U32_NULL ||
+                                runLen > MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN ||
+                                (startDelta & MRF5_INLINE_BLOCK_OFFSET_MASK) + (runLen - 1) > MRF5_INLINE_BLOCK_OFFSET_MASK ||
+                                startDelta + (runLen - 1) > MAX_CONTENT_OFFSET_DELTA
+                            ) {
+                                throw new Error('Packed term-record inline block run is invalid');
+                            }
                         } else {
-                            const lenArr = /** @type {Uint16Array} */ (lengths);
-                            for (let k = rowCursor; k < lastIdx; ++k) { sum += lenArr[k]; }
-                        }
-                        if (
-                            (startDelta & MRF5_INLINE_BLOCK_OFFSET_MASK) + sum > MRF5_INLINE_BLOCK_OFFSET_MASK ||
-                            startDelta + sum > MAX_CONTENT_OFFSET_DELTA
-                        ) {
-                            throw new Error('Packed term-record inline block run overflow');
+                            if (startDelta === U32_NULL || runLen > MRF5_INLINE_BLOCK_RUN_MAX_LEN) {
+                                throw new Error('Packed term-record inline block run is invalid');
+                            }
+                            let sum = 0;
+                            const lastIdx = rowCursor + runLen - 1;
+                            if (lengthsU8 !== null) {
+                                for (let k = rowCursor; k < lastIdx; ++k) { sum += lengthsU8[k]; }
+                            } else {
+                                const lenArr = /** @type {Uint16Array} */ (lengths);
+                                for (let k = rowCursor; k < lastIdx; ++k) { sum += lenArr[k]; }
+                            }
+                            if (
+                                (startDelta & MRF5_INLINE_BLOCK_OFFSET_MASK) + sum > MRF5_INLINE_BLOCK_OFFSET_MASK ||
+                                startDelta + sum > MAX_CONTENT_OFFSET_DELTA
+                            ) {
+                                throw new Error('Packed term-record inline block run overflow');
+                            }
                         }
                     } else if (startDelta === U32_NULL || startDelta + (runLen - 1) * 4 > MAX_CONTENT_OFFSET_DELTA) {
                         throw new Error('Packed term-record offset run is invalid');
@@ -680,7 +704,7 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
                 }
             }
         }
-        return {offsets, lengths, lengthsU8, referenceKeys: null, scoreKeys, scoreKeysU8, scores, refRuns, offsetRuns, inlineBlockRuns, runEnds};
+        return {offsets, lengths, lengthsU8, referenceKeys: null, scoreKeys, scoreKeysU8, scores, refRuns, offsetRuns, inlineBlockRuns, unitLengths, runEnds};
     }
     const references = format === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_REFERENCES;
     const headerBytes = references ? REFERENCE_RECORD_FIELDS_HEADER_BYTES : COMPACT_RECORD_FIELDS_HEADER_BYTES;
@@ -748,6 +772,7 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         refRuns: null,
         offsetRuns: null,
         inlineBlockRuns: false,
+        unitLengths: false,
         runEnds: null,
     };
 }
@@ -795,24 +820,30 @@ function readCompactRecordFieldAt(compactFields, ordinal) {
         const mode = (compactFields.offsetRuns[runIndex * 2 + 1] >>> 31) & 1;
         if (mode !== 0) {
             if (compactFields.inlineBlockRuns) {
-                let delta = startDelta;
-                if (compactFields.lengthsU8 !== null) {
-                    const lens = compactFields.lengthsU8;
-                    for (let k = runStart; k < ordinal; ++k) { delta += lens[k]; }
+                if (compactFields.unitLengths) {
+                    contentOffsetDelta = startDelta + (ordinal - runStart);
                 } else {
-                    const lens = /** @type {Uint16Array} */ (compactFields.lengths);
-                    for (let k = runStart; k < ordinal; ++k) { delta += lens[k]; }
+                    let delta = startDelta;
+                    if (compactFields.lengthsU8 !== null) {
+                        const lens = compactFields.lengthsU8;
+                        for (let k = runStart; k < ordinal; ++k) { delta += lens[k]; }
+                    } else {
+                        const lens = /** @type {Uint16Array} */ (compactFields.lengths);
+                        for (let k = runStart; k < ordinal; ++k) { delta += lens[k]; }
+                    }
+                    contentOffsetDelta = delta;
                 }
-                contentOffsetDelta = delta;
             } else {
                 contentOffsetDelta = startDelta + (ordinal - runStart) * 4;
             }
         } else {
             contentOffsetDelta = startDelta;
         }
-        rawContentLength = compactFields.lengthsU8 !== null ?
-            compactFields.lengthsU8[ordinal] :
-            /** @type {Uint16Array} */ (compactFields.lengths)[ordinal];
+        rawContentLength = compactFields.unitLengths ?
+            1 :
+            (compactFields.lengthsU8 !== null ?
+                compactFields.lengthsU8[ordinal] :
+                /** @type {Uint16Array} */ (compactFields.lengths)[ordinal]);
     } else {
         const contentOrdinal = compactFields.referenceKeys === null ? ordinal : compactFields.referenceKeys[ordinal];
         contentOffsetDelta = /** @type {Uint32Array} */ (compactFields.offsets)[contentOrdinal];
@@ -920,16 +951,20 @@ function validateRecordFields(bytes, count, format, contentOffsetBase) {
             let maxDelta = startDelta;
             if (mode !== 0) {
                 if (compactFields.inlineBlockRuns) {
-                    let sum = 0;
-                    const lastIdx = rowCursor + runLen - 1;
-                    if (compactFields.lengthsU8 !== null) {
-                        const lens = compactFields.lengthsU8;
-                        for (let k = rowCursor; k < lastIdx; ++k) { sum += lens[k]; }
+                    if (compactFields.unitLengths) {
+                        maxDelta = startDelta + (runLen - 1);
                     } else {
-                        const lens = /** @type {Uint16Array} */ (compactFields.lengths);
-                        for (let k = rowCursor; k < lastIdx; ++k) { sum += lens[k]; }
+                        let sum = 0;
+                        const lastIdx = rowCursor + runLen - 1;
+                        if (compactFields.lengthsU8 !== null) {
+                            const lens = compactFields.lengthsU8;
+                            for (let k = rowCursor; k < lastIdx; ++k) { sum += lens[k]; }
+                        } else {
+                            const lens = /** @type {Uint16Array} */ (compactFields.lengths);
+                            for (let k = rowCursor; k < lastIdx; ++k) { sum += lens[k]; }
+                        }
+                        maxDelta = startDelta + sum;
                     }
-                    maxDelta = startDelta + sum;
                 } else {
                     maxDelta = startDelta + (runLen - 1) * 4;
                 }
@@ -1396,16 +1431,19 @@ function encodePackedOffsetRecordFieldsFromReferences(
     ) { return null; }
     const {uniqueIndexList, offsets: resolvedOffsets, lengths: resolvedLengths} = references;
     const refCount = resolvedOffsets.length;
+    let minLength = 0xffffffff;
     let maxLength = 0;
     for (let u = 0; u < refCount; ++u) {
         const len = resolvedLengths[u];
         if (len >= U16_NULL) { return null; }
+        if (len < minLength) { minLength = len; }
         if (len > maxLength) { maxLength = len; }
     }
-    const useU8Lengths = maxLength <= 255;
+    const useUnitLengths = minLength === 1 && maxLength === 1;
+    const useU8Lengths = !useUnitLengths && maxLength <= 255;
     const uniformScore = scores.length === 1;
     const u8Scores = !uniformScore && scores.length <= 256;
-    const lengthsBytes = align4Bytes(useU8Lengths ? count : count * 2);
+    const lengthsBytes = useUnitLengths ? 0 : align4Bytes(useU8Lengths ? count : count * 2);
     const scoreKeyBytes = uniformScore ? 0 : align4Bytes(u8Scores ? count : count * 2);
     const baseBytes = PACKED_RECORD_FIELDS_HEADER_BYTES + scores.length * 4 + lengthsBytes + scoreKeyBytes;
     const maxRuns = Math.floor((maxByteLength - 1 - baseBytes) / 8);
@@ -1453,7 +1491,8 @@ function encodePackedOffsetRecordFieldsFromReferences(
                     d1 <= MAX_CONTENT_OFFSET_DELTA
                 ) {
                     mode = 1;
-                    const limit = Math.min(count, i + MRF5_INLINE_BLOCK_RUN_MAX_LEN);
+                    const inlineMax = useUnitLengths ? MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN : MRF5_INLINE_BLOCK_RUN_MAX_LEN;
+                    const limit = Math.min(count, i + inlineMax);
                     let curInBlock = nextInBlock + resolvedLengths[u1];
                     ++j;
                     while (j < limit && curInBlock <= MRF5_INLINE_BLOCK_OFFSET_MASK) {
@@ -1498,7 +1537,7 @@ function encodePackedOffsetRecordFieldsFromReferences(
     const flags = (
         MRF5_FLAG_OFFSET_RUNS |
         (useInlineBlockRuns ? MRF5_FLAG_INLINE_BLOCK_RUNS : 0) |
-        (useU8Lengths ? MRF5_FLAG_U8_LENGTHS : 0) |
+        (useUnitLengths ? MRF5_FLAG_UNIT_LENGTHS : (useU8Lengths ? MRF5_FLAG_U8_LENGTHS : 0)) |
         (uniformScore ? MRF5_FLAG_UNIFORM_SCORE : (u8Scores ? MRF5_FLAG_U8_SCORE_KEYS : 0))
     );
     const output = new Uint8Array(byteLength);
@@ -1515,17 +1554,19 @@ function encodePackedOffsetRecordFieldsFromReferences(
     cursor += scores.length * 4;
     new Uint32Array(output.buffer, cursor, runCount * 2).set(runsScratch.subarray(0, runCount * 2));
     cursor += runCount * 8;
-    if (useU8Lengths) {
-        for (let r = 0; r < count; ++r) {
-            output[cursor + r] = resolvedLengths[uniqueIndexList[r]];
+    if (!useUnitLengths) {
+        if (useU8Lengths) {
+            for (let r = 0; r < count; ++r) {
+                output[cursor + r] = resolvedLengths[uniqueIndexList[r]];
+            }
+            cursor += align4Bytes(count);
+        } else {
+            const outLens = new Uint16Array(output.buffer, cursor, count);
+            for (let r = 0; r < count; ++r) {
+                outLens[r] = resolvedLengths[uniqueIndexList[r]];
+            }
+            cursor += align4Bytes(count * 2);
         }
-        cursor += align4Bytes(count);
-    } else {
-        const outLens = new Uint16Array(output.buffer, cursor, count);
-        for (let r = 0; r < count; ++r) {
-            outLens[r] = resolvedLengths[uniqueIndexList[r]];
-        }
-        cursor += align4Bytes(count * 2);
     }
     writePackedScoreKeys(output, cursor, count, scores.length, scoreKeys);
     return output;

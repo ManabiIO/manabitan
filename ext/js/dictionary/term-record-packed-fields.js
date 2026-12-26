@@ -46,8 +46,10 @@ const MRF5_FLAG_REF_RUNS = 4;
 const MRF5_FLAG_OFFSET_RUNS = 8;
 const MRF5_FLAG_U8_LENGTHS = 16;
 const MRF5_FLAG_INLINE_BLOCK_RUNS = 32;
+const MRF5_FLAG_UNIT_LENGTHS = 64;
 const MRF5_REF_RUN_MAX_LEN = 32768;
 const MRF5_INLINE_BLOCK_RUN_MAX_LEN = 256;
+const MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN = 65536;
 const MRF5_OFFSET_RUN_MAX_LEN = 0x7fffffff;
 const INLINE_BLOCK_INDEX_SHIFT = 20;
 const COMPACT_SCORE_HASH_CAPACITY = 4096;
@@ -173,10 +175,12 @@ export function encodePrecompressedPackedRecordFields(params) {
         return null;
     }
 
+    let minLength = 0xffffffff;
     let maxLength = 0;
     for (let u = 0; u < refCount; ++u) {
         const len = uniqueLengths[u];
         if (len >= U16_NULL) { return null; }
+        if (len < minLength) { minLength = len; }
         if (len > maxLength) { maxLength = len; }
     }
 
@@ -314,7 +318,8 @@ export function encodePrecompressedPackedRecordFields(params) {
     }
 
     const maxByteLength = Math.min(compactByteLength, MAX_PACKED_RECORD_FIELDS_BYTES);
-    const useU8Lengths = maxLength <= 255;
+    const useUnitLengths = minLength === 1 && maxLength === 1;
+    const useU8Lengths = !useUnitLengths && maxLength <= 255;
     const uniformScore = scoreCount === 1;
     const u8Scores = !uniformScore && scoreCount <= 256;
     const scoreKeyBytes = uniformScore ? 0 : align4Bytes(u8Scores ? count : count * 2);
@@ -416,7 +421,7 @@ export function encodePrecompressedPackedRecordFields(params) {
     }
 
     if (mrf5 === null) {
-        const lengthsBytes = align4Bytes(useU8Lengths ? count : count * 2);
+        const lengthsBytes = useUnitLengths ? 0 : align4Bytes(useU8Lengths ? count : count * 2);
         const baseBytes = PACKED_RECORD_FIELDS_HEADER_BYTES + scoreCount * 4 + lengthsBytes + scoreKeyBytes;
         const maxRuns = Math.floor((maxByteLength - 1 - baseBytes) / 8);
         if (maxRuns <= 0) { return null; }
@@ -463,7 +468,8 @@ export function encodePrecompressedPackedRecordFields(params) {
                         d1 === (((blockHi << INLINE_BLOCK_INDEX_SHIFT) | nextInBlock) >>> 0)
                     ) {
                         mode = 1;
-                        const limit = Math.min(count, i + MRF5_INLINE_BLOCK_RUN_MAX_LEN);
+                        const inlineMax = useUnitLengths ? MRF5_INLINE_BLOCK_UNIT_RUN_MAX_LEN : MRF5_INLINE_BLOCK_RUN_MAX_LEN;
+                        const limit = Math.min(count, i + inlineMax);
                         let curInBlock = nextInBlock + uniqueLengths[u1];
                         ++j;
                         while (j < limit && curInBlock <= RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET) {
@@ -504,7 +510,7 @@ export function encodePrecompressedPackedRecordFields(params) {
         const flags = (
             MRF5_FLAG_OFFSET_RUNS |
             (inlineBlockOffsets ? MRF5_FLAG_INLINE_BLOCK_RUNS : 0) |
-            (useU8Lengths ? MRF5_FLAG_U8_LENGTHS : 0) |
+            (useUnitLengths ? MRF5_FLAG_UNIT_LENGTHS : (useU8Lengths ? MRF5_FLAG_U8_LENGTHS : 0)) |
             (uniformScore ? MRF5_FLAG_UNIFORM_SCORE : (u8Scores ? MRF5_FLAG_U8_SCORE_KEYS : 0))
         );
         mrf5 = new Uint8Array(byteLength);
@@ -522,17 +528,19 @@ export function encodePrecompressedPackedRecordFields(params) {
         cursor += scoreCount * 4;
         new Uint32Array(mrf5.buffer, cursor, runCount * 2).set(runsScratch.subarray(0, runCount * 2));
         cursor += runCount * 8;
-        if (useU8Lengths) {
-            for (let r = 0; r < count; ++r) {
-                mrf5[cursor + r] = uniqueLengths[uniqueIndexList[r]];
+        if (!useUnitLengths) {
+            if (useU8Lengths) {
+                for (let r = 0; r < count; ++r) {
+                    mrf5[cursor + r] = uniqueLengths[uniqueIndexList[r]];
+                }
+                cursor += lengthsBytes;
+            } else {
+                const outLens = new Uint16Array(mrf5.buffer, cursor, count);
+                for (let r = 0; r < count; ++r) {
+                    outLens[r] = uniqueLengths[uniqueIndexList[r]];
+                }
+                cursor += lengthsBytes;
             }
-            cursor += lengthsBytes;
-        } else {
-            const outLens = new Uint16Array(mrf5.buffer, cursor, count);
-            for (let r = 0; r < count; ++r) {
-                outLens[r] = uniqueLengths[uniqueIndexList[r]];
-            }
-            cursor += lengthsBytes;
         }
         if (!uniformScore && scoreKeys !== null) {
             if (u8Scores) {

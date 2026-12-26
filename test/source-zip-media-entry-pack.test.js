@@ -657,9 +657,9 @@ describe('direct source ZIP media entries', () => {
         expect(indexed).not.toBeNull()
         if (indexed === null) { return }
         expect(indexed.blob).toBeNull()
-        expect(indexed.plan.descriptor.version).toBe(4)
+        expect(indexed.plan.descriptor.version).toBe(5)
         expect(indexed.plan.descriptor.count).toBe(count)
-        expect(indexed.plan.descriptor.dataBytes).toBe(count * (webpTotal - 23))
+        expect(indexed.plan.descriptor.dataBytes).toBeLessThan(count * (webpTotal - 23))
         expect(helperSessionsCreated).toBeGreaterThanOrEqual(2)
         expect(totalDisposed).toBe(helperSessionsCreated)
 

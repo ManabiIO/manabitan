@@ -148,12 +148,23 @@ export type GenerationMediaV4Descriptor = {
     dataBytes: number;
 };
 
-export type GenerationMediaDescriptor = GenerationMediaV2Descriptor | GenerationMediaV3Descriptor | GenerationMediaV4Descriptor;
+export type GenerationMediaV5Descriptor = {
+    version: 5;
+    prefix: string;
+    suffix: string;
+    firstId: number;
+    slotCount: number;
+    count: number;
+    dataBytes: number;
+};
+
+export type GenerationMediaDescriptor = GenerationMediaV2Descriptor | GenerationMediaV3Descriptor | GenerationMediaV4Descriptor | GenerationMediaV5Descriptor;
 
 export type GenerationMediaGeometry =
     | Omit<GenerationMediaV2Descriptor, 'dataBytes'>
     | Omit<GenerationMediaV3Descriptor, 'dataBytes'>
-    | Omit<GenerationMediaV4Descriptor, 'dataBytes'>;
+    | Omit<GenerationMediaV4Descriptor, 'dataBytes'>
+    | Omit<GenerationMediaV5Descriptor, 'dataBytes'>;
 
 export type Summary = {
     title: string;

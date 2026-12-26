@@ -293,3 +293,53 @@ test('native packed helpers restore wasm heap pointer and wasm_alloc_no_grow nev
     expect(wasm.memory.buffer.byteLength).toBe(bytesBefore);
     expect(getHeapPtr()).toBe(initialHeap);
 });
+
+test('encodePrecompressedPackedRecordFieldsNative matches JS encoder bit-for-bit with MRF5_FLAG_UNIT_LENGTHS and inline runs > 256', () => {
+    const rowCount = 1200;
+    const uniqueCount = 1200;
+    const uniqueIndexList = new Uint32Array(rowCount);
+    const uniqueLengths = new Uint32Array(uniqueCount);
+    const scoreList = new Int32Array(rowCount);
+    for (let i = 0; i < rowCount; ++i) {
+        uniqueIndexList[i] = i;
+        uniqueLengths[i] = 1;
+        scoreList[i] = (i % 3) * 10;
+    }
+    const blockStartIndexes = new Uint32Array([0, 600, 1200]);
+    const blockUncompressedLengths = new Uint32Array([600, 600]);
+    const params = {
+        rowCount,
+        uniqueIndexList,
+        uniqueLengths,
+        blockStartIndexes,
+        blockUncompressedLengths,
+        scoreList,
+        inlineBlockOffsets: true,
+    };
+    wasm.wasm_reset_heap();
+    const jsEncoded = encodePrecompressedPackedRecordFields(params);
+    const wasmEncoded = encodePrecompressedPackedRecordFieldsNative(wasm, params);
+    expect(jsEncoded).not.toBeNull();
+    expect(wasmEncoded).not.toBeNull();
+    const jsMrf5 = jsEncoded?.format === 6 ?
+        decompressTermContentZstd(
+            jsEncoded.bytes.subarray(20, 20 + new DataView(jsEncoded.bytes.buffer, jsEncoded.bytes.byteOffset, 20).getUint32(16, true)),
+            null,
+            {maxOutputSize: new DataView(jsEncoded.bytes.buffer, jsEncoded.bytes.byteOffset, 20).getUint32(8, true)},
+        ) :
+        jsEncoded?.bytes;
+    const wasmMrf5 = wasmEncoded?.format === 6 ?
+        decompressTermContentZstd(
+            wasmEncoded.bytes.subarray(20, 20 + new DataView(wasmEncoded.bytes.buffer, wasmEncoded.bytes.byteOffset, 20).getUint32(16, true)),
+            null,
+            {maxOutputSize: new DataView(wasmEncoded.bytes.buffer, wasmEncoded.bytes.byteOffset, 20).getUint32(8, true)},
+        ) :
+        wasmEncoded?.bytes;
+    expect(jsMrf5).toBeInstanceOf(Uint8Array);
+    expect(wasmMrf5).toEqual(jsMrf5);
+    const header = new DataView(/** @type {Uint8Array} */ (jsMrf5).buffer, /** @type {Uint8Array} */ (jsMrf5).byteOffset, 28);
+    expect((header.getUint32(16, true) & 64) !== 0).toBe(true); // MRF5_FLAG_UNIT_LENGTHS
+    expect((header.getUint32(16, true) & 16) === 0).toBe(true); // mutually exclusive with U8_LENGTHS
+    expect((header.getUint32(16, true) & 32) !== 0).toBe(true); // MRF5_FLAG_INLINE_BLOCK_RUNS
+    expect(header.getUint32(24, true)).toBe(2); // two 600-row inline runs (lifted > 256 cap)
+});
