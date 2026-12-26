@@ -79,7 +79,7 @@ static uint32_t crc32_multiply_mod(uint32_t a, uint32_t b) {
 
 typedef struct {
     uint32_t length;
-    uint32_t table[8][16];
+    uint32_t table[4][256];
 } Crc32Shift;
 
 // These powers depend only on the CRC polynomial, not on imported content.
@@ -105,22 +105,22 @@ static void crc32_prepare_shift(Crc32Shift* shift, uint32_t length) {
         const uint32_t previous = basis[i];
         basis[i - 1u] = (previous >> 1u) ^ ((previous & 1u) != 0u ? 0xedb88320u : 0u);
     }
-    for (uint32_t nibble = 0u; nibble < 8u; ++nibble) {
-        shift->table[nibble][0] = 0u;
-        for (uint32_t value = 1u; value < 16u; ++value) {
+    for (uint32_t byte_idx = 0u; byte_idx < 4u; ++byte_idx) {
+        shift->table[byte_idx][0] = 0u;
+        for (uint32_t value = 1u; value < 256u; ++value) {
             const uint32_t bit = (uint32_t)__builtin_ctz(value);
-            shift->table[nibble][value] =
-                shift->table[nibble][value & (value - 1u)] ^ basis[nibble * 4u + bit];
+            shift->table[byte_idx][value] =
+                shift->table[byte_idx][value & (value - 1u)] ^ basis[byte_idx * 8u + bit];
         }
     }
     shift->length = length;
 }
 
 static inline uint32_t crc32_shift(const Crc32Shift* shift, uint32_t crc) {
-    return shift->table[0][crc & 15u] ^ shift->table[1][(crc >> 4u) & 15u] ^
-        shift->table[2][(crc >> 8u) & 15u] ^ shift->table[3][(crc >> 12u) & 15u] ^
-        shift->table[4][(crc >> 16u) & 15u] ^ shift->table[5][(crc >> 20u) & 15u] ^
-        shift->table[6][(crc >> 24u) & 15u] ^ shift->table[7][crc >> 28u];
+    return shift->table[0][crc & 0xffu] ^
+        shift->table[1][(crc >> 8u) & 0xffu] ^
+        shift->table[2][(crc >> 16u) & 0xffu] ^
+        shift->table[3][crc >> 24u];
 }
 
 static __attribute__((always_inline)) inline uint32_t crc32_step16(const uint8_t* data, uint32_t crc) {
@@ -1368,11 +1368,11 @@ typedef struct {
 
 /* Both source verifiers combine nonempty glossary spans with the same
  * polynomial. Only lengths participate in this instance-local cache. */
-static Crc32Shift source_crc_shifts[64];
+static Crc32Shift source_crc_shifts[32];
 
 static Crc32Shift* source_crc_shift_for_length(Crc32Shift* previous, uint32_t length) {
     if (previous->length == length) { return previous; }
-    Crc32Shift* slot = &source_crc_shifts[length & 63u];
+    Crc32Shift* slot = &source_crc_shifts[length & 31u];
     if (slot->length != length) { crc32_prepare_shift(slot, length); }
     return slot;
 }
@@ -8961,6 +8961,7 @@ static void term_lookup_introsort(
 
 static inline uint64_t term_lookup_pack_prefix6(
     const uint8_t* strings,
+    uint32_t strings_length,
     const uint32_t* string_offsets,
     const uint16_t* string_lengths,
     uint32_t key_id,
@@ -8969,14 +8970,21 @@ static inline uint64_t term_lookup_pack_prefix6(
     const uint32_t len = string_lengths[key_id];
     uint64_t p = 0ull;
     if (offset < len) {
-        const uint8_t* s = strings + string_offsets[key_id] + offset;
+        const uint32_t start = string_offsets[key_id] + offset;
+        const uint8_t* s = strings + start;
         const uint32_t rem = len - offset;
         if (rem >= 6u) {
-            uint32_t w;
-            uint16_t h;
-            __builtin_memcpy(&w, s, sizeof(w));
-            __builtin_memcpy(&h, s + 4u, sizeof(h));
-            p = ((uint64_t)__builtin_bswap32(w) << 16u) | (uint64_t)__builtin_bswap16(h);
+            if (start <= strings_length && strings_length - start >= 8u) {
+                uint64_t w8;
+                __builtin_memcpy(&w8, s, sizeof(w8));
+                p = __builtin_bswap64(w8) >> 16u;
+            } else {
+                uint32_t w;
+                uint16_t h;
+                __builtin_memcpy(&w, s, sizeof(w));
+                __builtin_memcpy(&h, s + 4u, sizeof(h));
+                p = ((uint64_t)__builtin_bswap32(w) << 16u) | (uint64_t)__builtin_bswap16(h);
+            }
         } else {
             if (rem >= 1u) { p |= (uint64_t)s[0] << 40u; }
             if (rem >= 2u) { p |= (uint64_t)s[1] << 32u; }
@@ -9216,6 +9224,7 @@ static void term_lookup_sort_packed_range(
     uint32_t hi,
     uint32_t offset,
     const uint8_t* strings,
+    uint32_t strings_length,
     const uint32_t* string_offsets,
     const uint16_t* string_lengths,
     uint64_t* scratch,
@@ -9248,9 +9257,9 @@ static void term_lookup_sort_packed_range(
             if (!has_zero && run_len > 16u && next_offset < 96u) {
                 for (uint32_t k = i; k < j; ++k) {
                     const uint32_t key_id = (uint32_t)(packed[k] & 0xffffu);
-                    packed[k] = term_lookup_pack_prefix6(strings, string_offsets, string_lengths, key_id, next_offset);
+                    packed[k] = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, key_id, next_offset);
                 }
-                term_lookup_sort_packed_range(packed, order, i, j, next_offset, strings, string_offsets, string_lengths, scratch, scratch_cap);
+                term_lookup_sort_packed_range(packed, order, i, j, next_offset, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
             } else {
                 for (uint32_t k = i; k < j; ++k) {
                     order[k] = (uint16_t)(packed[k] & 0xffffu);
@@ -9273,15 +9282,16 @@ static void term_lookup_sort_keys(
     uint64_t* packed,
     uint32_t key_count,
     const uint8_t* strings,
+    uint32_t strings_length,
     const uint32_t* string_offsets,
     const uint16_t* string_lengths,
     uint64_t* scratch,
     uint32_t scratch_cap
 ) {
     for (uint32_t k = 0u; k < key_count; ++k) {
-        packed[k] = term_lookup_pack_prefix6(strings, string_offsets, string_lengths, k, 0u);
+        packed[k] = term_lookup_pack_prefix6(strings, strings_length, string_offsets, string_lengths, k, 0u);
     }
-    term_lookup_sort_packed_range(packed, order, 0u, key_count, 0u, strings, string_offsets, string_lengths, scratch, scratch_cap);
+    term_lookup_sort_packed_range(packed, order, 0u, key_count, 0u, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
 }
 
 /**
@@ -9453,7 +9463,7 @@ int32_t prepare_sorted_fc_term_lookup_keys(
     const uint32_t sort_scratch_cap = sort_scratch != 0 ?
         (uint32_t)(((uintptr_t)(output + write_limit) - sort_scratch_addr) / sizeof(uint64_t)) :
         0u;
-    term_lookup_sort_keys(order, packed, key_count, strings, string_offsets, string_lengths, sort_scratch, sort_scratch_cap);
+    term_lookup_sort_keys(order, packed, key_count, strings, strings_length, string_offsets, string_lengths, sort_scratch, sort_scratch_cap);
     uint16_t* const remap = (uint16_t*)packed;
     for (uint32_t i = 0u; i < key_count; ++i) {
         remap[order[i]] = (uint16_t)i;

@@ -1124,3 +1124,179 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         }
     })
 })
+
+describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
+    test('compactStorageTarget true with non-uniform sequences encodes SORTED_FC level 5 and handles tail keys', async () => {
+        const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
+        const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        // Include 32-key prefix-collision runs (17..64) plus a short final key (< 8 B remaining).
+        const rowCount = 3000
+        const rows = Array.from({length: rowCount}, (_, i) => {
+            if (i === rowCount - 1) {
+                return ['zz', 'z', '', '', 0, ['gloss'], 9999, '']
+            }
+            const bucket = Math.floor(i / 32)
+            const lane = i % 32
+            const prefix = `compact-prefix-${String(bucket).padStart(3, '0')}-padding-segment-0123456789abcdef-`
+            return [
+                `${prefix}e-${String(lane).padStart(2, '0')}`,
+                `${prefix}r-${String(lane).padStart(2, '0')}`,
+                '',
+                '',
+                i % 7,
+                ['gloss'],
+                100 + (i % 50),
+                '',
+            ]
+        })
+        /** @type {number[]} */
+        const seenLevels = []
+        /** @type {Uint8Array|null} */
+        let preparedBytes = null
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                if (chunk.preparedLookupIndexes && chunk.preparedLookupIndexes.size > 0) {
+                    const first = [...chunk.preparedLookupIndexes.values()][0]
+                    preparedBytes = first.bytes
+                }
+            },
+            rowCount,
+            {
+                singleChunk: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                prepareLookupIndexes: true,
+                compactStorageTarget: true,
+                compressLookupKeys: (content, dictName, level) => {
+                    seenLevels.push(level ?? 1)
+                    return compressTermContentZstd(content, dictName, level)
+                },
+            },
+        )
+        const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
+        expect(resolvedBytes).not.toBeNull()
+        expect(seenLevels.length).toBeGreaterThanOrEqual(2)
+        expect(seenLevels[0]).toBe(5)
+        expect(seenLevels.at(-1)).toBe(5)
+        if (resolvedBytes !== null) {
+            const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
+            const v9Flags = dv.getUint32(40, true)
+            expect(v9Flags & (128 | 256 | 512)).toBe(128 | 256 | 512)
+            const parsed = parseChecksummedPersistedTermLookupIndex(resolvedBytes)
+            const decoder = new TextDecoder()
+            /**
+             * @param {number} keyId
+             * @returns {string}
+             */
+            const decodeKey = (keyId) => decoder.decode(parsed.keyBytes.subarray(parsed.keyOffsets[keyId], parsed.keyOffsets[keyId + 1]))
+            expect(parsed.expressionKeys.length).toBe(rowCount)
+            expect(decodeKey(parsed.expressionKeys[0])).toBe(rows[0][0])
+            expect(decodeKey(parsed.readingKeys[0])).toBe(rows[0][1])
+            expect(decodeKey(parsed.expressionKeys[rowCount - 1])).toBe('zz')
+            expect(decodeKey(parsed.readingKeys[rowCount - 1])).toBe('z')
+            expect(parsed.sequenceKeys[parsed.sequenceRowKeys[rowCount - 1]]).toBe(9999)
+        }
+    })
+
+    test('unsegmented high-key-ratio chunk succeeds natively with retired-scratch fallback', async () => {
+        const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        // Match JMnedict groups 3-4 (~30k rows, ~60k unique keys, > 1 MiB key bytes)
+        // where sortedFcCapacity exceeds the retired scratch region.
+        const rowCount = 30000
+        const rows = Array.from({length: rowCount}, (_, i) => [
+            `unseg-expr-${String(i).padStart(7, '0')}`,
+            `unseg-read-${String(i).padStart(7, '0')}`,
+            '',
+            '',
+            0,
+            ['g'],
+            i,
+            '',
+        ])
+        let preparedCount = 0
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                preparedCount += chunk.preparedLookupIndexes?.size ?? 0
+            },
+            rowCount,
+            {
+                singleChunk: true,
+                prepareLookupIndexes: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                validateGlossaryTypes: true,
+                experimentalLookupScratchReuse: true,
+                compactStorageTarget: true,
+                compressLookupKeys: (content, dictName, level) => compressTermContentZstd(content, dictName, level),
+            },
+        )
+        expect(preparedCount).toBe(1)
+        const profile = consumeLastTermBankWasmParseProfile()
+        expect(profile?.nativeLookupScratchReuseMisses ?? 0).toBe(0)
+    })
+
+    test('kana-rich compact SORTED_FC uses retired-scratch compact-kana workspace', async () => {
+        const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
+        const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        const rowCount = 4000
+        const kanaPad = 'あいうえおかきくけこさしすせそたちつてと'
+        const rows = Array.from({length: rowCount}, (_, i) => {
+            const bucket = Math.floor(i / 32)
+            const lane = i % 32
+            const expr = `かなみだし${kanaPad}${String(bucket).padStart(3, '0')}漢字${String(lane).padStart(2, '0')}`
+            const read = `かなよみ${kanaPad}${String(bucket).padStart(3, '0')}かたかな${String(lane).padStart(2, '0')}`
+            return [expr, read, '', '', i % 5, ['gloss-padding-entry-text-for-retired-scratch-space-0123456789'], 200 + (i % 40), '']
+        })
+        /** @type {Uint8Array|null} */
+        let preparedBytes = null
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                if (chunk.preparedLookupIndexes && chunk.preparedLookupIndexes.size > 0) {
+                    const first = [...chunk.preparedLookupIndexes.values()][0]
+                    preparedBytes = first.bytes
+                }
+            },
+            rowCount,
+            {
+                singleChunk: true,
+                prepareLookupIndexes: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                validateGlossaryTypes: true,
+                experimentalLookupScratchReuse: true,
+                compactStorageTarget: true,
+                compressLookupKeys: (content, dictName, level) => compressTermContentZstd(content, dictName, level),
+            },
+        )
+        const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
+        expect(resolvedBytes).not.toBeNull()
+        const profile = consumeLastTermBankWasmParseProfile()
+        expect(profile?.nativeLookupScratchReuseMisses ?? 0).toBe(0)
+        if (resolvedBytes !== null) {
+            const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
+            const v9Flags = dv.getUint32(40, true)
+            expect(v9Flags & (128 | 256 | 512 | 1024)).toBe(128 | 256 | 512 | 1024)
+            const parsed = parseChecksummedPersistedTermLookupIndex(resolvedBytes)
+            const decoder = new TextDecoder()
+            /**
+             * @param {number} keyId
+             * @returns {string}
+             */
+            const decodeKey = (keyId) => decoder.decode(parsed.keyBytes.subarray(parsed.keyOffsets[keyId], parsed.keyOffsets[keyId + 1]))
+            expect(decodeKey(parsed.expressionKeys[0])).toBe(rows[0][0])
+            expect(decodeKey(parsed.readingKeys[0])).toBe(rows[0][1])
+            expect(decodeKey(parsed.expressionKeys[rowCount - 1])).toBe(rows[rowCount - 1][0])
+            expect(decodeKey(parsed.readingKeys[rowCount - 1])).toBe(rows[rowCount - 1][1])
+            expect(parsed.sequenceKeys[parsed.sequenceRowKeys[rowCount - 1]]).toBe(rows[rowCount - 1][6])
+        }
+    })
+})
