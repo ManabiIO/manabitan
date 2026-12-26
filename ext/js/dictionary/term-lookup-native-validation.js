@@ -41,13 +41,6 @@ const MAX_BLOOM_BATCH_ENTRIES = 65536;
 
 /** @type {Promise<NativeLookupChecks|null>|null} */
 let validatorPromise = null;
-/** @type {WebAssembly.Module|null} */
-let compiledValidatorModule = null;
-/** @type {WebAssembly.Instance|null} */
-let bloomPoolInstance = null;
-let bloomPoolInUse = false;
-let bloomPoolDirty = false;
-let bloomPoolWordCount = 0;
 
 /**
  * @param {WebAssembly.Instance} instance
@@ -227,51 +220,14 @@ export function createNativeBloomAccelerator(instance, wordCount, onRelease = ()
 }
 
 /**
- * Acquires a single-owner WASM Bloom filter lease backed by an isolated
- * instance of the already-compiled validator module. Returns null if the
- * module is not ready or the pooled instance is currently leased.
- * @param {number} wordCount
+ * Native Bloom batching copies hash/length columns into WASM memory on every
+ * group and is slower than the zero-copy JS blocked Bloom filter; return null
+ * so callers use the JS path while keeping `createNativeBloomAccelerator` exported.
+ * @param {number} _wordCount
  * @returns {NativeBloomAccelerator|null}
  */
-export function acquireNativeBloomAccelerator(wordCount) {
-    if (
-        bloomPoolInUse ||
-        compiledValidatorModule === null ||
-        !Number.isSafeInteger(wordCount) ||
-        wordCount < 2 ||
-        wordCount > MAX_BLOOM_WORD_COUNT ||
-        (wordCount & (wordCount - 1)) !== 0
-    ) {
-        return null;
-    }
-    try {
-        if (bloomPoolInstance === null) {
-            bloomPoolInstance = new WebAssembly.Instance(compiledValidatorModule);
-            bloomPoolDirty = false;
-            bloomPoolWordCount = 0;
-        }
-        const needsClear = bloomPoolDirty || (bloomPoolWordCount !== 0 && bloomPoolWordCount !== wordCount);
-        const accelerator = createNativeBloomAccelerator(
-            bloomPoolInstance,
-            wordCount,
-            () => {
-                bloomPoolInUse = false;
-            },
-            needsClear,
-        );
-        if (accelerator === null) { return null; }
-        bloomPoolInUse = true;
-        bloomPoolWordCount = wordCount;
-        bloomPoolDirty = false;
-        const originalInsert = accelerator.insert;
-        accelerator.insert = (hash1s, hash2s, lengths) => {
-            bloomPoolDirty = true;
-            originalInsert(hash1s, hash2s, lengths);
-        };
-        return accelerator;
-    } catch (_) {
-        return null;
-    }
+export function acquireNativeBloomAccelerator(_wordCount) {
+    return null;
 }
 
 /**
@@ -283,18 +239,16 @@ export function loadNativeLookupChecks() {
     validatorPromise ??= (async () => {
         const response = await fetch(new URL('../../lib/term-lookup-compact-validator.wasm', import.meta.url));
         if (!response.ok) { return null; }
-        let module;
         let instance;
         if (typeof WebAssembly.instantiateStreaming === 'function') {
             try {
-                ({module, instance} = await WebAssembly.instantiateStreaming(response.clone()));
+                ({instance} = await WebAssembly.instantiateStreaming(response.clone()));
             } catch {
-                ({module, instance} = await WebAssembly.instantiate(await response.arrayBuffer()));
+                ({instance} = await WebAssembly.instantiate(await response.arrayBuffer()));
             }
         } else {
-            ({module, instance} = await WebAssembly.instantiate(await response.arrayBuffer()));
+            ({instance} = await WebAssembly.instantiate(await response.arrayBuffer()));
         }
-        compiledValidatorModule = module;
         const validate = createCompactIndexValidator(instance);
         if (validate === null) { return null; }
         const checksum = createIndexChecksum(instance);

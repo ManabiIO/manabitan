@@ -11620,16 +11620,18 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
                 }
                 while (
                     src_len - i >= 6u &&
-                    src[i] == 0xe3u && (src[i + 1u] == 0x82u || src[i + 1u] == 0x83u) &&
-                    src[i + 3u] == 0xe3u && (src[i + 4u] == 0x82u || src[i + 4u] == 0x83u)
+                    src[i] == 0xe3u && (src[i + 1u] & 0xfeu) == 0x82u &&
+                    src[i + 3u] == 0xe3u && (src[i + 4u] & 0xfeu) == 0x82u
                 ) {
-                    const uint8_t k0 = src[i + 2u];
-                    const uint8_t k1 = src[i + 5u];
-                    if ((((k0 & 0xc0u) ^ 0x80u) | ((k1 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
-                    dst[out] = (uint8_t)(0xc0u | (src[i + 1u] & 1u));
-                    dst[out + 1u] = k0;
-                    dst[out + 2u] = (uint8_t)(0xc0u | (src[i + 4u] & 1u));
-                    dst[out + 3u] = k1;
+                    const uint8_t k0 = src[i + 1u];
+                    const uint8_t k1 = src[i + 2u];
+                    const uint8_t k2 = src[i + 4u];
+                    const uint8_t k3 = src[i + 5u];
+                    if ((((k1 & 0xc0u) ^ 0x80u) | ((k3 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
+                    dst[out] = (uint8_t)(k0 + 0x3eu);
+                    dst[out + 1u] = k1;
+                    dst[out + 2u] = (uint8_t)(k2 + 0x3eu);
+                    dst[out + 3u] = k3;
                     out += 4u;
                     i += 6u;
                 }
@@ -11656,32 +11658,21 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
         }
         if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
             while (src_len - i >= 6u) {
-                const uint8_t c0 = src[i];
-                const uint8_t c3 = src[i + 3u];
+                uint32_t w0;
+                uint16_t w1;
+                __builtin_memcpy(&w0, src + i, 4u);
+                __builtin_memcpy(&w1, src + i + 4u, 2u);
+                const uint32_t c0 = w0 & 0xffu;
+                const uint32_t c3 = w0 >> 24u;
                 if (
-                    c0 < 0xe1u || c0 > 0xefu || c0 == 0xedu || c0 == 0xe3u ||
-                    c3 < 0xe1u || c3 > 0xefu || c3 == 0xedu || c3 == 0xe3u
-                ) {
-                    break;
-                }
-                const uint8_t c1 = src[i + 1u];
-                const uint8_t c2 = src[i + 2u];
-                const uint8_t c4 = src[i + 4u];
-                const uint8_t c5 = src[i + 5u];
-                if (
-                    (((c1 & 0xc0u) ^ 0x80u) | ((c2 & 0xc0u) ^ 0x80u) |
-                     ((c4 & 0xc0u) ^ 0x80u) | ((c5 & 0xc0u) ^ 0x80u)) != 0u
-                ) {
-                    return -1;
-                }
-                dst[out] = c0;
-                dst[out + 1u] = c1;
-                dst[out + 2u] = c2;
-                dst[out + 3u] = c3;
-                dst[out + 4u] = c4;
-                dst[out + 5u] = c5;
-                out += 6u;
+                    (uint32_t)(c0 - 0xe1u) > 0x0eu || c0 == 0xedu || c0 == 0xe3u ||
+                    (uint32_t)(c3 - 0xe1u) > 0x0eu || c3 == 0xedu || c3 == 0xe3u
+                ) { break; }
+                if ((w0 & 0x00c0c000u) != 0x00808000u || (w1 & 0xc0c0u) != 0x8080u) { return -1; }
+                __builtin_memcpy(dst + out, &w0, 4u);
+                __builtin_memcpy(dst + out + 4u, &w1, 2u);
                 i += 6u;
+                out += 6u;
             }
             while (i < src_len) {
                 const uint8_t c0 = src[i];
@@ -11734,6 +11725,44 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
         return -1;
     }
     return (int32_t)out;
+}
+
+__attribute__((visibility("default")))
+int32_t build_term_lookup_lead_byte_mask(
+    uint32_t strings_ptr,
+    uint32_t strings_len,
+    uint32_t offsets_ptr,
+    uint32_t lengths_ptr,
+    uint32_t key_count,
+    uint32_t out_mask_ptr
+) {
+    const uint64_t memory_bytes = (uint64_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+    if (
+        strings_ptr == 0u || offsets_ptr == 0u || lengths_ptr == 0u || out_mask_ptr == 0u ||
+        key_count == 0u ||
+        (uint64_t)strings_ptr + strings_len > memory_bytes ||
+        (uint64_t)offsets_ptr + (uint64_t)key_count * 4u > memory_bytes ||
+        (uint64_t)lengths_ptr + (uint64_t)key_count * 2u > memory_bytes ||
+        (uint64_t)out_mask_ptr + 32u > memory_bytes
+    ) {
+        return -1;
+    }
+    const uint8_t* const strings = (const uint8_t*)(uintptr_t)strings_ptr;
+    const uint32_t* const offsets = (const uint32_t*)(uintptr_t)offsets_ptr;
+    const uint16_t* const lengths = (const uint16_t*)(uintptr_t)lengths_ptr;
+    uint32_t mask[8] = {0};
+    uint32_t has_any = 0u;
+    for (uint32_t k = 0u; k < key_count; ++k) {
+        if (lengths[k] == 0u) { continue; }
+        const uint32_t off = offsets[k];
+        if (off >= strings_len) { return -1; }
+        const uint32_t b = strings[off];
+        mask[b >> 5u] |= 1u << (b & 31u);
+        has_any = 1u;
+    }
+    uint32_t* const out = (uint32_t*)(uintptr_t)out_mask_ptr;
+    for (uint32_t i = 0u; i < 8u; ++i) { out[i] = mask[i]; }
+    return has_any != 0u ? 1 : 0;
 }
 
 __attribute__((visibility("default")))

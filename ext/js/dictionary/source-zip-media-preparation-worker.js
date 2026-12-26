@@ -165,9 +165,10 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
  * MessageChannel so work-stealing units avoid repeated worker startup overhead.
  * @param {AbortSignal} [signal]
  * @param {((port: MessagePort) => void)|null} [onPortCreated=null]
+ * @param {(() => void)|null} [onAbnormalDispose=null]
  * @returns {import('./source-zip-media-pack.js').MediaHelperWorkerSession}
  */
-function createHelperWorkerSession(signal, onPortCreated = null) {
+function createHelperWorkerSession(signal, onPortCreated = null, onAbnormalDispose = null) {
     /** @type {Worker|null} */
     let helper = null;
     /** @type {MessagePort|null} */
@@ -194,10 +195,13 @@ function createHelperWorkerSession(signal, onPortCreated = null) {
         pending.clear();
     };
 
-    const dispose = () => {
+    const dispose = (abnormal = false) => {
         if (disposed) { return; }
         disposed = true;
         signal?.removeEventListener('abort', onAbort);
+        if (abnormal && typeof onAbnormalDispose === 'function') {
+            try { onAbnormalDispose(); } catch (_) { /* ignore */ }
+        }
         if (port !== null) {
             try { port.postMessage({type: 'shutdown'}); } catch (_) { /* ignore */ }
             try { port.close(); } catch (_) { /* ignore */ }
@@ -211,7 +215,7 @@ function createHelperWorkerSession(signal, onPortCreated = null) {
     };
 
     const onAbort = () => {
-        dispose();
+        dispose(true);
     };
     signal?.addEventListener('abort', onAbort, {once: true});
 
@@ -298,7 +302,7 @@ function createHelperWorkerSession(signal, onPortCreated = null) {
                 entry.resolve({result: null});
             };
             const onWorkerError = () => {
-                dispose();
+                dispose(true);
             };
             port.addEventListener('message', onPortMessage);
             port.start?.();
@@ -581,7 +585,8 @@ function materializeEntriesFromCatalog(catalog) {
 async function prepare(payload) {
     /** @type {MessagePort|null} */
     let boostPort = null;
-    let closeDirectWritePort = () => {};
+    let closeDirectWritePort = (/** @type {boolean} */ _abortSubPorts = false) => {};
+    let directCompletedCleanly = false;
     try {
         const payloadObject = !(payload instanceof Blob) && payload !== null && typeof payload === 'object' ? payload : null;
         /** @type {unknown} */
@@ -612,6 +617,9 @@ async function prepare(payload) {
         /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
         let directWriteGeometry = null;
         let directWriteCount = 0;
+        let nextSubPortId = 1;
+        /** @type {Map<import('./source-zip-media-pack.js').MediaHelperWorkerSession, number>} */
+        const sessionSubPortIds = new Map();
         /** @type {Set<import('./source-zip-media-pack.js').MediaHelperWorkerSession>} */
         const activeHelperSessions = new Set();
         /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
@@ -634,19 +642,30 @@ async function prepare(payload) {
                 return;
             }
             const subChannel = new MessageChannel();
+            const subPortId = nextSubPortId++;
             try {
-                directWritePort.postMessage({type: 'attach-sub-port', port: subChannel.port1}, [subChannel.port1]);
-                session.attachDirectSubPort(subChannel.port2, directPayloadOffset, directMaxDataBytes);
+                directWritePort.postMessage({type: 'attach-sub-port', port: subChannel.port1, subPortId}, [subChannel.port1]);
+                if (session.attachDirectSubPort(subChannel.port2, directPayloadOffset, directMaxDataBytes)) {
+                    sessionSubPortIds.set(session, subPortId);
+                } else {
+                    try { directWritePort.postMessage({type: 'detach-sub-port', subPortId}); } catch { /* ignore */ }
+                }
             } catch {
                 try { subChannel.port1.close(); } catch { /* ignore */ }
                 try { subChannel.port2.close(); } catch { /* ignore */ }
             }
         };
-        closeDirectWritePort = () => {
+        closeDirectWritePort = (abortSubPorts = false) => {
             if (directWritePort === null) { return; }
             const port = directWritePort;
             directWritePort = null;
-            try { port.postMessage({type: 'direct-write-end', count: directWriteCount}); } catch (_) { /* ignore */ }
+            try {
+                port.postMessage({
+                    type: 'direct-write-end',
+                    count: directWriteCount,
+                    ...(abortSubPorts ? {abortSubPorts: true} : {}),
+                });
+            } catch (_) { /* ignore */ }
             try { port.close(); } catch (_) { /* ignore */ }
         };
         /**
@@ -783,13 +802,23 @@ async function prepare(payload) {
                 return () => { boostListeners.delete(listener) }
             },
             createWorkerSession: (signal) => {
-                const session = createHelperWorkerSession(signal, () => {
-                    tryAttachDirectSubPortToSession(session)
-                })
+                /** @type {import('./source-zip-media-pack.js').MediaHelperWorkerSession} */
+                const session = createHelperWorkerSession(
+                    signal,
+                    () => { tryAttachDirectSubPortToSession(session) },
+                    () => {
+                        const subPortId = sessionSubPortIds.get(session)
+                        if (typeof subPortId === 'number' && directWritePort !== null) {
+                            sessionSubPortIds.delete(session)
+                            try { directWritePort.postMessage({type: 'detach-sub-port', subPortId}) } catch (_) { /* ignore */ }
+                        }
+                    },
+                )
                 activeHelperSessions.add(session)
                 const originalDispose = session.dispose
                 session.dispose = () => {
                     activeHelperSessions.delete(session)
+                    sessionSubPortIds.delete(session)
                     originalDispose()
                 }
                 return session
@@ -961,17 +990,18 @@ async function prepare(payload) {
             self.postMessage({type: 'result', value: null});
             return;
         }
-        closeDirectWritePort();
+        directCompletedCleanly = true;
+        closeDirectWritePort(false);
         // eslint-disable-next-line @stylistic/semi
         const {blob, plan, ...metrics} = packed
         self.postMessage({type: 'result', value: {blob, plan, metrics}}, [plan.index.buffer]);
     } catch (_) {
         // A malformed or unreferenced image declines speculative preparation.
         // The importer can still resolve the actually referenced entries.
-        closeDirectWritePort();
+        closeDirectWritePort(true);
         self.postMessage({type: 'result', value: null});
     } finally {
-        closeDirectWritePort();
+        closeDirectWritePort(!directCompletedCleanly);
         if (boostPort !== null) {
             try { boostPort.close(); } catch (_) { /* ignore */ }
             boostPort = null;
