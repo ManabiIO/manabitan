@@ -1753,6 +1753,48 @@ export async function decompressTermContentZstdBatchParallel(requests) {
 }
 
 /**
+ * Dispatches a single Zstd decode request immediately to the next ready decode
+ * worker so pipelined OPFS reads overlap decompression instead of waiting for
+ * the slowest read. Returns `null` if no decode worker is ready.
+ * @param {{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout', transfer?: boolean}} req
+ * @returns {Promise<PromiseSettledResult<Uint8Array>>|null}
+ */
+export function dispatchTermContentZstdDecodeWorker(req) {
+    const readyWorkers = decodeWorkers.filter((w) => w.ready);
+    if (readyWorkers.length === 0) { return null; }
+    const workerEntry = readyWorkers[decodeWorkerRoundRobin++ % readyWorkers.length];
+    const id = workerEntry.nextId++;
+    const canTransferDirect = (
+        req.transfer === true &&
+        req.content.buffer instanceof ArrayBuffer &&
+        req.content.byteOffset === 0 &&
+        req.content.byteLength === req.content.buffer.byteLength
+    );
+    const owned = canTransferDirect ? req.content : new Uint8Array(req.content);
+    return new Promise((resolve) => {
+        workerEntry.pending.set(id, {
+            resolve: (value) => resolve({status: 'fulfilled', value}),
+            reject: (reason) => resolve({status: 'rejected', reason}),
+        });
+        try {
+            workerEntry.worker.postMessage({
+                id,
+                type: 'decompress',
+                content: owned,
+                dictName: req.dictName,
+                verifyEnvelope: req.verifyEnvelope,
+                defaultHeapSize: req.defaultHeapSize,
+                maxOutputSize: req.maxOutputSize,
+                codecSource: req.codecSource,
+            }, [owned.buffer]);
+        } catch (error) {
+            workerEntry.pending.delete(id);
+            resolve({status: 'rejected', reason: error instanceof Error ? error : new Error(`${error}`)});
+        }
+    });
+}
+
+/**
  * @param {unknown} error
  */
 export function logTermContentZstdError(error) {

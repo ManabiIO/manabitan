@@ -445,36 +445,61 @@ function createGenerationMediaPathIndexLayoutFromRawFilenames(count, rawData, ra
     const indexBytes = pathTableStart + totalPathBytes;
     if (indexBytes > MAX_V3_INDEX_BYTES) { return null; }
     const order = new Uint32Array(count);
-    for (let i = 0; i < count; ++i) { order[i] = i; }
-    order.sort((a, b) => {
-        const aStart = rawOffsets[a];
-        const aEnd = rawOffsets[a + 1];
-        const bStart = rawOffsets[b];
-        const bEnd = rawOffsets[b + 1];
-        const minLen = Math.min(aEnd - aStart, bEnd - bStart);
-        for (let j = 0; j < minLen; ++j) {
-            const diff = rawData[aStart + j] - rawData[bStart + j];
-            if (diff !== 0) { return diff; }
-        }
-        return (aEnd - aStart) - (bEnd - bStart);
-    });
-    for (let slot = 1; slot < count; ++slot) {
-        const a = order[slot - 1];
-        const b = order[slot];
-        const aStart = rawOffsets[a];
-        const aEnd = rawOffsets[a + 1];
-        const bStart = rawOffsets[b];
-        const bEnd = rawOffsets[b + 1];
-        const aLen = aEnd - aStart;
-        if (aLen === bEnd - bStart) {
-            let eq = true;
-            for (let j = 0; j < aLen; ++j) {
-                if (rawData[aStart + j] !== rawData[bStart + j]) {
-                    eq = false;
+    let alreadySorted = true;
+    for (let i = 0; i < count; ++i) {
+        order[i] = i;
+        if (alreadySorted && i > 0) {
+            const aStart = rawOffsets[i - 1];
+            const aEnd = rawOffsets[i];
+            const bStart = rawOffsets[i];
+            const bEnd = rawOffsets[i + 1];
+            const aLen = aEnd - aStart;
+            const bLen = bEnd - bStart;
+            const minLen = aLen < bLen ? aLen : bLen;
+            let cmp = 0;
+            for (let j = 0; j < minLen; ++j) {
+                const diff = rawData[aStart + j] - rawData[bStart + j];
+                if (diff !== 0) {
+                    cmp = diff;
                     break;
                 }
             }
-            if (eq) { return null; }
+            if (cmp === 0) { cmp = aLen - bLen; }
+            if (cmp === 0) { return null; }
+            if (cmp > 0) { alreadySorted = false; }
+        }
+    }
+    if (!alreadySorted) {
+        order.sort((a, b) => {
+            const aStart = rawOffsets[a];
+            const aEnd = rawOffsets[a + 1];
+            const bStart = rawOffsets[b];
+            const bEnd = rawOffsets[b + 1];
+            const minLen = Math.min(aEnd - aStart, bEnd - bStart);
+            for (let j = 0; j < minLen; ++j) {
+                const diff = rawData[aStart + j] - rawData[bStart + j];
+                if (diff !== 0) { return diff; }
+            }
+            return (aEnd - aStart) - (bEnd - bStart);
+        });
+        for (let slot = 1; slot < count; ++slot) {
+            const a = order[slot - 1];
+            const b = order[slot];
+            const aStart = rawOffsets[a];
+            const aEnd = rawOffsets[a + 1];
+            const bStart = rawOffsets[b];
+            const bEnd = rawOffsets[b + 1];
+            const aLen = aEnd - aStart;
+            if (aLen === bEnd - bStart) {
+                let eq = true;
+                for (let j = 0; j < aLen; ++j) {
+                    if (rawData[aStart + j] !== rawData[bStart + j]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) { return null; }
+            }
         }
     }
     const index = new Uint8Array(indexBytes);
@@ -1250,7 +1275,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
             ++count;
         }
         if (count === 0 || count > descriptor.count) { return null; }
-        if (count === descriptor.slotCount) {
+        if (count === descriptor.count) {
             return {descriptor: {...descriptor, count}, index};
         }
         let selected = index;
@@ -1296,7 +1321,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
             ++count;
         }
         if (count === 0 || count > descriptor.count) { return null; }
-        if (count === descriptor.slotCount) {
+        if (count === descriptor.count) {
             return {descriptor: {...descriptor, count}, index};
         }
         let selected = index;
@@ -1353,7 +1378,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
         ++count;
     }
     if (count === 0 || count > descriptor.count) { return null; }
-    if (count === descriptor.slotCount) {
+    if (count === descriptor.count) {
         return {descriptor: {...descriptor, count}, index};
     }
     // Reuse the immutable index when all occupied slots remain. Copy only
@@ -1575,6 +1600,10 @@ export class DictionaryGenerationMediaStore {
         this._v3Indexes = new Map();
         /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
         this._prewarmedWorkerClientPromise = null;
+        /** @type {FileSystemDirectoryHandle|null} */
+        this._cachedDirectory = null;
+        /** @type {Promise<FileSystemDirectoryHandle|null>|null} */
+        this._cachedDirectoryPromise = null;
     }
 
     /**
@@ -2235,18 +2264,15 @@ export class DictionaryGenerationMediaStore {
                     const prefixBytes = selectedPrefix.prefixBytes;
                     if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
                     const finalSize = payloadOffset + selectedPrefix.descriptor.dataBytes;
-                    if (workerTruncatedSize !== finalSize) {
-                        workerTruncatedSize = finalSize;
-                        await workerWriter.truncate(finalSize);
-                    }
-                    if (cancelled) { throw new DOMException('Generation media range staging cancelled', 'AbortError'); }
+                    const truncateSize = workerTruncatedSize !== finalSize ? finalSize : -1;
+                    if (truncateSize >= 0) { workerTruncatedSize = finalSize; }
                     const writer = workerWriter;
                     const client = workerClient;
                     workerWriter = null;
                     workerClient = null;
                     closed = true;
                     try {
-                        await writer.finalizeWithOwnedHeader(prefixBytes);
+                        await writer.finalizeWithOwnedHeader(prefixBytes, truncateSize);
                     } finally {
                         client?.dispose();
                     }
@@ -2289,6 +2315,10 @@ export class DictionaryGenerationMediaStore {
                 t = safePerformance.now();
                 await this._validateFile(file, generationId, selectedPrefix.descriptor, selectedPrefix.descriptorKey);
                 metrics.headerValidationMs = safePerformance.now() - t;
+                this._files.set(generationId, {
+                    descriptorKey: selectedPrefix.descriptorKey,
+                    promise: Promise.resolve(file),
+                });
                 metrics.totalMs = safePerformance.now() - startedAt;
             } catch (error) {
                 if ((writable !== null || syncAccess !== null || workerWriter !== null || workerClient !== null) && !closed) {
@@ -2874,6 +2904,8 @@ export class DictionaryGenerationMediaStore {
             }
         }
         const directory = await this._getDirectory(false);
+        this._cachedDirectory = null;
+        this._cachedDirectoryPromise = null;
         if (directory === null) { return; }
         const root = await this._getRoot();
         if (root === null) { return; }
@@ -2889,14 +2921,32 @@ export class DictionaryGenerationMediaStore {
      * @returns {Promise<FileSystemDirectoryHandle|null>}
      */
     async _getDirectory(create) {
-        const root = await this._getRoot();
-        if (root === null || typeof root.getDirectoryHandle !== 'function') { return null; }
-        try {
-            return await root.getDirectoryHandle(DIRECTORY, {create});
-        } catch (error) {
-            if (!isNotFound(error) || create) { throw error; }
-            return null;
+        if (this._cachedDirectory !== null) {
+            return this._cachedDirectory;
         }
+        if (this._cachedDirectoryPromise !== null && !create) {
+            return await this._cachedDirectoryPromise;
+        }
+        /** @type {Promise<FileSystemDirectoryHandle|null>|null} */
+        let promise = null;
+        promise = (async () => {
+            const root = await this._getRoot();
+            if (root === null || typeof root.getDirectoryHandle !== 'function') { return null; }
+            try {
+                const handle = await root.getDirectoryHandle(DIRECTORY, {create});
+                this._cachedDirectory = handle;
+                return handle;
+            } catch (error) {
+                if (!isNotFound(error) || create) { throw error; }
+                return null;
+            } finally {
+                if (this._cachedDirectoryPromise === promise) {
+                    this._cachedDirectoryPromise = null;
+                }
+            }
+        })();
+        this._cachedDirectoryPromise = promise;
+        return await promise;
     }
 
     /** @returns {Promise<FileSystemDirectoryHandle|null>} */

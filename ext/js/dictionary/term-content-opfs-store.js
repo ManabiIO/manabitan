@@ -894,6 +894,70 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * Converts pending chunks into independently owned transferable buffers for
+     * the dedicated OPFS I/O worker while preserving any unowned views safely.
+     * @param {Uint8Array[]} chunks
+     * @param {number} size
+     * @param {boolean} [transferOwnedSingleChunk=false]
+     * @returns {Uint8Array[]}
+     */
+    _prepareFirstLegacyOwnedWriteChunks(chunks, size, transferOwnedSingleChunk = false) {
+        if (transferOwnedSingleChunk && chunks.length === 1) {
+            return chunks;
+        }
+        /** @type {Set<Uint8Array>} */
+        const transferableChunks = new Set();
+        /** @type {Set<ArrayBuffer>} */
+        const seenBuffers = new Set();
+        let nonEmptyCount = 0;
+        for (const chunk of chunks) {
+            if (chunk.byteLength <= 0) { continue; }
+            ++nonEmptyCount;
+            if (
+                this._transferOwnedWriteChunks.has(chunk) &&
+                chunk.buffer instanceof ArrayBuffer &&
+                Reflect.get(chunk.buffer, 'resizable') !== true &&
+                Reflect.get(chunk.buffer, 'detached') !== true &&
+                chunk.byteOffset === 0 &&
+                chunk.byteLength === chunk.buffer.byteLength &&
+                !seenBuffers.has(chunk.buffer)
+            ) {
+                seenBuffers.add(chunk.buffer);
+                transferableChunks.add(chunk);
+            }
+        }
+        if (transferableChunks.size > 0) {
+            /** @type {Uint8Array[]} */
+            const writeChunks = [];
+            for (const chunk of chunks) {
+                if (chunk.byteLength <= 0) { continue; }
+                if (transferableChunks.has(chunk)) {
+                    this._transferOwnedWriteChunks.delete(chunk);
+                    writeChunks.push(chunk);
+                } else {
+                    writeChunks.push(Uint8Array.from(chunk));
+                }
+            }
+            return writeChunks;
+        }
+        if (nonEmptyCount === 1) {
+            const only = chunks.find((c) => c.byteLength > 0);
+            return [Uint8Array.from(/** @type {Uint8Array} */ (only))];
+        }
+        // Coalesce into one owned buffer so _importReadOverlayChunks
+        // never holds detached ArrayBuffers and the worker executes
+        // a single transfer + write call.
+        const merged = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+            if (chunk.byteLength <= 0) { continue; }
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return [merged];
+    }
+
+    /**
      * @param {Uint8Array[]} chunks
      * @param {number} size
      * @param {boolean} [transferOwnedSingleChunk=false]
@@ -913,60 +977,8 @@ export class TermContentOpfsStore {
             return false;
         }
         if (writer instanceof WorkerImportIndexWriter) {
-            if (transferOwnedSingleChunk && chunks.length === 1) {
-                await writer.writeOwnedChunks(chunks, false);
-            } else {
-                /** @type {Set<Uint8Array>} */
-                const transferableChunks = new Set();
-                /** @type {Set<ArrayBuffer>} */
-                const seenBuffers = new Set();
-                let nonEmptyCount = 0;
-                for (const chunk of chunks) {
-                    if (chunk.byteLength <= 0) { continue; }
-                    ++nonEmptyCount;
-                    if (
-                        this._transferOwnedWriteChunks.has(chunk) &&
-                        chunk.buffer instanceof ArrayBuffer &&
-                        Reflect.get(chunk.buffer, 'resizable') !== true &&
-                        Reflect.get(chunk.buffer, 'detached') !== true &&
-                        chunk.byteOffset === 0 &&
-                        chunk.byteLength === chunk.buffer.byteLength &&
-                        !seenBuffers.has(chunk.buffer)
-                    ) {
-                        seenBuffers.add(chunk.buffer);
-                        transferableChunks.add(chunk);
-                    }
-                }
-                if (transferableChunks.size > 0) {
-                    /** @type {Uint8Array[]} */
-                    const writeChunks = [];
-                    for (const chunk of chunks) {
-                        if (chunk.byteLength <= 0) { continue; }
-                        if (transferableChunks.has(chunk)) {
-                            this._transferOwnedWriteChunks.delete(chunk);
-                            writeChunks.push(chunk);
-                        } else {
-                            writeChunks.push(Uint8Array.from(chunk));
-                        }
-                    }
-                    await writer.writeOwnedChunks(writeChunks, false);
-                } else if (nonEmptyCount === 1) {
-                    const only = chunks.find((c) => c.byteLength > 0);
-                    await writer.writeOwnedChunks([Uint8Array.from(/** @type {Uint8Array} */ (only))], false);
-                } else {
-                    // Coalesce into one owned buffer so _importReadOverlayChunks
-                    // never holds detached ArrayBuffers and the worker executes
-                    // a single transfer + write call.
-                    const merged = new Uint8Array(size);
-                    let offset = 0;
-                    for (const chunk of chunks) {
-                        if (chunk.byteLength <= 0) { continue; }
-                        merged.set(chunk, offset);
-                        offset += chunk.byteLength;
-                    }
-                    await writer.writeOwnedChunks([merged], false);
-                }
-            }
+            const writeChunks = this._prepareFirstLegacyOwnedWriteChunks(chunks, size, transferOwnedSingleChunk);
+            await writer.writeOwnedChunks(writeChunks, false);
         } else {
             await writer.writeChunks(chunks);
         }
@@ -1318,16 +1330,85 @@ export class TermContentOpfsStore {
                 }
                 const tStart = safePerformance.now();
                 this._importSessionActive = false;
-                const tFlushPendingWritesStart = safePerformance.now();
-                await this._flushPendingWrites();
-                const flushPendingWritesMs = safePerformance.now() - tFlushPendingWritesStart;
-                const tAwaitQueuedWritesStart = safePerformance.now();
-                await this._awaitQueuedWrites();
-                const awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
+                let fusedFinalClose = false;
+                let flushPendingWritesMs = 0;
+                let awaitQueuedWritesMs = 0;
+                let closeWritableMs = 0;
                 const usedFirstLegacySyncWriter = this._firstLegacySyncWriter !== null;
-                const tCloseWritableStart = safePerformance.now();
-                await this._closeWritable();
-                const closeWritableMs = safePerformance.now() - tCloseWritableStart;
+                const reservation = this._firstLegacySyncWriter;
+                if (
+                    usedFirstLegacySyncWriter &&
+                    reservation !== null &&
+                    reservation.active &&
+                    reservation.writer instanceof WorkerImportIndexWriter &&
+                    this._pendingWriteChunks.length > 0 &&
+                    this._queuedWritePromise === null
+                ) {
+                    const segment = this._getActiveSegmentState();
+                    if (
+                        segment !== null &&
+                        segment.fileHandle === reservation.fileHandle &&
+                        segment.fileLength === reservation.writer.position &&
+                        this._pendingWriteBytes <= MAX_FILE_SEGMENT_BYTES - segment.fileLength
+                    ) {
+                        const chunks = this._pendingWriteChunks;
+                        const size = this._pendingWriteBytes;
+                        this._pendingWriteChunks = [];
+                        this._pendingWriteBytes = 0;
+                        const tCloseWritableStart = safePerformance.now();
+                        try {
+                            const writeChunks = this._prepareFirstLegacyOwnedWriteChunks(chunks, size);
+                            const writer = reservation.writer;
+                            await writer.finalizeWithOwnedChunks(writeChunks, false);
+                            reservation.released = true;
+                            if (this._firstLegacySyncWriter === reservation) {
+                                this._firstLegacySyncWriter = null;
+                            }
+                            this._advancePersistedContent(segment, size);
+                            ++this._writeDrainMetrics.drainCycleCount;
+                            ++this._writeDrainMetrics.writeCallCount;
+                            this._writeDrainMetrics.totalWriteBytes += size;
+                            if (size > this._writeDrainMetrics.maxWriteBytes) {
+                                this._writeDrainMetrics.maxWriteBytes = size;
+                            }
+                            if (chunks.length === 1) {
+                                ++this._writeDrainMetrics.singleChunkWriteCount;
+                            } else {
+                                ++this._writeDrainMetrics.mergedWriteCount;
+                                this._writeDrainMetrics.mergedWriteBytes += size;
+                                this._writeDrainMetrics.mergedGroupChunkCount += chunks.length;
+                                if (chunks.length > this._writeDrainMetrics.maxMergedGroupChunkCount) {
+                                    this._writeDrainMetrics.maxMergedGroupChunkCount = chunks.length;
+                                }
+                            }
+                            ++this._writeDrainMetrics.flushFinalGroupCount;
+                            fusedFinalClose = true;
+                        } catch (error) {
+                            if (reservation.writer.handleReleased) {
+                                reservation.released = true;
+                                if (this._firstLegacySyncWriter === reservation) {
+                                    this._firstLegacySyncWriter = null;
+                                }
+                            } else {
+                                reservation.releaseError = error instanceof Error ? error : new Error(String(error));
+                            }
+                            throw error;
+                        } finally {
+                            closeWritableMs = safePerformance.now() - tCloseWritableStart;
+                        }
+                    }
+                }
+                if (!fusedFinalClose) {
+                    const tFlushPendingWritesStart = safePerformance.now();
+                    await this._flushPendingWrites();
+                    flushPendingWritesMs = safePerformance.now() - tFlushPendingWritesStart;
+                    const tAwaitQueuedWritesStart = safePerformance.now();
+                    await this._awaitQueuedWrites();
+                    awaitQueuedWritesMs = safePerformance.now() - tAwaitQueuedWritesStart;
+                    const tCloseWritableStart = safePerformance.now();
+                    await this._closeWritable();
+                    closeWritableMs = safePerformance.now() - tCloseWritableStart;
+                }
                 this._disposeImportIoWorker();
                 /** @type {File|null} */
                 let persistedFile = null;
@@ -3172,6 +3253,24 @@ export class TermContentOpfsStore {
             }
         }
         return null;
+    }
+
+    /**
+     * Reads one cold legacy span directly via `File.slice().arrayBuffer()` without
+     * going through the page cache, returning `null` if ineligible.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Promise<Uint8Array|null>|null}
+     */
+    tryReadDirectColdSpanFromFile(offset, length) {
+        if (this._committedRoot !== null || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0) {
+            return null;
+        }
+        const end = offset + length;
+        if (!Number.isSafeInteger(end) || end > this._length) { return null; }
+        const overlay = this._readSliceFromImportOverlay(offset, length);
+        if (overlay !== null) { return Promise.resolve(overlay); }
+        return this._tryReadDirectColdSpanFromFile(offset, length);
     }
 
     /**

@@ -7,7 +7,7 @@ import path from 'node:path';
 import {Worker as ThreadWorker} from 'node:worker_threads';
 import {afterEach, describe, expect, test, vi} from 'vitest';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from '../ext/js/dictionary/term-record-import-index-worker-client.js';
-import {SyncImportIndexWriter} from '../ext/js/dictionary/term-record-import-index-writer.js';
+import {openSyncImportIndexWriter, SyncImportIndexWriter} from '../ext/js/dictionary/term-record-import-index-writer.js';
 import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 
@@ -768,6 +768,131 @@ describe('production import index worker', () => {
             ch4.port2.close();
             const abortedDrain = /** @type {Record<string, unknown>} */ (await pendingDrain);
             expect(abortedDrain.error).toBeDefined();
+        } finally {
+            Reflect.set(globalThis, 'self', originalSelf);
+            vi.resetModules();
+        }
+    });
+
+    test('writes interleaved small and large chunks zero-copy and supports finalizeWithOwnedChunks and truncateSize', async () => {
+        const makeHandle = (/** @type {string} */ targetPath) => ({
+            async createSyncAccessHandle() {
+                const {closeSync, fstatSync, fsyncSync, ftruncateSync, openSync, writeSync} = await import('node:fs');
+                const fd = openSync(targetPath, 'r+');
+                return {
+                    /**
+                     * @param {Uint8Array} bytes
+                     * @param {{at?: number}} [position]
+                     * @returns {number}
+                     */
+                    write(bytes, {at = 0} = {}) {
+                        return writeSync(fd, bytes, 0, bytes.byteLength, at);
+                    },
+                    /** @param {number} size */
+                    truncate(size) { ftruncateSync(fd, size); },
+                    getSize() { return fstatSync(fd).size; },
+                    flush() { fsyncSync(fd); },
+                    close() { closeSync(fd); },
+                };
+            },
+        });
+        const fileA = fixture();
+        const smallA = patternedBytes(40);
+        const largeA = patternedBytes(96 * 1024);
+        const smallB = patternedBytes(24);
+        const smallC = patternedBytes(32);
+        const largeB = patternedBytes(80 * 1024);
+        const writerA = await openSyncImportIndexWriter(
+            /** @type {Parameters<typeof openSyncImportIndexWriter>[0]} */ (/** @type {unknown} */ (makeHandle(fileA.filePath))),
+            false,
+            void 0,
+            16 * 1024 * 1024,
+        );
+        expect(writerA).not.toBeNull();
+        if (writerA === null) { return; }
+        await writerA.writeChunks([smallA, largeA, smallB, smallC, largeB]);
+        await writerA.close();
+        const expectedA = Buffer.concat([smallA, largeA, smallB, smallC, largeB]);
+        expect(readFileSync(fileA.filePath)).toEqual(expectedA);
+
+        const originalSelf = globalThis.self;
+        /** @type {((event: MessageEvent<unknown>) => void)|null} */
+        let onMessage = null;
+        /** @type {Map<number, (data: unknown) => void>} */
+        const replies = new Map();
+        const fakeSelf = {
+            addEventListener: (/** @type {string} */ type, /** @type {(event: MessageEvent<unknown>) => void} */ listener) => {
+                if (type === 'message') { onMessage = listener; }
+            },
+            postMessage: (/** @type {unknown} */ data) => {
+                if (data !== null && typeof data === 'object' && Reflect.get(data, 'type') === 'ready') { return; }
+                const id = /** @type {number} */ (Reflect.get(/** @type {object} */ (data), 'id'));
+                replies.get(id)?.(data);
+                replies.delete(id);
+            },
+        };
+        Reflect.set(globalThis, 'self', fakeSelf);
+        vi.resetModules();
+        try {
+            await import('../ext/js/dictionary/term-record-import-index-worker.js');
+            expect(onMessage).not.toBeNull();
+            const send = (/** @type {Record<string, unknown>} */ msg) => new Promise((resolve) => {
+                replies.set(/** @type {number} */ (msg.id), resolve);
+                onMessage?.(/** @type {MessageEvent<unknown>} */ ({data: msg}));
+            });
+
+            // finalizeWithChunks appends and closes in one RPC.
+            const fileB = fixture();
+            await send({id: 1, writerId: 1, action: 'open', fileHandle: makeHandle(fileB.filePath)});
+            const tail = patternedBytes(128);
+            const finChunks = /** @type {Record<string, unknown>} */ (await send({id: 2, writerId: 1, action: 'finalizeWithChunks', chunks: [tail], allowYield: false}));
+            expect(finChunks.error).toBeUndefined();
+            expect(readFileSync(fileB.filePath)).toEqual(Buffer.from(tail));
+
+            // finalizeWithHeader accepts optional truncateSize.
+            const fileC = fixture();
+            await send({id: 3, writerId: 2, action: 'open', fileHandle: makeHandle(fileC.filePath)});
+            const bodyC = Uint8Array.from([10, 20, 30, 40, 50, 60, 70, 80]);
+            const hdrC = Uint8Array.from([1, 2, 3, 4]);
+            await send({id: 4, writerId: 2, action: 'writeChunks', chunks: [bodyC], allowYield: false});
+            const finHdr = /** @type {Record<string, unknown>} */ (await send({id: 5, writerId: 2, action: 'finalizeWithHeader', header: hdrC, truncateSize: 6}));
+            expect(finHdr.error).toBeUndefined();
+            expect([...readFileSync(fileC.filePath)]).toEqual([1, 2, 3, 4, 50, 60]);
+
+            // Direct sub-port keeps drainDirectWrites open until sub-port ends.
+            const fileD = fixture();
+            await send({id: 6, writerId: 3, action: 'open', fileHandle: makeHandle(fileD.filePath)});
+            const primary = new globalThis.MessageChannel();
+            const sub = new globalThis.MessageChannel();
+            await send({id: 7, writerId: 3, action: 'attachDirectWritePort', port: primary.port1, minOffset: 8, maxEnd: 32});
+            primary.port2.postMessage({type: 'attach-sub-port', port: sub.port1}, [sub.port1]);
+            primary.port2.postMessage({type: 'direct-write-end', count: 0});
+            primary.port2.close();
+            const drainPromise = send({id: 8, writerId: 3, action: 'drainDirectWrites', expectedCount: 1});
+            const subChunk = Uint8Array.from([7, 8, 9, 10]);
+            sub.port2.postMessage({type: 'writeAt', offset: 8, chunk: subChunk, minSize: 12}, [subChunk.buffer]);
+            sub.port2.postMessage({type: 'direct-sub-port-end'});
+            sub.port2.close();
+            const drained = /** @type {Record<string, unknown>} */ (await drainPromise);
+            expect(drained.result).toEqual({knownSize: 12});
+            expect([...readFileSync(fileD.filePath).subarray(8, 12)]).toEqual([7, 8, 9, 10]);
+            await send({id: 9, writerId: 3, action: 'close'});
+
+            // Sub-port ending early before expectedCount rejects cleanly.
+            const fileE = fixture();
+            await send({id: 10, writerId: 4, action: 'open', fileHandle: makeHandle(fileE.filePath)});
+            const primary2 = new globalThis.MessageChannel();
+            const sub2 = new globalThis.MessageChannel();
+            await send({id: 11, writerId: 4, action: 'attachDirectWritePort', port: primary2.port1, minOffset: 0, maxEnd: 32});
+            primary2.port2.postMessage({type: 'attach-sub-port', port: sub2.port1}, [sub2.port1]);
+            primary2.port2.postMessage({type: 'direct-write-end', count: 0});
+            primary2.port2.close();
+            const shortDrainPromise = send({id: 12, writerId: 4, action: 'drainDirectWrites', expectedCount: 1});
+            sub2.port2.postMessage({type: 'direct-sub-port-end'});
+            sub2.port2.close();
+            const shortDrain = /** @type {Record<string, unknown>} */ (await shortDrainPromise);
+            expect(shortDrain.error).toBeDefined();
+            await send({id: 13, writerId: 4, action: 'abort'});
         } finally {
             Reflect.set(globalThis, 'self', originalSelf);
             vi.resetModules();

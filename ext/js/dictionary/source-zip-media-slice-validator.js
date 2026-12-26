@@ -16,7 +16,7 @@
  */
 
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
-import {MEDIA_ZIP_BATCH_MAX_FILES, RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES, RAW_ZIP_BATCH_MAX_RANGE_BYTES} from './term-bank-source-limits.js';
+import {MEDIA_ZIP_BATCH_MAX_FILES, MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES, RAW_ZIP_BATCH_MAX_RANGE_BYTES} from './term-bank-source-limits.js';
 import {
     validateAndPackCompressedZipMediaBatchWasm,
     validateAndPackCompressedZipMediaBatchWebpCompactWasm,
@@ -102,8 +102,8 @@ export function getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, s
             const cSize = compressedSizes[end];
             const uSize = uncompressedSizes[end];
             if (
-                packedBytes + cSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
-                unpackedBytes + uSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+                packedBytes + cSize > MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
+                unpackedBytes + uSize > MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES
             ) {
                 break;
             }
@@ -125,8 +125,8 @@ export function getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, s
         }
         const fits = (
             blockEnd - start <= MEDIA_ZIP_BATCH_MAX_FILES &&
-            packedBytes + blockPacked <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES &&
-            unpackedBytes + blockUnpacked <= RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+            packedBytes + blockPacked <= MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES &&
+            unpackedBytes + blockUnpacked <= MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES
         );
         if (!fits) {
             if (end === start) {
@@ -135,8 +135,8 @@ export function getNextPackedSliceBatchEnd(compressedSizes, uncompressedSizes, s
                     const cSize = compressedSizes[end];
                     const uSize = uncompressedSizes[end];
                     if (
-                        packedBytes + cSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
-                        unpackedBytes + uSize > RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES
+                        packedBytes + cSize > MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES ||
+                        unpackedBytes + uSize > MEDIA_ZIP_BATCH_MAX_PAYLOAD_BYTES
                     ) {
                         break;
                     }
@@ -218,7 +218,7 @@ export function getCoalescedPackedSliceWindow(offsets, compressedSizes, uncompre
         endIndex = batchEnd;
         ++batchCount;
     }
-    if (batchCount < 2) { return null; }
+    if (batchCount < 1) { return null; }
     return {endIndex, windowEnd: nextOffset};
 }
 
@@ -336,18 +336,11 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
             compactStagingLength = 0;
             return;
         }
-        const stagingBuf = compactStagingBuffer.buffer;
-        const transferFn = /** @type {unknown} */ (stagingBuf instanceof ArrayBuffer ? Reflect.get(stagingBuf, 'transfer') : null);
-        /** @type {Uint8Array} */
-        let payload;
-        if (compactStagingLength === compactStagingBuffer.byteLength) {
-            payload = compactStagingBuffer;
-        } else if (stagingBuf instanceof ArrayBuffer && typeof transferFn === 'function') {
-            const transferred = /** @type {unknown} */ (Reflect.apply(transferFn, stagingBuf, [compactStagingLength]));
-            payload = new Uint8Array(/** @type {ArrayBuffer} */ (transferred));
-        } else {
-            payload = compactStagingBuffer.slice(0, compactStagingLength);
-        }
+        // Emit a zero-copy subarray instead of ArrayBuffer.prototype.transfer(smaller),
+        // which reallocates and copies the entire buffer in V8 (~183 MB on VNDB).
+        const payload = compactStagingLength === compactStagingBuffer.byteLength ?
+            compactStagingBuffer :
+            compactStagingBuffer.subarray(0, compactStagingLength);
         const offset = compactStagingOffset;
         compactStagingBuffer = null;
         compactStagingOffset = -1;

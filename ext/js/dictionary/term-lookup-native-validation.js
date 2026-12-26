@@ -336,6 +336,11 @@ export function loadNativeLookupChecks() {
         // Best-effort warmup of WASM exports so V8 Liftoff compiles hot exact-lookup
         // paths during background route prewarm instead of on the first user lookup.
         try {
+            const mem = instance.exports.memory;
+            if (mem instanceof WebAssembly.Memory && mem.buffer.byteLength < 2 * 1024 * 1024) {
+                const pagesNeeded = Math.ceil(((2 * 1024 * 1024) - mem.buffer.byteLength) / 65536);
+                if (pagesNeeded > 0) { mem.grow(pagesNeeded); }
+            }
             const warmKey = new Uint8Array([0x61]);
             checksum(new Uint8Array(16 * 1024));
             if (queryBaseExact !== null) {

@@ -2226,7 +2226,7 @@ export class DictionaryImporter {
                     canWriteExternalMediaBlob,
                     canWriteGenerationMedia,
                     canWriteGenerationMedia,
-                    null,
+                    getCompiledTermBankWasmModule(),
                     {onGeometryReady: handlePreparedMediaGeometry, onDirectPayloadRange: forwardDirectMediaRange},
                 );
                 if (sourceMediaPreparation !== null) {
@@ -3378,8 +3378,12 @@ export class DictionaryImporter {
                 this._logImport(`term file ${termFile.filename}: total elapsed=${termFileElapsedMs}ms`);
             }
 
-            // All term banks finished parsing; allow idle cores to scale media validation.
+            // All term banks finished parsing; allow idle cores to scale media validation
+            // and free parser worker heaps/threads immediately during the media tail.
             sourceMediaPreparation?.boost?.();
+            if (sourceMediaPreparation !== null) {
+                void disposeParallelTermBankParser().catch(() => {});
+            }
 
             if (pendingCachedMediaPrefetch.length > 0) {
                 if (!canPackSourceMedia && canPrefetchCachedArchiveImages && !this._mainThreadTermBankWasmActive) {
@@ -3405,6 +3409,10 @@ export class DictionaryImporter {
                 void pendingTermContentFlush.catch(() => {});
             } else {
                 await dictionaryDatabase.queuePendingTermContentImportWrites();
+            }
+            if (hasPendingNoMetadataMedia && canPackSourceMedia && canWriteGenerationMedia) {
+                // Overlap .mbti/.mbtr OPFS flush & close with the remaining media validation tail.
+                dictionaryDatabase.beginEarlyTermRecordImportSessionEnd?.();
             }
 
             const materializeDeferredProjectedMedia = () => {
@@ -3457,26 +3465,24 @@ export class DictionaryImporter {
                         totalDeferredMediaCount >= (prepared.plan.descriptor.version === 3 ? MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT : MIN_SOURCE_ZIP_IMAGE_COUNT)
                     ) {
                         const hasProjectedChunks = deferredProjectedMediaChunks.length > 0;
-                        /** @type {string[]} */
+                        /** @type {Iterable<string>} */
                         let deferredPaths;
                         if (deferredNoMetadataMediaRequirements.length === 0 && deferredProjectedMediaChunks.length === 1) {
                             deferredPaths = deferredProjectedMediaChunks[0].paths;
                         } else {
-                            let totalLen = deferredNoMetadataMediaRequirements.length;
-                            for (let chunkIndex = 0; chunkIndex < deferredProjectedMediaChunks.length; ++chunkIndex) {
-                                totalLen += deferredProjectedMediaChunks[chunkIndex].paths.length;
-                            }
-                            deferredPaths = /** @type {string[]} */ (Array.from({length: totalLen}));
-                            let out = 0;
-                            for (let i = 0; i < deferredNoMetadataMediaRequirements.length; ++i) {
-                                deferredPaths[out++] = deferredNoMetadataMediaRequirements[i].source.path;
-                            }
-                            for (let chunkIndex = 0; chunkIndex < deferredProjectedMediaChunks.length; ++chunkIndex) {
-                                const {paths} = deferredProjectedMediaChunks[chunkIndex];
-                                for (let i = 0; i < paths.length; ++i) {
-                                    deferredPaths[out++] = paths[i];
+                            const reqs = deferredNoMetadataMediaRequirements;
+                            const projChunks = deferredProjectedMediaChunks;
+                            deferredPaths = (function *iterDeferredPaths() {
+                                for (let i = 0; i < reqs.length; ++i) {
+                                    yield reqs[i].source.path;
                                 }
-                            }
+                                for (let chunkIndex = 0; chunkIndex < projChunks.length; ++chunkIndex) {
+                                    const {paths} = projChunks[chunkIndex];
+                                    for (let i = 0; i < paths.length; ++i) {
+                                        yield paths[i];
+                                    }
+                                }
+                            })();
                         }
                         const plan = restrictGenerationMediaIndex(prepared.plan, deferredPaths, hasProjectedChunks);
                         if (plan !== null) {
@@ -3541,6 +3547,9 @@ export class DictionaryImporter {
                     }
                     this._throwIfCancelled();
                     if (generationMediaPlan !== null) {
+                        // Generation media is confirmed and nothing else writes to termContentStore;
+                        // overlap its OPFS flush/close with generation media finalization.
+                        dictionaryDatabase.beginEarlyTermContentImportSessionEnd?.();
                         sourcePackedMediaAppendMs = Math.max(0, Date.now() - appendStart);
                         mediaWriteMs += sourcePackedMediaAppendMs;
                         sourcePackedMediaBytes = blob !== null ? blob.size : generationMediaPlan.descriptor.dataBytes;
@@ -4852,7 +4861,7 @@ export class DictionaryImporter {
             packed.set(item.bytes, offset);
             offset += item.bytes.byteLength;
         }
-        const span = await dictionaryDatabase.appendMediaContentBytes(packed);
+        const span = await dictionaryDatabase.appendMediaContentBytes(packed, {omitOverlay: true, transferOwnedChunks: true});
         if (shouldAbort?.()) { return false; }
         let relOffset = 0;
         const externalRows = items.map((item) => {
@@ -5010,7 +5019,7 @@ export class DictionaryImporter {
             paths.length = 0;
         };
         const candidatePaths = fileMap instanceof DenseZipFileMap ?
-            fileMap.getKeysMatchingFirstBytes(0x6d, 0x6d) :
+            fileMap.getKeysMatchingPrefixBytes(new TextEncoder().encode('mdict-media/')) :
             fileMap.keys();
         for (const path of candidatePaths) {
             if (!path.startsWith('mdict-media/') || importedPaths.has(path) || this._imageMetadataByPath.has(path)) { continue; }

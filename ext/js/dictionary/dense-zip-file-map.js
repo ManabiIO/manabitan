@@ -336,6 +336,58 @@ export class DenseZipFileMap {
     }
 
     /**
+     * Returns filenames whose raw UTF-8/ASCII prefix matches `prefixBytes`
+     * without decoding strings for non-matching directory entries.
+     * @param {Uint8Array} prefixBytes
+     * @returns {string[]}
+     */
+    getKeysMatchingPrefixBytes(prefixBytes) {
+        /** @type {string[]} */
+        const matched = []
+        const prefixLen = prefixBytes.byteLength
+        if (prefixLen === 0) { return matched }
+        if (this._promoted) {
+            const prefix = new TextDecoder().decode(prefixBytes)
+            for (const key of this._entries.keys()) {
+                if (key.startsWith(prefix)) { matched.push(key) }
+            }
+            return matched
+        }
+        if (!this._finished || this._totalCount <= 0) { return matched }
+        const count = this._totalCount
+        const metadata = this._metadata
+        const filenames = this._filenames
+        const filenamesLength = filenames.length
+        const materializedKeys = this._materializedKeys
+        /** @type {((start: number, end: number) => string)|null} */
+        let decodeFilename = null
+        /** @type {string|null} */
+        let prefixString = null
+        for (let row = 0; row < count; ++row) {
+            const materializedKey = materializedKeys?.get(row)
+            if (typeof materializedKey === 'string') {
+                prefixString ??= new TextDecoder().decode(prefixBytes)
+                if (materializedKey.startsWith(prefixString)) { matched.push(materializedKey) }
+                continue
+            }
+            const start = metadata[row * METADATA_WORDS + 5]
+            const end = row + 1 < count ? metadata[(row + 1) * METADATA_WORDS + 5] : filenamesLength
+            if (end - start < prefixLen) { continue }
+            let eq = true
+            for (let i = 0; i < prefixLen; ++i) {
+                if (filenames[start + i] !== prefixBytes[i]) {
+                    eq = false
+                    break
+                }
+            }
+            if (!eq) { continue }
+            decodeFilename ??= createDenseZipFilenameDecoder(filenames)
+            matched.push(decodeFilename(start, end))
+        }
+        return matched
+    }
+
+    /**
      * Tests whether any directory filename matches `predicate` without
      * promoting unvisited rows into a full JS Map.
      * @param {(filename: string) => boolean} predicate

@@ -2384,4 +2384,77 @@ describe('precompressed term content blocks', () => {
         corrupt[corrupt.byteLength - 2] = 0xf8;
         expect(() => unpackColumnarContentBlocksToEntries([corrupt], packed.blockStartIndexes, rawEntries.length)).toThrow(/compact kana/i);
     });
+
+    test('hasCachedInlineBlockHeader reports cached inline headers accurately and readDetailedBatch handles single cold block', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasmBytes, {});
+        const exports = /** @type {Record<string, unknown>} */ (instance.exports);
+        const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (exports);
+        const encoder = new TextEncoder();
+        const rawEntries = [
+            encoder.encode('MBR6r0\0d0\0t0\0["alpha"]'),
+            encoder.encode('MBR6r1\0d0\0t0\0["beta"]'),
+        ];
+        const totalBytes = rawEntries.reduce((sum, e) => sum + e.byteLength, 0);
+        const source = new Uint8Array(totalBytes);
+        const contentMeta = new Uint32Array(rawEntries.length * 4);
+        let pos = 0;
+        for (let i = 0; i < rawEntries.length; ++i) {
+            source.set(rawEntries[i], pos);
+            contentMeta[i * 4] = pos;
+            contentMeta[(i * 4) + 1] = rawEntries[i].byteLength;
+            contentMeta[(i * 4) + 2] = i + 1;
+            contentMeta[(i * 4) + 3] = (i + 1) * 7;
+            pos += rawEntries[i].byteLength;
+        }
+        const packed = packColumnarContentBlocksNative(wasm, {
+            source,
+            contentMeta,
+            uniqueRowIndexes: new Uint32Array(0),
+            uniqueCount: rawEntries.length,
+            useUniqueMeta: true,
+            targetBytes: 64 * 1024,
+            compactDedup: false,
+            compactKana: false,
+        });
+        expect(packed).not.toBeNull();
+        if (packed === null) { return; }
+        const block0 = packed.packedBuffer.subarray(packed.blockOffsets[0], packed.blockOffsets[0] + packed.blockUncompressedLengths[0]);
+        const wrappedBlock = wrapCompressedTermContentBlock(block0);
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
+        const session = blockStore.beginImportSession();
+        const persisted = await session.appendPrecompressedBlocks('jmdict', {
+            compressionDictName: null,
+            blockBatches: [wrappedBlock],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrappedBlock.byteLength]),
+            blockUncompressedLengths: packed.blockUncompressedLengths,
+            blockStartIndexes: packed.blockStartIndexes,
+            uniqueLengths: new Uint32Array(rawEntries.length).fill(1),
+            uniqueHash1s: packed.uniqueHash1s,
+            uniqueHash2s: packed.uniqueHash2s,
+            uncompressedBytes: block0.byteLength,
+            compressedBytes: wrappedBlock.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+            columnarBlocks: true,
+        });
+        session.close();
+        expect(persisted).not.toBeNull();
+        if (persisted === null) { return; }
+        expect(blockStore.hasCachedInlineBlockHeader(persisted.contentOffsets[0], 'raw-block-v5')).toBe(true);
+        expect(blockStore.hasCachedInlineBlockHeader(persisted.contentOffsets[0], 'raw')).toBe(false);
+        blockStore.clearCache();
+        expect(blockStore.hasCachedInlineBlockHeader(persisted.contentOffsets[0], 'raw-block-v5')).toBe(false);
+        const single = await blockStore.readDetailedBatch([{
+            contentOffset: persisted.contentOffsets[0],
+            contentLength: 1,
+            contentDictName: 'raw-block-v5',
+        }]);
+        expect(single).toHaveLength(1);
+        expect(single[0].status).toBe('ok');
+        expect(single[0].status === 'ok' ? single[0].bytes : null).toStrictEqual(rawEntries[0]);
+    });
 });

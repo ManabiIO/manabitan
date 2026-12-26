@@ -550,4 +550,25 @@ describe('Generation media v3 sorted-path index', () => {
             mockOpfs.restore()
         }
     })
+
+    test('restrictGenerationMediaIndex reuses index when all occupied slots remain despite holes and accepts generators', () => {
+        const pA = new TextEncoder().encode('alpha-payload')
+        const pB = new TextEncoder().encode('beta-payload')
+        const records = [
+            makeRecord('img/cc1.webp', 0, pA),
+            makeRecord('img/cc3.webp', pA.byteLength, pB),
+        ]
+        const plan = createGenerationMediaPathIndex(records, pA.byteLength + pB.byteLength)
+        expect(plan).not.toBeNull()
+        if (plan === null) { return }
+        // Use a generator iterable instead of an Array.
+        const gen = function *iterPaths() {
+            yield 'img/cc1.webp'
+            yield 'img/cc3.webp'
+        }
+        const restricted = restrictGenerationMediaIndex(plan, gen(), false)
+        expect(restricted).not.toBeNull()
+        expect(restricted?.descriptor.count).toBe(2)
+        expect(restricted?.index).toBe(plan.index)
+    })
 })
