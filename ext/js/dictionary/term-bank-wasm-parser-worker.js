@@ -526,6 +526,24 @@ async function initialize(data) {
         initialization = initializeTermBankWasmParser();
         const optionalZstdInit = ensureZstdInitialized(data.zstdModule, data.zstdDictionary, false);
         await Promise.all([initialization, optionalZstdInit]);
+        try {
+            // Warm hot WASM parse, columnar packing, and Zstd L1/L5 paths during
+            // idle settle so Wave 1 does not run cold under V8 Liftoff.
+            const warmupJson = new TextEncoder().encode(
+                '[["日本","にほん","n","",100,["Japan"],1,""],' +
+                '["東京","とうきょう","n","",90,["Tokyo"],2,""],' +
+                '["学校","がっこう","n","",80,["school"],3,""],' +
+                '["学生","がくせい","n","",70,["student"],4,""]]',
+            );
+            await parseTermBankWithWasmColumnChunks(warmupJson, 3, () => {}, 4, {
+                emitContentSlab: true,
+                prepareLookupIndexes: true,
+            });
+            compressTermContentZstd(warmupJson, null, 1);
+            compressTermContentZstd(warmupJson, null, 5);
+        } catch (_) {
+            // Best-effort warmup; real imports report errors normally.
+        }
         self.postMessage({type: 'ready'});
     } catch (error) {
         self.postMessage({type: 'initialization-error', error: serializeError(error)});

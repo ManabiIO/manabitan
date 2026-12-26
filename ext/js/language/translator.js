@@ -95,6 +95,15 @@ export class Translator {
         for (const {iso, readingNormalizer} of getAllLanguageReadingNormalizers()) {
             this._readingNormalizers.set(iso, readingNormalizer);
         }
+        try {
+            const jaProcessors = this._textProcessors.get('ja');
+            const standardizeKanji = jaProcessors?.textPreprocessors.find((item) => item.id === 'standardizeKanji');
+            if (typeof standardizeKanji !== 'undefined') {
+                standardizeKanji.textProcessor.process('日本');
+            }
+        } catch (_) {
+            // Best-effort idle warmup; real lookups report errors normally.
+        }
     }
 
     /**

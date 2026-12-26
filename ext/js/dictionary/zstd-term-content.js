@@ -32,7 +32,31 @@ import {
     prepareSpanCompression,
 } from '../../lib/zstd-wasm.js';
 import {log} from '../core/log.js';
-import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES} from './term-content-block-envelope.js';
+import {TERM_CONTENT_BLOCK_ENVELOPE_BYTES, wrapCompressedTermContentBlock} from './term-content-block-envelope.js';
+
+// Minimal real Huffman+FSE compressed Zstd frame (250 B -> 2282 B) used once
+// during decode-worker initialization and route prewarm so V8 compiles the full
+// ZSTD_decompressDCtx path (Huffman literals + FSE sequences) during idle settle.
+/* eslint-disable @stylistic/array-element-newline */
+export const ZSTD_DECODER_WARMUP_FRAME = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd, 0x60, 0xea, 0x07, 0x85, 0x07, 0x00, 0x92, 0x0a, 0x1e, 0x1a, 0x70, 0x69,
+    0x75, 0x26, 0x10, 0x22, 0x9a, 0x7d, 0xa2, 0x1a, 0xd2, 0x22, 0x55, 0x55, 0xac, 0x27, 0xdb, 0xbd,
+    0x53, 0x12, 0x72, 0xd2, 0xff, 0x59, 0xef, 0x05, 0x45, 0x73, 0xd4, 0x51, 0x7f, 0xd4, 0xdf, 0xfd,
+    0xee, 0x77, 0xbf, 0xbb, 0x9b, 0xdd, 0xec, 0x66, 0x33, 0x9b, 0xd9, 0xcc, 0x5e, 0xf6, 0xb2, 0x97,
+    0xbd, 0x5c, 0xd5, 0xaa, 0x56, 0xb5, 0xa9, 0x4d, 0x6d, 0x6a, 0xdf, 0xbe, 0x7d, 0x1d, 0x73, 0x2d,
+    0x35, 0x56, 0xb3, 0xd5, 0x96, 0x52, 0x55, 0xc9, 0x4d, 0x77, 0xf7, 0x72, 0xdf, 0xa4, 0x68, 0x0e,
+    0xca, 0x01, 0x8c, 0x0c, 0x8c, 0x8c, 0x41, 0x70, 0x00, 0x07, 0x51, 0x38, 0x8e, 0x71, 0x90, 0x17,
+    0x4f, 0x22, 0x51, 0xbe, 0xa8, 0xc0, 0x23, 0xdf, 0xb2, 0x3c, 0x24, 0x5f, 0x84, 0x81, 0x7c, 0x84,
+    0x83, 0xf2, 0xd2, 0x40, 0x49, 0x69, 0xa8, 0x31, 0xec, 0x6b, 0xed, 0xbf, 0x01, 0x60, 0xa3, 0x82,
+    0x14, 0x7c, 0x11, 0x70, 0x3c, 0x22, 0xfc, 0x6f, 0x99, 0x12, 0xd8, 0x1b, 0x7c, 0xe7, 0x27, 0x28,
+    0x69, 0xf2, 0x26, 0x22, 0x34, 0xd2, 0x13, 0x80, 0xe0, 0xa8, 0x59, 0x00, 0x82, 0x23, 0xb7, 0x00,
+    0x08, 0x4d, 0x0e, 0xb2, 0x0b, 0xe2, 0x40, 0x0d, 0x40, 0xe0, 0x0f, 0xd4, 0x4f, 0xf4, 0xa1, 0xf3,
+    0x91, 0x7b, 0x8a, 0xf5, 0x78, 0x9e, 0x0e, 0x1e, 0xb9, 0x73, 0xec, 0xa0, 0x3a, 0x41, 0x47, 0xe7,
+    0x7c, 0x39, 0xf0, 0xc7, 0x49, 0x00, 0x70, 0xac, 0xc0, 0x9b, 0xe7, 0x6e, 0xa0, 0x4d, 0xb3, 0x31,
+    0x92, 0x63, 0xdc, 0x61, 0x7f, 0x76, 0x81, 0x57, 0x02, 0xef, 0xc1, 0x0c, 0xfe, 0x3f, 0xfb, 0x67,
+    0xef, 0x1a, 0xf8, 0x06, 0xd0, 0x57, 0x65, 0xac, 0x51, 0x05,
+]);
+/* eslint-enable @stylistic/array-element-newline */
 
 let isInitialized = false;
 /** @type {Promise<void>|null} */
@@ -698,11 +722,11 @@ async function loadTermContentZstdDictionary() {
 
 /**
  * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
- * @param {{prewarmWorkers?: boolean, initializeDecoder?: boolean}} [options]
+ * @param {{prewarmWorkers?: boolean, initializeDecoder?: boolean, initializeEncoder?: boolean}} [options]
  * @returns {Promise<void>}
  */
-export async function initializeTermContentZstd(assets, {prewarmWorkers = true, initializeDecoder = false} = {}) {
-    await initializeCodec(assets, initializeDecoder);
+export async function initializeTermContentZstd(assets, {prewarmWorkers = true, initializeDecoder = false, initializeEncoder = true} = {}) {
+    await initializeCodec(assets, initializeDecoder, initializeEncoder);
     if (prewarmWorkers) {
         prewarmTermContentCompression();
     }
@@ -728,9 +752,10 @@ export function getCompiledTermContentZstdAssets() {
 /**
  * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
  * @param {boolean} [forceInitializeDecoder]
+ * @param {boolean} [initializeEncoder]
  * @returns {Promise<void>}
  */
-async function initializeCodec(assets, forceInitializeDecoder = false) {
+async function initializeCodec(assets, forceInitializeDecoder = false, initializeEncoder = true) {
     if (isInitialized) { return; }
     if (initializePromise !== null) {
         await initializePromise;
@@ -748,8 +773,8 @@ async function initializeCodec(assets, forceInitializeDecoder = false) {
         if (dictionaryResult.status === 'rejected') { throw dictionaryResult.reason }
         const loadedJmdictDict = dictionaryResult.value
         /* eslint-enable @stylistic/semi */
-        const nextCctx = Number(createCCtx());
-        if (nextCctx === 0) {
+        const nextCctx = initializeEncoder ? Number(createCCtx()) : 0;
+        if (initializeEncoder && nextCctx === 0) {
             throw new Error('Failed to create zstd compression context');
         }
         let nextDctx = 0;
@@ -772,10 +797,11 @@ async function initializeCodec(assets, forceInitializeDecoder = false) {
             /* eslint-enable @stylistic/semi */
         } catch (error) {
             if (nextDctx !== 0) { freeDCtx(nextDctx); }
-            freeCCtx(nextCctx);
+            if (nextCctx !== 0) { freeCCtx(nextCctx); }
             throw error;
         }
-        cctx = nextCctx;
+        // eslint-disable-next-line @stylistic/semi
+        cctx = nextCctx === 0 ? null : nextCctx
         // eslint-disable-next-line @stylistic/semi
         dctx = nextDctx === 0 ? null : nextDctx
         jmdictDict = loadedJmdictDict;
@@ -786,10 +812,14 @@ async function initializeCodec(assets, forceInitializeDecoder = false) {
         isInitialized = true;
         if (forceInitializeDecoder && dctx !== null) {
             try {
-                // Warm V8 Liftoff compilation of the decoder and generic Zstd path
-                // during idle settle instead of on the first user lookup.
-                const sample = compressTermContentZstd(new Uint8Array(256), null, 1);
-                decompressTermContentZstd(sample, null, {maxOutputSize: 256});
+                // Warm Huffman literals, FSE sequences, MBC2 envelope verification,
+                // and grow the retained 2 MiB decode buffer during idle settle.
+                const enveloped = wrapCompressedTermContentBlock(ZSTD_DECODER_WARMUP_FRAME);
+                decompressTermContentZstd(ZSTD_DECODER_WARMUP_FRAME, null, {maxOutputSize: 4096});
+                decompressEnvelopedTermContentZstd(enveloped, null, {
+                    defaultHeapSize: 2 * 1024 * 1024,
+                    maxOutputSize: 2 * 1024 * 1024,
+                });
             } catch (_) {
                 // Best-effort warmup; real calls surface errors normally.
             }
@@ -1606,12 +1636,17 @@ export async function decompressTermContentZstdBatchParallel(requests) {
         }
         return localResults;
     }
-    // Dispatch largest blocks to workers first and decode the smallest locally
-    // to minimize straggler wall time on the calling thread.
+    // Dispatch largest uncompressed blocks to workers first and decode the
+    // smallest locally to minimize straggler wall time on the calling thread.
+    /**
+     * @param {{content: Uint8Array, defaultHeapSize?: number, maxOutputSize?: number}} req
+     * @returns {number}
+     */
+    const getWorkSize = (req) => req.defaultHeapSize ?? req.maxOutputSize ?? req.content.byteLength;
     let localIndex = 0;
-    let smallestSize = requests[0].content.byteLength;
+    let smallestSize = getWorkSize(requests[0]);
     for (let i = 1; i < count; ++i) {
-        const size = requests[i].content.byteLength;
+        const size = getWorkSize(requests[i]);
         if (size < smallestSize) {
             smallestSize = size;
             localIndex = i;
@@ -1622,7 +1657,7 @@ export async function decompressTermContentZstdBatchParallel(requests) {
     for (let i = 0; i < count; ++i) {
         if (i !== localIndex) { remoteIndices.push(i); }
     }
-    remoteIndices.sort((a, b) => requests[b].content.byteLength - requests[a].content.byteLength);
+    remoteIndices.sort((a, b) => getWorkSize(requests[b]) - getWorkSize(requests[a]));
     /** @type {Array<Promise<Uint8Array>|null>} */
     const remotePromises = new Array(count).fill(null);
     for (const i of remoteIndices) {

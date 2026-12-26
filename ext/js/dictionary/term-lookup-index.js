@@ -3423,8 +3423,8 @@ export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys
     let baseColumns = null;
     if ((v9Flags & V9_FLAG_ZSTD_BASE_COLUMNS) !== 0) {
         const baseRowColumns = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
-        const keyLengthsBytes = useU8KeyLengths ? align4(keyCount) : (keyCount * 2);
-        const rawColsByteLength = align4(keyLengthsBytes + (rowCount * baseRowColumns * 2)) + (sequenceKeyCount * 4);
+        // `V9_FLAG_SORTED_FC_KEYS` never stores `keyLengths` inside `baseColumns`.
+        const rawColsByteLength = align4(rowCount * baseRowColumns * 2) + (sequenceKeyCount * 4);
         const colsStartRelative = BASE_HEADER_BYTES + alignedKeyBytesLength;
         if (colsStartRelative + 4 <= baseLength) {
             const compressedColsLength = new DataView(bytes.buffer, bytes.byteOffset + baseOffset + colsStartRelative, 4).getUint32(0, true);

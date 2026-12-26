@@ -61,7 +61,14 @@ import {
 } from './term-lookup-index.js';
 import {wrapCompressedTermContentBlock} from './term-content-block-envelope.js';
 import * as zstdTermContent from './zstd-term-content.js';
-import {compressTermContentZstd, decompressEnvelopedTermContentZstd, decompressTermContentZstd, initializeTermContentZstd, isTermContentZstdInitialized} from './zstd-term-content.js';
+import {
+    ZSTD_DECODER_WARMUP_FRAME,
+    compressTermContentZstd,
+    decompressEnvelopedTermContentZstd,
+    decompressTermContentZstd,
+    initializeTermContentZstd,
+    isTermContentZstdInitialized,
+} from './zstd-term-content.js';
 import {
     hasCompletePreparedTermLookupIndexes,
     MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS,
@@ -183,30 +190,7 @@ const MAX_SINGLE_LOOKUP_INDEX_READ_BYTES = 32 * 1024 * 1024;
 const MIN_DIRECT_LOOKUP_INDEX_READ_BYTES = 8 * 1024 * 1024;
 const LOOKUP_INDEX_READ_AHEAD_BYTES = 16 * 1024 * 1024;
 const EMPTY_BYTES = new Uint8Array(0);
-// Minimal real Huffman+FSE compressed Zstd frame (250 B -> 2282 B) used once
-// during route prewarm so V8 compiles the full ZSTD_decompressDCtx path
-// (Huffman literals + FSE sequences) before the first lookup.
-/* eslint-disable @stylistic/array-element-newline */
-const ZSTD_DECODER_WARMUP_FRAME = new Uint8Array([
-    0x28, 0xb5, 0x2f, 0xfd, 0x60, 0xea, 0x07, 0x85, 0x07, 0x00, 0x92, 0x0a, 0x1e, 0x1a, 0x70, 0x69,
-    0x75, 0x26, 0x10, 0x22, 0x9a, 0x7d, 0xa2, 0x1a, 0xd2, 0x22, 0x55, 0x55, 0xac, 0x27, 0xdb, 0xbd,
-    0x53, 0x12, 0x72, 0xd2, 0xff, 0x59, 0xef, 0x05, 0x45, 0x73, 0xd4, 0x51, 0x7f, 0xd4, 0xdf, 0xfd,
-    0xee, 0x77, 0xbf, 0xbb, 0x9b, 0xdd, 0xec, 0x66, 0x33, 0x9b, 0xd9, 0xcc, 0x5e, 0xf6, 0xb2, 0x97,
-    0xbd, 0x5c, 0xd5, 0xaa, 0x56, 0xb5, 0xa9, 0x4d, 0x6d, 0x6a, 0xdf, 0xbe, 0x7d, 0x1d, 0x73, 0x2d,
-    0x35, 0x56, 0xb3, 0xd5, 0x96, 0x52, 0x55, 0xc9, 0x4d, 0x77, 0xf7, 0x72, 0xdf, 0xa4, 0x68, 0x0e,
-    0xca, 0x01, 0x8c, 0x0c, 0x8c, 0x8c, 0x41, 0x70, 0x00, 0x07, 0x51, 0x38, 0x8e, 0x71, 0x90, 0x17,
-    0x4f, 0x22, 0x51, 0xbe, 0xa8, 0xc0, 0x23, 0xdf, 0xb2, 0x3c, 0x24, 0x5f, 0x84, 0x81, 0x7c, 0x84,
-    0x83, 0xf2, 0xd2, 0x40, 0x49, 0x69, 0xa8, 0x31, 0xec, 0x6b, 0xed, 0xbf, 0x01, 0x60, 0xa3, 0x82,
-    0x14, 0x7c, 0x11, 0x70, 0x3c, 0x22, 0xfc, 0x6f, 0x99, 0x12, 0xd8, 0x1b, 0x7c, 0xe7, 0x27, 0x28,
-    0x69, 0xf2, 0x26, 0x22, 0x34, 0xd2, 0x13, 0x80, 0xe0, 0xa8, 0x59, 0x00, 0x82, 0x23, 0xb7, 0x00,
-    0x08, 0x4d, 0x0e, 0xb2, 0x0b, 0xe2, 0x40, 0x0d, 0x40, 0xe0, 0x0f, 0xd4, 0x4f, 0xf4, 0xa1, 0xf3,
-    0x91, 0x7b, 0x8a, 0xf5, 0x78, 0x9e, 0x0e, 0x1e, 0xb9, 0x73, 0xec, 0xa0, 0x3a, 0x41, 0x47, 0xe7,
-    0x7c, 0x39, 0xf0, 0xc7, 0x49, 0x00, 0x70, 0xac, 0xc0, 0x9b, 0xe7, 0x6e, 0xa0, 0x4d, 0xb3, 0x31,
-    0x92, 0x63, 0xdc, 0x61, 0x7f, 0x76, 0x81, 0x57, 0x02, 0xef, 0xc1, 0x0c, 0xfe, 0x3f, 0xfb, 0x67,
-    0xef, 0x1a, 0xf8, 0x06, 0xd0, 0x57, 0x65, 0xac, 0x51, 0x05,
-]);
 const TOKEN_GLOSSARY_WARMUP_SAMPLE = new Uint8Array([0x01, 0x01, 0x22, 0x61, 0x22, 0x5d, 0x7d, 0x5d]);
-/* eslint-enable @stylistic/array-element-newline */
 /** @type {Uint8Array|null} */
 let envelopedZstdDecoderWarmupFrame = null;
 let zstdDecoderWarmedUp = false;
@@ -221,7 +205,7 @@ const MAX_EXACT_LOOKUP_SELECTED_FRACTION = 0.75;
 const MAX_EXACT_LOOKUP_DECODED_CACHE_CHUNKS = 16;
 const MAX_EXACT_LOOKUP_DECODED_CACHE_BYTES = 8 * 1024 * 1024;
 const MAX_EXACT_LOOKUP_ROUTE_CHUNKS = 512;
-const MAX_EXACT_LOOKUP_ROUTE_TERMS = 64;
+const MAX_EXACT_LOOKUP_ROUTE_TERMS = 256;
 const MAX_REUSABLE_RECORD_FIELD_SCRATCH_ROWS = 262144;
 const sharedScoreHashKeys = new Int32Array(COMPACT_SCORE_HASH_CAPACITY);
 const sharedScoreHashValues = new Uint16Array(COMPACT_SCORE_HASH_CAPACITY);
@@ -6533,18 +6517,34 @@ EMPTY_BYTES;
                             continue;
                         }
                         const zstdInfo = inspectPersistedTermLookupZstdSections(payloadSlice);
-                        if (zstdInfo?.keyBytes !== null && typeof zstdInfo?.keyBytes !== 'undefined') {
-                            totalCompressedBytes += zstdInfo.keyBytes.src.byteLength;
-                            jobs.push({
-                                chunkIndex: i,
-                                kind: 'keyBytes',
-                                baseHash,
-                                content: zstdInfo.keyBytes.src,
-                                dictName: null,
-                                verifyEnvelope: false,
-                                maxOutputSize: zstdInfo.keyBytes.maxOutputSize,
-                            });
-                            continue;
+                        if (zstdInfo !== null) {
+                            if (zstdInfo.keyBytes !== null) {
+                                totalCompressedBytes += zstdInfo.keyBytes.src.byteLength;
+                                jobs.push({
+                                    chunkIndex: i,
+                                    kind: 'keyBytes',
+                                    baseHash,
+                                    content: zstdInfo.keyBytes.src,
+                                    dictName: null,
+                                    verifyEnvelope: false,
+                                    maxOutputSize: zstdInfo.keyBytes.maxOutputSize,
+                                });
+                            }
+                            if (zstdInfo.baseColumns !== null) {
+                                totalCompressedBytes += zstdInfo.baseColumns.src.byteLength;
+                                jobs.push({
+                                    chunkIndex: i,
+                                    kind: 'baseColumns',
+                                    baseHash,
+                                    content: zstdInfo.baseColumns.src,
+                                    dictName: null,
+                                    verifyEnvelope: false,
+                                    maxOutputSize: zstdInfo.baseColumns.maxOutputSize,
+                                });
+                            }
+                            if (zstdInfo.keyBytes !== null || zstdInfo.baseColumns !== null) {
+                                continue;
+                            }
                         }
                         const sortedFcInfo = inspectPersistedTermLookupSortedFcZstdJobs(payloadSlice, exactQueryKeys);
                         if (sortedFcInfo !== null) {
@@ -6575,7 +6575,7 @@ EMPTY_BYTES;
                             }
                         }
                     }
-                    if (jobs.length >= 4 && totalCompressedBytes >= 256 * 1024) {
+                    if (jobs.length >= 2 && totalCompressedBytes >= 64 * 1024) {
                         const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(jobs);
                         if (!isCurrent()) { return null; }
                         predecodedZstdByChunkIndex = new Map();
@@ -9239,9 +9239,7 @@ view.chunks :
             state.initialFileLength === 0 &&
             (state.freshHeaderFlushPromise === null || typeof state.freshHeaderFlushPromise === 'undefined') &&
             state.freshSyncAccessPromise !== null &&
-            typeof state.freshSyncAccessPromise !== 'undefined' &&
-            state.fileHandle !== null &&
-            typeof state.fileHandle.createSyncAccessHandle === 'function'
+            typeof state.freshSyncAccessPromise !== 'undefined'
         ) {
             state.pendingWriteChunks = [];
             state.pendingWriteBytes = 0;
@@ -9256,7 +9254,13 @@ view.chunks :
                     state.freshSyncAccessPromise = null;
                     access = preopenedPromise !== null ? await preopenedPromise : null;
                     if (access === null) {
-                        access = await /** @type {FileSystemFileHandle} */ (state.fileHandle).createSyncAccessHandle();
+                        const fileHandle = state.fileHandle ?? await this._ensureShardFileHandle(state);
+                        if (fileHandle !== null && typeof fileHandle.createSyncAccessHandle === 'function') {
+                            access = await fileHandle.createSyncAccessHandle();
+                        }
+                    }
+                    if (access === null) {
+                        throw new Error(`SyncAccessHandle unavailable for fresh shard ${state.fileName}`);
                     }
                     if (access.getSize() !== 0) {
                         throw new Error(`Unexpected non-empty fresh shard ${state.fileName}`);
@@ -9719,22 +9723,78 @@ null,
         let operationError = null;
         let finalizedInSingleStep = false;
         try {
-            await this._flushPendingLookupIndexChunks(state, true);
+            let fusedPendingChunks = /** @type {Uint8Array[]|null} */ (null);
+            let fusedLogicalChunkCount = 0;
+            let fusedRecordCount = 0;
+            let fusedByteLength = 0;
+            if (
+                state.lookupIndexWritable instanceof WorkerImportIndexWriter &&
+                state.pendingLookupIndexChunks.length > 0 &&
+                state.lookupIndexWriteError === null
+            ) {
+                await this._awaitLookupIndexWritesForShard(state);
+                const rawChunks = state.pendingLookupIndexChunks;
+                /** @type {Uint8Array[]} */
+                const prepared = new Array(rawChunks.length);
+                /** @type {Set<ArrayBuffer>} */
+                const seenBuffers = new Set();
+                let canFuse = true;
+                for (let i = 0; i < rawChunks.length; ++i) {
+                    const candidate = this._retainedLookupIndexChunks.has(rawChunks[i]) ?
+                        new Uint8Array(rawChunks[i]) :
+                        rawChunks[i];
+                    if (
+                        !(candidate.buffer instanceof ArrayBuffer) ||
+                        Reflect.get(candidate.buffer, 'resizable') === true ||
+                        candidate.byteOffset !== 0 ||
+                        candidate.byteLength !== candidate.buffer.byteLength ||
+                        seenBuffers.has(candidate.buffer)
+                    ) {
+                        canFuse = false;
+                        break;
+                    }
+                    seenBuffers.add(candidate.buffer);
+                    prepared[i] = candidate;
+                }
+                if (canFuse) {
+                    fusedPendingChunks = prepared;
+                    fusedLogicalChunkCount = state.pendingLookupIndexChunkCount > 0 ? state.pendingLookupIndexChunkCount : rawChunks.length;
+                    fusedRecordCount = state.pendingLookupIndexRecordCount;
+                    fusedByteLength = state.pendingLookupIndexBytes;
+                    state.pendingLookupIndexChunks = [];
+                    state.pendingLookupIndexChunkCount = 0;
+                    state.pendingLookupIndexBytes = 0;
+                    state.pendingLookupIndexRecordCount = 0;
+                }
+            }
+            if (fusedPendingChunks === null) {
+                await this._flushPendingLookupIndexChunks(state, true);
+            }
             const writable = state.lookupIndexWritable;
             if (writable !== null) {
                 const header = new Uint8Array(LOOKUP_INDEX_FILE_HEADER_BYTES);
                 header.set(this._textEncoder.encode(LOOKUP_INDEX_MAGIC_TEXT), 0);
                 const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
                 writeSafeU64Le(view, 8, state.fileLength);
-                view.setUint32(16, state.lookupIndexChunkCount, true);
-                view.setUint32(20, state.lookupIndexRecordCount, true);
+                const totalChunkCount = state.lookupIndexChunkCount + fusedLogicalChunkCount;
+                const totalRecordCount = state.lookupIndexRecordCount + fusedRecordCount;
+                view.setUint32(16, totalChunkCount, true);
+                view.setUint32(20, totalRecordCount, true);
                 header.set(state.generationId, 24);
                 if (writable instanceof SyncImportIndexWriter || writable instanceof WorkerImportIndexWriter) {
                     finalizedInSingleStep = true;
                     try {
-                        await (writable instanceof WorkerImportIndexWriter ?
-                            writable.finalizeWithOwnedHeader(header) :
-                            writable.finalizeWithHeader(header));
+                        if (fusedPendingChunks !== null && writable instanceof WorkerImportIndexWriter) {
+                            await writable.finalizeWithOwnedChunksAndHeader(fusedPendingChunks, header, false);
+                            ++this._lookupIndexWriteMetrics.writeCallCount;
+                            this._lookupIndexWriteMetrics.writeBytes += fusedByteLength;
+                            state.lookupIndexChunkCount = totalChunkCount;
+                            state.lookupIndexRecordCount = totalRecordCount;
+                        } else {
+                            await (writable instanceof WorkerImportIndexWriter ?
+                                writable.finalizeWithOwnedHeader(header) :
+                                writable.finalizeWithHeader(header));
+                        }
                     } finally {
                         state.lookupIndexWritable = null;
                     }
@@ -9831,7 +9891,7 @@ null,
                     /* eslint-enable @stylistic/semi */
                     // The existing queue budget remains charged until this worker
                     // acknowledges the write, including any periodic flush.
-                    await state.lookupIndexWritable.writeOwnedChunks(chunks);
+                    await state.lookupIndexWritable.writeOwnedChunks(chunks, false);
                 } else if (state.lookupIndexWritable instanceof SyncImportIndexWriter) {
                     await state.lookupIndexWritable.writeChunks(chunks, !waitForCompletion);
                 } else {

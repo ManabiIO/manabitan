@@ -365,6 +365,68 @@ export class WorkerImportIndexWriter {
     }
 
     /**
+     * Transfers ownership of trailing chunks and a freshly allocated header buffer,
+     * writes the chunks, writes the header at offset 0, flushes, and closes the
+     * remote worker handle in a single RPC round-trip.
+     * @param {Uint8Array[]} chunks
+     * @param {Uint8Array} header
+     * @param {boolean} [allowYield=false]
+     * @returns {Promise<void>}
+     */
+    async finalizeWithOwnedChunksAndHeader(chunks, header, allowYield = false) {
+        if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
+        if (!isTransferableOwnedBuffer(header)) {
+            throw new TypeError('Import index header transfer requires an independently owned complete buffer');
+        }
+        const owned = [...chunks];
+        /** @type {Set<ArrayBuffer>} */
+        const buffers = new Set([header.buffer]);
+        let length = 0;
+        for (const chunk of owned) {
+            if (!isTransferableOwnedBuffer(chunk) || buffers.has(chunk.buffer)) {
+                throw new TypeError('Import index transfer requires independently owned complete buffers');
+            }
+            buffers.add(chunk.buffer);
+            length += chunk.byteLength;
+            if (!Number.isSafeInteger(length)) { throw new RangeError('Import index chunk length overflow'); }
+        }
+        if (this._closePromise !== null) {
+            await this._closePromise;
+            if (this._aborted) {
+                const error = new Error('Import index writer was aborted');
+                error.name = 'AbortError';
+                throw error;
+            }
+            throw new Error('Import index writer is closed');
+        }
+        this._closing = true;
+        this._aborted = false;
+        const finalizing = this._client.request(
+            this._writerId,
+            'finalizeWithChunksAndHeader',
+            {chunks: owned, header, allowYield},
+            [...buffers],
+        );
+        void finalizing.catch(() => {});
+        this._closePromise = (async () => {
+            await this._queue;
+            try {
+                await finalizing;
+                if (this._failure !== null) { throw this._failure; }
+            } catch (error) {
+                const failure = toError(error);
+                const previous = this._failure;
+                const additionalFailure = previous !== null && previous !== failure && !(failure instanceof AggregateError && failure.errors.includes(previous));
+                this._failure = additionalFailure ?
+                    new AggregateError([previous, failure], 'Failed to finalize import index writer') :
+                    failure;
+                throw this._failure;
+            }
+        })();
+        await this._closePromise;
+    }
+
+    /**
      * @param {Uint8Array} ownedHeader
      * @returns {Promise<void>}
      */
