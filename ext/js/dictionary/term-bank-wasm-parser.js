@@ -1994,8 +1994,10 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     const fcTotalBytes = rawOffsets[bucketCount];
                     const compactKeyLevel = keyBytesLength <= 1280 * 1024 ? 5 : 3;
                     const nonUniformKeyLevel = compactStorageTarget ? compactKeyLevel : (balancedStorageTarget ? 3 : 1);
+                    // Short, repetitive suffixes in uniform, prefix-heavy chunks
+                    // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
-                        (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) :
+                        (fcTotalBytes * 2 < keyBytesLength ? 2 : 1) :
                         nonUniformKeyLevel;
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3.

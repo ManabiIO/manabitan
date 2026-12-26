@@ -25,15 +25,18 @@ import {Worker} from 'node:worker_threads'
 import {crc32, deflateRawSync} from 'node:zlib'
 import {afterAll, beforeAll, describe, expect, test} from 'vitest'
 import {bundleTermBankParserWorker} from '../dev/bundle-term-bank-parser-worker.js'
+import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js'
 import {
     copyWasmBackedColumnChunk,
     copyWasmBackedColumnChunkForWorker,
     parseTermBankWithWasmColumnChunks,
     setTermBankWasmModule,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
+import {unpackColumnarContentBlocksToEntries} from '../ext/js/dictionary/term-content-block-store.js'
 import {encodePersistedTermLookupIndexFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index.js'
 import {hasCompletePreparedTermLookupIndexes} from '../ext/js/dictionary/term-lookup-index-preparation.js'
 import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js'
+import {decompressEnvelopedTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js'
 
 /** @typedef {[string, string, string, string, number, unknown[], number, string]} TermRow */
 /** @typedef {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankColumnParserOptions} ParserOptions */
@@ -123,9 +126,10 @@ function requestWorker(worker, request) {
 /**
  * @param {boolean} [disableSharedArrayBuffer=false]
  * @param {boolean} [packaged=false]
+ * @param {{module: WebAssembly.Module, dictionary: Uint8Array}|null} [zstd=null]
  * @returns {Promise<Worker>}
  */
-async function createWorker(disableSharedArrayBuffer = false, packaged = false) {
+async function createWorker(disableSharedArrayBuffer = false, packaged = false, zstd = null) {
     const url = packaged ? bundledWorkerUrl : new URL('../ext/js/dictionary/term-bank-wasm-parser-worker.js', import.meta.url).href
     const bridge = `import {parentPort} from 'node:worker_threads'
         if (${disableSharedArrayBuffer}) { Reflect.set(globalThis, 'SharedArrayBuffer', undefined) }
@@ -156,7 +160,11 @@ async function createWorker(disableSharedArrayBuffer = false, packaged = false) 
     const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(bridge)}`))
     try {
         expect((await requestWorker(worker, null)).type).toBe('loaded')
-        expect((await requestWorker(worker, {type: 'initialize', module: wasmModule})).type).toBe('ready')
+        expect((await requestWorker(worker, {
+            type: 'initialize',
+            module: wasmModule,
+            ...(zstd === null ? {} : {zstdModule: zstd.module, zstdDictionary: zstd.dictionary}),
+        })).type).toBe('ready')
         return worker
     } catch (error) {
         await worker.terminate()
@@ -277,6 +285,64 @@ function expectWholeOwnedPlan(chunk) {
     }
     return prepared.bytes
 }
+
+test('splits balanced worker content into independently readable columnar blocks', async () => {
+    const [zstdBytes, dictionary] = await Promise.all([
+        readFile(new URL('../ext/lib/zstd.wasm', import.meta.url)),
+        readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)),
+    ])
+    const zstd = {module: await WebAssembly.compile(zstdBytes), dictionary}
+    await initializeTermContentZstd(zstd, {prewarmWorkers: false})
+    const worker = await createWorker(false, true, zstd)
+    try {
+        const rows = makeRows(192)
+        const text = 'definition '.repeat(744)
+        for (let i = 0; i < rows.length; ++i) {
+            rows[i][5] = [{type: 'structured-content', content: `${i} ${text}`}]
+        }
+        for (const compactStorageTarget of [false, true]) {
+            const {chunk} = await parseWorker(worker, rows, {
+                precompressTermContentBlocks: true,
+                balancedStorageTarget: !compactStorageTarget,
+                compactStorageTarget,
+            }, true)
+            const precompressed = chunk.precompressedTermContent
+            const rowUniqueIndexes = chunk.contentUniqueIndexList
+            if (!precompressed || rowUniqueIndexes === null) { throw new Error('Expected worker-precompressed content') }
+            const {blockBatches, blockBatchCounts, blockCompressedLengths, blockUncompressedLengths, blockStartIndexes, uniqueLengths} = precompressed
+            expect(precompressed.columnarBlocks).toBe(true)
+            expect(uniqueLengths).toHaveLength(rows.length)
+            expect(blockUncompressedLengths).toHaveLength(compactStorageTarget ? 1 : 2)
+
+            const blocks = []
+            for (const [batchIndex, batch] of blockBatches.entries()) {
+                let offset = 0
+                for (let i = 0; i < blockBatchCounts[batchIndex]; ++i) {
+                    const end = offset + blockCompressedLengths[blocks.length]
+                    const length = blockUncompressedLengths[blocks.length]
+                    const block = decompressEnvelopedTermContentZstd(batch.subarray(offset, end), null, {maxOutputSize: length})
+                    expect(block.byteLength).toBe(length)
+                    expect(decoder.decode(block.subarray(0, 4))).toBe('MBC5')
+                    blocks.push(block)
+                    offset = end
+                }
+                expect(offset).toBe(batch.byteLength)
+            }
+            expect(blocks).toHaveLength(blockUncompressedLengths.length)
+            const {buffer, offsets, lengths} = unpackColumnarContentBlocksToEntries(blocks, blockStartIndexes, uniqueLengths.length)
+            expect(lengths).toEqual(precompressed.uniqueRawLengths)
+            for (let b = 0; b < blocks.length; ++b) {
+                for (const index of [blockStartIndexes[b], blockStartIndexes[b + 1] - 1]) {
+                    const row = rowUniqueIndexes.indexOf(index)
+                    expect(row).toBeGreaterThanOrEqual(0)
+                    const decoded = decodeRawTermContentTokenBinary(buffer.subarray(offsets[index], offsets[index] + lengths[index]), decoder)
+                    if (decoded === null) { throw new Error('Expected reconstructed tokenized content') }
+                    expect(JSON.parse(decoded.glossaryJson)).toEqual(rows[row][5])
+                }
+            }
+        }
+    } finally { await worker.terminate() }
+})
 
 describe.each([
     {name: 'source', packaged: false},
