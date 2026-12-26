@@ -204,7 +204,10 @@ for (const Controller of controllers) {
             const oldSelection = 'value' in h.container ? h.container.value : null;
             h.getDictionaryInfo.mockRejectedValueOnce(busyError());
             h.publish();
-            await vi.waitFor(() => { expect(Reflect.get(h.controller, '_getDictionaryInfoToken')).toBeNull(); });
+            await vi.waitFor(() => {
+                expect(h.getDictionaryInfo).toHaveBeenCalledTimes(2);
+                expect(Reflect.get(h.controller, '_getDictionaryInfoToken')).toBeNull();
+            });
             expect([...h.container.childNodes]).toStrictEqual(oldNodes);
             expect(Reflect.get(h.controller, '_dictionaryInfoMap')).toBe(oldMap);
             if ('value' in h.container) { expect(h.container.value).toBe(oldSelection); }
