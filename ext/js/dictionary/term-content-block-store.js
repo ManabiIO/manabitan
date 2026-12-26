@@ -2476,24 +2476,34 @@ export class TermContentBlockStore {
                         hasStreamingDecode &&
                         tryReadDirect !== null &&
                         coldGroupIndices.length >= 2 &&
-                        totalEstimatedUncompressed >= 256 * 1024
+                        totalEstimatedUncompressed >= 64 * 1024
                     ) {
                         /** @type {Array<Promise<Uint8Array|null>|null>} */
                         const directReads = new Array(coldGroupIndices.length).fill(null);
-                        let allDirect = true;
+                        /** @type {boolean[]} */
+                        const directOwned = new Array(coldGroupIndices.length).fill(false);
+                        let directCount = 0;
                         for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
                             const {reference} = groupList[coldGroupIndices[ci]];
                             const promise = tryReadDirect(reference.blockOffset, reference.blockCompressedLength);
-                            if (promise === null) {
-                                allDirect = false;
-                                for (let j = 0; j < ci; ++j) {
-                                    void directReads[j]?.catch(() => {});
-                                }
-                                break;
+                            if (promise !== null) {
+                                directReads[ci] = promise;
+                                directOwned[ci] = true;
+                                ++directCount;
                             }
-                            directReads[ci] = promise;
                         }
-                        if (allDirect) {
+                        if (directCount > 0) {
+                            const canFallbackSlice = typeof this._contentStore.readSlicesDetailed === 'function';
+                            for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                                if (directReads[ci] !== null) { continue; }
+                                const {reference} = groupList[coldGroupIndices[ci]];
+                                directReads[ci] = canFallbackSlice ?
+                                    this._contentStore.readSlicesDetailed(
+                                        [{offset: reference.blockOffset, length: reference.blockCompressedLength}],
+                                        {bypassPageCache: true, preferExactFrame: true},
+                                    ).then((res) => (res[0]?.status === 'ok' ? res[0].bytes : null)) :
+                                    Promise.resolve(null);
+                            }
                             usedPipelinedDecode = true;
                             let localCi = -1;
                             const readyWorkerCount = typeof zstdTermContent.getReadyTermContentDecodeWorkerCount === 'function' ?
@@ -2537,7 +2547,7 @@ export class TermContentBlockStore {
                                             verifyEnvelope: true,
                                             defaultHeapSize: reference.blockUncompressedLength,
                                             maxOutputSize: reference.blockUncompressedLength,
-                                            transfer: true,
+                                            transfer: directOwned[ci],
                                         });
                                         markRemoteDispatched();
                                         if (workerPromise !== null) {
@@ -2634,7 +2644,7 @@ export class TermContentBlockStore {
                         if (
                             hasParallelDecode &&
                             decodeRequests.length >= 2 &&
-                            totalUncompressedBytes >= 256 * 1024
+                            totalUncompressedBytes >= 64 * 1024
                         ) {
                             decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
                             if (generation !== this._cacheGeneration) {

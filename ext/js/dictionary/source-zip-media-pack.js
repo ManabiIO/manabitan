@@ -78,7 +78,7 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
 /**
  * @typedef {{
  *   ready?: () => Promise<boolean>,
- *   attachDirectSubPort?: (subPort: MessagePort, payloadOffset: number, maxDataBytes: number) => boolean,
+ *   attachDirectSubPort?: (subPort: MessagePort, payloadOffset: number, maxDataBytes: number, appendMode?: boolean) => boolean,
  *   hasDirectSubPort?: () => boolean,
  *   runUnit: (
  *     request: PackedSourceZipMediaSliceRequest,
@@ -88,7 +88,7 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
  *       collectPayload?: boolean,
  *       allowDirectSubPort?: boolean,
  *     },
- *   ) => Promise<{result: PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[]}>,
+ *   ) => Promise<{result: PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[], directBaseOffset?: number, directByteLength?: number}>,
  *   dispose: () => void,
  * }} MediaHelperWorkerSession
  */
@@ -100,6 +100,7 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
  *   onBoost: (listener: () => void) => (() => void),
  *   createWorkerSession: (signal?: AbortSignal) => MediaHelperWorkerSession,
  *   onDirectRangeEmitted?: (geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, offset: number, size: number, expectedTotalBytes?: number) => void,
+ *   appendElidedChunksDirect?: (geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, chunks: Array<Blob|Uint8Array>) => Promise<{offset: number, byteLength: number}|null>,
  *   v4UnitTargetBytes?: number,
  * }} MediaParallelScalingOptions
  */
@@ -1344,9 +1345,10 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
              * @param {number} u
              * @param {PackedSourceZipMediaSliceResult} result
              * @param {Array<Blob|Uint8Array>} payloadChunks
-             * @returns {boolean}
+             * @param {{baseOffset: number, byteLength: number}|null} [directWrite=null]
+             * @returns {Promise<boolean>}
              */
-            const commitElidedUnit = (u, result, payloadChunks) => {
+            const commitElidedUnit = async (u, result, payloadChunks, directWrite = null) => {
                 const unit = units[u];
                 const sliceCount = unit.end - unit.start;
                 if (result.packedLengths.length !== sliceCount) { return false; }
@@ -1354,21 +1356,38 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                 for (let k = 0; k < sliceCount; ++k) {
                     expectedBytes += result.packedLengths[k];
                 }
-                let actualBytes = 0;
-                for (const chunk of payloadChunks) {
-                    actualBytes += chunk instanceof Uint8Array ? chunk.byteLength : chunk.size;
-                }
-                if (streamValidatedWindows && onRangeReady !== void 0 && actualBytes !== expectedBytes) {
-                    return false;
-                }
                 let unitBaseOffset = 0;
-                if (streamValidatedWindows && onRangeReady !== void 0) {
-                    unitBaseOffset = sequentialCursor;
+                if (directWrite !== null) {
+                    if (streamValidatedWindows && onRangeReady !== void 0 && directWrite.byteLength !== expectedBytes) {
+                        return false;
+                    }
+                    unitBaseOffset = directWrite.baseOffset;
+                    sequentialCursor = Math.max(sequentialCursor, directWrite.baseOffset + directWrite.byteLength);
+                } else {
+                    let actualBytes = 0;
                     for (const chunk of payloadChunks) {
-                        const len = chunk instanceof Uint8Array ? chunk.byteLength : chunk.size;
-                        if (len <= 0) { continue; }
-                        onRangeReady(indexGeometry, sequentialCursor, chunk);
-                        sequentialCursor += len;
+                        actualBytes += chunk instanceof Uint8Array ? chunk.byteLength : chunk.size;
+                    }
+                    if (streamValidatedWindows && onRangeReady !== void 0 && actualBytes !== expectedBytes) {
+                        return false;
+                    }
+                    if (streamValidatedWindows && onRangeReady !== void 0) {
+                        const directAck = (typeof parallelScaling.appendElidedChunksDirect === 'function' && payloadChunks.length > 0) ?
+                            await parallelScaling.appendElidedChunksDirect(indexGeometry, payloadChunks) :
+                            null;
+                        if (directAck !== null) {
+                            if (directAck.byteLength !== expectedBytes) { return false; }
+                            unitBaseOffset = directAck.offset;
+                            sequentialCursor = Math.max(sequentialCursor, directAck.offset + directAck.byteLength);
+                        } else {
+                            unitBaseOffset = sequentialCursor;
+                            for (const chunk of payloadChunks) {
+                                const len = chunk instanceof Uint8Array ? chunk.byteLength : chunk.size;
+                                if (len <= 0) { continue; }
+                                onRangeReady(indexGeometry, sequentialCursor, chunk);
+                                sequentialCursor += len;
+                            }
+                        }
                     }
                 }
                 if (!applyIndexedSliceResultWithBase(unit.start, unit.end, result, unitBaseOffset, false)) {
@@ -1433,7 +1452,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                                 break;
                             }
                             if (elideWebpHeaders) {
-                                if (!commitElidedUnit(u, result, collected)) {
+                                if (!(await commitElidedUnit(u, result, collected))) {
                                     abortPool(null, false);
                                     break;
                                 }
@@ -1494,7 +1513,12 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                             if (u >= unitCount) { return false; }
                             const request = buildUnitRequest(u);
                             const canStream = !elideWebpHeaders && streamValidatedWindows && onRangeReady !== void 0;
-                            const allowDirectSubPort = canStream && !elideWebpHeaders && indexGeometry.version === 3 && typeof parallelScaling.onDirectRangeEmitted === 'function';
+                            const allowDirectSubPort = (
+                                streamValidatedWindows &&
+                                onRangeReady !== void 0 &&
+                                (indexGeometry.version === 3 || indexGeometry.version === 5) &&
+                                typeof parallelScaling.onDirectRangeEmitted === 'function'
+                            );
                             const onUnitRange = canStream ?
                                 (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ data, /** @type {number} */ total) => {
                                     if (aborted || helperAbortController?.signal.aborted === true) { return; }
@@ -1523,7 +1547,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                                 onDirectRange,
                                 allowDirectSubPort,
                                 collectPayload: elideWebpHeaders && streamValidatedWindows && onRangeReady !== void 0,
-                            }).then((reply) => {
+                            }).then(async (reply) => {
                                 if (aborted) { return; }
                                 const result = reply?.result ?? null;
                                 if (result === null) {
@@ -1533,7 +1557,13 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                                 }
                                 if (elideWebpHeaders) {
                                     const chunks = reply?.payloadChunks ?? [];
-                                    if (!commitElidedUnit(u, result, chunks)) {
+                                    const directWrite = (
+                                        typeof reply?.directBaseOffset === 'number' &&
+                                        typeof reply?.directByteLength === 'number'
+                                    ) ?
+                                        {baseOffset: reply.directBaseOffset, byteLength: reply.directByteLength} :
+                                        null;
+                                    if (!(await commitElidedUnit(u, result, chunks, directWrite))) {
                                         fallbackUnits.push(u);
                                         stopWorker = true;
                                         return;
@@ -1611,7 +1641,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                             } :
                             void 0;
                         const fallbackResult = await validatePackedSourceZipMediaSlice(request, checkCancellation, onFallbackRange);
-                        if (fallbackResult === null || !commitElidedUnit(u, fallbackResult, collected)) {
+                        if (fallbackResult === null || !(await commitElidedUnit(u, fallbackResult, collected))) {
                             return null;
                         }
                     } else {

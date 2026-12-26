@@ -57,6 +57,7 @@ export class Frontend {
         hotkeyHandler,
         browser,
         listenToDatabaseUpdated = true,
+        listenToOptionsUpdated = true,
     }) {
         /** @type {import('../application.js').Application} */
         this._application = application;
@@ -80,6 +81,8 @@ export class Frontend {
         this._childrenSupported = childrenSupported;
         /** @type {boolean} */
         this._listenToDatabaseUpdated = listenToDatabaseUpdated !== false;
+        /** @type {boolean} */
+        this._listenToOptionsUpdated = listenToOptionsUpdated !== false;
         /** @type {import('../input/hotkey-handler.js').HotkeyHandler} */
         this._hotkeyHandler = hotkeyHandler;
         /** @type {?import('popup').PopupAny} */
@@ -258,7 +261,9 @@ export class Frontend {
                 listeners.addEventListener(visualViewport, 'resize', this._onVisualViewportResize.bind(this));
             }
 
-            listeners.on(this._application, 'optionsUpdated', this._onOptionsUpdated.bind(this));
+            if (this._listenToOptionsUpdated) {
+                listeners.on(this._application, 'optionsUpdated', this._onOptionsUpdated.bind(this));
+            }
             listeners.on(this._application, 'zoomChanged', this._onZoomChanged.bind(this));
             listeners.on(this._application, 'closePopups', this._onClosePopups.bind(this));
             if (this._listenToDatabaseUpdated) {
