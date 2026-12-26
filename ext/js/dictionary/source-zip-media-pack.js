@@ -37,7 +37,7 @@ const MAX_V3_PACKED_MEDIA_BYTES = 1024 * 1024 * 1024;
 const MAX_EXTERNAL_PACKED_MEDIA_BYTES = 1024 * 1024 * 1024;
 const MAX_LOCAL_EXTRA_GAP_BYTES = 256;
 const PACKED_MEDIA_WINDOW_BYTES = 16 * 1024 * 1024;
-const MAX_PARALLEL_SOURCE_ZIP_MEDIA_SLICES = 6;
+const MAX_PARALLEL_SOURCE_ZIP_MEDIA_SLICES = 3;
 const MAX_PREFETCH_MEDIA_WINDOWS_SINGLE = 3;
 const MAX_PREFETCH_MEDIA_WINDOWS_PARALLEL = 2;
 const ZIP_LOCAL_HEADER_BYTES = 30;
@@ -1421,7 +1421,31 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     );
     const sliceDivisor = isPathV3 ? 2048 : 16384;
     const activeSliceCount = useParallelSlice ? Math.min(requestedSlices, Math.max(2, Math.floor(fileCount / sliceDivisor))) : 1;
-    const firstSliceEnd = activeSliceCount > 1 ? Math.floor(fileCount / activeSliceCount) : fileCount;
+    /** @type {number[]} */
+    const sliceBounds = new Array(activeSliceCount + 1);
+    sliceBounds[0] = 0;
+    sliceBounds[activeSliceCount] = fileCount;
+    if (activeSliceCount > 1 && indexFiles !== null) {
+        const prefixBytes = new Float64Array(fileCount + 1);
+        for (let i = 0; i < fileCount; ++i) {
+            const entry = indexFiles[i];
+            const weight = Math.max(1, entry.compressedSize || entry.uncompressedSize || 1);
+            prefixBytes[i + 1] = prefixBytes[i] + weight;
+        }
+        const totalSliceBytes = prefixBytes[fileCount];
+        let cursor = 0;
+        for (let s = 1; s < activeSliceCount; ++s) {
+            const targetBytes = (totalSliceBytes * s) / activeSliceCount;
+            const minBound = sliceBounds[s - 1] + 1;
+            const maxBound = fileCount - (activeSliceCount - s);
+            if (cursor < minBound) { cursor = minBound; }
+            while (cursor < maxBound && prefixBytes[cursor] < targetBytes) {
+                ++cursor;
+            }
+            sliceBounds[s] = cursor;
+        }
+    }
+    const firstSliceEnd = activeSliceCount > 1 ? sliceBounds[1] : fileCount;
     /** @type {Array<{start: number, end: number, compactStart: number, emittedRange: boolean, emittedEnd: number, bufferedChunks: Array<Blob|Uint8Array>, promise: Promise<PackedSourceZipMediaSliceResult|null>}>} */
     const helperSlices = [];
     const helperAbortController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1443,8 +1467,8 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
             return runningCompactOffset;
         };
         for (let s = 1; s < activeSliceCount; ++s) {
-            const sliceStart = Math.floor((fileCount * s) / activeSliceCount);
-            const sliceEnd = s + 1 === activeSliceCount ? fileCount : Math.floor((fileCount * (s + 1)) / activeSliceCount);
+            const sliceStart = sliceBounds[s];
+            const sliceEnd = sliceBounds[s + 1];
             if (sliceEnd <= sliceStart) { continue; }
             const sliceCompactStart = advanceCompactOffsetTo(sliceStart);
             const sliceState = {
@@ -1751,22 +1775,6 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         for (const s of helperSlices) { s.bufferedChunks.length = 0; }
     }
 
-    /** @type {Array<{result: PackedSourceZipMediaSliceResult|null, error: unknown, hasError: boolean}>} */
-    const helperResults = new Array(helperSlices.length);
-    if (helperSlices.length > 0) {
-        const settled = await Promise.allSettled(helperSlices.map((item) => item.promise));
-        for (let s = 0; s < settled.length; ++s) {
-            const entry = settled[s];
-            helperResults[s] = entry.status === 'fulfilled' ?
-                {result: entry.value, error: null, hasError: false} :
-                {result: null, error: entry.reason, hasError: true};
-        }
-    }
-    if (hasPrimaryError) { throw primaryError; }
-    if (!primaryOk) { return null; }
-    for (let s = 0; s < helperResults.length; ++s) {
-        if (helperResults[s].hasError) { throw helperResults[s].error; }
-    }
     /**
      * @param {number} sliceStart
      * @param {number} sliceEnd
@@ -1822,17 +1830,63 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
         return true;
     };
 
+    const cleanupRemainingHelperSlices = async (/** @type {number} */ fromIndex) => {
+        helperRangeStopped = true;
+        helperAbortController?.abort();
+        for (let k = fromIndex; k < helperSlices.length; ++k) {
+            helperSlices[k].bufferedChunks.length = 0;
+        }
+        if (fromIndex < helperSlices.length) {
+            await Promise.allSettled(helperSlices.slice(fromIndex).map((item) => item.promise));
+        }
+    };
+
+    const streamElidedSlicesInOrder = elideWebpHeaders && !hasPrimaryError && primaryOk && helperSlices.length > 0;
+    /** @type {Array<{result: PackedSourceZipMediaSliceResult|null, error: unknown, hasError: boolean}>} */
+    const helperResults = new Array(helperSlices.length);
+    if (!streamElidedSlicesInOrder && helperSlices.length > 0) {
+        const settled = await Promise.allSettled(helperSlices.map((item) => item.promise));
+        for (let s = 0; s < settled.length; ++s) {
+            const entry = settled[s];
+            helperResults[s] = entry.status === 'fulfilled' ?
+                {result: entry.value, error: null, hasError: false} :
+                {result: null, error: entry.reason, hasError: true};
+        }
+    }
+    if (hasPrimaryError) { throw primaryError; }
+    if (!primaryOk) { return null; }
+    if (!streamElidedSlicesInOrder) {
+        for (let s = 0; s < helperResults.length; ++s) {
+            if (helperResults[s].hasError) { throw helperResults[s].error; }
+        }
+    }
+
     if (primarySliceResult !== null && !applyIndexedSliceResult(0, firstSliceEnd, primarySliceResult, 0)) {
+        if (streamElidedSlicesInOrder) { await cleanupRemainingHelperSlices(0); }
         return null;
     }
 
     for (let s = 0; s < helperSlices.length; ++s) {
         const sliceInfo = helperSlices[s];
-        const sliceResult = helperResults[s].result;
+        /** @type {PackedSourceZipMediaSliceResult|null} */
+        let sliceResult;
+        if (streamElidedSlicesInOrder) {
+            try {
+                sliceResult = await sliceInfo.promise;
+            } catch (error) {
+                await cleanupRemainingHelperSlices(s + 1);
+                throw error;
+            }
+        } else {
+            sliceResult = helperResults[s].result;
+        }
         if (sliceResult === null) {
             sliceInfo.bufferedChunks.length = 0;
             if ((isPathV3 || compactPayloads || elideWebpHeaders) && indexFiles !== null && earlySpanEnd !== null) {
-                if (indexFiles[sliceInfo.start].offset < rangeEnd) { return null; }
+                if (indexFiles[sliceInfo.start].offset < rangeEnd) {
+                    if (streamElidedSlicesInOrder) { await cleanupRemainingHelperSlices(s + 1); }
+                    return null;
+                }
                 const sliceBaseOffset = sequentialCursor;
                 if (
                     !compactPayloads &&
@@ -1883,6 +1937,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                     void 0;
                 const fallbackResult = await validatePackedSourceZipMediaSlice(fallbackRequest, checkCancellation, onFallbackRange);
                 if (fallbackResult === null || !applyIndexedSliceResult(sliceInfo.start, sliceInfo.end, fallbackResult, sliceBaseOffset)) {
+                    if (streamElidedSlicesInOrder) { await cleanupRemainingHelperSlices(s + 1); }
                     return null;
                 }
                 continue;
@@ -1902,7 +1957,10 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
             }
             continue;
         }
-        if (indexFiles === null || indexFiles[sliceInfo.start].offset < rangeEnd) { return null; }
+        if (indexFiles === null || indexFiles[sliceInfo.start].offset < rangeEnd) {
+            if (streamElidedSlicesInOrder) { await cleanupRemainingHelperSlices(s + 1); }
+            return null;
+        }
         let sliceBaseOffset = 0;
         if (elideWebpHeaders && onRangeReady !== void 0 && indexGeometry !== null) {
             sliceBaseOffset = sequentialCursor;
@@ -1917,6 +1975,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
             onRangeReady(indexGeometry, rangeEnd - rangeStart, archive.slice(rangeEnd, indexFiles[sliceInfo.start].offset), expectedTotalBytes);
         }
         if (!applyIndexedSliceResult(sliceInfo.start, sliceInfo.end, sliceResult, sliceBaseOffset)) {
+            if (streamElidedSlicesInOrder) { await cleanupRemainingHelperSlices(s + 1); }
             return null;
         }
     }

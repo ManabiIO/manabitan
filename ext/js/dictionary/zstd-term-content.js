@@ -698,12 +698,14 @@ async function loadTermContentZstdDictionary() {
 
 /**
  * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
- * @param {{prewarmWorkers?: boolean}} [options]
+ * @param {{prewarmWorkers?: boolean, initializeDecoder?: boolean}} [options]
  * @returns {Promise<void>}
  */
-export async function initializeTermContentZstd(assets, {prewarmWorkers = true} = {}) {
-    await initializeCodec(assets);
-    if (prewarmWorkers) { prewarmTermContentCompression(); }
+export async function initializeTermContentZstd(assets, {prewarmWorkers = true, initializeDecoder = false} = {}) {
+    await initializeCodec(assets, initializeDecoder);
+    if (prewarmWorkers) {
+        prewarmTermContentCompression();
+    }
 }
 
 /** Prepare the shared pool only after its codec assets are ready. */
@@ -725,9 +727,10 @@ export function getCompiledTermContentZstdAssets() {
 
 /**
  * @param {{module: WebAssembly.Module, dictionary: Uint8Array}} [assets]
+ * @param {boolean} [forceInitializeDecoder]
  * @returns {Promise<void>}
  */
-async function initializeCodec(assets) {
+async function initializeCodec(assets, forceInitializeDecoder = false) {
     if (isInitialized) { return; }
     if (initializePromise !== null) {
         await initializePromise;
@@ -755,8 +758,11 @@ async function initializeCodec(assets) {
             // decoder allocation lazy, while preserving ordinary initialization.
             /* eslint-disable @stylistic/semi */
             if (
-                Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') !== true &&
-                Reflect.get(globalThis, '__manabitanTermBankParserWorker') !== true
+                forceInitializeDecoder ||
+                (
+                    Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') !== true &&
+                    Reflect.get(globalThis, '__manabitanTermBankParserWorker') !== true
+                )
             ) {
                 nextDctx = Number(createDCtx())
                 if (nextDctx === 0) {
@@ -778,6 +784,16 @@ async function initializeCodec(assets) {
         compiledModule = /** @type {WebAssembly.Module|null} */ (initializedModule)
         /* eslint-enable @stylistic/semi */
         isInitialized = true;
+        if (forceInitializeDecoder && dctx !== null) {
+            try {
+                // Warm V8 Liftoff compilation of the decoder and generic Zstd path
+                // during idle settle instead of on the first user lookup.
+                const sample = compressTermContentZstd(new Uint8Array(256), null, 1);
+                decompressTermContentZstd(sample, null, {maxOutputSize: 256});
+            } catch (_) {
+                // Best-effort warmup; real calls surface errors normally.
+            }
+        }
     })();
 
     try {
@@ -1406,6 +1422,263 @@ export function decompressEnvelopedTermContentZstd(storedBlock, dictName, option
         ...options,
         verifyEnvelope: true,
     }));
+}
+
+const DECODE_WORKER_COUNT = 3;
+/** @type {Array<{worker: Worker, ready: boolean, nextId: number, pending: Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void}>}>} */
+const decodeWorkers = [];
+let decodeWorkersInitStarted = false;
+let decodeWorkerRoundRobin = 0;
+
+/**
+ * Reconstructs a thrown error from a decode worker response, preserving
+ * envelope checksum metadata so integrity reporting stays identical.
+ * @param {Record<string, unknown>} data
+ * @returns {Error}
+ */
+function createDecodeWorkerError(data) {
+    const message = typeof data.error === 'string' ? data.error : 'Zstd decode worker failed';
+    const error = data.errorName === 'RangeError' ? new RangeError(message) : new Error(message);
+    if (typeof data.envelopeError === 'string') {
+        Reflect.set(error, 'envelopeError', data.envelopeError);
+        if (data.envelopeError === 'checksum-mismatch') {
+            Reflect.set(error, 'expectedHash1', data.expectedHash1);
+            Reflect.set(error, 'expectedHash2', data.expectedHash2);
+            Reflect.set(error, 'actualHash1', data.actualHash1);
+            Reflect.set(error, 'actualHash2', data.actualHash2);
+        }
+    }
+    return error;
+}
+
+/**
+ * Lazily spawns up to 3 lightweight Zstd-only decode workers reusing the
+ * already-compiled WebAssembly.Module so multi-block first lookups can decode
+ * cold blocks in parallel with zero import-time overhead.
+ */
+export function prewarmTermContentDecodeWorkers() {
+    if (
+        decodeWorkersInitStarted ||
+        !isInitialized ||
+        compiledModule === null ||
+        jmdictDict === null ||
+        typeof Worker !== 'function' ||
+        Reflect.get(globalThis, '__manabitanTermContentCompressionWorker') === true ||
+        Reflect.get(globalThis, '__manabitanTermBankParserWorker') === true
+    ) {
+        return;
+    }
+    decodeWorkersInitStarted = true;
+    const workerUrl = new URL('zstd-term-content-compression-worker.js', import.meta.url);
+    const dictCopy = new Uint8Array(jmdictDict);
+    for (let i = 0; i < DECODE_WORKER_COUNT; ++i) {
+        /** @type {Worker} */
+        let worker;
+        try {
+            worker = new Worker(workerUrl, {type: 'module'});
+        } catch (_) {
+            break;
+        }
+        const entry = {
+            worker,
+            ready: false,
+            nextId: 1,
+            /** @type {Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void}>} */
+            pending: new Map(),
+        };
+        let disposed = false;
+        const failAll = (/** @type {Error} */ error) => {
+            entry.ready = false;
+            const pending = [...entry.pending.values()];
+            entry.pending.clear();
+            for (const item of pending) { item.reject(error); }
+        };
+        /**
+         * @param {MessageEvent<unknown>} event
+         */
+        const onMessage = (event) => {
+            const rawData = /** @type {unknown} */ (event.data);
+            const data = /** @type {Record<string, unknown>|null} */ (rawData);
+            if (data === null || typeof data !== 'object') { return; }
+            if (data.type === 'ready') {
+                if (!disposed) {
+                    entry.ready = true;
+                }
+                return;
+            }
+            if (data.type === 'initialization-error') {
+                disposeWorker(new Error(typeof data.error === 'string' ? data.error : 'Decode worker init failed'));
+                return;
+            }
+            const id = typeof data.id === 'number' ? data.id : -1;
+            const waiter = entry.pending.get(id);
+            if (typeof waiter === 'undefined') { return; }
+            entry.pending.delete(id);
+            if (data.decoded instanceof ArrayBuffer) {
+                waiter.resolve(new Uint8Array(data.decoded));
+            } else {
+                waiter.reject(createDecodeWorkerError(data));
+            }
+        };
+        /**
+         * @param {ErrorEvent} event
+         */
+        const onError = (event) => {
+            disposeWorker(new Error(event.message || 'Zstd decode worker crashed'));
+        };
+        const onMessageError = () => {
+            disposeWorker(new Error('Zstd decode worker message decoding failed'));
+        };
+        /**
+         * @param {Error} error
+         */
+        const disposeWorker = (error) => {
+            if (disposed) { return; }
+            disposed = true;
+            failAll(error);
+            worker.removeEventListener('message', onMessage);
+            worker.removeEventListener('error', onError);
+            worker.removeEventListener('messageerror', onMessageError);
+            const index = decodeWorkers.indexOf(entry);
+            if (index >= 0) {
+                decodeWorkers.splice(index, 1);
+            }
+            worker.terminate();
+        };
+        worker.addEventListener('message', onMessage);
+        worker.addEventListener('error', onError);
+        worker.addEventListener('messageerror', onMessageError);
+        try {
+            worker.postMessage({
+                type: 'initialize',
+                role: 'decode',
+                module: compiledModule,
+                dictionary: new Uint8Array(dictCopy),
+            });
+        } catch (error) {
+            disposeWorker(error instanceof Error ? error : new Error(`${error}`));
+            continue;
+        }
+        decodeWorkers.push(entry);
+    }
+}
+
+/**
+ * @returns {number}
+ */
+export function getReadyTermContentDecodeWorkerCount() {
+    let count = 0;
+    for (let i = 0; i < decodeWorkers.length; ++i) {
+        if (decodeWorkers[i].ready) { ++count; }
+    }
+    return count;
+}
+
+/**
+ * Decompresses 2+ independent blocks in parallel across ready decode workers
+ * while decoding index 0 on the calling thread. Falls back seamlessly to local
+ * decode if no decode workers are ready yet.
+ * @param {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout', transfer?: boolean}>} requests
+ * @returns {Promise<Array<PromiseSettledResult<Uint8Array>>>}
+ */
+export async function decompressTermContentZstdBatchParallel(requests) {
+    const count = requests.length;
+    if (count === 0) { return []; }
+    const readyWorkers = decodeWorkers.filter((w) => w.ready);
+    if (count < 2 || readyWorkers.length === 0) {
+        /** @type {Array<PromiseSettledResult<Uint8Array>>} */
+        const localResults = new Array(count);
+        for (let i = 0; i < count; ++i) {
+            const req = requests[i];
+            try {
+                const opts = {
+                    ...(typeof req.defaultHeapSize === 'number' ? {defaultHeapSize: req.defaultHeapSize} : {}),
+                    ...(typeof req.maxOutputSize === 'number' ? {maxOutputSize: req.maxOutputSize} : {}),
+                    ...(req.codecSource === 'immutable-layout' ? {codecSource: /** @type {'immutable-layout'} */ ('immutable-layout')} : {}),
+                };
+                const value = req.verifyEnvelope ?
+                    decompressEnvelopedTermContentZstd(req.content, req.dictName, opts) :
+                    decompressTermContentZstd(req.content, req.dictName, opts);
+                localResults[i] = {status: 'fulfilled', value};
+            } catch (error) {
+                localResults[i] = {status: 'rejected', reason: error};
+            }
+        }
+        return localResults;
+    }
+    // Dispatch largest blocks to workers first and decode the smallest locally
+    // to minimize straggler wall time on the calling thread.
+    let localIndex = 0;
+    let smallestSize = requests[0].content.byteLength;
+    for (let i = 1; i < count; ++i) {
+        const size = requests[i].content.byteLength;
+        if (size < smallestSize) {
+            smallestSize = size;
+            localIndex = i;
+        }
+    }
+    /** @type {number[]} */
+    const remoteIndices = [];
+    for (let i = 0; i < count; ++i) {
+        if (i !== localIndex) { remoteIndices.push(i); }
+    }
+    remoteIndices.sort((a, b) => requests[b].content.byteLength - requests[a].content.byteLength);
+    /** @type {Array<Promise<Uint8Array>|null>} */
+    const remotePromises = new Array(count).fill(null);
+    for (const i of remoteIndices) {
+        const req = requests[i];
+        const workerEntry = readyWorkers[decodeWorkerRoundRobin++ % readyWorkers.length];
+        const id = workerEntry.nextId++;
+        const canTransferDirect = (
+            req.transfer === true &&
+            req.content.buffer instanceof ArrayBuffer &&
+            req.content.byteOffset === 0 &&
+            req.content.byteLength === req.content.buffer.byteLength
+        );
+        const owned = canTransferDirect ? req.content : new Uint8Array(req.content);
+        remotePromises[i] = new Promise((resolve, reject) => {
+            workerEntry.pending.set(id, {resolve, reject});
+            try {
+                workerEntry.worker.postMessage({
+                    id,
+                    type: 'decompress',
+                    content: owned,
+                    dictName: req.dictName,
+                    verifyEnvelope: req.verifyEnvelope,
+                    defaultHeapSize: req.defaultHeapSize,
+                    maxOutputSize: req.maxOutputSize,
+                    codecSource: req.codecSource,
+                }, [owned.buffer]);
+            } catch (error) {
+                workerEntry.pending.delete(id);
+                reject(error instanceof Error ? error : new Error(`${error}`));
+            }
+        });
+    }
+    const reqLocal = requests[localIndex];
+    /** @type {PromiseSettledResult<Uint8Array>} */
+    let localResult;
+    try {
+        const optsLocal = {
+            ...(typeof reqLocal.defaultHeapSize === 'number' ? {defaultHeapSize: reqLocal.defaultHeapSize} : {}),
+            ...(typeof reqLocal.maxOutputSize === 'number' ? {maxOutputSize: reqLocal.maxOutputSize} : {}),
+            ...(reqLocal.codecSource === 'immutable-layout' ? {codecSource: /** @type {'immutable-layout'} */ ('immutable-layout')} : {}),
+        };
+        const value = reqLocal.verifyEnvelope ?
+            decompressEnvelopedTermContentZstd(reqLocal.content, reqLocal.dictName, optsLocal) :
+            decompressTermContentZstd(reqLocal.content, reqLocal.dictName, optsLocal);
+        localResult = {status: 'fulfilled', value};
+    } catch (error) {
+        localResult = {status: 'rejected', reason: error};
+    }
+    const settledRemote = await Promise.allSettled(remoteIndices.map((idx) => /** @type {Promise<Uint8Array>} */ (remotePromises[idx])));
+    /** @type {Array<PromiseSettledResult<Uint8Array>>} */
+    const results = new Array(count);
+    results[localIndex] = localResult;
+    for (let r = 0; r < remoteIndices.length; ++r) {
+        results[remoteIndices[r]] = settledRemote[r];
+    }
+    return results;
 }
 
 /**

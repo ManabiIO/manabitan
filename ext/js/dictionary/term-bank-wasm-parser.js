@@ -85,7 +85,7 @@ const LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES = 24 * 1024 * 1024;
 const LARGE_PRECOMPRESSED_MIN_SOURCE_BYTES = 1024 * 1024 * 1024;
 const LARGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 12 * 1024 * 1024;
 const HUGE_PRECOMPRESSED_MIN_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
-const HUGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 18 * 1024 * 1024;
+const HUGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 36 * 1024 * 1024;
 const PARALLEL_WORKER_READY_TIMEOUT_MS = 60_000;
 const PARALLEL_WORKER_PARSE_TIMEOUT_MS = 300_000;
 const PARALLEL_WORKER_CANCELLATION_POLL_MS = 25;
@@ -161,6 +161,8 @@ const wasmCache = new RetryablePromiseCache();
 const wasmModuleCache = new RetryablePromiseCache();
 /** @type {WebAssembly.Module|null} */
 let suppliedWasmModule = null;
+/** @type {WebAssembly.Module|null} */
+let compiledWasmModule = null;
 
 // Tokens are fields within JSON, not standalone documents with a BOM.
 /** @type {TextDecoder} */
@@ -234,7 +236,7 @@ export class TermBankWasmResourceError extends Error {
  */
 export async function compileTermBankWasmModule() {
     if (suppliedWasmModule !== null) { return suppliedWasmModule; }
-    return await wasmModuleCache.get(async () => {
+    const module = await wasmModuleCache.get(async () => {
         const url = new URL('../../lib/term-bank-parser.wasm', import.meta.url);
         const response = await fetch(url);
         if (!response.ok) {
@@ -249,6 +251,17 @@ export async function compileTermBankWasmModule() {
         }
         return await WebAssembly.compile(await response.arrayBuffer());
     });
+    compiledWasmModule = module;
+    return module;
+}
+
+/**
+ * Returns the already-compiled parser module synchronously when available so
+ * helper workers can reuse it without recompiling.
+ * @returns {WebAssembly.Module|null}
+ */
+export function getCompiledTermBankWasmModule() {
+    return suppliedWasmModule ?? compiledWasmModule;
 }
 
 /**
@@ -1676,6 +1689,7 @@ Array.from({length: bankSpanCount}, (_, i) => owned.subarray(spans[i * 2], spans
     {pointer: outPtr, byteLength: fusedMetaCapacity * META_U32_FIELDS * 4},
     {pointer: stringHashTablePtr, byteLength: stringHashTableSize * 4},
     {pointer: contentHashTablePtr, byteLength: contentHashTableSize * 4},
+    ...(skipUniqueSignatures ? [{pointer: contentUniqueSignaturesPtr, byteLength: fusedMetaCapacity * CONTENT_SIGNATURE_U32_FIELDS * 4}] : []),
 ] :
 void 0,
             contentMetasPtr: contentMetaPtr,
@@ -2182,12 +2196,11 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         }
         if (
             isUniformSequence ||
-            (!compactStorageTarget && plan.stringsBuffer.byteLength >= 384 * 1024 && plan.stringLengths.length > rowCount) ||
-            (!compactStorageTarget && plan.stringsBuffer.byteLength >= 512 * 1024 && plan.stringsBuffer.byteLength >= plan.stringLengths.length * 24)
+            (!compactStorageTarget && plan.stringsBuffer.byteLength >= 512 * 1024)
         ) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
-            const bucketTargetBytes = 114688;
+            const bucketTargetBytes = isUniformSequence ? 262144 : 65536;
             const prepStatus = wasm.prepare_sorted_fc_term_lookup_keys(
                 plan.stringsBuffer.byteOffset,
                 keyBytesLength,
@@ -2231,8 +2244,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 6 : 1) : 3;
-                    const sortedFcColsZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 4 : 1) : 3;
+                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 4 : 1) : 1;
+                    const sortedFcColsZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
                     for (let b = 0; b < bucketCount; ++b) {
                         const rStart = rawOffsets[b];
                         const rEnd = rawOffsets[b + 1];
@@ -2404,7 +2417,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             try {
                 const keyLevel = compactStorageTarget ?
                     (keyBytesLength <= 1280 * 1024 ? 6 : 3) :
-                    (keyBytesLength <= 768 * 1024 ? 5 : 3);
+                    1;
                 const compressedKeys = compressFn(plan.stringsBuffer, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -2416,7 +2429,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
                 const colsLevel = compactStorageTarget ?
                     (expectedCompactColsLen <= 1280 * 1024 ? 6 : 3) :
-                    (expectedCompactColsLen <= 768 * 1024 ? 5 : 3);
+                    1;
                 const compressedCols = compressFn(deltaColsView, null, colsLevel);
                 if (
                     compressedCols.byteLength > 0 &&
@@ -3168,13 +3181,25 @@ export async function parseTermBankWithWasmColumnChunks(contentBytes, version, o
         normalizedChunkSize >= rowCount && parsed.retiredLookupScratch ?
             createRetiredLookupScratchAllocator(parsed.retiredLookupScratch, parsed.wasm.memory.buffer.byteLength) :
 null;
+        const allowRetiredScratchSpillover = segmentedLookup && experiments.experimentalLookupScratchReuse;
+        const savedSpilloverHeapPtr = (
+            allowRetiredScratchSpillover &&
+            typeof parsed.wasm.wasm_get_heap_ptr === 'function' &&
+            typeof parsed.wasm.wasm_set_heap_ptr === 'function'
+        ) ?
+            (parsed.wasm.wasm_get_heap_ptr() >>> 0) :
+            0;
         /** @type {((size: number, label: string) => number)|null} */
         const allocator = retiredScratch === null ?
 null :
 (size, label) => {
     const pointer = retiredScratch.allocate(size);
-    if (pointer === null) { throw new TermBankWasmResourceError(`Retired parser workspace cannot fit ${label}`); }
-    return pointer;
+    if (pointer !== null) { return pointer; }
+    if (allowRetiredScratchSpillover && typeof parsed.wasm?.wasm_alloc_no_grow === 'function') {
+        const spillover = parsed.wasm.wasm_alloc_no_grow(size) >>> 0;
+        if (spillover !== 0) { return spillover; }
+    }
+    throw new TermBankWasmResourceError(`Retired parser workspace cannot fit ${label}`);
 };
         try {
             // Large-group native lookup is worthwhile only with retired workspace.
@@ -3208,6 +3233,9 @@ null :
             nativeLookupScratchReusedBytes = retiredScratch?.usedBytes() ?? 0;
         } catch (error) {
             if (!(error instanceof TermBankWasmResourceError)) { throw error; }
+            if (savedSpilloverHeapPtr !== 0 && typeof parsed.wasm.wasm_set_heap_ptr === 'function') {
+                parsed.wasm.wasm_set_heap_ptr(savedSpilloverHeapPtr);
+            }
             // Partial address plans have never written into retired regions.
             nativeLookupIndexScratch = null;
             nativeCompactionScratch = null;
@@ -3384,36 +3412,8 @@ null :
                 );
                 let batchProjectionComplete = false;
                 if (canBatchProject && parsed.wasm !== null) {
-                    /** @type {number[]|Uint32Array} */
-                    let mediaRowsToProject = fusedMedia.rows;
-                    let dedupFailed = false;
-                    if (
-                        contentUniqueIndexes.length >= rowCount &&
-                        parsed.contentUniqueCount > 0 &&
-                        parsed.contentUniqueCount <= rowCount
-                    ) {
-                        const seenUniqueMedia = new Uint8Array(parsed.contentUniqueCount);
-                        const dedupRows = new Uint32Array(fusedMedia.rows.length);
-                        let dedupCount = 0;
-                        for (let mi = 0; mi < fusedMedia.rows.length; ++mi) {
-                            const rIdx = fusedMedia.rows[mi];
-                            const uIdx = contentUniqueIndexes[rIdx];
-                            if (uIdx < parsed.contentUniqueCount) {
-                                if (seenUniqueMedia[uIdx] === 1) {
-                                    if (contentMetas[rIdx * CONTENT_META_U32_FIELDS + 1] === 0) {
-                                        dedupFailed = true;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                seenUniqueMedia[uIdx] = 1;
-                            }
-                            dedupRows[dedupCount++] = rIdx;
-                        }
-                        if (!dedupFailed && dedupCount < fusedMedia.rows.length) {
-                            mediaRowsToProject = dedupRows.subarray(0, dedupCount);
-                        }
-                    }
+                    // `buildContentUniqueRowIndexes` already emits at most one row per unique content index.
+                    const mediaRowsToProject = fusedMedia.rows;
                     const mCount = mediaRowsToProject.length;
                     const rowsPtr = /** @type {() => number} */ (parsed.wasm.get_media_batch_rows_ptr)();
                     const spansPtr = /** @type {() => number} */ (parsed.wasm.get_media_batch_spans_ptr)();
@@ -3428,7 +3428,7 @@ null :
                     const seenPaths = new Set();
                     let projectedCount = 0;
                     let diagByteLen = 0;
-                    let failed = dedupFailed;
+                    let failed = false;
                     for (let base = 0; base < mCount && !failed; base += 4096) {
                         const batchLen = Math.min(4096, mCount - base);
                         for (let bi = 0; bi < batchLen; ++bi) {
@@ -4354,12 +4354,12 @@ class ParallelTermBankPipelineRun {
             return;
         }
         this._backgroundPromise = (async () => {
-            // Begin just the first byte-balanced group before worker startup.
-            // This overlaps bounded ZIP reads with module compilation and
-            // worker readiness without opening the wider lead window early.
+            // Begin the first few byte-balanced groups before worker startup.
+            // This overlaps wave-1 ZIP reads with module compilation and
+            // worker readiness without opening every group early.
             if (this._overlapFirstCompressedGroup) {
                 this._throwIfStopped();
-                this._maxLeadGroups = 1;
+                this._maxLeadGroups = Math.min(4, Math.max(1, this._groups.length - 1));
                 this._activateLeadSources();
             }
             const [{workers}] = await waitForParallelWork(
@@ -5126,9 +5126,9 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         Math.min(4, Math.floor(workerCount / 2)) :
         0;
     const groups = useCompactPrecompressedWaves ?
-        (precompressedTargetGroups <= workerCount ?
-            partitionSourceBanksBalanced(sources, precompressedTargetGroups) :
-            partitionSourceBanksFrontLoaded(sources, precompressedTargetGroups)) :
+        (options.mediaHintFastScan === true && precompressedTargetGroups > workerCount ?
+            partitionSourceBanksFrontLoaded(sources, precompressedTargetGroups) :
+            partitionSourceBanksBalanced(sources, precompressedTargetGroups)) :
         partitionSourceBanks(
             sources,
             totalBytes,
@@ -6624,6 +6624,7 @@ const NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_LZ4 = 7;
  *   blockUncompressedLengths: Uint32Array,
  *   scoreList: Int32Array|Float64Array,
  *   inlineBlockOffsets?: boolean,
+ *   compactStorageTarget?: boolean,
  * }} params
  * @returns {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null}
  */
@@ -6646,6 +6647,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         blockUncompressedLengths,
         scoreList,
         inlineBlockOffsets = false,
+        compactStorageTarget = true,
     } = params;
     const uniqueCount = uniqueLengths.length;
     const blockCount = blockUncompressedLengths.length;
@@ -6753,7 +6755,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         let format = NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED;
         if (mrf5ByteLength >= NATIVE_PACKED_ZSTD_RECORD_FIELDS_MIN_BYTES && isTermContentZstdInitialized()) {
             try {
-                const compressed = compressTermContentZstd(mrf5View, null, 5);
+                const compressed = compressTermContentZstd(mrf5View, null, compactStorageTarget ? 5 : 1);
                 const compressedByteLength = compressed.byteLength;
                 const totalLength = NATIVE_PACKED_ZSTD_RECORD_FIELDS_HEADER_BYTES + ((compressedByteLength + 3) & ~3);
                 if (
@@ -6967,8 +6969,9 @@ export function packPrecompressedContentSpansNative(wasm, params) {
 
 /**
  * Packs unique MBR6 (`raw-v6`) entries into columnar MBC5 blocks inside WASM
- * scratch memory so `raw-block-v5` eliminates interleaved entry headers and
- * redundant MRF5 length columns.
+ * scratch memory and passes a zero-copy view of the packed buffer directly to
+ * `onPacked` while the WASM heap remains valid, avoiding a large JS buffer copy.
+ * @template T
  * @param {TermBankWasmExports|null} wasm
  * @param {{
  *   source: Uint8Array,
@@ -6979,7 +6982,7 @@ export function packPrecompressedContentSpansNative(wasm, params) {
  *   targetBytes: number,
  *   compactDedup?: boolean,
  * }} params
- * @returns {{
+ * @param {(packed: {
  *   packedBuffer: Uint8Array,
  *   uniqueHash1s: Uint32Array,
  *   uniqueHash2s: Uint32Array,
@@ -6987,9 +6990,10 @@ export function packPrecompressedContentSpansNative(wasm, params) {
  *   blockOffsets: Uint32Array,
  *   blockUncompressedLengths: Uint32Array,
  *   rawUncompressedBytes: number,
- * }|null}
+ * }) => T} onPacked
+ * @returns {T|null}
  */
-export function packColumnarContentBlocksNative(wasm, params) {
+export function withColumnarContentBlocksNative(wasm, params, onPacked) {
     if (
         typeof wasm !== 'object' || wasm === null ||
         typeof wasm.pack_columnar_content_blocks !== 'function' ||
@@ -7050,7 +7054,7 @@ export function packColumnarContentBlocksNative(wasm, params) {
         const outBufCapacity = source.byteLength + (uniqueCount * 4) + 65536;
         const baseScratchCapacity = (32768 * 4) + (16384 * 20) + (65536 * 12);
         const scratchCapacity = compactDedup ?
-            (baseScratchCapacity + (65536 * 4) + (65536 * 4) + (16384 * 24)) :
+            (baseScratchCapacity + (65536 * 4) + (65536 * 4) + (16384 * 32)) :
             baseScratchCapacity;
         const encodedTargetBytes = compactDedup ? ((targetBytes | 0x80000000) >>> 0) : (targetBytes >>> 0);
         const maxBlocks = Math.min(4096, uniqueCount + 1);
@@ -7098,8 +7102,7 @@ export function packColumnarContentBlocksNative(wasm, params) {
         if (blockCount === 0 || totalPackedBytes === 0 || rawUncompressedBytes === 0 || !Number.isSafeInteger(rawUncompressedBytes)) {
             return null;
         }
-        const packedBuffer = new Uint8Array(totalPackedBytes);
-        packedBuffer.set(new Uint8Array(mem, outBufPtr, totalPackedBytes));
+        const packedBuffer = new Uint8Array(mem, outBufPtr, totalPackedBytes);
         const uniqueHash1s = new Uint32Array(uniqueCount);
         uniqueHash1s.set(new Uint32Array(mem, outUniqueHash1sPtr, uniqueCount));
         const uniqueHash2s = new Uint32Array(uniqueCount);
@@ -7110,7 +7113,7 @@ export function packColumnarContentBlocksNative(wasm, params) {
         blockOffsets.set(new Uint32Array(mem, outBlockOffsetsPtr, blockCount));
         const blockUncompressedLengths = new Uint32Array(blockCount);
         blockUncompressedLengths.set(new Uint32Array(mem, outBlockLengthsPtr, blockCount));
-        return {
+        return onPacked({
             packedBuffer,
             uniqueHash1s,
             uniqueHash2s,
@@ -7118,8 +7121,39 @@ export function packColumnarContentBlocksNative(wasm, params) {
             blockOffsets,
             blockUncompressedLengths,
             rawUncompressedBytes,
-        };
+        });
     } finally {
         wasm.wasm_set_heap_ptr(savedHeap);
     }
+}
+
+/**
+ * Packs unique MBR6 (`raw-v6`) entries into columnar MBC5 blocks inside WASM
+ * scratch memory so `raw-block-v5` eliminates interleaved entry headers and
+ * redundant MRF5 length columns.
+ * @param {TermBankWasmExports|null} wasm
+ * @param {{
+ *   source: Uint8Array,
+ *   contentMeta: Uint32Array,
+ *   uniqueRowIndexes: Uint32Array,
+ *   uniqueCount: number,
+ *   useUniqueMeta: boolean,
+ *   targetBytes: number,
+ *   compactDedup?: boolean,
+ * }} params
+ * @returns {{
+ *   packedBuffer: Uint8Array,
+ *   uniqueHash1s: Uint32Array,
+ *   uniqueHash2s: Uint32Array,
+ *   blockStartIndexes: Uint32Array,
+ *   blockOffsets: Uint32Array,
+ *   blockUncompressedLengths: Uint32Array,
+ *   rawUncompressedBytes: number,
+ * }|null}
+ */
+export function packColumnarContentBlocksNative(wasm, params) {
+    return withColumnarContentBlocksNative(wasm, params, (packed) => ({
+        ...packed,
+        packedBuffer: new Uint8Array(packed.packedBuffer),
+    }));
 }

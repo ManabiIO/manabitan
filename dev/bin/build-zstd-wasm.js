@@ -79,13 +79,20 @@ try {
 
     const singleFileRoot = path.join(sourceRoot, 'build/single_file_libs');
     run('./create_single_file_library.sh', [], {cwd: singleFileRoot});
+    const zstdSourcePath = path.join(singleFileRoot, 'zstd.c');
+    patchZstdSourceForWasmSimd(zstdSourcePath);
     run('emcc', [
-        path.join(singleFileRoot, 'zstd.c'),
+        zstdSourcePath,
         blockEnvelopeSource,
         '-O3',
         '-flto',
         '-msimd128',
         '-mbulk-memory',
+        '-msign-ext',
+        '-mnontrapping-fptoint',
+        '-DZSTD_LEGACY_SUPPORT=0',
+        '-DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR',
+        '-DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR',
         '-o',
         generatedJs,
         '-s',
@@ -176,4 +183,419 @@ function moveToTrash(directory) {
     } catch (error) {
         process.stderr.write(`Unable to move temporary build directory to Trash; kept ${directory}: ${String(error)}\n`);
     }
+}
+
+/**
+ * Deterministically patches the amalgamated Zstd source to enable native
+ * WASM SIMD128 row-based matchfinder tag scanning, fast 64-bit/128-bit
+ * match-length counting, and 64-bit bitstream / Huffman coders on wasm32
+ * without altering frame format or global 32-bit pointer-size macros.
+ * @param {string} filePath
+ * @throws {Error} When any expected upstream anchor is missing or ambiguous.
+ */
+function patchZstdSourceForWasmSimd(filePath) {
+    let source = fs.readFileSync(filePath, 'utf8');
+    const replaceOnce = (/** @type {string} */ target, /** @type {string} */ replacement, /** @type {string} */ label) => {
+        const index = source.indexOf(target);
+        if (index === -1) {
+            throw new Error(`Zstd WASM patch anchor not found: ${label}`);
+        }
+        if (source.includes(target, index + target.length)) {
+            throw new Error(`Zstd WASM patch anchor matched multiple times: ${label}`);
+        }
+        source = `${source.slice(0, index)}${replacement}${source.slice(index + target.length)}`;
+    };
+
+    source = `#if defined(__wasm_simd128__)\n#include <wasm_simd128.h>\n#endif\n${source}`;
+
+    // 1. bitstream.h: upgrade BitContainerType to U64 on wasm32.
+    replaceOnce(
+        '#define STREAM_ACCUMULATOR_MIN    ((U32)(MEM_32bits() ? STREAM_ACCUMULATOR_MIN_32 : STREAM_ACCUMULATOR_MIN_64))',
+        '#if defined(__wasm__)\n#define STREAM_ACCUMULATOR_MIN    STREAM_ACCUMULATOR_MIN_64\n#else\n#define STREAM_ACCUMULATOR_MIN    ((U32)(MEM_32bits() ? STREAM_ACCUMULATOR_MIN_32 : STREAM_ACCUMULATOR_MIN_64))\n#endif',
+        'STREAM_ACCUMULATOR_MIN',
+    );
+    replaceOnce(
+        'typedef size_t BitContainerType;',
+        '#if defined(__wasm__)\ntypedef U64 BitContainerType;\n#else\ntypedef size_t BitContainerType;\n#endif',
+        'BitContainerType',
+    );
+    replaceOnce(
+        'MEM_STATIC size_t BIT_readBitsFast(BIT_DStream_t* bitD, unsigned nbBits);',
+        'MEM_STATIC BitContainerType BIT_readBitsFast(BIT_DStream_t* bitD, unsigned nbBits);',
+        'BIT_readBitsFast_proto',
+    );
+    replaceOnce(
+        '    assert(bitC->ptr <= bitC->endPtr);\n    MEM_writeLEST(bitC->ptr, bitC->bitContainer);\n    bitC->ptr += nbBytes;\n    bitC->bitPos &= 7;\n    bitC->bitContainer >>= nbBytes*8;',
+        '    assert(bitC->ptr <= bitC->endPtr);\n#if defined(__wasm__)\n    MEM_writeLE64(bitC->ptr, bitC->bitContainer);\n#else\n    MEM_writeLEST(bitC->ptr, bitC->bitContainer);\n#endif\n    bitC->ptr += nbBytes;\n    bitC->bitPos &= 7;\n    bitC->bitContainer >>= nbBytes*8;',
+        'BIT_flushBitsFast',
+    );
+    replaceOnce(
+        '    assert(bitC->ptr <= bitC->endPtr);\n    MEM_writeLEST(bitC->ptr, bitC->bitContainer);\n    bitC->ptr += nbBytes;\n    if (bitC->ptr > bitC->endPtr) bitC->ptr = bitC->endPtr;',
+        '    assert(bitC->ptr <= bitC->endPtr);\n#if defined(__wasm__)\n    MEM_writeLE64(bitC->ptr, bitC->bitContainer);\n#else\n    MEM_writeLEST(bitC->ptr, bitC->bitContainer);\n#endif\n    bitC->ptr += nbBytes;\n    if (bitC->ptr > bitC->endPtr) bitC->ptr = bitC->endPtr;',
+        'BIT_flushBits',
+    );
+    replaceOnce(
+        '        bitD->ptr   = (const char*)srcBuffer + srcSize - sizeof(bitD->bitContainer);\n        bitD->bitContainer = MEM_readLEST(bitD->ptr);',
+        '        bitD->ptr   = (const char*)srcBuffer + srcSize - sizeof(bitD->bitContainer);\n#if defined(__wasm__)\n        bitD->bitContainer = MEM_readLE64(bitD->ptr);\n#else\n        bitD->bitContainer = MEM_readLEST(bitD->ptr);\n#endif',
+        'BIT_initDStream',
+    );
+    replaceOnce(
+        '    bitD->bitsConsumed &= 7;\n    bitD->bitContainer = MEM_readLEST(bitD->ptr);\n    return BIT_DStream_unfinished;',
+        '    bitD->bitsConsumed &= 7;\n#if defined(__wasm__)\n    bitD->bitContainer = MEM_readLE64(bitD->ptr);\n#else\n    bitD->bitContainer = MEM_readLEST(bitD->ptr);\n#endif\n    return BIT_DStream_unfinished;',
+        'BIT_reloadDStream_internal',
+    );
+    replaceOnce(
+        '        bitD->bitsConsumed -= nbBytes*8;\n        bitD->bitContainer = MEM_readLEST(bitD->ptr);',
+        '        bitD->bitsConsumed -= nbBytes*8;\n#if defined(__wasm__)\n        bitD->bitContainer = MEM_readLE64(bitD->ptr);\n#else\n        bitD->bitContainer = MEM_readLEST(bitD->ptr);\n#endif',
+        'BIT_reloadDStream',
+    );
+
+    // 2. fse.h: keep FSE_BLOCKBOUND sized for BitContainerType.
+    replaceOnce(
+        '#define FSE_BLOCKBOUND(size) ((size) + ((size)>>7) + 4 /* fse states */ + sizeof(size_t) /* bitContainer */)',
+        '#define FSE_BLOCKBOUND(size) ((size) + ((size)>>7) + 4 /* fse states */ + sizeof(BitContainerType) /* bitContainer */)',
+        'FSE_BLOCKBOUND',
+    );
+
+    // 3. zstd_compress_sequences.c: use BitContainerType width for flush guards.
+    replaceOnce(
+        '    BIT_addBits(&blockStream, sequences[nbSeq-1].litLength, LL_bits[llCodeTable[nbSeq-1]]);\n    if (MEM_32bits()) BIT_flushBits(&blockStream);\n    BIT_addBits(&blockStream, sequences[nbSeq-1].mlBase, ML_bits[mlCodeTable[nbSeq-1]]);\n    if (MEM_32bits()) BIT_flushBits(&blockStream);',
+        '    BIT_addBits(&blockStream, sequences[nbSeq-1].litLength, LL_bits[llCodeTable[nbSeq-1]]);\n    if (sizeof(BitContainerType) == 4) BIT_flushBits(&blockStream);\n    BIT_addBits(&blockStream, sequences[nbSeq-1].mlBase, ML_bits[mlCodeTable[nbSeq-1]]);\n    if (sizeof(BitContainerType) == 4) BIT_flushBits(&blockStream);',
+        'ZSTD_encodeSequences_body_init',
+    );
+    replaceOnce(
+        '            FSE_encodeSymbol(&blockStream, &stateMatchLength, mlCode);      /* 24 */  /* 24 */\n' +
+        '            if (MEM_32bits()) BIT_flushBits(&blockStream);                  /* (7)*/\n' +
+        '            FSE_encodeSymbol(&blockStream, &stateLitLength, llCode);        /* 16 */  /* 33 */\n' +
+        '            if (MEM_32bits() || (ofBits+mlBits+llBits >= 64-7-(LLFSELog+MLFSELog+OffFSELog)))\n' +
+        '                BIT_flushBits(&blockStream);                                /* (7)*/\n' +
+        '            BIT_addBits(&blockStream, sequences[n].litLength, llBits);\n' +
+        '            if (MEM_32bits() && ((llBits+mlBits)>24)) BIT_flushBits(&blockStream);\n' +
+        '            BIT_addBits(&blockStream, sequences[n].mlBase, mlBits);\n' +
+        '            if (MEM_32bits() || (ofBits+mlBits+llBits > 56)) BIT_flushBits(&blockStream);',
+        '            FSE_encodeSymbol(&blockStream, &stateMatchLength, mlCode);      /* 24 */  /* 24 */\n' +
+        '            if (sizeof(BitContainerType) == 4) BIT_flushBits(&blockStream); /* (7)*/\n' +
+        '            FSE_encodeSymbol(&blockStream, &stateLitLength, llCode);        /* 16 */  /* 33 */\n' +
+        '            if ((sizeof(BitContainerType) == 4) || (ofBits+mlBits+llBits >= 64-7-(LLFSELog+MLFSELog+OffFSELog)))\n' +
+        '                BIT_flushBits(&blockStream);                                /* (7)*/\n' +
+        '            BIT_addBits(&blockStream, sequences[n].litLength, llBits);\n' +
+        '            if ((sizeof(BitContainerType) == 4) && ((llBits+mlBits)>24)) BIT_flushBits(&blockStream);\n' +
+        '            BIT_addBits(&blockStream, sequences[n].mlBase, mlBits);\n' +
+        '            if ((sizeof(BitContainerType) == 4) || (ofBits+mlBits+llBits > 56)) BIT_flushBits(&blockStream);',
+        'ZSTD_encodeSequences_body_loop',
+    );
+
+    // 4. zstd_decompress_block.c: use BitContainerType width for reload guards ONLY
+    // (leave pointer-overflow MEM_32bits() guards in ZSTD_execSequence* intact).
+    replaceOnce(
+        '                if (MEM_32bits() && longOffsets && (ofBits >= STREAM_ACCUMULATOR_MIN_32)) {\n' +
+        '                    /* Always read extra bits, this keeps the logic simple,\n' +
+        '                     * avoids branches, and avoids accidentally reading 0 bits.\n' +
+        '                     */\n' +
+        '                    U32 const extraBits = LONG_OFFSETS_MAX_EXTRA_BITS_32;\n' +
+        '                    offset = ofBase + (BIT_readBitsFast(&seqState->DStream, ofBits - extraBits) << extraBits);\n' +
+        '                    BIT_reloadDStream(&seqState->DStream);\n' +
+        '                    offset += BIT_readBitsFast(&seqState->DStream, extraBits);\n' +
+        '                } else {\n' +
+        '                    offset = ofBase + BIT_readBitsFast(&seqState->DStream, ofBits/*>0*/);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */\n' +
+        '                    if (MEM_32bits()) BIT_reloadDStream(&seqState->DStream);\n' +
+        '                }',
+        '                if ((sizeof(BitContainerType) == 4) && longOffsets && (ofBits >= STREAM_ACCUMULATOR_MIN_32)) {\n' +
+        '                    /* Always read extra bits, this keeps the logic simple,\n' +
+        '                     * avoids branches, and avoids accidentally reading 0 bits.\n' +
+        '                     */\n' +
+        '                    U32 const extraBits = LONG_OFFSETS_MAX_EXTRA_BITS_32;\n' +
+        '                    offset = ofBase + (BIT_readBitsFast(&seqState->DStream, ofBits - extraBits) << extraBits);\n' +
+        '                    BIT_reloadDStream(&seqState->DStream);\n' +
+        '                    offset += BIT_readBitsFast(&seqState->DStream, extraBits);\n' +
+        '                } else {\n' +
+        '                    offset = ofBase + BIT_readBitsFast(&seqState->DStream, ofBits/*>0*/);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */\n' +
+        '                    if (sizeof(BitContainerType) == 4) BIT_reloadDStream(&seqState->DStream);\n' +
+        '                }',
+        'ZSTD_decodeSequence_offset',
+    );
+    replaceOnce(
+        '        if (MEM_32bits() && (mlBits+llBits >= STREAM_ACCUMULATOR_MIN_32-LONG_OFFSETS_MAX_EXTRA_BITS_32))\n' +
+        '            BIT_reloadDStream(&seqState->DStream);\n' +
+        '        if (MEM_64bits() && UNLIKELY(totalBits >= STREAM_ACCUMULATOR_MIN_64-(LLFSELog+MLFSELog+OffFSELog)))\n' +
+        '            BIT_reloadDStream(&seqState->DStream);\n' +
+        '        /* Ensure there are enough bits to read the rest of data in 64-bit mode. */\n' +
+        '        ZSTD_STATIC_ASSERT(16+LLFSELog+MLFSELog+OffFSELog < STREAM_ACCUMULATOR_MIN_64);\n' +
+        '\n' +
+        '        if (llBits > 0)\n' +
+        '            seq.litLength += BIT_readBitsFast(&seqState->DStream, llBits/*>0*/);\n' +
+        '\n' +
+        '        if (MEM_32bits())\n' +
+        '            BIT_reloadDStream(&seqState->DStream);',
+        '        if ((sizeof(BitContainerType) == 4) && (mlBits+llBits >= STREAM_ACCUMULATOR_MIN_32-LONG_OFFSETS_MAX_EXTRA_BITS_32))\n' +
+        '            BIT_reloadDStream(&seqState->DStream);\n' +
+        '        if ((sizeof(BitContainerType) == 8) && UNLIKELY(totalBits >= STREAM_ACCUMULATOR_MIN_64-(LLFSELog+MLFSELog+OffFSELog)))\n' +
+        '            BIT_reloadDStream(&seqState->DStream);\n' +
+        '        /* Ensure there are enough bits to read the rest of data in 64-bit mode. */\n' +
+        '        ZSTD_STATIC_ASSERT(16+LLFSELog+MLFSELog+OffFSELog < STREAM_ACCUMULATOR_MIN_64);\n' +
+        '\n' +
+        '        if (llBits > 0)\n' +
+        '            seq.litLength += BIT_readBitsFast(&seqState->DStream, llBits/*>0*/);\n' +
+        '\n' +
+        '        if (sizeof(BitContainerType) == 4)\n' +
+        '            BIT_reloadDStream(&seqState->DStream);',
+        'ZSTD_decodeSequence_ll_ml',
+    );
+    replaceOnce(
+        '            ZSTD_updateFseStateWithDInfo(&seqState->stateML, &seqState->DStream, mlNext, mlnbBits);    /* <=  9 bits */\n' +
+        '            if (MEM_32bits()) BIT_reloadDStream(&seqState->DStream);    /* <= 18 bits */\n' +
+        '            ZSTD_updateFseStateWithDInfo(&seqState->stateOffb, &seqState->DStream, ofNext, ofnbBits);  /* <=  8 bits */',
+        '            ZSTD_updateFseStateWithDInfo(&seqState->stateML, &seqState->DStream, mlNext, mlnbBits);    /* <=  9 bits */\n' +
+        '            if (sizeof(BitContainerType) == 4) BIT_reloadDStream(&seqState->DStream);    /* <= 18 bits */\n' +
+        '            ZSTD_updateFseStateWithDInfo(&seqState->stateOffb, &seqState->DStream, ofNext, ofnbBits);  /* <=  8 bits */',
+        'ZSTD_decodeSequence_fse',
+    );
+
+    // 5. huf_compress.c: 64-bit HUF_CStream_t with unchanged 32-bit HUF_CElt.
+    replaceOnce(
+        '#define HUF_BITS_IN_CONTAINER (sizeof(size_t) * 8)',
+        '#define HUF_BITS_IN_CONTAINER (sizeof(BitContainerType) * 8)',
+        'HUF_BITS_IN_CONTAINER',
+    );
+    replaceOnce(
+        'typedef struct {\n    size_t bitContainer[2];\n    size_t bitPos[2];',
+        'typedef struct {\n    BitContainerType bitContainer[2];\n    size_t bitPos[2];',
+        'HUF_CStream_t',
+    );
+    replaceOnce(
+        '    bitC->bitContainer[idx] >>= HUF_getNbBits(elt);\n    bitC->bitContainer[idx] |= kFast ? HUF_getValueFast(elt) : HUF_getValue(elt);',
+        '    bitC->bitContainer[idx] >>= HUF_getNbBits(elt);\n#if defined(__wasm__)\n    (void)kFast;\n    bitC->bitContainer[idx] |= ((BitContainerType)HUF_getValue(elt)) << (HUF_BITS_IN_CONTAINER - sizeof(HUF_CElt) * 8);\n#else\n    bitC->bitContainer[idx] |= kFast ? HUF_getValueFast(elt) : HUF_getValue(elt);\n#endif',
+        'HUF_addBits',
+    );
+    replaceOnce(
+        '    size_t const bitContainer = bitC->bitContainer[0] >> (HUF_BITS_IN_CONTAINER - nbBits);\n' +
+        '    /* Mask bitPos to account for the bytes we consumed. */\n' +
+        '    bitC->bitPos[0] &= 7;\n' +
+        '    assert(nbBits > 0);\n' +
+        '    assert(nbBits <= sizeof(bitC->bitContainer[0]) * 8);\n' +
+        '    assert(bitC->ptr <= bitC->endPtr);\n' +
+        '    MEM_writeLEST(bitC->ptr, bitContainer);',
+        '    BitContainerType const bitContainer = bitC->bitContainer[0] >> (HUF_BITS_IN_CONTAINER - nbBits);\n' +
+        '    /* Mask bitPos to account for the bytes we consumed. */\n' +
+        '    bitC->bitPos[0] &= 7;\n' +
+        '    assert(nbBits > 0);\n' +
+        '    assert(nbBits <= sizeof(bitC->bitContainer[0]) * 8);\n' +
+        '    assert(bitC->ptr <= bitC->endPtr);\n' +
+        '#if defined(__wasm__)\n' +
+        '    MEM_writeLE64(bitC->ptr, bitContainer);\n' +
+        '#else\n' +
+        '    MEM_writeLEST(bitC->ptr, bitContainer);\n' +
+        '#endif',
+        'HUF_flushBits',
+    );
+    replaceOnce(
+        '    if (dstSize < HUF_tightCompressBound(srcSize, (size_t)tableLog) || tableLog > 11)\n' +
+        '        HUF_compress1X_usingCTable_internal_body_loop(&bitC, ip, srcSize, ct, /* kUnroll */ MEM_32bits() ? 2 : 4, /* kFast */ 0, /* kLastFast */ 0);\n' +
+        '    else {\n' +
+        '        if (MEM_32bits()) {',
+        '    if (dstSize < HUF_tightCompressBound(srcSize, (size_t)tableLog) || tableLog > 11)\n' +
+        '        HUF_compress1X_usingCTable_internal_body_loop(&bitC, ip, srcSize, ct, /* kUnroll */ (sizeof(bitC.bitContainer[0]) == 4) ? 2 : 4, /* kFast */ 0, /* kLastFast */ 0);\n' +
+        '    else {\n' +
+        '        if (sizeof(bitC.bitContainer[0]) == 4) {',
+        'HUF_compress1X_kUnroll',
+    );
+
+    // 6. huf_decompress.c: 64-bit fast 4X1/4X2 loops + unrolled X1/X2 fallback.
+    replaceOnce(
+        'static size_t HUF_initFastDStream(BYTE const* ip) {\n' +
+        '    BYTE const lastByte = ip[7];\n' +
+        '    size_t const bitsConsumed = lastByte ? 8 - ZSTD_highbit32(lastByte) : 0;\n' +
+        '    size_t const value = MEM_readLEST(ip) | 1;\n' +
+        '    assert(bitsConsumed <= 8);\n' +
+        '    assert(sizeof(size_t) == 8);\n' +
+        '    return value << bitsConsumed;\n' +
+        '}',
+        'static BitContainerType HUF_initFastDStream(BYTE const* ip) {\n' +
+        '    BYTE const lastByte = ip[7];\n' +
+        '    size_t const bitsConsumed = lastByte ? 8 - ZSTD_highbit32(lastByte) : 0;\n' +
+        '#if defined(__wasm__)\n' +
+        '    BitContainerType const value = MEM_readLE64(ip) | 1;\n' +
+        '#else\n' +
+        '    BitContainerType const value = MEM_readLEST(ip) | 1;\n' +
+        '#endif\n' +
+        '    assert(bitsConsumed <= 8);\n' +
+        '    assert(sizeof(BitContainerType) == 8);\n' +
+        '    return value << bitsConsumed;\n' +
+        '}',
+        'HUF_initFastDStream',
+    );
+    replaceOnce(
+        '    if (!MEM_isLittleEndian() || MEM_32bits())\n        return 0;',
+        '    if (!MEM_isLittleEndian() || (sizeof(BitContainerType) == 4))\n        return 0;',
+        'HUF_DecompressFastArgs_init',
+    );
+    replaceOnce(
+        '    /* Construct the BIT_DStream_t. */\n' +
+        '    assert(sizeof(size_t) == 8);\n' +
+        '    bit->bitContainer = MEM_readLEST(args->ip[stream]);\n' +
+        '    bit->bitsConsumed = ZSTD_countTrailingZeros64(args->bits[stream]);\n' +
+        '    bit->start = (const char*)args->ilowest;\n' +
+        '    bit->limitPtr = bit->start + sizeof(size_t);',
+        '    /* Construct the BIT_DStream_t. */\n' +
+        '    assert(sizeof(bit->bitContainer) == 8);\n' +
+        '#if defined(__wasm__)\n' +
+        '    bit->bitContainer = MEM_readLE64(args->ip[stream]);\n' +
+        '#else\n' +
+        '    bit->bitContainer = MEM_readLEST(args->ip[stream]);\n' +
+        '#endif\n' +
+        '    bit->bitsConsumed = ZSTD_countTrailingZeros64(args->bits[stream]);\n' +
+        '    bit->start = (const char*)args->ilowest;\n' +
+        '    bit->limitPtr = bit->start + sizeof(bit->bitContainer);',
+        'HUF_initRemainingDStream',
+    );
+    replaceOnce(
+        '    assert(MEM_isLittleEndian());\n    assert(!MEM_32bits());\n\n    for (;;) {\n        BYTE* olimit;\n        int stream;\n\n        /* Assert loop preconditions */\n#ifndef NDEBUG\n        for (stream = 0; stream < 4; ++stream) {\n            assert(op[stream] <= (stream == 3 ? oend : op[stream + 1]));',
+        '    assert(MEM_isLittleEndian());\n    assert(sizeof(BitContainerType) == 8);\n\n    for (;;) {\n        BYTE* olimit;\n        int stream;\n\n        /* Assert loop preconditions */\n#ifndef NDEBUG\n        for (stream = 0; stream < 4; ++stream) {\n            assert(op[stream] <= (stream == 3 ? oend : op[stream + 1]));',
+        'HUF_decompress4X1_fast_c_loop_assert',
+    );
+    replaceOnce(
+        '    assert(MEM_isLittleEndian());\n    assert(!MEM_32bits());\n\n    for (;;) {\n        BYTE* olimit;\n        int stream;\n\n        /* Assert loop preconditions */\n#ifndef NDEBUG\n        for (stream = 0; stream < 4; ++stream) {\n            assert(op[stream] <= oend[stream]);',
+        '    assert(MEM_isLittleEndian());\n    assert(sizeof(BitContainerType) == 8);\n\n    for (;;) {\n        BYTE* olimit;\n        int stream;\n\n        /* Assert loop preconditions */\n#ifndef NDEBUG\n        for (stream = 0; stream < 4; ++stream) {\n            assert(op[stream] <= oend[stream]);',
+        'HUF_decompress4X2_fast_c_loop_assert',
+    );
+    replaceOnce(
+        '#define HUF_DECODE_SYMBOLX1_1(ptr, DStreamPtr)      \\\n' +
+        '    do {                                            \\\n' +
+        '        if (MEM_64bits() || (HUF_TABLELOG_MAX<=12)) \\\n' +
+        '            HUF_DECODE_SYMBOLX1_0(ptr, DStreamPtr); \\\n' +
+        '    } while (0)\n' +
+        '\n' +
+        '#define HUF_DECODE_SYMBOLX1_2(ptr, DStreamPtr)      \\\n' +
+        '    do {                                            \\\n' +
+        '        if (MEM_64bits())                           \\\n' +
+        '            HUF_DECODE_SYMBOLX1_0(ptr, DStreamPtr); \\\n' +
+        '    } while (0)',
+        '#define HUF_DECODE_SYMBOLX1_1(ptr, DStreamPtr)      \\\n' +
+        '    do {                                            \\\n' +
+        '        if ((sizeof(BitContainerType) == 8) || (HUF_TABLELOG_MAX<=12)) \\\n' +
+        '            HUF_DECODE_SYMBOLX1_0(ptr, DStreamPtr); \\\n' +
+        '    } while (0)\n' +
+        '\n' +
+        '#define HUF_DECODE_SYMBOLX1_2(ptr, DStreamPtr)      \\\n' +
+        '    do {                                            \\\n' +
+        '        if (sizeof(BitContainerType) == 8)          \\\n' +
+        '            HUF_DECODE_SYMBOLX1_0(ptr, DStreamPtr); \\\n' +
+        '    } while (0)',
+        'HUF_DECODE_SYMBOLX1_macros',
+    );
+    replaceOnce(
+        '    /* [0-3] symbols remaining */\n    if (MEM_32bits())\n        while ((BIT_reloadDStream(bitDPtr) == BIT_DStream_unfinished) & (p < pEnd))',
+        '    /* [0-3] symbols remaining */\n    if (sizeof(BitContainerType) == 4)\n        while ((BIT_reloadDStream(bitDPtr) == BIT_DStream_unfinished) & (p < pEnd))',
+        'HUF_decodeStreamX1_rem',
+    );
+    replaceOnce(
+        '#define HUF_DECODE_SYMBOLX2_1(ptr, DStreamPtr)                     \\\n' +
+        '    do {                                                           \\\n' +
+        '        if (MEM_64bits() || (HUF_TABLELOG_MAX<=12))                \\\n' +
+        '            ptr += HUF_decodeSymbolX2(ptr, DStreamPtr, dt, dtLog); \\\n' +
+        '    } while (0)\n' +
+        '\n' +
+        '#define HUF_DECODE_SYMBOLX2_2(ptr, DStreamPtr)                     \\\n' +
+        '    do {                                                           \\\n' +
+        '        if (MEM_64bits())                                          \\\n' +
+        '            ptr += HUF_decodeSymbolX2(ptr, DStreamPtr, dt, dtLog); \\\n' +
+        '    } while (0)',
+        '#define HUF_DECODE_SYMBOLX2_1(ptr, DStreamPtr)                     \\\n' +
+        '    do {                                                           \\\n' +
+        '        if ((sizeof(BitContainerType) == 8) || (HUF_TABLELOG_MAX<=12)) \\\n' +
+        '            ptr += HUF_decodeSymbolX2(ptr, DStreamPtr, dt, dtLog); \\\n' +
+        '    } while (0)\n' +
+        '\n' +
+        '#define HUF_DECODE_SYMBOLX2_2(ptr, DStreamPtr)                     \\\n' +
+        '    do {                                                           \\\n' +
+        '        if (sizeof(BitContainerType) == 8)                         \\\n' +
+        '            ptr += HUF_decodeSymbolX2(ptr, DStreamPtr, dt, dtLog); \\\n' +
+        '    } while (0)',
+        'HUF_DECODE_SYMBOLX2_macros',
+    );
+    replaceOnce(
+        '        if (dtLog <= 11 && MEM_64bits()) {',
+        '        if (dtLog <= 11 && (sizeof(BitContainerType) == 8)) {',
+        'HUF_decodeStreamX2_dtLog',
+    );
+
+    replaceOnce(
+        'MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n{\n    const BYTE* const pStart = pIn;\n    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
+        'MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n' +
+        '{\n' +
+        '    const BYTE* const pStart = pIn;\n' +
+        '#if defined(__wasm_simd128__)\n' +
+        '    if (pIn + 8 <= pInLimit) {\n' +
+        '        const U64 diff = MEM_read64(pMatch) ^ MEM_read64(pIn);\n' +
+        '        if (diff != 0u) {\n' +
+        '            return (size_t)(ZSTD_countTrailingZeros64(diff) >> 3);\n' +
+        '        }\n' +
+        '        pIn += 8;\n' +
+        '        pMatch += 8;\n' +
+        '    }\n' +
+        '    while (pIn + 16 <= pInLimit) {\n' +
+        '        const v128_t a = wasm_v128_load(pIn);\n' +
+        '        const v128_t b = wasm_v128_load(pMatch);\n' +
+        '        const v128_t x = wasm_v128_xor(a, b);\n' +
+        '        if (wasm_v128_any_true(x)) {\n' +
+        '            const U32 neq = (U32)(~wasm_i8x16_bitmask(wasm_i8x16_eq(a, b))) & 0xffffu;\n' +
+        '            return (size_t)(pIn - pStart) + ZSTD_countTrailingZeros32(neq);\n' +
+        '        }\n' +
+        '        pIn += 16;\n' +
+        '        pMatch += 16;\n' +
+        '    }\n' +
+        '    if (pIn + 8 <= pInLimit) {\n' +
+        '        const U64 diff = MEM_read64(pMatch) ^ MEM_read64(pIn);\n' +
+        '        if (diff != 0u) {\n' +
+        '            return (size_t)(pIn - pStart) + (ZSTD_countTrailingZeros64(diff) >> 3);\n' +
+        '        }\n' +
+        '        pIn += 8;\n' +
+        '        pMatch += 8;\n' +
+        '    }\n' +
+        '#endif\n' +
+        '    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
+        'ZSTD_count',
+    );
+
+    replaceOnce(
+        'FORCE_INLINE_TEMPLATE ZSTD_VecMask\nZSTD_row_getMatchMask(const BYTE* const tagRow, const BYTE tag, const U32 headGrouped, const U32 rowEntries)\n{\n    const BYTE* const src = tagRow;\n    assert((rowEntries == 16) || (rowEntries == 32) || rowEntries == 64);\n    assert(rowEntries <= ZSTD_ROW_HASH_MAX_ENTRIES);\n    assert(ZSTD_row_matchMaskGroupWidth(rowEntries) * rowEntries <= sizeof(ZSTD_VecMask) * 8);\n\n#if defined(ZSTD_ARCH_X86_SSE2)\n\n    return ZSTD_row_getSSEMask(rowEntries / 16, src, tag, headGrouped);',
+        '#if defined(__wasm_simd128__)\n' +
+        'FORCE_INLINE_TEMPLATE ZSTD_VecMask\n' +
+        'ZSTD_row_getWasmSimdMask(int nbChunks, const BYTE* const src, const BYTE tag, const U32 head)\n' +
+        '{\n' +
+        '    const v128_t cmp = wasm_i8x16_splat((int8_t)tag);\n' +
+        '    v128_t eq0, eq1, eq2, eq3;\n' +
+        '    assert(nbChunks == 1 || nbChunks == 2 || nbChunks == 4);\n' +
+        '    eq0 = wasm_i8x16_eq(wasm_v128_load(src), cmp);\n' +
+        '    if (nbChunks == 1) {\n' +
+        '        if (!wasm_v128_any_true(eq0)) return 0;\n' +
+        '        return ZSTD_rotateRight_U16((U16)(U32)wasm_i8x16_bitmask(eq0), head);\n' +
+        '    }\n' +
+        '    eq1 = wasm_i8x16_eq(wasm_v128_load(src + 16), cmp);\n' +
+        '    if (nbChunks == 2) {\n' +
+        '        if (!wasm_v128_any_true(wasm_v128_or(eq0, eq1))) return 0;\n' +
+        '        return ZSTD_rotateRight_U32(((U32)wasm_i8x16_bitmask(eq1) << 16) | (U32)wasm_i8x16_bitmask(eq0), head);\n' +
+        '    }\n' +
+        '    assert(nbChunks == 4);\n' +
+        '    eq2 = wasm_i8x16_eq(wasm_v128_load(src + 32), cmp);\n' +
+        '    eq3 = wasm_i8x16_eq(wasm_v128_load(src + 48), cmp);\n' +
+        '    if (!wasm_v128_any_true(wasm_v128_or(wasm_v128_or(eq0, eq1), wasm_v128_or(eq2, eq3)))) return 0;\n' +
+        '    return ZSTD_rotateRight_U64(((U64)(U32)wasm_i8x16_bitmask(eq3) << 48) | ((U64)(U32)wasm_i8x16_bitmask(eq2) << 32) | ((U64)(U32)wasm_i8x16_bitmask(eq1) << 16) | (U64)(U32)wasm_i8x16_bitmask(eq0), head);\n' +
+        '}\n' +
+        '#endif\n\n' +
+        'FORCE_INLINE_TEMPLATE ZSTD_VecMask\n' +
+        'ZSTD_row_getMatchMask(const BYTE* const tagRow, const BYTE tag, const U32 headGrouped, const U32 rowEntries)\n' +
+        '{\n' +
+        '    const BYTE* const src = tagRow;\n' +
+        '    assert((rowEntries == 16) || (rowEntries == 32) || rowEntries == 64);\n' +
+        '    assert(rowEntries <= ZSTD_ROW_HASH_MAX_ENTRIES);\n' +
+        '    assert(ZSTD_row_matchMaskGroupWidth(rowEntries) * rowEntries <= sizeof(ZSTD_VecMask) * 8);\n\n' +
+        '#if defined(ZSTD_ARCH_X86_SSE2)\n\n' +
+        '    return ZSTD_row_getSSEMask(rowEntries / 16, src, tag, headGrouped);\n\n' +
+        '#elif defined(__wasm_simd128__)\n\n' +
+        '    return ZSTD_row_getWasmSimdMask(rowEntries / 16, src, tag, headGrouped);',
+        'ZSTD_row_getMatchMask',
+    );
+
+    fs.writeFileSync(filePath, source, 'utf8');
 }

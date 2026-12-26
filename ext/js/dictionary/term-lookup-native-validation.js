@@ -304,12 +304,20 @@ export function loadNativeLookupChecks() {
         const encodePackedOffsetRecordFields = createNativePackedOffsetRecordFieldsEncoder(instance);
         const validatePackedRecordFields = createNativePackedRecordFieldsValidator(instance);
         const validatePackedLz4RecordFields = createNativePackedLz4RecordFieldsValidator(instance);
-        if (decompressLz4 !== null || decodeBaseColumns !== null || buildDerived !== null || queryBaseExact !== null) {
+        const decodeSortedFcBucket = createNativeSortedFcBucketDecoder(instance);
+        if (
+            decompressLz4 !== null ||
+            decodeBaseColumns !== null ||
+            buildDerived !== null ||
+            queryBaseExact !== null ||
+            decodeSortedFcBucket !== null
+        ) {
             registerNativeLookupIndexAccelerators({
                 ...(decompressLz4 !== null ? {decompressLz4} : {}),
                 ...(decodeBaseColumns !== null ? {decodeBaseColumns} : {}),
                 ...(buildDerived !== null ? {buildDerived} : {}),
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
+                ...(decodeSortedFcBucket !== null ? {decodeSortedFcBucket} : {}),
             });
         }
         // Best-effort warmup of WASM exports so V8 Liftoff compiles hot exact-lookup
@@ -1429,5 +1437,88 @@ export function createNativePackedLz4RecordFieldsValidator(instance) {
         } catch (_) {
             return null;
         }
+    };
+}
+
+/**
+ * Decodes and strictly validates one front-coded sorted key bucket in WASM.
+ * Returns null if unavailable, malformed, or exceeding workspace budget so the
+ * caller falls back to the JS path (preserving exact error messages).
+ * @param {WebAssembly.Instance} instance
+ * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['decodeSortedFcBucket']>|null}
+ */
+export function createNativeSortedFcBucketDecoder(instance) {
+    const {memory, __heap_base: heapBase, decodeSortedFcBucket} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof decodeSortedFcBucket !== 'function'
+    ) {
+        return null;
+    }
+    const baseStart = Math.ceil(heapBase.value / 8) * 8;
+    return (params) => {
+        const {
+            fc,
+            bucketKeyCount,
+            maxKeyLen,
+            maxTotalKeyBytes,
+            expectedFirstKey,
+            nextFirstKey,
+        } = params;
+        const fcLen = fc.byteLength;
+        const expLen = expectedFirstKey.byteLength;
+        const hasNext = nextFirstKey !== null;
+        const nextLen = hasNext ? nextFirstKey.byteLength : 0;
+        if (bucketKeyCount <= 0 || maxKeyLen <= 0 || maxTotalKeyBytes <= 0 || fcLen <= 0) { return null; }
+        let outCap = Math.min(maxTotalKeyBytes, Math.max(4096, fcLen * 2));
+        for (let attempt = 0; attempt < 8; ++attempt) {
+            const expPtr = baseStart + fcLen;
+            const nextPtr = expPtr + expLen;
+            const outKeysPtr = align4(nextPtr + nextLen);
+            const outOffsetsPtr = align4(outKeysPtr + outCap);
+            const needed = outOffsetsPtr + (bucketKeyCount + 1) * 4;
+            if (needed > MAX_LZ4_WORK_BYTES) { return null; }
+            try {
+                const missing = needed - memory.buffer.byteLength;
+                if (missing > 0) {
+                    memory.grow(Math.ceil(missing / 65536));
+                }
+                const heapU8 = new Uint8Array(memory.buffer);
+                heapU8.set(fc, baseStart);
+                heapU8.set(expectedFirstKey, expPtr);
+                if (hasNext) {
+                    heapU8.set(nextFirstKey, nextPtr);
+                }
+                const written = Number(decodeSortedFcBucket(
+                    baseStart,
+                    fcLen,
+                    bucketKeyCount,
+                    maxKeyLen,
+                    expPtr,
+                    expLen,
+                    nextPtr,
+                    nextLen,
+                    hasNext ? 1 : 0,
+                    outKeysPtr,
+                    outCap,
+                    outOffsetsPtr,
+                ));
+                if (written === -2) {
+                    if (outCap >= maxTotalKeyBytes) { return null; }
+                    outCap = Math.min(maxTotalKeyBytes, outCap * 2);
+                    continue;
+                }
+                if (written < 0) { return null; }
+                return {
+                    keyBytes: new Uint8Array(memory.buffer.slice(outKeysPtr, outKeysPtr + written)),
+                    keyOffsets: new Uint32Array(memory.buffer.slice(outOffsetsPtr, outOffsetsPtr + (bucketKeyCount + 1) * 4)),
+                };
+            } catch (_) {
+                return null;
+            }
+        }
+        return null;
     };
 }

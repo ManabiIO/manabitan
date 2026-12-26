@@ -33,6 +33,7 @@ import {toError} from '../core/to-error.js';
 import {WeightedLruMap} from '../core/weighted-lru-map.js';
 import {arrayBufferDigest, stringReverse} from '../core/utilities.js';
 import {deleteOpfsDatabaseFiles, didLastOpenUseFallbackStorage, getLastOpenStorageDiagnostics, getSqlite3, openOpfsDatabase} from './sqlite-wasm.js';
+import * as zstdTermContent from './zstd-term-content.js';
 import {
     compressTermContentZstd,
     decompressEnvelopedTermContentZstd,
@@ -410,6 +411,8 @@ export class DictionaryDatabase {
         this._enableTermEntryContentDedup = true;
         /** @type {boolean} Bounded group-local dedup defaults on; explicit false retains exact global dedup. */
         this._experimentalGroupLocalContentDedup = true;
+        /** @type {boolean} Relaxes group-local dedup bounds for non-compact, large, or media-heavy imports. */
+        this._relaxGroupLocalContentDedup = false;
         /** @type {GroupLocalContentDedupPolicy|null} */
         this._groupLocalContentDedupPolicy = null;
         /** @type {string|null} */
@@ -605,6 +608,9 @@ export class DictionaryDatabase {
         });
         this._termContentBlockStore.setOnlineFrameResolver(this._resolveOnlineContentFrame.bind(this));
         this._termContentBlockStore.setReadContextProvider(this._acquireTermContentReadContext.bind(this));
+        this._termContentBlockStore.setLegacyRootChecker(
+            () => this._onlineContentSnapshots === null && this._onlineContentKnownLegacyRoot && !this._onlineContentPublicationRecoveryRequired,
+        );
         /** @type {import('./term-content-block-store.js').TermContentBlockImportSession|null} */
         this._termContentBlockImportSession = null;
         /** @type {Map<string, Map<string, import('dictionary-database').Tag>|null>} */
@@ -681,6 +687,7 @@ export class DictionaryDatabase {
                 // fallback compression pool lazy so it does not compete for CPU cores.
                 await initializeTermContentZstd(void 0, {prewarmWorkers: false});
                 this._termContentZstdInitialized = true;
+                this._prewarmTermContentDecodeWorkers();
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();
                 if (this._hasUnresolvedImportJournal()) {
@@ -936,6 +943,7 @@ export class DictionaryDatabase {
     _endBulkImportLifecycle() {
         this._sparseTermContentSample = null;
         this._resetGroupLocalContentDedupPolicy();
+        this._relaxGroupLocalContentDedup = false;
         this._groupLocalContentDedupClosing = false;
         this._generationMediaWrite = null;
         this._stagedBulkImportTagMetaByDictionary.clear();
@@ -1576,9 +1584,9 @@ export class DictionaryDatabase {
                 if (this._groupLocalContentDedupTail !== null) { await this._groupLocalContentDedupTail; }
                 await this._drainPendingEarlyTermContentCompletions({throwOnError: true});
                 const generationMedia = publication?.summary.generationMedia;
-                if (this._generationMediaWrite !== null || typeof generationMedia !== 'undefined') {
-                    await this._awaitGenerationMediaPublication(generationMedia);
-                }
+                const generationMediaPublicationPromise = (this._generationMediaWrite !== null || typeof generationMedia !== 'undefined') ?
+                    this._awaitGenerationMediaPublication(generationMedia) :
+                    null;
                 void loadNativeLookupChecks();
                 const tTermContentEndImportSessionStart = safePerformance.now();
                 const termContentEndImportSessionPromise = this._termContentStore.endImportSession()
@@ -1636,10 +1644,14 @@ export class DictionaryDatabase {
                             compactLookupIndexChunkCount = metrics.compactLookupIndexChunkCount ?? 0;
                         }
                     });
-                const endImportSessionResults = await Promise.allSettled([
+                const endImportSessionPromises = [
                     termContentEndImportSessionPromise,
                     termRecordEndImportSessionPromise,
-                ]);
+                ];
+                if (generationMediaPublicationPromise !== null) {
+                    endImportSessionPromises.push(generationMediaPublicationPromise);
+                }
+                const endImportSessionResults = await Promise.allSettled(endImportSessionPromises);
                 const endImportSessionErrors = endImportSessionResults
                     .filter((endResult) => endResult.status === 'rejected')
                     .map((endResult) => toError(endResult.reason));
@@ -1982,6 +1994,7 @@ export class DictionaryDatabase {
                 }
                 void loadNativeLookupChecks();
                 this._termRecordStore.prewarmExactLookupRoute?.();
+                this._prewarmTermContentDecodeWorkers();
                 // COMMIT is the durable publication boundary. Runtime repair
                 // and disposal errors are warnings, not unpublished imports.
                 return {
@@ -2025,12 +2038,17 @@ export class DictionaryDatabase {
     }
 
     /**
-     * @param {import('dictionary-importer').ImportExperiments & {termContentStorageMode?: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows?: number|null, queueTermContentWrites?: boolean, termContentBlockTargetBytes?: number|null}} [options]
+     * @param {import('dictionary-importer').ImportExperiments & {termContentStorageMode?: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows?: number|null, queueTermContentWrites?: boolean, termContentBlockTargetBytes?: number|null, compactStorageTarget?: boolean, mediaHintFastScan?: boolean}} [options]
      */
     setImportOptimizationFlags(options = {}) {
         this._termContentBlockStore.setCompressionExperiments(options);
         this._termRecordStore.setImportExperiments(options);
         this._experimentalGroupLocalContentDedup = typeof options.experimentalGroupLocalContentDedup === 'undefined' || options.experimentalGroupLocalContentDedup === true;
+        this._relaxGroupLocalContentDedup = (
+            options.compactStorageTarget === false ||
+            (options.rawTermBankSourceBytes ?? 0) > 256 * 1024 * 1024 ||
+            options.mediaHintFastScan === true
+        );
         this._adaptiveTermBulkAddBatchSize = true;
         this._retryBeginImmediateTransaction = false;
         this._skipIntraBatchContentDedup = false;
@@ -3510,13 +3528,20 @@ null;
         // Keep the read-only handle alive while the selected index headers are
         // checked. Hydration takes its own nested session on the same handle.
         let opening = /** @type {Promise<(() => void)|null>|null} */ (null);
-        const onSelected = () => {
-            if (this._onlineContentSnapshots === null && !this._onlineContentPublicationRecoveryRequired) {
+        const preferFileSnapshots = (
+            typeof this._termContentStore.hasPendingOrReadyFileSnapshots === 'function' &&
+            this._termContentStore.hasPendingOrReadyFileSnapshots()
+        );
+        const startDirectRead = () => {
+            if (!preferFileSnapshots && opening === null && this._onlineContentSnapshots === null && !this._onlineContentPublicationRecoveryRequired) {
                 opening = this._termContentStore.beginDirectReadSession?.().catch(() => null) ?? null;
             }
         };
+        if (matchType === 'exact' && termList.length > 0 && dictionaries.size > 0) {
+            startDirectRead();
+        }
         try {
-            return await this._findTermsBulk(termList, dictionaries, matchType, observedAvailability, onSelected);
+            return await this._findTermsBulk(termList, dictionaries, matchType, observedAvailability, startDirectRead);
         } finally {
             if (opening !== null) { (await opening)?.(); }
         }
@@ -8938,6 +8963,18 @@ db.selectObjects(`
     }
 
     /**
+     * Prewarms decode workers when supported by the loaded Zstd module.
+     */
+    _prewarmTermContentDecodeWorkers() {
+        if (
+            Object.hasOwn(zstdTermContent, 'prewarmTermContentDecodeWorkers') &&
+            typeof zstdTermContent.prewarmTermContentDecodeWorkers === 'function'
+        ) {
+            zstdTermContent.prewarmTermContentDecodeWorkers();
+        }
+    }
+
+    /**
      * @param {import('dictionary-database').ObjectStoreData<'terms'>[]} items
      * @param {number} start
      * @param {number} count
@@ -8951,6 +8988,7 @@ db.selectObjects(`
         if (!this._termContentZstdInitialized) {
             await initializeTermContentZstd();
             this._termContentZstdInitialized = true;
+            this._prewarmTermContentDecodeWorkers();
         }
         const db = this._requireDb();
         const useLocalTransaction = !this._bulkImportTransactionOpen;
@@ -12104,7 +12142,11 @@ this._readTermContentSignature(
             let dedup;
             if (groupLocalContentDedup) {
                 if (policy === null) {
-                    policy = new GroupLocalContentDedupPolicy();
+                    policy = new GroupLocalContentDedupPolicy(
+                        this._relaxGroupLocalContentDedup ?
+                            {duplicateMaxBytes: 32 * 1024 * 1024, duplicateRatioDenominator: 2} :
+                            void 0,
+                    );
                     this._groupLocalContentDedupPolicy = policy;
                     this._groupLocalContentDedupDictionary = chunk.dictionary;
                 }
@@ -15660,7 +15702,12 @@ null :
         }
         const getByIdsAsync = /** @type {unknown} */ (Reflect.get(this._termRecordStore, 'getByIdsAsync'));
         const beginDirectReadSession = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'beginDirectReadSession'));
+        const preferFileSnapshots = (
+            typeof this._termContentStore.hasPendingOrReadyFileSnapshots === 'function' &&
+            this._termContentStore.hasPendingOrReadyFileSnapshots()
+        );
         const canTryDirectRead = (
+            !preferFileSnapshots &&
             this._onlineContentSnapshots === null &&
             !this._onlineContentPublicationRecoveryRequired &&
             typeof beginDirectReadSession === 'function'
@@ -15764,7 +15811,12 @@ null :
             /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
             const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
             const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
-            if (releaseDirectReadSession === null && groupSchedule === null && typeof warmSlices === 'function') {
+            const canBatchReadDirectly = (
+                preferFileSnapshots &&
+                recordsById.size >= 2 &&
+                typeof this._readTermEntryContentBytesDetailedBatch === 'function'
+            );
+            if (releaseDirectReadSession === null && groupSchedule === null && !canBatchReadDirectly && typeof warmSlices === 'function') {
                 try {
                     await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
                         this._termContentStore,
@@ -15778,6 +15830,43 @@ null :
             }
             /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} */
             const entryGroups = groupSchedule ?? groupedForSchedule ?? this._groupTermRecordEntriesByContentCacheKey(recordsById);
+            /** @type {Map<string, {status: 'ok', bytes: Uint8Array}|{status: 'temporarilyUnavailable'|'corrupt', reason: string}>|null} */
+            let prefetchedContentBySpan = null;
+            if (
+                recordsById.size >= 2 &&
+                typeof this._readTermEntryContentBytesDetailedBatch === 'function'
+            ) {
+                /** @type {Array<{contentOffset: number, contentLength: number, contentDictName: string}>} */
+                const batchRequests = [];
+                /** @type {string[]} */
+                const batchKeys = [];
+                /** @type {Set<string>} */
+                const seenKeys = new Set();
+                for (const [, record] of recordsById) {
+                    const contentOffset = record.entryContentOffset;
+                    const contentLength = record.entryContentLength;
+                    if (!(contentOffset >= 0 && contentLength > 0)) { continue; }
+                    const contentDictName = record.entryContentDictName ?? '';
+                    const spanKey = `${contentOffset}:${contentLength}:${contentDictName}`;
+                    if (seenKeys.has(spanKey)) { continue; }
+                    const dictionaryName = this._getDictionaryNameForTermRecordStorage(record.dictionary);
+                    const entryCacheKey = contentDictName === RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME ?
+                        `span:${contentOffset}:${contentLength}:${contentDictName}:${dictionaryName.length}:${dictionaryName}` :
+                        `span:${contentOffset}:${contentLength}:${contentDictName}`;
+                    if (typeof this._getCachedTermEntryContent(entryCacheKey) !== 'undefined') { continue; }
+                    seenKeys.add(spanKey);
+                    batchKeys.push(spanKey);
+                    batchRequests.push({contentOffset, contentLength, contentDictName});
+                }
+                if (batchRequests.length >= 2) {
+                    const batchResults = await this._readTermEntryContentBytesDetailedBatch(batchRequests);
+                    this._assertTermLookupGeneration(generation);
+                    prefetchedContentBySpan = new Map();
+                    for (let bi = 0; bi < batchKeys.length; ++bi) {
+                        prefetchedContentBySpan.set(batchKeys[bi], batchResults[bi]);
+                    }
+                }
+            }
             const concurrency = Math.min(8, Math.max(1, entryGroups.length));
             let nextIndex = 0;
             let failed = false;
@@ -15807,7 +15896,7 @@ null :
                                 score: record.score,
                                 glossaryJson: '[]',
                                 sequence: record.sequence,
-                            });
+                            }, prefetchedContentBySpan);
                             if (failed) { return; }
                             this._assertTermLookupGeneration(generation, row.dictionary);
                             rowsById.set(id, row);
@@ -15961,9 +16050,10 @@ null :
 
     /**
      * @param {import('core').SafeAny} row
+     * @param {Map<string, {status: 'ok', bytes: Uint8Array}|{status: 'temporarilyUnavailable'|'corrupt', reason: string}>|null} [prefetchedContentBySpan=null]
      * @returns {Promise<import('dictionary-database').DatabaseTermEntryWithId>}
      */
-    async _deserializeTermRow(row) {
+    async _deserializeTermRow(row, prefetchedContentBySpan = null) {
         const generation = this._directTermIndexGeneration;
         const dictionaryName = this._asString(row.dictionary);
         this._assertTermLookupGeneration(generation, dictionaryName);
@@ -15994,7 +16084,10 @@ null :
                 /** @type {Uint8Array|null} */
                 let contentBytes = null;
                 if (hasExternalContentSpan) {
-                    const readResult = await this._readTermEntryContentBytesDetailed(contentOffset, contentLength, contentDictName);
+                    const prefetched = prefetchedContentBySpan?.get(`${contentOffset}:${contentLength}:${contentDictName}`);
+                    const readResult = typeof prefetched !== 'undefined' ?
+                        prefetched :
+                        await this._readTermEntryContentBytesDetailed(contentOffset, contentLength, contentDictName);
                     this._assertTermLookupGeneration(generation, dictionaryName);
                     if (readResult.status !== 'ok') {
                         reportDiagnostics('term-content-lookup-read-failed', {

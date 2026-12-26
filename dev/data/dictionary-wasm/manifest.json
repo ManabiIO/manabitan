@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "29b95644ec7e654c00c2ad82c6d3e4a037e54f60850c97475b8ad4c0be7f6c1c",
+    "sourceDigest": "99d3c5ebad9da8b46f9ebdd4a723586fe9e29f8ea1196ffc67ddd502772418be",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -15,13 +15,18 @@
             "arguments": [
                 "--target=wasm32",
                 "-O3",
+                "-flto",
+                "-mbulk-memory",
+                "-msimd128",
+                "-msign-ext",
+                "-mnontrapping-fptoint",
                 "-nostdlib",
                 "-Wl,--no-entry",
                 "-Wl,--import-memory",
                 "-Wl,-z,stack-size=65536",
                 "-Wl,--strip-all"
             ],
-            "sha256": "44a19c2d49063a365a37cd51f67083c41fe065de3d440156bfeac6d5755f5cce"
+            "sha256": "76fec99d7f7a5e072175ad00e85ee10c110d2b16b85e338bef3fc6bf9d409ae2"
         },
         {
             "name": "term-bank-parser.wasm",
@@ -36,6 +41,8 @@
                 "-matomics",
                 "-mbulk-memory",
                 "-msimd128",
+                "-msign-ext",
+                "-mnontrapping-fptoint",
                 "-nostdlib",
                 "-Wl,--no-entry",
                 "-Wl,--shared-memory",
@@ -75,7 +82,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "ef7acd895c589ed9b4dd93244e9820d3bb84cc068e9935603ba9309217b9749a"
+            "sha256": "11068eb9cfc52e17ade06e8ecbc314417d26449cbd700ac8c1da6856d3cf5924"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
@@ -85,8 +92,11 @@
             "arguments": [
                 "--target=wasm32",
                 "-O3",
+                "-flto",
                 "-mbulk-memory",
                 "-msimd128",
+                "-msign-ext",
+                "-mnontrapping-fptoint",
                 "-fno-builtin",
                 "-nostdlib",
                 "-Wl,--no-entry",
@@ -102,11 +112,12 @@
                 "-Wl,--export=encodePackedOffsetRecordFields",
                 "-Wl,--export=validatePackedRecordFields",
                 "-Wl,--export=validatePackedLz4RecordFields",
+                "-Wl,--export=decodeSortedFcBucket",
                 "-Wl,--export=__heap_base",
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "91a06b05984729a4269d751f89a929f064ac526d73fe86218b8a3f481e1eff38"
+            "sha256": "ea2e869a7dd1060bfe92c0989d5641c2db7519236f1f176456690019443b78d2"
         }
     ]
 }
