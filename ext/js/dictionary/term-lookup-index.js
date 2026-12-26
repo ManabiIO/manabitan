@@ -3431,7 +3431,7 @@ export function inspectPersistedTermLookupSortedFcZstdJobs(bytes, exactQueryKeys
             if (
                 compressedColsLength > 0 &&
                 compressedColsLength < rawColsByteLength &&
-                colsStartRelative + 4 + align4(compressedColsLength) <= baseLength
+                baseLength === colsStartRelative + 4 + align4(compressedColsLength)
             ) {
                 baseColumns = {
                     src: bytes.subarray(baseOffset + colsStartRelative + 4, baseOffset + colsStartRelative + 4 + compressedColsLength),

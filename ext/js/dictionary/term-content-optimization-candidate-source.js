@@ -93,10 +93,11 @@ async function eligible(source, identity, signal, knownDecodedLength = null) {
  * @param {ContentReference} reference
  * @param {AbortSignal} signal
  * @param {import('./term-content-zstd-frame-inspector.js').ZstdFrameInspectionCursor|null} [cursor]
+ * @param {Map<number, Uint8Array>|null} [packedHeaderCache]
  * @returns {Promise<CandidateReferenceResult>}
  * @throws {Error} If source metadata is inconsistent or temporarily unavailable.
  */
-export async function inspectTermContentTrainingReference(source, reference, signal, cursor = null) {
+export async function inspectTermContentTrainingReference(source, reference, signal, cursor = null, packedHeaderCache = null) {
     check(source, signal);
     const {entryContentOffset: offset, entryContentLength: length, entryContentDictName: selector} = reference;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 || typeof selector !== 'string') {
@@ -122,9 +123,14 @@ export async function inspectTermContentTrainingReference(source, reference, sig
         if (inlineBlock) {
             const decodedInline = decodeRawTermContentInlineBlockOffset(offset);
             if (decodedInline === null) { throw new TypeError('Content training block reference is inconsistent'); }
-            const headerBytes = await source.readSlice(decodedInline.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
-            check(source, signal);
-            if (!(headerBytes instanceof Uint8Array)) { throw new Error('Content training reference is temporarily unavailable'); }
+            let headerBytes = packedHeaderCache?.get(decodedInline.headerOffset);
+            if (!(headerBytes instanceof Uint8Array)) {
+                const loadedHeader = await source.readSlice(decodedInline.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                check(source, signal);
+                if (!(loadedHeader instanceof Uint8Array)) { throw new Error('Content training reference is temporarily unavailable'); }
+                headerBytes = loadedHeader;
+                packedHeaderCache?.set(decodedInline.headerOffset, headerBytes);
+            }
             block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedInline.entryOffset, length);
         } else {
             const bytes = await source.readSlice(offset, packed ? RAW_TERM_CONTENT_PACKED_BLOCK_REFERENCE_BYTES : (compact ? RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES : RAW_TERM_CONTENT_BLOCK_REFERENCE_BYTES));
@@ -133,9 +139,14 @@ export async function inspectTermContentTrainingReference(source, reference, sig
             if (packed) {
                 const decodedWord = decodeRawTermContentPackedBlockReferenceWord(bytes, offset);
                 if (decodedWord === null) { throw new TypeError('Content training block reference is inconsistent'); }
-                const headerBytes = await source.readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
-                check(source, signal);
-                if (!(headerBytes instanceof Uint8Array)) { throw new Error('Content training reference is temporarily unavailable'); }
+                let headerBytes = packedHeaderCache?.get(decodedWord.headerOffset);
+                if (!(headerBytes instanceof Uint8Array)) {
+                    const loadedHeader = await source.readSlice(decodedWord.headerOffset, RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES);
+                    check(source, signal);
+                    if (!(loadedHeader instanceof Uint8Array)) { throw new Error('Content training reference is temporarily unavailable'); }
+                    headerBytes = loadedHeader;
+                    packedHeaderCache?.set(decodedWord.headerOffset, headerBytes);
+                }
                 block = decodeRawTermContentPackedBlockHeader(headerBytes, decodedWord.entryOffset, length);
             } else {
                 block = compact ? decodeRawTermContentCompactBlockReference(bytes, length) : decodeRawTermContentBlockReference(bytes);

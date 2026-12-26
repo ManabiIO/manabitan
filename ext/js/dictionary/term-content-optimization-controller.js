@@ -138,7 +138,7 @@ import {ZstdTrainerWorkerOwner, ZstdTrainingCorpusError} from './zstd-trainer-wo
  * @property {(job: OptimizationJob, signal: AbortSignal) => Promise<{job: OptimizationJob, done: boolean, retryAt?: number}>} reclaimStep
  */
 
-export const MAX_BLOCK_DISCOVERY_REFERENCES = 1024;
+export const MAX_BLOCK_DISCOVERY_REFERENCES = 8192;
 
 const MAX_DISCOVERY_FRAMES = 64;
 const MAX_CHECKPOINT_BYTES = 32768;
@@ -751,6 +751,8 @@ nextPending === null && pending.done ? 'sample' : 'discover',
         const frames = new Map();
         /** @type {Map<string, FrameDescriptor>} */
         const descriptions = new Map();
+        /** @type {Map<number, Uint8Array>} */
+        const packedHeaders = new Map();
         const observedReferences = new Set();
         let cursor = page.cursor;
         let done = page.done;
@@ -758,7 +760,7 @@ nextPending === null && pending.done ? 'sample' : 'discover',
         const source = {...lease.source,
             describe: async (identity) => {
                 lease.source.assertCurrent();
-                const key = JSON.stringify(identity);
+                const key = `${identity.kind}:${identity.logicalOffset}:${identity.recordLength}:${identity.sourceStoredLength}:${identity.originalCodecId ?? ''}:${identity.expectedDecodedLength ?? ''}:${identity.originalEnvelope}`;
                 const cached = descriptions.get(key);
                 if (cached) { return cached; }
                 const frame = await lease.source.describe(identity);
@@ -775,7 +777,7 @@ nextPending === null && pending.done ? 'sample' : 'discover',
                 const reference = item.reference;
                 const key = reference.entryContentOffset + ':' + reference.entryContentLength + ':' + reference.entryContentDictName;
                 if (observedReferences.has(key)) { continue; }
-                const result = await inspectTermContentTrainingReference(source, reference, signal);
+                const result = await inspectTermContentTrainingReference(source, reference, signal, null, packedHeaders);
                 this._check(job, signal);
                 if (result.kind === 'pending') { throw new TypeError('Immutable block reference cannot require a legacy cursor'); }
                 observedReferences.add(key);

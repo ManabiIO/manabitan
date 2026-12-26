@@ -773,4 +773,32 @@ describe('lookup construction experiments', () => {
         dualColsView.setUint32(16 + 24, dualColsView.getUint32(16 + 24, true) | 64 | V9_FLAG_ZSTD_BASE_COLUMNS, true)
         expect(() => parseChecksummedPersistedTermLookupIndex(dualCols)).toThrow()
     })
+
+    test('encodeNativeTermLookupIndex falls back to native LZ4 keys when Zstd recompression returns null on else branch', async () => {
+        const rowCount = 2048
+        const rows = []
+        for (let i = 0; i < rowCount; ++i) {
+            rows.push([`単語${String(i).padStart(4, '0')}形`, `たんご${String(i).padStart(4, '0')}けい`, 'n', '', 0, ['def'], i + 1, ''])
+        }
+        const source = encoder.encode(JSON.stringify(rows))
+        /** @type {Chunk[]} */
+        const chunks = []
+        await parseTermBankWithWasmColumnChunks(source, 3, (chunk) => { chunks.push(chunk) }, rowCount, {
+            singleChunk: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            prepareLookupIndexes: true,
+            compressLookupKeys: () => new Uint8Array(0),
+        })
+        const prepared = chunks[0].preparedLookupIndexes?.values().next().value
+        if (!prepared) { throw new Error('Expected prepared lookup index') }
+        const {base} = splitPersistedTermLookupIndex(prepared.bytes)
+        const baseFlags = new DataView(base.buffer, base.byteOffset, 32).getUint32(24, true)
+        // V9_FLAG_LZ4_KEYS (16) must be set when Zstd recompression fails to shrink.
+        expect((baseFlags & 16) !== 0).toBe(true)
+        expect((baseFlags & V9_FLAG_ZSTD_KEYS) === 0).toBe(true)
+        const parsed = parseChecksummedPersistedTermLookupIndex(prepared.bytes)
+        expect(findExactRows(parsed, encoder.encode('単語1024形'), 'expression')).toEqual([1024])
+    })
 })

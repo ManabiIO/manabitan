@@ -296,6 +296,9 @@ const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
 /** @typedef {{rootId: string, epoch: number, fileLocators: Map<string, import('./term-content-physical-file-store.js').ContentPhysicalLocator>, resolverData: {manifests: import('./term-content-layout.js').Manifest[], externalFrames: import('./term-content-layout.js').Frame[], files: import('./term-content-layout.js').PhysicalFile[], physicalFiles: import('./term-content-layout.js').PhysicalFile[], codecs: import('./term-content-layout.js').Codec[]}}} OnlineContentLayoutWindow */
 /** @typedef {{physicalFiles: TermContentPhysicalFileStore, windows: Map<string, OnlineContentLayoutWindow>, manifests: Map<string, {sha256: string, manifest: import('./term-content-layout.js').Manifest}>}} OnlineContentReadResources */
 
+/** @type {WeakMap<OnlineContentLayoutWindow, ReturnType<typeof createContentLayoutResolver>>} */
+const onlineContentWindowResolvers = new WeakMap();
+
 export class DictionaryDatabase {
     constructor() {
         /** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static|null} */
@@ -564,6 +567,8 @@ export class DictionaryDatabase {
         this._onlineContentPhysicalFileStore = new TermContentPhysicalFileStore();
         /** @type {Map<string, OnlineContentLayoutWindow>} */
         this._onlineContentLayoutWindowCache = new Map();
+        /** @type {{db: import('@sqlite.org/sqlite-wasm').Database, totalChanges: bigint, rootId: string, epoch: number, logicalHighWater: number, regions: import('./term-content-storage-snapshots.js').ContentRootRegion[]}|null} */
+        this._onlineContentParsedRootCache = null;
         /**
          *
          */
@@ -830,6 +835,7 @@ export class DictionaryDatabase {
         this._clearTermsVtabCursorState();
         this._termsVtabModuleRegistered = false;
         this._onlineContentPhysicalFileStore.invalidate();
+        this._onlineContentParsedRootCache = null;
         this._onlineContentSnapshots = null;
         this._onlineContentSnapshotsRootId = null;
         this._onlineContentKnownLegacyRoot = false;
@@ -2171,6 +2177,7 @@ export class DictionaryDatabase {
             this._onlineContentLayoutManifestCache.clear();
             this._onlineContentDictionaryCache.clear();
             this._onlineContentPhysicalFileStore.invalidate();
+            this._onlineContentParsedRootCache = null;
             this._releaseRuntimeConnection(errors);
             this._bulkImportTransactionOpen = false;
             this._bulkImportJournalRecord = null;
@@ -5589,6 +5596,9 @@ null;
         let closePromise = null;
         /** @type {Set<Promise<unknown>>} */
         const inFlight = new Set();
+        let cachedTargetDb = this._requireDb();
+        let cachedTargetChanges = this._getDbTotalChanges(cachedTargetDb);
+        let cachedTarget = target;
         /**
          * @throws {Error} If optional ownership was preempted or replaced.
          */
@@ -5596,7 +5606,14 @@ null;
             this._assertOnlineContentStepSignal(signal);
             if (closed) { throw new Error('Content optimization read source is closed'); }
             this._assertOnlineContentMutationReady();
-            if (this._getOnlineContentOptimizationTarget(job) === null) {
+            const currentDb = this._requireDb();
+            const currentChanges = this._getDbTotalChanges(currentDb);
+            if (currentChanges === null || currentDb !== cachedTargetDb || currentChanges !== cachedTargetChanges) {
+                cachedTarget = this._getOnlineContentOptimizationTarget(job);
+                cachedTargetDb = currentDb;
+                cachedTargetChanges = currentChanges;
+            }
+            if (cachedTarget === null) {
                 throw new Error('Online content optimization target generation is no longer current');
             }
         };
@@ -5975,6 +5992,9 @@ null :
             const version = this.saveOnlineContentOptimizationJob(job);
             commitAttempted = true;
             db.exec('COMMIT');
+            if (['completed', 'no-gain', 'failed'].includes(job.phase) && this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1) {
+                try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) { /* Best-effort WAL compaction after terminal maintenance. */ }
+            }
             return version;
         } catch (error) {
             if (this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1) {
@@ -6187,6 +6207,19 @@ null :
     }
 
     /**
+     * @param {import('@sqlite.org/sqlite-wasm').Database} db
+     * @returns {bigint|null}
+     */
+    _getDbTotalChanges(db) {
+        if (typeof db.changes !== 'function') { return null; }
+        try {
+            return db.changes(true, true);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    /**
      * Loads a bounded region window and the exact external frame-owner closure.
      * Directory entries are compact; no unrelated frame map or pack is read.
      * @param {number} logicalOffset
@@ -6200,30 +6233,60 @@ null :
         if (!Number.isSafeInteger(logicalOffset) || logicalOffset < 0) { throw new RangeError('Invalid logical content offset'); }
         const db = this._requireDb();
         const state = snapshot ?? this.getOnlineContentStorageState();
-        const root = db.selectObject(
-            'SELECT epoch, logicalHighWater, state, manifestJson FROM termContentStorageRoots WHERE rootId = $rootId',
-            {$rootId: state.rootId},
-        );
-        if (typeof root === 'undefined' || this._asNumber(root.epoch, -1) !== state.epoch ||
-        this._asNumber(root.logicalHighWater, -1) !== state.logicalHighWater ||
-        !['active', 'retired'].includes(this._asString(root.state))) {
-            throw new Error('Online content snapshot metadata changed while leased');
-        }
-        const directory = parseOnlineContentRootManifest(/** @type {unknown} */ (this._safeParseJson(this._asString(root.manifestJson), null)), state.epoch, state.logicalHighWater);
-        if (state.epoch === 0) { return null; }
-        const regions = directory.regions;
-        if (regions.length === 0) { throw new Error('Online content region directory is empty'); }
-        let previousEnd = 0;
-        for (const region of regions) {
-            if (!region || !Number.isSafeInteger(region.logicalStart) || region.logicalStart !== previousEnd ||
-            !Number.isSafeInteger(region.logicalLength) || region.logicalLength <= 0 ||
-            region.logicalLength > 128 * 1024 * 1024 || previousEnd > Number.MAX_SAFE_INTEGER - region.logicalLength) {
-                throw new Error('Online content root intervals are invalid');
+        const totalChanges = this._getDbTotalChanges(db);
+        const cachedRoot = this._onlineContentParsedRootCache;
+        let regions;
+        if (
+            totalChanges !== null &&
+            cachedRoot !== null &&
+            cachedRoot.db === db &&
+            cachedRoot.totalChanges === totalChanges &&
+            cachedRoot.rootId === state.rootId &&
+            cachedRoot.epoch === state.epoch &&
+            cachedRoot.logicalHighWater === state.logicalHighWater
+        ) {
+            if (state.epoch === 0) { return null; }
+            regions = cachedRoot.regions;
+            if (logicalOffset >= state.logicalHighWater) {
+                throw new Error('Online content root does not cover the logical content address');
             }
-            previousEnd += region.logicalLength;
-        }
-        if (previousEnd !== state.logicalHighWater || logicalOffset >= previousEnd) {
-            throw new Error('Online content root does not cover the logical content address');
+        } else {
+            const root = db.selectObject(
+                'SELECT epoch, logicalHighWater, state, manifestJson FROM termContentStorageRoots WHERE rootId = $rootId',
+                {$rootId: state.rootId},
+            );
+            if (typeof root === 'undefined' || this._asNumber(root.epoch, -1) !== state.epoch ||
+            this._asNumber(root.logicalHighWater, -1) !== state.logicalHighWater ||
+            !['active', 'retired'].includes(this._asString(root.state))) {
+                throw new Error('Online content snapshot metadata changed while leased');
+            }
+            const directory = parseOnlineContentRootManifest(/** @type {unknown} */ (this._safeParseJson(this._asString(root.manifestJson), null)), state.epoch, state.logicalHighWater);
+            if (state.epoch === 0) {
+                if (totalChanges !== null) {
+                    this._onlineContentParsedRootCache = {db, totalChanges, rootId: state.rootId, epoch: 0, logicalHighWater: state.logicalHighWater, regions: []};
+                }
+                return null;
+            }
+            regions = directory.regions;
+            if (regions.length === 0) { throw new Error('Online content region directory is empty'); }
+            let previousEnd = 0;
+            for (const region of regions) {
+                if (!region || !Number.isSafeInteger(region.logicalStart) || region.logicalStart !== previousEnd ||
+                !Number.isSafeInteger(region.logicalLength) || region.logicalLength <= 0 ||
+                region.logicalLength > 128 * 1024 * 1024 || previousEnd > Number.MAX_SAFE_INTEGER - region.logicalLength) {
+                    throw new Error('Online content root intervals are invalid');
+                }
+                previousEnd += region.logicalLength;
+            }
+            if (previousEnd !== state.logicalHighWater) {
+                throw new Error('Online content root does not cover the logical content address');
+            }
+            if (totalChanges !== null) {
+                this._onlineContentParsedRootCache = {db, totalChanges, rootId: state.rootId, epoch: state.epoch, logicalHighWater: state.logicalHighWater, regions};
+            }
+            if (logicalOffset >= previousEnd) {
+                throw new Error('Online content root does not cover the logical content address');
+            }
         }
         /**
          * @param {number} offset
@@ -6332,7 +6395,8 @@ db.selectObjects(
             fileLocators,
             resolverData: {manifests, externalFrames, files, physicalFiles: files.map((file) => ({...file})), codecs}};
         // Validate all metadata before caching. Data packs are never hashed here.
-        createContentLayoutResolver(result.resolverData);
+        const resolver = createContentLayoutResolver(result.resolverData);
+        onlineContentWindowResolvers.set(result, resolver);
         if (windowCache.size >= 64) {
             const oldest = windowCache.keys().next().value;
             if (typeof oldest === 'string') { windowCache.delete(oldest); }
@@ -6527,7 +6591,8 @@ db.selectObjects(
         if (rootWindow === null) { return null; }
         let frame;
         try {
-            frame = createContentLayoutResolver(rootWindow.resolverData).resolveFrame(identity);
+            const resolver = onlineContentWindowResolvers.get(rootWindow) ?? createContentLayoutResolver(rootWindow.resolverData);
+            frame = resolver.resolveFrame(identity);
         } catch (error) {
             throw new TermContentIntegrityError(`Active online content layout is invalid: ${toError(error).message}`);
         }
@@ -8770,7 +8835,7 @@ db.selectObjects(`
                     table: 'tagMeta',
                     columnsSql: 'dictionary, name, category, ord, notes, score',
                     rowPlaceholderSql: '(?, ?, ?, ?, ?, ?)',
-                    batchSize: 64,
+                    batchSize: 512,
                     bindRow: (item) => {
                         const row = /** @type {import('dictionary-database').Tag} */ (item);
                         return [row.dictionary, row.name, row.category, row.order, row.notes, row.score];
@@ -12177,11 +12242,14 @@ this._readTermContentSignature(
             let dedup;
             if (groupLocalContentDedup) {
                 if (policy === null) {
-                    policy = new GroupLocalContentDedupPolicy(
-                        this._relaxGroupLocalContentDedup ?
-                            {duplicateMaxBytes: 32 * 1024 * 1024, duplicateRatioDenominator: 2} :
-                            void 0,
-                    );
+                    const columnarPrecompressed = chunk.precompressedTermContent?.columnarBlocks === true;
+                    let policyLimits;
+                    if (this._relaxGroupLocalContentDedup) {
+                        policyLimits = {duplicateMaxBytes: 32 * 1024 * 1024, duplicateRatioDenominator: 2};
+                    } else if (columnarPrecompressed) {
+                        policyLimits = {duplicateMaxBytes: 16 * 1024 * 1024, duplicateRatioDenominator: 3};
+                    }
+                    policy = new GroupLocalContentDedupPolicy(policyLimits);
                     this._groupLocalContentDedupPolicy = policy;
                     this._groupLocalContentDedupDictionary = chunk.dictionary;
                 }
