@@ -2377,8 +2377,8 @@ static __attribute__((always_inline)) inline int parse_string_span_with_flags(
             wasm_v128_or(wasm_i8x16_eq(chunk, v_quote), wasm_i8x16_eq(chunk, v_backslash)),
             wasm_u8x16_lt(chunk, v_space)
         );
-        if (wasm_v128_any_true(special)) {
-            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(special);
+        const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(special);
+        if (mask != 0u) {
             const uint32_t bit = (uint32_t)__builtin_ctz(mask);
             if (out_has_non_ascii != 0 && non_ascii == 0u) {
                 const uint32_t hi_mask = (uint32_t)wasm_i8x16_bitmask(chunk);
@@ -11360,6 +11360,14 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
                 out += 16u;
             }
 #endif
+            while (i + 8u <= src_len) {
+                uint64_t w;
+                __builtin_memcpy(&w, src + i, 8u);
+                if ((w & UINT64_C(0x8080808080808080)) != 0ull) { break; }
+                __builtin_memcpy(dst + out, &w, 8u);
+                i += 8u;
+                out += 8u;
+            }
             while (i < src_len && src[i] < 0x80u) {
                 dst[out++] = src[i++];
             }
@@ -11695,9 +11703,27 @@ int32_t pack_columnar_content_blocks(
             uint32_t p = off + 4u;
             const uint32_t end = off + len;
             int nuls = 0;
-            while (p < end) {
+#if defined(__wasm_simd128__)
+            if (end - p >= 16u) {
+                const uint32_t zmask = (uint32_t)wasm_i8x16_bitmask(
+                    wasm_i8x16_eq(wasm_v128_load(src + p), wasm_i8x16_splat(0))
+                );
+                if (zmask != 0u) {
+                    uint32_t m = zmask;
+                    m &= m - 1u;
+                    if (m != 0u) {
+                        m &= m - 1u;
+                        if (m != 0u) {
+                            p += (uint32_t)__builtin_ctz(m) + 1u;
+                            nuls = 3;
+                        }
+                    }
+                }
+            }
+#endif
+            while (nuls < 3 && p < end) {
                 if (src[p++] == 0u) {
-                    if (++nuls == 3) { break; }
+                    ++nuls;
                 }
             }
             if (nuls != 3 || p >= end) { return 0; }

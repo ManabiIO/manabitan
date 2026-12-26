@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "51ba8d53d8e07062e082dae9e7f06e951181d873c2c722d3d723599f25cc0014",
+    "sourceDigest": "a4ac7d3c15853dcfca1dd38bcd2506c860fc9d81b4feeb537e08c15d618423aa",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -90,7 +90,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "f29a2d622c981b04d295f0b03f7e7f0f81c6aa920e66e113c9e3a793d3d7c34d"
+            "sha256": "cce86c545c9d23132a756d7e27df20848794ba70c5733315dbba72c0d4cae174"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
@@ -129,7 +129,7 @@
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "5647595c7ce112e02a276d731c3584c591e921cac07bc0e2ef476df4eadff137"
+            "sha256": "cfec4f2a82ffa048881c4700b2e3e6f95b6007aeeb729a0e1e51b9b6663574a4"
         }
     ]
 }

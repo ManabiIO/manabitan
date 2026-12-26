@@ -21,12 +21,14 @@ import {Worker} from 'node:worker_threads'
 import {createHash} from 'node:crypto'
 import {crc32, deflateRawSync} from 'node:zlib'
 import {afterAll, beforeAll, describe, expect, test, vi} from 'vitest'
+import {V9_FLAG_COMPACT_KANA_KEYS} from '../ext/js/dictionary/term-lookup-index.js'
 import {snapshotTermBankExperiments, getTermBankExperimentMask} from '../ext/js/dictionary/term-bank-experiments.js'
 import {
     consumeLastTermBankWasmParseProfile,
     inflateCompressedTermBankSourcesWasm,
     parseTermBankWithWasmColumnChunks,
     copyWasmBackedColumnChunk,
+    withColumnarContentBlocksNative,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
 
 /** @typedef {import('dictionary-importer').ImportExperiments} Experiments */
@@ -1431,5 +1433,162 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
                 expect(dec.decode(diag.bytes.subarray(s0[last + 2], s0[last + 2] + s0[last + 3]))).toBe('かな63')
             }
         }
+    })
+
+    test('wave4d withColumnarContentBlocksNative reuses deadScratchRegions without growing memory and guards overlaps', async () => {
+        const rows = Array.from({length: 16}, (_, i) => [
+            `term_${i}`,
+            `かな_${i}`,
+            i % 2 === 0 ? 'v5r' : 'long_pos_tag_alpha beta_tag gamma_tag',
+            i % 2 === 0 ? 'd' : 'def_tag_one def_tag_two',
+            10,
+            [`Glossary entry number ${i} with 0123456789abcdef ascii and ひらがな日本語`],
+            i + 1,
+            i % 2 === 0 ? '' : 'term_tag_long_value',
+        ])
+        /** @type {Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>} */
+        const preloaded = await inflateCompressedTermBankSourcesWasm(
+            [compressed(JSON.stringify(rows), 8)],
+            flags(0b001100),
+            false,
+        )
+        const wasm = preloaded.wasm
+        /** @type {Array<{source: Uint8Array, contentMeta: Uint32Array, uniqueRowIndexes: Uint32Array, uniqueCount: number, useUniqueMeta: boolean}>} */
+        const captured = []
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                const base = chunk.contentBytesBaseOffset ?? 0
+                const len = chunk.contentBytesLength ?? 0
+                captured.push({
+                    source: new Uint8Array(chunk.contentBytesBuffer?.slice(base, base + len) ?? []),
+                    contentMeta: new Uint32Array(chunk.contentMetaList ?? []),
+                    uniqueRowIndexes: new Uint32Array(chunk.contentDedupPlan?.uniqueRowIndexes ?? []),
+                    uniqueCount: chunk.contentDedupPlan?.uniqueCount ?? 0,
+                    useUniqueMeta: chunk.contentMetaByUniqueIndex === true,
+                })
+            },
+            rows.length,
+            {
+                singleChunk: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                validateGlossaryTypes: true,
+                experimentalGroupLocalContentDedup: true,
+            },
+        )
+        expect(captured.length).toBe(1)
+        const input = captured[0]
+        const snapshot = (/** @type {Parameters<typeof withColumnarContentBlocksNative>[1]['deadScratchRegions']} */ deadScratchRegions) => withColumnarContentBlocksNative(wasm, {
+            ...input,
+            targetBytes: 1024 * 1024,
+            compactDedup: true,
+            noNulGuaranteed: true,
+            compactKana: true,
+            deadScratchRegions,
+        }, (packed) => ({
+            packedBuffer: new Uint8Array(packed.packedBuffer),
+            uniqueHash1s: new Uint32Array(packed.uniqueHash1s),
+            uniqueHash2s: new Uint32Array(packed.uniqueHash2s),
+            blockStartIndexes: new Uint32Array(packed.blockStartIndexes),
+            blockOffsets: new Uint32Array(packed.blockOffsets),
+            blockUncompressedLengths: new Uint32Array(packed.blockUncompressedLengths),
+            rawUncompressedBytes: packed.rawUncompressedBytes,
+        }))
+
+        const baseline = snapshot(void 0)
+        expect(baseline).not.toBeNull()
+
+        // Reserve a dead region large enough for output + scratch, then verify zero growth and exact parity.
+        const arenaBytes = 4 * 1024 * 1024
+        const savedHeapBeforeArena = wasm.wasm_get_heap_ptr?.() ?? 0
+        const deadPtr = wasm.wasm_alloc(arenaBytes)
+        const memBytesAfterArena = wasm.memory.buffer.byteLength
+        const heapBeforeCall = wasm.wasm_get_heap_ptr?.() ?? 0
+        try {
+            const reused = snapshot([{pointer: deadPtr, byteLength: arenaBytes}])
+            expect(reused).toStrictEqual(baseline)
+            expect(wasm.memory.buffer.byteLength).toBe(memBytesAfterArena)
+            expect(wasm.wasm_get_heap_ptr?.() ?? 0).toBe(heapBeforeCall)
+
+            // Overlapping / undersized / out-of-bounds dead regions must fall back safely without corrupting output.
+            const liveSourcePtr = wasm.wasm_alloc(input.source.byteLength)
+            new Uint8Array(wasm.memory.buffer, liveSourcePtr, input.source.byteLength).set(input.source)
+            const liveSourceView = new Uint8Array(wasm.memory.buffer, liveSourcePtr, input.source.byteLength)
+            const sourceBackup = new Uint8Array(input.source)
+            const overlapping = withColumnarContentBlocksNative(wasm, {
+                ...input,
+                source: liveSourceView,
+                targetBytes: 1024 * 1024,
+                compactDedup: true,
+                noNulGuaranteed: true,
+                compactKana: true,
+                deadScratchRegions: [
+                    {pointer: liveSourcePtr, byteLength: input.source.byteLength},
+                    {pointer: deadPtr, byteLength: 16},
+                    {pointer: wasm.memory.buffer.byteLength, byteLength: 1024},
+                ],
+            }, (packed) => ({
+                packedBuffer: new Uint8Array(packed.packedBuffer),
+                uniqueHash1s: new Uint32Array(packed.uniqueHash1s),
+                uniqueHash2s: new Uint32Array(packed.uniqueHash2s),
+                blockStartIndexes: new Uint32Array(packed.blockStartIndexes),
+                blockOffsets: new Uint32Array(packed.blockOffsets),
+                blockUncompressedLengths: new Uint32Array(packed.blockUncompressedLengths),
+                rawUncompressedBytes: packed.rawUncompressedBytes,
+            }))
+            expect(overlapping).toStrictEqual(baseline)
+            expect(new Uint8Array(liveSourceView)).toStrictEqual(sourceBackup)
+        } finally {
+            wasm.wasm_set_heap_ptr?.(savedHeapBeforeArena)
+        }
+    })
+
+    test('wave4d compact_kana_encode_string_plan reuses dead jsonPtr when compactStorageTarget is false', async () => {
+        // Construct a kana-rich single-chunk dataset (> 96 KiB UTF-8 keys, uniform sequence)
+        // so SORTED_FC + compact_kana_encode_string_plan run even with compactStorageTarget: false.
+        const rows = Array.from({length: 1600}, (_, i) => [
+            `あいうえおかきくけこさしすせそたちつてと${String(i).padStart(4, '0')}`,
+            `なにぬねのはひふへほまみむめもやゆよらりるれろ${String(i).padStart(4, '0')}`,
+            'n',
+            '',
+            10,
+            ['g'],
+            1,
+            '',
+        ])
+        /** @type {Uint8Array[]} */
+        const emittedIndexes = []
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                for (const entry of chunk.preparedLookupIndexes?.values() ?? []) {
+                    emittedIndexes.push(entry.bytes)
+                }
+            },
+            rows.length,
+            {
+                singleChunk: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                validateGlossaryTypes: true,
+                prepareLookupIndexes: true,
+                compactStorageTarget: false,
+                balancedStorageTarget: true,
+                experimentalFusedSingleBank: true,
+                experimentalGroupLocalContentDedup: true,
+                experimentalLookupScratchReuse: true,
+                compressLookupKeys: (bytes) => Uint8Array.from(deflateRawSync(bytes)),
+            },
+        )
+        expect(emittedIndexes.length).toBeGreaterThan(0)
+        const bytes = emittedIndexes[0]
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        const v9Flags = dv.getUint32(16 + 24, true)
+        expect((v9Flags & V9_FLAG_COMPACT_KANA_KEYS) !== 0).toBe(true)
     })
 })

@@ -291,6 +291,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             compactDedup: useMediumColumnarGroup || useBalancedColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
             noNulGuaranteed: true,
             compactKana: true,
+            deadScratchRegions: chunk.retiredScratchRegions,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
             uniqueLengths.fill(1);

@@ -1776,7 +1776,14 @@ describe('compact v9 persisted term lookup index', () => {
             const enc = new TextEncoder();
             const cases = [
                 'a',
+                '0123456',
+                '0123456あ',
+                '01234567',
+                '01234567あ',
+                '0123456789abcde',
+                '0123456789abcdeあ',
                 '0123456789abcdef',
+                '0123456789abcdef01234567あ',
                 '0123456789abcdef0123456789abcdefX',
                 'あ',
                 'あい',
