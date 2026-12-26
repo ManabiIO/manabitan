@@ -37,9 +37,10 @@ const WRITE_TIME_BUDGET_MS = 6;
  * @param {{createSyncAccessHandle?: () => Promise<SyncAccessHandle>}} fileHandle
  * @param {boolean} [periodicFlush=false] Only the dedicated I/O worker opts in.
  * @param {number} [periodicFlushBytes]
+ * @param {number} [maxWriteBytes]
  * @returns {Promise<SyncImportIndexWriter|null>}
  */
-export async function openSyncImportIndexWriter(fileHandle, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES) {
+export async function openSyncImportIndexWriter(fileHandle, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES, maxWriteBytes = MAX_WRITE_BYTES) {
     if (typeof fileHandle.createSyncAccessHandle !== 'function') {
         return null;
     }
@@ -56,7 +57,7 @@ export async function openSyncImportIndexWriter(fileHandle, periodicFlush = fals
         }
         throw error;
     }
-    return new SyncImportIndexWriter(access, periodicFlush, periodicFlushBytes);
+    return new SyncImportIndexWriter(access, periodicFlush, periodicFlushBytes, maxWriteBytes);
 }
 
 /**

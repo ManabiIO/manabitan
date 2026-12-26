@@ -36,7 +36,7 @@ const CHECK_CANCEL_MS = 50;
  * @param {boolean} [allowGenerationMedia=true]
  * @param {boolean} [allowPathGenerationMedia]
  * @param {WebAssembly.Module|null} [wasmModule=null]
- * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void}|null}
+ * @returns {{result: Promise<SpeculativeSourceMedia|null>, cancel: () => void, boost: () => void}|null}
  */
 export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRange, compactDirectory = null, allowExternalMedia = false, allowGenerationMedia = true, allowPathGenerationMedia = allowGenerationMedia && (compactDirectory !== null || allowExternalMedia), wasmModule = null) {
     if (typeof Worker !== 'function') { return null; }
@@ -51,6 +51,9 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
     let resolveResult = () => {};
     /** @type {Promise<SpeculativeSourceMedia|null>} */
     const result = new Promise((resolve) => { resolveResult = resolve; });
+    /** @type {MessagePort|null} */
+    let boostPort = null;
+    let boosted = false;
     let settled = false;
     const timeout = setTimeout(() => finish(null), TIMEOUT_MS);
     const cancelCheck = setInterval(() => {
@@ -66,8 +69,22 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
         settled = true;
         clearTimeout(timeout);
         clearInterval(cancelCheck);
+        if (boostPort !== null) {
+            try { boostPort.close(); } catch (_) { /* ignore */ }
+            boostPort = null;
+        }
         worker.terminate();
         resolveResult(value);
+    }
+    /** Signals the preparation worker that the main term-bank loop finished and extra cores can scale media validation. */
+    function boost() {
+        if (settled || boosted || boostPort === null) { return; }
+        boosted = true;
+        try {
+            boostPort.postMessage({type: 'boost'});
+        } catch (_) {
+            // Worker already closed or terminated.
+        }
     }
     worker.onmessage = (event) => {
         const data = /** @type {unknown} */ (event.data);
@@ -153,6 +170,11 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
     try {
         const usePathGenerationMedia = allowGenerationMedia && allowPathGenerationMedia;
         if (compactDirectory !== null) {
+            const boostChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+            if (boostChannel !== null) { boostPort = boostChannel.port1; }
+            /** @type {Transferable[]} */
+            const transfer = [compactDirectory.metadata.buffer, compactDirectory.filenames.buffer];
+            if (boostChannel !== null) { transfer.push(boostChannel.port2); }
             worker.postMessage(
                 {
                     archive,
@@ -161,22 +183,31 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
                     ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
                     ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
                     ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
+                    ...(boostChannel !== null ? {boostPort: boostChannel.port2} : {}),
                 },
-                [compactDirectory.metadata.buffer, compactDirectory.filenames.buffer],
+                transfer,
             );
         } else if (allowExternalMedia || !allowGenerationMedia || usePathGenerationMedia || wasmModule instanceof WebAssembly.Module) {
-            worker.postMessage({
-                archive,
-                ...(allowExternalMedia ? {allowExternalMedia: true} : {}),
-                ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
-                ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
-                ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
-            });
+            const boostChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+            if (boostChannel !== null) { boostPort = boostChannel.port1; }
+            /** @type {Transferable[]} */
+            const transfer = boostChannel !== null ? [boostChannel.port2] : [];
+            worker.postMessage(
+                {
+                    archive,
+                    ...(allowExternalMedia ? {allowExternalMedia: true} : {}),
+                    ...(!allowGenerationMedia ? {allowGenerationMedia: false} : {}),
+                    ...(usePathGenerationMedia ? {allowPathGenerationMedia: true} : {}),
+                    ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
+                    ...(boostChannel !== null ? {boostPort: boostChannel.port2} : {}),
+                },
+                transfer,
+            );
         } else {
             worker.postMessage(archive);
         }
     } catch (_) {
         finish(null);
     }
-    return {result, cancel: () => finish(null)};
+    return {result, cancel: () => finish(null), boost};
 }

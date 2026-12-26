@@ -207,4 +207,118 @@ describe('Generation media v4 compact block index & WebP header elision', () => 
         store.clearReadSnapshots();
         await expect(store.read(generationId, restricted.descriptor, 'img/cc2.webp')).rejects.toThrow(/checksum/i);
     });
+
+    test('accepts out-of-order 64-slot blocks with exact coverage and rejects block/slot violations', async () => {
+        /** @type {Array<{id: number, webp: Uint8Array, mode: number}>} */
+        const items = [];
+        for (let id = 1; id <= 64; ++id) {
+            items.push({id, webp: makeWebpVp8(24 + (id % 5)), mode: ((24 + (id % 5)) & 1) === 0 ? 1 : 2});
+        }
+        for (let id = 65; id <= 80; ++id) {
+            items.push({id, webp: makeWebpVp8(30 + (id % 3)), mode: ((30 + (id % 3)) & 1) === 0 ? 1 : 2});
+        }
+        const encodeStored = (/** @type {Uint8Array} */ webp, /** @type {number} */ mode) => {
+            const vp8Len = webp.byteLength - 20 - (mode === 2 ? 1 : 0);
+            const stored = new Uint8Array(vp8Len - 3);
+            stored.set(webp.subarray(20, 23), 0);
+            stored.set(webp.subarray(26, 20 + vp8Len), 3);
+            return stored;
+        };
+        const storedItems = items.map((item) => ({...item, stored: encodeStored(item.webp, item.mode)}));
+
+        // Write block 1 (ids 65..80) BEFORE block 0 (ids 1..64).
+        const writer = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        expect(writer).not.toBeNull();
+        if (writer === null) { return; }
+        /** @type {Uint8Array[]} */
+        const diskChunks = [];
+        let cursor = 0;
+        for (let i = 64; i < storedItems.length; ++i) {
+            const item = storedItems[i];
+            expect(writer.write(i, `img/cc${item.id}.webp`, cursor, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            diskChunks.push(item.stored);
+            cursor += item.stored.byteLength;
+        }
+        for (let i = 0; i < 64; ++i) {
+            const item = storedItems[i];
+            expect(writer.write(i, `img/cc${item.id}.webp`, cursor, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            diskChunks.push(item.stored);
+            cursor += item.stored.byteLength;
+        }
+        const plan = writer.finish(cursor);
+        expect(plan).not.toBeNull();
+        if (plan === null) { return; }
+        expect(plan.descriptor.dataBytes).toBe(cursor);
+
+        const generationId = '22345678-1234-4123-8123-123456789abc';
+        const store = new DictionaryGenerationMediaStore();
+        const root = createMemoryOpfsRoot();
+        Reflect.set(store, '_getRoot', async () => root);
+        await store.write(generationId, new Blob(diskChunks), plan);
+        for (const item of storedItems) {
+            const read = await store.read(generationId, plan.descriptor, `img/cc${item.id}.webp`);
+            expect(read).not.toBeNull();
+            expect(new Uint8Array(/** @type {ArrayBuffer} */ (read?.content))).toEqual(item.webp);
+        }
+
+        const restricted = restrictGenerationMediaIndex(plan, storedItems.filter((x) => x.id !== 65 && x.id !== 2).map((x) => `img/cc${x.id}.webp`));
+        expect(restricted).not.toBeNull();
+
+        // Duplicate slot index rejected.
+        const dupWriter = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        expect(dupWriter?.write(0, 'img/cc1.webp', 0, storedItems[0].stored.byteLength, storedItems[0].webp.byteLength, 0, computeGenerationMediaCrc(storedItems[0].webp), storedItems[0].mode)).toBe(true);
+        expect(dupWriter?.write(0, 'img/cc1.webp', storedItems[0].stored.byteLength, storedItems[0].stored.byteLength, storedItems[0].webp.byteLength, 0, computeGenerationMediaCrc(storedItems[0].webp), storedItems[0].mode)).toBe(false);
+
+        // Out-of-order slot within the same block rejected.
+        const oooWriter = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        expect(oooWriter?.write(1, 'img/cc2.webp', 0, storedItems[1].stored.byteLength, storedItems[1].webp.byteLength, 0, computeGenerationMediaCrc(storedItems[1].webp), storedItems[1].mode)).toBe(true);
+        expect(oooWriter?.write(0, 'img/cc1.webp', storedItems[1].stored.byteLength, storedItems[0].stored.byteLength, storedItems[0].webp.byteLength, 0, computeGenerationMediaCrc(storedItems[0].webp), storedItems[0].mode)).toBe(false);
+
+        // Non-contiguous offset within the same block rejected.
+        const gapSlotWriter = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        expect(gapSlotWriter?.write(0, 'img/cc1.webp', 0, storedItems[0].stored.byteLength, storedItems[0].webp.byteLength, 0, computeGenerationMediaCrc(storedItems[0].webp), storedItems[0].mode)).toBe(true);
+        expect(gapSlotWriter?.write(1, 'img/cc2.webp', storedItems[0].stored.byteLength + 1, storedItems[1].stored.byteLength, storedItems[1].webp.byteLength, 0, computeGenerationMediaCrc(storedItems[1].webp), storedItems[1].mode)).toBe(false);
+
+        // Overlapping block intervals rejected at finish().
+        const overlapWriter = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        let c = 0;
+        for (let i = 0; i < 64; ++i) {
+            const item = storedItems[i];
+            expect(overlapWriter?.write(i, `img/cc${item.id}.webp`, c, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            c += item.stored.byteLength;
+        }
+        let overlapC = c - 1;
+        for (let i = 64; i < storedItems.length; ++i) {
+            const item = storedItems[i];
+            expect(overlapWriter?.write(i, `img/cc${item.id}.webp`, overlapC, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            overlapC += item.stored.byteLength;
+        }
+        expect(overlapWriter?.finish(overlapC)).toBeNull();
+
+        // Gap between block intervals rejected at finish().
+        const gapBlockWriter = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        c = 0;
+        for (let i = 0; i < 64; ++i) {
+            const item = storedItems[i];
+            expect(gapBlockWriter?.write(i, `img/cc${item.id}.webp`, c, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            c += item.stored.byteLength;
+        }
+        let gapC = c + 1;
+        for (let i = 64; i < storedItems.length; ++i) {
+            const item = storedItems[i];
+            expect(gapBlockWriter?.write(i, `img/cc${item.id}.webp`, gapC, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            gapC += item.stored.byteLength;
+        }
+        expect(gapBlockWriter?.finish(gapC)).toBeNull();
+
+        // dataBytes mismatch rejected at finish().
+        const mismatchWriter = createGenerationMediaCompactIndexWriter(items.length, (i) => `img/cc${items[i].id}.webp`);
+        c = 0;
+        for (let i = 0; i < storedItems.length; ++i) {
+            const item = storedItems[i];
+            expect(mismatchWriter?.write(i, `img/cc${item.id}.webp`, c, item.stored.byteLength, item.webp.byteLength, 0, computeGenerationMediaCrc(item.webp), item.mode)).toBe(true);
+            c += item.stored.byteLength;
+        }
+        expect(mismatchWriter?.finish(c + 4)).toBeNull();
+    });
 });

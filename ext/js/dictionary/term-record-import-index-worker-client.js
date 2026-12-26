@@ -152,12 +152,17 @@ export class ImportIndexWorkerClient {
      * locally: the worker may already have truncated the unpublished file.
      * @param {FileSystemFileHandle} fileHandle
      * @param {number} [periodicFlushBytes]
+     * @param {number} [maxWriteBytes]
      * @returns {Promise<WorkerImportIndexWriter|null>}
      */
-    async open(fileHandle, periodicFlushBytes) {
+    async open(fileHandle, periodicFlushBytes, maxWriteBytes) {
         await this.ready;
         const writerId = this._nextWriterId++;
-        const params = typeof periodicFlushBytes === 'number' ? {fileHandle, periodicFlushBytes} : {fileHandle};
+        const params = {
+            fileHandle,
+            ...(typeof periodicFlushBytes === 'number' ? {periodicFlushBytes} : {}),
+            ...(typeof maxWriteBytes === 'number' ? {maxWriteBytes} : {}),
+        };
         const status = await this.request(writerId, 'open', params);
         if (status === 'unsupported') { return null; }
         if (status !== 'opened') {

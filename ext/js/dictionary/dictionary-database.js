@@ -8446,7 +8446,7 @@ db.selectObjects(`
      * Begin a journal-owned media range write before source CRC validation
      * completes. Publication still requires the completed validated index.
      * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
-     * @returns {{appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
+     * @returns {{appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, beginSeal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => void, seal: (plan: import('./dictionary-generation-media-store.js').GenerationMediaIndex) => Promise<void>, discard: () => Promise<void>, getTimings: () => Record<string, number>}}
      * @throws {Error} If there is no active journal-owned media import.
      */
     stageGenerationMediaPayloadRanges(geometry) {
@@ -8459,17 +8459,25 @@ db.selectObjects(`
         const write = {generationId, descriptorKey: null, promise: staged.promise, cancel: staged.cancel, cleanup: null};
         this._generationMediaWrite = write;
         void write.promise.catch(() => {});
+        /**
+         * @param {import('./dictionary-generation-media-store.js').GenerationMediaIndex} selectedPlan
+         * @throws {Error} If the staged media range write no longer owns this import.
+         */
+        const beginSeal = (selectedPlan) => {
+            if (
+                this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE ||
+                write.cleanup !== null || this._bulkImportJournalRecord?.sessionId !== generationId
+            ) {
+                throw new Error('Staged generation media ranges no longer own this import');
+            }
+            write.descriptorKey = staged.select(selectedPlan);
+        };
         return {
             appendRange: staged.appendRange,
             getTimings: staged.getTimings,
+            beginSeal,
             seal: async (selectedPlan) => {
-                if (
-                    this._generationMediaWrite !== write || this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE ||
-                    write.cleanup !== null || this._bulkImportJournalRecord?.sessionId !== generationId
-                ) {
-                    throw new Error('Staged generation media ranges no longer own this import');
-                }
-                write.descriptorKey = staged.select(selectedPlan);
+                beginSeal(selectedPlan);
                 await write.promise;
             },
             discard: async () => {

@@ -773,4 +773,33 @@ describe('Dictionary generation media storage', () => {
         await expect(gapped.seal(plan)).rejects.toThrow('do not match the validated span');
         await gapped.discard();
     });
+
+    test('beginSeal overlaps publication with await and supports rollback abort cleanly', async () => {
+        const {blob, plan, inline} = createPack();
+        const files = stubOpfs();
+        const database = createStagingDatabase();
+        const {dataBytes: _dataBytes, ...geometry} = plan.descriptor;
+        const staged = database.stageGenerationMediaPayloadRanges(geometry);
+        await staged.appendRange(0, blob);
+        staged.beginSeal(plan);
+        await database._awaitGenerationMediaPublication(plan.descriptor);
+        const reopened = new DictionaryGenerationMediaStore();
+        await expect(reopened.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({content: inline.buffer});
+        await staged.discard();
+
+        const abortGate = deferPromise();
+        const abortStagedDb = createStagingDatabase();
+        const abortFiles = stubOpfs({
+            async onWrite(position) {
+                if (position > 0) { await abortGate.promise; }
+            },
+        });
+        const abortStaged = abortStagedDb.stageGenerationMediaPayloadRanges(geometry);
+        const pendingAppend = abortStaged.appendRange(0, blob);
+        abortStaged.beginSeal(plan);
+        const rollbackPromise = abortStagedDb._rollbackGenerationMedia(generation);
+        abortGate.resolve(void 0);
+        await Promise.all([pendingAppend.catch(() => {}), rollbackPromise]);
+        expect(abortFiles.has(generation + '.bin')).toBe(false);
+    });
 });

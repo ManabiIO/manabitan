@@ -3273,6 +3273,9 @@ export class DictionaryImporter {
                 this._logImport(`term file ${termFile.filename}: total elapsed=${termFileElapsedMs}ms`);
             }
 
+            // All term banks finished parsing; allow idle cores to scale media validation.
+            sourceMediaPreparation?.boost?.();
+
             if (pendingCachedMediaPrefetch.length > 0) {
                 if (!canPackSourceMedia && canPrefetchCachedArchiveImages && !this._mainThreadTermBankWasmActive) {
                     enqueueCachedMediaPrefetchBatch();
@@ -3394,8 +3397,17 @@ export class DictionaryImporter {
                     const appendStart = Date.now();
                     if (stagedSourceMedia.write !== null) {
                         const staged = stagedSourceMedia.write;
+                        const canOverlapSeal = (
+                            stagedSourceMedia.failure === null &&
+                            'beginSeal' in staged &&
+                            typeof staged.beginSeal === 'function'
+                        );
                         try {
-                            await staged.seal(generationMediaPlan);
+                            if (canOverlapSeal) {
+                                staged.beginSeal(generationMediaPlan);
+                            } else {
+                                await staged.seal(generationMediaPlan);
+                            }
                             sourcePackedMediaEarlyPayload = true;
                         } catch (error) {
                             // The source plan still contains verified bytes.

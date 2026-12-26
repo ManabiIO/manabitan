@@ -9,7 +9,7 @@ import {readFile} from 'node:fs/promises'
 import {crc32, deflateRawSync} from 'node:zlib'
 import {beforeAll, describe, expect, test, vi} from 'vitest'
 import {createGenerationMediaIndex} from '../ext/js/dictionary/dictionary-generation-media-store.js'
-import {preparePackedSourceZipMedia, preparePackedSourceZipMediaEntries, preparePackedSourceZipMediaIndex, preparePackedSourceZipMediaPathIndex} from '../ext/js/dictionary/source-zip-media-pack.js'
+import {preparePackedSourceZipMedia, preparePackedSourceZipMediaEntries, preparePackedSourceZipMediaIndex, preparePackedSourceZipMediaPathIndex, validatePackedSourceZipMediaSlice} from '../ext/js/dictionary/source-zip-media-pack.js'
 import {setTermBankWasmModule, validateAndPackCompressedZipMediaBatchWasm} from '../ext/js/dictionary/term-bank-wasm-parser.js'
 import {RawZipPayloadReader} from '../ext/js/dictionary/term-bank-source-pipeline.js'
 
@@ -550,4 +550,124 @@ describe('direct source ZIP media entries', () => {
         expect(capturedContiguous.length).toBeGreaterThan(0)
         expect(capturedContiguous).toStrictEqual(capturedSeparate)
     })
+
+    test('streams v4 work-stealing units out of order with boost and helper fallback', async () => {
+        const count = 32768
+        const vp8PayloadLength = 800
+        const webpTotal = 20 + vp8PayloadLength
+        const webp = new Uint8Array(webpTotal)
+        const dv = new DataView(webp.buffer)
+        dv.setUint32(0, 0x46464952, true)
+        dv.setUint32(4, webpTotal - 8, true)
+        dv.setUint32(8, 0x50424557, true)
+        dv.setUint32(12, 0x20385056, true)
+        dv.setUint32(16, vp8PayloadLength, true)
+        for (let i = 0; i < vp8PayloadLength; ++i) { webp[20 + i] = (i * 19 + 3) & 0xff }
+        webp[23] = 0x9d
+        webp[24] = 0x01
+        webp[25] = 0x2a
+        const webpCrc = crc32(webp) >>> 0
+
+        /** @type {BlobPart[]} */
+        const parts = []
+        /** @type {ZipEntry[]} */
+        const files = []
+        let offset = 0
+        for (let i = 0; i < count; ++i) {
+            const filename = `img/cc${i + 1}.webp`
+            const rawFilename = encoder.encode(filename)
+            const header = new Uint8Array(30 + rawFilename.length)
+            const view = new DataView(header.buffer)
+            view.setUint32(0, 0x04034b50, true)
+            view.setUint16(8, 0, true)
+            view.setUint16(26, rawFilename.length, true)
+            header.set(rawFilename, 30)
+            files.push(/** @type {ZipEntry} */ (/** @type {unknown} */ ({
+                filename,
+                rawFilename,
+                offset,
+                compressionMethod: 0,
+                signature: webpCrc,
+                compressedSize: webp.byteLength,
+                uncompressedSize: webp.byteLength,
+                encrypted: false,
+            })))
+            parts.push(header, webp)
+            offset += header.length + webp.byteLength
+        }
+        const archive = new SparseMediaArchive(parts)
+        /** @type {Array<{offset: number, length: number}>} */
+        const emitted = []
+        let boostListener = /** @type {(() => void)|null} */ (null)
+        let boosted = false
+        let helperSessionsCreated = 0
+        let helperRuns = 0
+        let injectedFallback = false
+        let totalDisposed = 0
+
+        const indexed = await preparePackedSourceZipMediaIndex(
+            archive,
+            files,
+            new RawZipPayloadReader(archive),
+            () => {},
+            (_geometry, rangeOffset, rangeData) => {
+                emitted.push({offset: rangeOffset, length: rangeData instanceof Uint8Array ? rangeData.byteLength : rangeData.size})
+            },
+            async () => null,
+            true,
+            2,
+            {
+                maxWorkerCount: 4,
+                v4UnitTargetBytes: 4 * 1024 * 1024,
+                isBoosted: () => boosted,
+                onBoost: (listener) => {
+                    boostListener = listener
+                    return () => { boostListener = null }
+                },
+                createWorkerSession: () => {
+                    ++helperSessionsCreated
+                    return {
+                        async runUnit(request, options = {}) {
+                            ++helperRuns
+                            if (helperRuns === 1 && !boosted) {
+                                boosted = true
+                                boostListener?.()
+                            }
+                            if (!injectedFallback) {
+                                injectedFallback = true
+                                return {result: null}
+                            }
+                            /** @type {Uint8Array[]} */
+                            const payloadChunks = []
+                            const onRange = options.collectPayload ?
+                                (/** @type {number} */ _o, /** @type {Blob|Uint8Array} */ data) => {
+                                    payloadChunks.push(data instanceof Uint8Array ? data : new Uint8Array(0))
+                                } :
+                                void 0
+                            const result = await validatePackedSourceZipMediaSlice(request, () => {}, onRange)
+                            return {result, payloadChunks}
+                        },
+                        dispose() {
+                            ++totalDisposed
+                        },
+                    }
+                },
+            },
+        )
+        expect(indexed).not.toBeNull()
+        if (indexed === null) { return }
+        expect(indexed.blob).toBeNull()
+        expect(indexed.plan.descriptor.version).toBe(4)
+        expect(indexed.plan.descriptor.count).toBe(count)
+        expect(indexed.plan.descriptor.dataBytes).toBe(count * (webpTotal - 23))
+        expect(helperSessionsCreated).toBeGreaterThanOrEqual(2)
+        expect(totalDisposed).toBe(helperSessionsCreated)
+
+        let expectedCursor = 0
+        for (const chunk of emitted) {
+            expect(chunk.offset).toBe(expectedCursor)
+            expectedCursor += chunk.length
+        }
+        expect(expectedCursor).toBe(indexed.plan.descriptor.dataBytes)
+    }, 30000)
 })
