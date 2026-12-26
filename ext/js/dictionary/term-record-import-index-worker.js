@@ -145,9 +145,10 @@ async function handleRequest(value) {
                         }
                         throw new TypeError('Invalid direct import index write port attachment');
                     }
-                    /** @type {{ports: Set<MessagePort>, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, primaryEnded: boolean, openSubPorts: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
+                    /** @type {{ports: Set<MessagePort>, subPortsById: Map<number, MessagePort>, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, primaryEnded: boolean, openSubPorts: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
                     const state = {
                         ports: new Set([port]),
+                        subPortsById: new Map(),
                         minOffset,
                         maxEnd,
                         receivedCount: 0,
@@ -158,6 +159,23 @@ async function handleRequest(value) {
                         drainWaiters: [],
                     };
                     directPorts.set(writerId, state);
+                    const detachSubPort = (/** @type {MessagePort} */ subPort, /** @type {number|null} */ subPortId = null) => {
+                        subPort.onmessage = null;
+                        try { subPort.close(); } catch (_) { /* ignore */ }
+                        if (subPortId !== null && state.subPortsById.get(subPortId) === subPort) {
+                            state.subPortsById.delete(subPortId);
+                        } else if (state.subPortsById.size > 0) {
+                            for (const [entryId, entry] of state.subPortsById) {
+                                if (entry === subPort) {
+                                    state.subPortsById.delete(entryId);
+                                    break;
+                                }
+                            }
+                        }
+                        if (state.ports.delete(subPort)) {
+                            state.openSubPorts = Math.max(0, state.openSubPorts - 1);
+                        }
+                    };
                     const notifyWaiters = () => {
                         for (let i = state.drainWaiters.length - 1; i >= 0; --i) {
                             const waiter = state.drainWaiters[i];
@@ -209,28 +227,40 @@ async function handleRequest(value) {
                             }
                             if (isPrimary && msgType === 'attach-sub-port') {
                                 const subPort = /** @type {unknown} */ (Reflect.get(raw, 'port'));
+                                const rawSubPortId = /** @type {unknown} */ (Reflect.get(raw, 'subPortId'));
                                 if (!(subPort instanceof MessagePort)) {
                                     state.error ??= new TypeError('Invalid direct import index sub-port');
                                     notifyWaiters();
                                     return;
                                 }
                                 state.ports.add(subPort);
+                                if (typeof rawSubPortId === 'number' && Number.isSafeInteger(rawSubPortId) && rawSubPortId >= 0) {
+                                    state.subPortsById.set(rawSubPortId, subPort);
+                                }
                                 ++state.openSubPorts;
                                 attachPortHandlers(subPort, false);
                                 subPort.start?.();
                                 return;
                             }
-                            if (!isPrimary && msgType === 'direct-sub-port-end') {
-                                targetPort.onmessage = null;
-                                try { targetPort.close(); } catch (_) { /* ignore */ }
-                                if (state.ports.delete(targetPort)) {
-                                    state.openSubPorts = Math.max(0, state.openSubPorts - 1);
+                            if (isPrimary && msgType === 'detach-sub-port') {
+                                const rawSubPortId = /** @type {unknown} */ (Reflect.get(raw, 'subPortId'));
+                                if (typeof rawSubPortId === 'number' && Number.isSafeInteger(rawSubPortId) && rawSubPortId >= 0) {
+                                    const subPort = state.subPortsById.get(rawSubPortId);
+                                    if (typeof subPort !== 'undefined') {
+                                        detachSubPort(subPort, rawSubPortId);
+                                        notifyWaiters();
+                                    }
                                 }
+                                return;
+                            }
+                            if (!isPrimary && msgType === 'direct-sub-port-end') {
+                                detachSubPort(targetPort);
                                 notifyWaiters();
                                 return;
                             }
                             if (isPrimary && msgType === 'direct-write-end') {
                                 const rawCount = /** @type {unknown} */ (Reflect.get(raw, 'count'));
+                                const abortSubPorts = Reflect.get(raw, 'abortSubPorts') === true;
                                 state.endCount = (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0) ?
                                     rawCount :
                                     state.receivedCount;
@@ -238,6 +268,13 @@ async function handleRequest(value) {
                                 targetPort.onmessage = null;
                                 try { targetPort.close(); } catch (_) { /* ignore */ }
                                 state.ports.delete(targetPort);
+                                if (abortSubPorts) {
+                                    for (const subPort of state.ports) {
+                                        detachSubPort(subPort);
+                                    }
+                                    state.subPortsById.clear();
+                                    state.openSubPorts = 0;
+                                }
                                 notifyWaiters();
                             }
                         };

@@ -1833,6 +1833,56 @@ describe('compact v9 persisted term lookup index', () => {
         expect(buildTermLookupLeadByteMask(new Uint8Array(0), new Uint32Array([0]), new Uint16Array([0]))).toBeNull();
     });
 
+    test('build_term_lookup_lead_byte_mask matches JS bit-for-bit and validates bounds', async () => {
+        const {readFile} = await import('node:fs/promises');
+        const parserBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(parserBytes, {});
+        const exp = /** @type {Record<string, Function>} */ (instance.exports);
+        const mem = /** @type {WebAssembly.Memory} */ (instance.exports.memory);
+        expect(typeof exp.build_term_lookup_lead_byte_mask).toBe('function');
+
+        const enc = new TextEncoder();
+        const rawItems = [
+            ...['alpha', 'Beta', '123', '', 'にほん', 'カタカナ', '日本', '日本語'].map((s) => enc.encode(s)),
+            ...Array.from({length: 256}, (_, b) => Uint8Array.from([b])),
+        ];
+        let total = 0;
+        const offsets = new Uint32Array(rawItems.length);
+        const lengths = new Uint16Array(rawItems.length);
+        for (let i = 0; i < rawItems.length; ++i) {
+            offsets[i] = total;
+            lengths[i] = rawItems[i].byteLength;
+            total += rawItems[i].byteLength;
+        }
+        const buf = new Uint8Array(total);
+        for (let i = 0; i < rawItems.length; ++i) {
+            buf.set(rawItems[i], offsets[i]);
+        }
+        const jsMask = buildTermLookupLeadByteMask(buf, offsets, lengths);
+        expect(jsMask).not.toBeNull();
+
+        exp.wasm_reset_heap();
+        const strPtr = exp.wasm_alloc(buf.byteLength) >>> 0;
+        const offPtr = exp.wasm_alloc(offsets.byteLength) >>> 0;
+        const lenPtr = exp.wasm_alloc(lengths.byteLength) >>> 0;
+        const outPtr = exp.wasm_alloc(32) >>> 0;
+        new Uint8Array(mem.buffer, strPtr, buf.byteLength).set(buf);
+        new Uint32Array(mem.buffer, offPtr, offsets.length).set(offsets);
+        new Uint16Array(mem.buffer, lenPtr, lengths.length).set(lengths);
+        expect(exp.build_term_lookup_lead_byte_mask(strPtr, buf.byteLength, offPtr, lenPtr, rawItems.length, outPtr)).toBe(1);
+        expect(new Uint32Array(mem.buffer, outPtr, 8)).toEqual(jsMask);
+
+        // Empty-length key only returns 0.
+        const emptyLenPtr = exp.wasm_alloc(2) >>> 0;
+        new Uint16Array(mem.buffer, emptyLenPtr, 1).set([0]);
+        expect(exp.build_term_lookup_lead_byte_mask(strPtr, buf.byteLength, offPtr, emptyLenPtr, 1, outPtr)).toBe(0);
+
+        // Out-of-bounds offset returns -1.
+        const badOffPtr = exp.wasm_alloc(4) >>> 0;
+        new Uint32Array(mem.buffer, badOffPtr, 1).set([buf.byteLength]);
+        expect(exp.build_term_lookup_lead_byte_mask(strPtr, buf.byteLength, badOffPtr, lenPtr, 1, outPtr)).toBe(-1);
+    });
+
     test('wave4c decodeCompactKana and encode_compact_kana_utf8 handle SWAR/SIMD boundaries and malformed UTF-8', async () => {
         const {readFile} = await import('node:fs/promises');
         const {

@@ -48,6 +48,31 @@ export const GROUP_LOCAL_CONTENT_DEDUP_LIMITS = Object.freeze({
 /** @typedef {(hash1: number, hash2: number, offset: number, length: number, dictName: string) => void} SeedEntry */
 /** @type {WeakMap<object, PreparedGroup>} */
 const preparedGroups = new WeakMap();
+/** @type {Uint32Array|null} */
+let pooledBloomWords = null;
+
+/**
+ * @param {number} wordCount
+ * @returns {Uint32Array}
+ */
+function acquireBloomWords(wordCount) {
+    if (pooledBloomWords !== null && pooledBloomWords.length === wordCount) {
+        const reused = pooledBloomWords;
+        pooledBloomWords = null;
+        reused.fill(0);
+        return reused;
+    }
+    return new Uint32Array(wordCount);
+}
+
+/**
+ * @param {Uint32Array|null} words
+ */
+function releaseBloomWords(words) {
+    if (words !== null && words.length >= 1024 && pooledBloomWords === null) {
+        pooledBloomWords = words;
+    }
+}
 
 /**
  * Bounds omitted cross-group duplicates using a conservative Bloom filter.
@@ -479,7 +504,7 @@ export class GroupLocalContentDedupPolicy {
                     throw error;
                 }
             } else {
-                const words = this._words ?? new Uint32Array(wordCount);
+                const words = this._words ?? acquireBloomWords(wordCount);
                 const pairMask = (wordCount - 1) & ~1;
                 for (let index = 0; index < count; ++index) {
                     const length = pBloomLengths[index];
@@ -544,6 +569,7 @@ export class GroupLocalContentDedupPolicy {
             this._seedEntry = 0;
         }
         this._groups = [];
+        releaseBloomWords(this._words);
         this._words = null;
         this._bloomAccelerator?.release();
         this._bloomAccelerator = null;
@@ -559,6 +585,7 @@ export class GroupLocalContentDedupPolicy {
         this._discarded = true;
         this._global = true;
         this._groups = [];
+        releaseBloomWords(this._words);
         this._words = null;
         this._bloomAccelerator?.release();
         this._bloomAccelerator = null;

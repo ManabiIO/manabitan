@@ -169,7 +169,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, getReadyWorkers?: () => Worker[]|null, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact_v5?: (...args: number[]) => number, validate_raw_zip_media_batch?: (...args: number[]) => number, compact_webp_block_headers_v5?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact_v5?: (...args: number[]) => number, validate_raw_zip_media_batch?: (...args: number[]) => number, compact_webp_block_headers_v5?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, build_term_lookup_lead_byte_mask?: (stringsPtr: number, stringsLen: number, offsetsPtr: number, lengthsPtr: number, keyCount: number, outMaskPtr: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -381,6 +381,7 @@ async function getWasm() {
             hash_term_lookup_index_section: typeof exports.hash_term_lookup_index_section === 'function' ? exports.hash_term_lookup_index_section : void 0,
             compact_term_lookup_keys: typeof exports.compact_term_lookup_keys === 'function' ? exports.compact_term_lookup_keys : void 0,
             build_term_lookup_filter: typeof exports.build_term_lookup_filter === 'function' ? exports.build_term_lookup_filter : void 0,
+            build_term_lookup_lead_byte_mask: typeof exports.build_term_lookup_lead_byte_mask === 'function' ? exports.build_term_lookup_lead_byte_mask : void 0,
             encode_precompressed_packed_record_fields: typeof exports.encode_precompressed_packed_record_fields === 'function' ? exports.encode_precompressed_packed_record_fields : void 0,
             encode_precompressed_packed_record_fields_lz4: typeof exports.encode_precompressed_packed_record_fields_lz4 === 'function' ? exports.encode_precompressed_packed_record_fields_lz4 : void 0,
             pack_precompressed_content_spans: typeof exports.pack_precompressed_content_spans === 'function' ? exports.pack_precompressed_content_spans : void 0,
@@ -2484,7 +2485,7 @@ function encodeNativeTermLookupSegments(wasm, plan, equals, sequences, count, in
                 (buildTermLookupFilterNative(wasm, runPlan.stringHashes, indexScratch.outputPtr, indexScratch.outputCapacity) ?? buildTermLookupFilter(runPlan.stringHashes)) :
                 null
             const leadByteMask = (prepareLookupRoute || omitDerived) ?
-                buildTermLookupLeadByteMask(runPlan.stringsBuffer, runPlan.stringOffsets, runPlan.stringLengths) :
+                (buildTermLookupLeadByteMaskNative(wasm, runPlan.stringsBuffer, runPlan.stringOffsets, runPlan.stringLengths, indexScratch.outputPtr, indexScratch.outputCapacity) ?? buildTermLookupLeadByteMask(runPlan.stringsBuffer, runPlan.stringOffsets, runPlan.stringLengths)) :
                 null
             indexes.set(`${start}:${rows}`, {
                 bytes,
@@ -3861,7 +3862,7 @@ null :
                         (buildTermLookupFilterNative(parsed.wasm, nativeStringPlan.stringHashes) ?? buildTermLookupFilter(nativeStringPlan.stringHashes)) :
                         null;
                     const leadByteMask = (options.prepareLookupRoute === true || omitDerived) ?
-                        buildTermLookupLeadByteMask(nativeStringPlan.stringsBuffer, nativeStringPlan.stringOffsets, nativeStringPlan.stringLengths) :
+                        (buildTermLookupLeadByteMaskNative(parsed.wasm, nativeStringPlan.stringsBuffer, nativeStringPlan.stringOffsets, nativeStringPlan.stringLengths) ?? buildTermLookupLeadByteMask(nativeStringPlan.stringsBuffer, nativeStringPlan.stringOffsets, nativeStringPlan.stringLengths)) :
                         null;
                     chunk.preparedLookupIndexes = new Map([
                         [`0:${count}`, {
@@ -6699,6 +6700,75 @@ function buildTermLookupFilterNative(wasm, hashes, scratchPtr = 0, scratchBytes 
         const result = new Uint32Array(totalWords);
         result.set(new Uint32Array(wasm.memory.buffer, outPtr, totalWords));
         return result;
+    } finally {
+        wasm.wasm_set_heap_ptr(savedHeap);
+    }
+}
+
+/**
+ * Builds the 32-byte first-UTF8-byte lookup route mask inside parser WASM memory,
+ * bit-identical to `buildTermLookupLeadByteMask`. Never grows linear memory.
+ * @param {TermBankWasmExports} wasm
+ * @param {Uint8Array|undefined} stringsBuffer
+ * @param {Uint32Array|undefined} stringOffsets
+ * @param {Uint16Array|Uint32Array|undefined} stringLengths
+ * @param {number} [scratchPtr=0]
+ * @param {number} [scratchBytes=0]
+ * @returns {Uint32Array|null}
+ */
+function buildTermLookupLeadByteMaskNative(wasm, stringsBuffer, stringOffsets, stringLengths, scratchPtr = 0, scratchBytes = 0) {
+    const memory = wasm.memory.buffer;
+    if (
+        typeof wasm.build_term_lookup_lead_byte_mask !== 'function' ||
+        !(stringsBuffer instanceof Uint8Array) ||
+        !(stringOffsets instanceof Uint32Array) ||
+        !(stringLengths instanceof Uint16Array) ||
+        stringLengths.length === 0 ||
+        stringOffsets.length < stringLengths.length ||
+        stringsBuffer.buffer !== memory ||
+        stringOffsets.buffer !== memory ||
+        stringLengths.buffer !== memory
+    ) {
+        return null;
+    }
+    const keyCount = stringLengths.length;
+    if (scratchPtr > 0 && scratchBytes >= 32) {
+        const status = wasm.build_term_lookup_lead_byte_mask(
+            stringsBuffer.byteOffset,
+            stringsBuffer.byteLength,
+            stringOffsets.byteOffset,
+            stringLengths.byteOffset,
+            keyCount,
+            scratchPtr,
+        );
+        if (status !== 1) { return null; }
+        const mask = new Uint32Array(8);
+        mask.set(new Uint32Array(wasm.memory.buffer, scratchPtr, 8));
+        return mask;
+    }
+    if (
+        typeof wasm.wasm_get_heap_ptr !== 'function' ||
+        typeof wasm.wasm_set_heap_ptr !== 'function' ||
+        typeof wasm.wasm_alloc_no_grow !== 'function'
+    ) {
+        return null;
+    }
+    const savedHeap = wasm.wasm_get_heap_ptr();
+    try {
+        const outPtr = wasm.wasm_alloc_no_grow(32) >>> 0;
+        if (outPtr === 0) { return null; }
+        const status = wasm.build_term_lookup_lead_byte_mask(
+            stringsBuffer.byteOffset,
+            stringsBuffer.byteLength,
+            stringOffsets.byteOffset,
+            stringLengths.byteOffset,
+            keyCount,
+            outPtr,
+        );
+        if (status !== 1) { return null; }
+        const mask = new Uint32Array(8);
+        mask.set(new Uint32Array(wasm.memory.buffer, outPtr, 8));
+        return mask;
     } finally {
         wasm.wasm_set_heap_ptr(savedHeap);
     }
