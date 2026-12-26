@@ -64,4 +64,54 @@ describe('PopupPreviewController', () => {
         }).not.toThrow();
         expect(logError).toHaveBeenCalled();
     });
+
+    test('debounces optionsChanged updateOptionsContext and coalesces with databaseUpdated', async ({window}) => {
+        vi.useFakeTimers();
+        try {
+            vi.resetModules();
+            vi.clearAllMocks();
+            window.document.body.innerHTML = `
+                <iframe id="popup-preview-frame"></iframe>
+                <textarea id="custom-popup-css"></textarea>
+                <textarea id="custom-popup-outer-css"></textarea>
+                <div class="preview-frame-container"></div>
+            `;
+            globalThis.chrome = /** @type {any} */ ({
+                runtime: {
+                    getURL: vi.fn((path) => `chrome-extension://test${path}`),
+                },
+            });
+
+            const {PopupPreviewController} = await import('../ext/js/pages/settings/popup-preview-controller.js');
+            const postMessage = vi.fn();
+            const settingsController = {
+                on: vi.fn(),
+                application: {on: vi.fn()},
+                getOptionsContext: vi.fn(() => ({depth: 0})),
+            };
+            const controller = new PopupPreviewController(/** @type {any} */ (settingsController));
+            controller._frame = /** @type {any} */ ({
+                contentWindow: {postMessage},
+            });
+
+            controller._onDatabaseUpdated({type: 'dictionary'});
+            controller._onOptionsChanged(/** @type {any} */ ({options: {general: {language: 'ja'}}}));
+            expect(postMessage).toHaveBeenCalledTimes(1);
+            expect(postMessage).toHaveBeenCalledWith(
+                {action: 'setLanguageExampleText', params: {language: 'ja'}},
+                'chrome-extension://test',
+            );
+
+            vi.advanceTimersByTime(149);
+            expect(postMessage).toHaveBeenCalledTimes(1);
+            vi.advanceTimersByTime(1);
+            expect(postMessage).toHaveBeenCalledTimes(2);
+            expect(postMessage).toHaveBeenLastCalledWith(
+                {action: 'updateOptionsContext', params: {optionsContext: {depth: 0}}},
+                'chrome-extension://test',
+            );
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });

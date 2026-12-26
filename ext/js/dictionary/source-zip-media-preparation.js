@@ -282,3 +282,253 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
     }
     return {result, cancel: () => finish(null), boost, attachDirectWritePort};
 }
+
+/**
+ * @typedef {{
+ *   filename: string,
+ *   mediaType: string,
+ *   offset: number,
+ *   compressedSize: number,
+ *   uncompressedSize: number,
+ *   compressionMethod: 0|8,
+ *   signature: number,
+ * }} SmallSourceZipMediaEntry
+ */
+/**
+ * @typedef {{
+ *   filenames: string[],
+ *   mediaTypes: string[],
+ *   payloadBytes: Uint8Array,
+ *   packedOffsets: Float64Array,
+ *   packedLengths: Uint32Array,
+ *   uncompressedLengths: Uint32Array,
+ *   compressionMethods: Uint8Array,
+ *   metrics: {readMs: number, validationMs: number, rangeReadCount: number, rangeReadBytes: number, compressedBytes: number, uncompressedBytes: number},
+ * }} PreparedSmallSourceZipMedia
+ */
+
+/**
+ * Runs a single lightweight `source-zip-media-slice-worker.js` in parallel with
+ * term-bank parsing to validate and compact-pack small-to-medium ZIP image sets
+ * (e.g., Jitendex's 249 AVIF images) off the coordinator thread.
+ * @param {Blob} archive
+ * @param {SmallSourceZipMediaEntry[]} entries
+ * @param {WebAssembly.Module|null} wasmModule
+ * @param {() => boolean} isCancelled
+ * @returns {{result: Promise<PreparedSmallSourceZipMedia|null>, cancel: () => void}|null}
+ */
+export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isCancelled) {
+    if (typeof Worker !== 'function' || entries.length === 0) { return null; }
+    const sorted = [...entries].sort((a, b) => a.offset - b.offset);
+    const count = sorted.length;
+    const encoder = new TextEncoder();
+    /** @type {Uint8Array[]} */
+    const encodedNames = new Array(count);
+    let totalNameBytes = 0;
+    let compactTotalBytes = 0;
+    let compressedTotalBytes = 0;
+    for (let i = 0; i < count; ++i) {
+        const entry = sorted[i];
+        const nameBytes = encoder.encode(entry.filename);
+        encodedNames[i] = nameBytes;
+        totalNameBytes += nameBytes.byteLength;
+        compressedTotalBytes += entry.compressedSize;
+        compactTotalBytes += entry.compressionMethod === 8 ? Math.min(entry.compressedSize, entry.uncompressedSize) : entry.uncompressedSize;
+    }
+    if (compactTotalBytes <= 0 || !Number.isSafeInteger(compactTotalBytes)) { return null; }
+    const rawFilenamesData = new Uint8Array(totalNameBytes);
+    const rawFilenameOffsets = new Uint32Array(count + 1);
+    const offsets = new Float64Array(count);
+    const compressedSizes = new Uint32Array(count);
+    const uncompressedSizes = new Uint32Array(count);
+    const compressionMethods = new Uint8Array(count);
+    const signatures = new Uint32Array(count);
+    /** @type {string[]} */
+    const filenames = new Array(count);
+    /** @type {string[]} */
+    const mediaTypes = new Array(count);
+    let nameCursor = 0;
+    for (let i = 0; i < count; ++i) {
+        const entry = sorted[i];
+        const nameBytes = encodedNames[i];
+        rawFilenameOffsets[i] = nameCursor;
+        rawFilenamesData.set(nameBytes, nameCursor);
+        nameCursor += nameBytes.byteLength;
+        offsets[i] = entry.offset;
+        compressedSizes[i] = entry.compressedSize;
+        uncompressedSizes[i] = entry.uncompressedSize;
+        compressionMethods[i] = entry.compressionMethod;
+        signatures[i] = entry.signature >>> 0;
+        filenames[i] = entry.filename;
+        mediaTypes[i] = entry.mediaType;
+    }
+    rawFilenameOffsets[count] = nameCursor;
+
+    /** @type {Worker} */
+    let worker;
+    try {
+        worker = new Worker(new URL('source-zip-media-slice-worker.js', import.meta.url), {type: 'module'});
+    } catch (_) {
+        return null;
+    }
+    /** @type {(value: PreparedSmallSourceZipMedia|null) => void} */
+    let resolveResult = () => {};
+    /** @type {Promise<PreparedSmallSourceZipMedia|null>} */
+    const result = new Promise((resolve) => { resolveResult = resolve; });
+    /** @type {Array<{offset: number, bytes: Uint8Array|null, blob: Blob|null}>} */
+    const collectedRanges = [];
+    let settled = false;
+    const timeout = setTimeout(() => finish(null), TIMEOUT_MS);
+    const cancelCheck = setInterval(() => {
+        try {
+            if (isCancelled()) { finish(null); }
+        } catch (_) {
+            finish(null);
+        }
+    }, CHECK_CANCEL_MS);
+    /** @param {PreparedSmallSourceZipMedia|null} value */
+    function finish(value) {
+        if (settled) { return; }
+        settled = true;
+        clearTimeout(timeout);
+        clearInterval(cancelCheck);
+        worker.terminate();
+        resolveResult(value);
+    }
+    worker.onmessage = (event) => {
+        const data = /** @type {unknown} */ (event.data);
+        if (data === null || typeof data !== 'object') {
+            finish(null);
+            return;
+        }
+        const message = /** @type {{type?: unknown, value?: unknown, offset?: unknown, bytes?: unknown, blob?: unknown}} */ (data);
+        if (message.type === 'slice-range') {
+            if (typeof message.offset !== 'number' || !Number.isSafeInteger(message.offset) || message.offset < 0) {
+                finish(null);
+                return;
+            }
+            if (message.bytes instanceof Uint8Array) {
+                collectedRanges.push({offset: message.offset, bytes: message.bytes, blob: null});
+            } else if (message.blob instanceof Blob) {
+                collectedRanges.push({offset: message.offset, bytes: null, blob: message.blob});
+            }
+            return;
+        }
+        if (message.type === 'slice-result') {
+            const raw = /** @type {import('./source-zip-media-slice-validator.js').PackedSourceZipMediaSliceResult|null} */ (message.value);
+            if (
+                raw === null ||
+                !(raw.packedOffsets instanceof Float64Array) ||
+                !(raw.packedLengths instanceof Uint32Array) ||
+                !(raw.uncompressedLengths instanceof Uint32Array) ||
+                !(raw.compressionMethods instanceof Uint8Array) ||
+                raw.packedOffsets.length !== count ||
+                raw.packedLengths.length !== count ||
+                raw.uncompressedLengths.length !== count ||
+                raw.compressionMethods.length !== count
+            ) {
+                finish(null);
+                return;
+            }
+            void (async () => {
+                try {
+                    /** @type {Uint8Array} */
+                    let payloadBytes;
+                    if (
+                        collectedRanges.length === 1 &&
+                        collectedRanges[0].offset === 0 &&
+                        collectedRanges[0].bytes instanceof Uint8Array &&
+                        collectedRanges[0].bytes.byteLength === compactTotalBytes
+                    ) {
+                        payloadBytes = collectedRanges[0].bytes;
+                    } else {
+                        payloadBytes = new Uint8Array(compactTotalBytes);
+                        let written = 0;
+                        for (let i = 0; i < collectedRanges.length; ++i) {
+                            const r = collectedRanges[i];
+                            const chunk = r.bytes ?? (r.blob !== null ? new Uint8Array(await r.blob.arrayBuffer()) : null);
+                            if (chunk === null || r.offset + chunk.byteLength > compactTotalBytes) {
+                                finish(null);
+                                return;
+                            }
+                            payloadBytes.set(chunk, r.offset);
+                            written += chunk.byteLength;
+                        }
+                        if (written !== compactTotalBytes) {
+                            finish(null);
+                            return;
+                        }
+                    }
+                    finish({
+                        filenames,
+                        mediaTypes,
+                        payloadBytes,
+                        packedOffsets: raw.packedOffsets,
+                        packedLengths: raw.packedLengths,
+                        uncompressedLengths: raw.uncompressedLengths,
+                        compressionMethods: raw.compressionMethods,
+                        metrics: {
+                            readMs: raw.readMs,
+                            validationMs: raw.validationMs,
+                            rangeReadCount: raw.rangeReadCount,
+                            rangeReadBytes: raw.rangeReadBytes,
+                            compressedBytes: compressedTotalBytes,
+                            uncompressedBytes: raw.uncompressedBytes,
+                        },
+                    });
+                } catch (_) {
+                    finish(null);
+                }
+            })();
+            return;
+        }
+        finish(null);
+    };
+    worker.onerror = (event) => {
+        event.preventDefault();
+        finish(null);
+    };
+    worker.onmessageerror = () => finish(null);
+    try {
+        const rangeStart = offsets[0];
+        const request = {
+            archive,
+            rangeStart,
+            earlySpanEnd: archive.size,
+            maxSpan: Math.max(0, archive.size - rangeStart),
+            isArchiveTail: false,
+            offsets,
+            compressedSizes,
+            uncompressedSizes,
+            compressionMethods,
+            signatures,
+            rawFilenamesData,
+            rawFilenameOffsets,
+            compactPayloads: true,
+            compactBaseOffset: 0,
+            compactTotalBytes,
+            elideWebpHeaders: false,
+            blockIds: null,
+        };
+        worker.postMessage(
+            {
+                type: 'validate-slice',
+                request,
+                streamRanges: true,
+                ...(wasmModule instanceof WebAssembly.Module ? {wasmModule} : {}),
+            },
+            [
+                offsets.buffer,
+                compressedSizes.buffer,
+                uncompressedSizes.buffer,
+                compressionMethods.buffer,
+                signatures.buffer,
+                rawFilenamesData.buffer,
+                rawFilenameOffsets.buffer,
+            ],
+        );
+    } catch (_) {
+        finish(null);
+    }
+    return {result, cancel: () => finish(null)};
+}

@@ -44,6 +44,7 @@ const DEFAULT_WRITE_FLUSH_THRESHOLD_BYTES = 16 * 1024 * 1024;
 const LOW_MEMORY_WRITE_FLUSH_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const HIGH_MEMORY_WRITE_FLUSH_THRESHOLD_BYTES = 128 * 1024 * 1024;
 const RAW_BYTES_WRITE_FLUSH_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const WORKER_RAW_BYTES_WRITE_FLUSH_THRESHOLD_BYTES = 1024 * 1024;
 const EAGER_IMPORT_WRITE_START_BYTES = 512 * 1024;
 const SPARSE_IMPORT_WRITE_FLUSH_THRESHOLD_BYTES = 4 * 1024 * 1024;
 const LARGE_IMPORT_WRITE_COALESCE_TARGET_BYTES = 64 * 1024 * 1024;
@@ -2034,12 +2035,19 @@ export class TermContentOpfsStore {
                     this._pendingWriteBytes += chunk.byteLength;
                     this._pendingWriteChunks.push(chunk);
                 }
+                const effectiveFlushThresholdBytes = (
+                    this._importStorageMode === 'raw-bytes' &&
+                    this._expectedImportBytes === null &&
+                    this._firstLegacySyncWriter?.writer instanceof WorkerImportIndexWriter
+                ) ?
+                    Math.min(this._flushThresholdBytes, WORKER_RAW_BYTES_WRITE_FLUSH_THRESHOLD_BYTES) :
+                    this._flushThresholdBytes;
                 if (
                     this._importSessionActive &&
                     (
                         !this._queueImportWritesEnabled ||
                         (!this._importWriteStarted && this._pendingWriteBytes >= EAGER_IMPORT_WRITE_START_BYTES) ||
-                        this._pendingWriteBytes >= this._flushThresholdBytes ||
+                        this._pendingWriteBytes >= effectiveFlushThresholdBytes ||
                         this._pendingWriteChunks.length >= this._writeCoalesceMaxChunks
                     )
                 ) {

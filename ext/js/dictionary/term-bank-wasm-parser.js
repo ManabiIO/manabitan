@@ -102,6 +102,8 @@ const LAZY_PARALLEL_SOURCE_TARGET_GROUP_BYTES = 24 * 1024 * 1024;
 const LARGE_PRECOMPRESSED_MIN_SOURCE_BYTES = 1024 * 1024 * 1024;
 const LARGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 12 * 1024 * 1024;
 const HUGE_PRECOMPRESSED_MIN_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
+// Keep huge archives (e.g. VNDB, 665 banks) near 24 MiB/group (~40k rows, <= 62.5k unique keys):
+// 5+ banks (~31.5 MiB) cross the 0xffff unique-key cliff and trigger segmentedLookup (+30% .mbti chunks).
 const HUGE_PRECOMPRESSED_TARGET_GROUP_BYTES = 36 * 1024 * 1024;
 const PARALLEL_WORKER_READY_TIMEOUT_MS = 60_000;
 const PARALLEL_WORKER_PARSE_TIMEOUT_MS = 300_000;
@@ -4262,7 +4264,13 @@ class ParallelTermBankPipelineRun {
             experimentalNativeEscapedKeys: cloneableOptions.experimentalNativeEscapedKeys === true || largeProjectedImport,
             experimentalFusedSingleBank: allowFusedSingleBank,
             compactStorageTarget: cloneableOptions.compactStorageTarget ?? (totalBytes <= 256 * 1024 * 1024 && cloneableOptions.mediaHintFastScan !== true),
-            balancedStorageTarget: cloneableOptions.balancedStorageTarget ?? (totalBytes > 256 * 1024 * 1024 && totalBytes <= 1536 * 1024 * 1024 && cloneableOptions.mediaHintFastScan !== true),
+            balancedStorageTarget: cloneableOptions.balancedStorageTarget ?? (
+                totalBytes <= 1536 * 1024 * 1024 &&
+                (
+                    totalBytes > 256 * 1024 * 1024 ||
+                    (cloneableOptions.mediaHintFastScan === true && totalBytes >= 64 * 1024 * 1024)
+                )
+            ),
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
         /** @type {Record<string, unknown>} */

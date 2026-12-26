@@ -12500,9 +12500,9 @@ this._readTermContentSignature(
             /** @type {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} */
             let precompressedRecordFieldsBySegment = null;
             let recordAppended = false;
+            /** @type {Awaited<ReturnType<import('./term-content-block-store.js').TermContentBlockImportSession['appendPrecompressedBlocks']>>} */
+            let precompressedBlockStorage = null;
             if (pendingContentCount > 0) {
-                /** @type {Awaited<ReturnType<import('./term-content-block-store.js').TermContentBlockImportSession['appendPrecompressedBlocks']>>} */
-                let precompressedBlockStorage = null;
                 if (typeof chunk.precompressedTermContent === 'object' && chunk.precompressedTermContent !== null) {
                     if (
                         groupLocalContentDedup &&
@@ -12741,7 +12741,15 @@ this._readTermContentSignature(
                             ) ?
                                 chunk.contentUniqueIndexList :
                                 null;
-                            if (this._termContentBlockImportSession.needsInlineBlockOffsetAliasing(earlyTargetOffsets, earlyTargetDictNames, earlyActiveIndexes)) {
+                            const earlyIsBoundedInlineColumnar = (
+                                precompressedBlockStorage !== null &&
+                                precompressedBlockStorage.inlineBlockOffsetsUsed === true &&
+                                precompressedBlockStorage.columnarBlocks === true &&
+                                precompressedBlockStorage.blockCount <= 4095 &&
+                                groupLocalContentDedup &&
+                                earlyTargetOffsets === precompressedBlockStorage.contentOffsets
+                            );
+                            if (!earlyIsBoundedInlineColumnar && this._termContentBlockImportSession.needsInlineBlockOffsetAliasing(earlyTargetOffsets, earlyTargetDictNames, earlyActiveIndexes)) {
                                 // Ensure all in-flight early block writes (including this chunk's)
                                 // finish and register their 16-byte headers before aliasing.
                                 if (this._pendingEarlyTermContentCompletions.length > 0) {
@@ -12940,7 +12948,15 @@ this._readTermContentSignature(
                     ) ?
                         chunk.contentUniqueIndexList :
                         null;
-                    if (this._termContentBlockImportSession.needsInlineBlockOffsetAliasing(targetOffsets, targetDictNames, activeIndexes)) {
+                    const isBoundedInlineColumnar = (
+                        precompressedBlockStorage !== null &&
+                        precompressedBlockStorage.inlineBlockOffsetsUsed === true &&
+                        precompressedBlockStorage.columnarBlocks === true &&
+                        precompressedBlockStorage.blockCount <= 4095 &&
+                        groupLocalContentDedup &&
+                        targetOffsets === precompressedBlockStorage.contentOffsets
+                    );
+                    if (!isBoundedInlineColumnar && this._termContentBlockImportSession.needsInlineBlockOffsetAliasing(targetOffsets, targetDictNames, activeIndexes)) {
                         if (this._pendingEarlyTermContentCompletions.length > 0) {
                             await this._drainPendingEarlyTermContentCompletions({
                                 throwOnError: true,
@@ -12975,6 +12991,18 @@ this._readTermContentSignature(
                     }
                 }
                 importMetrics.contentAppendMs += safePerformance.now() - tContentAppendStart;
+                const boundedInlineColumnarForRecord = (
+                    aliasedOffsets === null &&
+                    precompressedBlockStorage !== null &&
+                    precompressedBlockStorage.inlineBlockOffsetsUsed === true &&
+                    precompressedBlockStorage.columnarBlocks === true &&
+                    precompressedBlockStorage.blockCount <= 4095 &&
+                    groupLocalContentDedup &&
+                    useResolvedContentReferences &&
+                    contentDedupPlan !== null &&
+                    contentDedupPlan.resolvedOffsets === precompressedBlockStorage.contentOffsets &&
+                    contentDedupPlan.resolvedLengths === precompressedBlockStorage.contentLengths
+                );
                 const recordChunk = this._createResolvedArtifactTermRecordChunk(
                     chunk,
                     preparedLookupIndexes,
@@ -12983,6 +13011,7 @@ this._readTermContentSignature(
                     precompressedRecordFields,
                     aliasedOffsets,
                     precompressedRecordFieldsBySegment,
+                    boundedInlineColumnarForRecord,
                 );
                 await this._appendResolvedArtifactTermRecords(
                     recordChunk,
@@ -14824,6 +14853,7 @@ null :
      * @param {import('./term-record-packed-fields.js').PrecompressedPackedRecordFields|null} [precompressedRecordFields=null]
      * @param {Float64Array|null} [overrideOffsets=null]
      * @param {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} [precompressedRecordFieldsBySegment=null]
+     * @param {boolean} [boundedInlineColumnar=false]
      * @returns {ArtifactTermRecordChunk}
      */
     _createResolvedArtifactTermRecordChunk(
@@ -14834,6 +14864,7 @@ null :
         precompressedRecordFields = null,
         overrideOffsets = null,
         precompressedRecordFieldsBySegment = null,
+        boundedInlineColumnar = false,
     ) {
         if (
             useResolvedContentReferences &&
@@ -14848,6 +14879,7 @@ null :
                 preparedLookupIndexes,
                 precompressedRecordFields,
                 precompressedRecordFieldsBySegment,
+                boundedInlineColumnar,
             );
         }
         return preparedLookupIndexes === null ? chunk : {...chunk, preparedLookupIndexes};
