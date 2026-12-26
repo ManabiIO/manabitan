@@ -12,8 +12,12 @@ import {describe, expect, test} from 'vitest';
 import {buildTermLookupFilterFromBase, buildTermLookupLeadByteMask, termLookupFilterMayContain, termLookupLeadByteMaskMayContain} from '../ext/js/dictionary/term-lookup-route.js';
 import {compressTermContentZstd, decompressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
+import {createNativeExactBaseQuerier} from '../ext/js/dictionary/term-lookup-native-validation.js';
 import {
     V9_FLAG_DELTA_SEQUENCE_KEYS,
+    V9_FLAG_OMIT_DERIVED,
+    V9_FLAG_ZSTD_BASE_COLUMNS,
+    V9_FLAG_ZSTD_KEYS,
     appendExactRowMatches,
     encodePersistedTermLookupIndexFromPreinternedPlan,
     copyTermLookupWriterPayload,
@@ -1582,6 +1586,99 @@ describe('compact v9 persisted term lookup index', () => {
 
         expect(() => encodePersistedTermLookupIndexFromValidatedPreinternedPlan(validPlan, [false], new Int32Array([-1]), 1, 0))
             .toThrow(/Invalid term lookup index reading posting count/);
+    });
+
+    test('queries checksummed compact kana keys in native scratch and falls back on native failure', async () => {
+        const {encodeCompactKanaUtf8, registerNativeLookupIndexAccelerators, V9_FLAG_COMPACT_KANA_KEYS} = await import('../ext/js/dictionary/term-lookup-index.js');
+        const zstdModule = await WebAssembly.compile(await readFile(new URL('../ext/lib/zstd.wasm', import.meta.url)));
+        await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(0)}, {prewarmWorkers: false});
+        const validator = await readFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(validator);
+        const queryBaseExact = createNativeExactBaseQuerier(instance);
+        if (queryBaseExact === null) { throw new Error('Expected native exact querier'); }
+
+        const keyTexts = ['日本', 'にほん', 'る之🐋なまむぎなまごめなまたまご'.repeat(3)];
+        const canonicalKeys = bytes(keyTexts.join(''));
+        const compactKeys = encodeCompactKanaUtf8(canonicalKeys);
+        if (compactKeys === null) { throw new Error('Expected compact kana keys'); }
+        const rowCount = 512;
+        const rawColumns = new Uint8Array(4 + rowCount * 4 + 4);
+        rawColumns.set(keyTexts.map((key) => bytes(key).byteLength));
+        new Uint16Array(rawColumns.buffer, 4, rowCount).set([0, 1, 1]);
+        const readings = new Uint16Array(rawColumns.buffer, 4 + rowCount * 2, rowCount);
+        readings.fill(0xffff);
+        readings[0] = 1;
+        new DataView(rawColumns.buffer).setInt32(rawColumns.byteLength - 4, 42, true);
+        const storedColumns = compressTermContentZstd(rawColumns, null, 1);
+        const makeRetainedPayload = (/** @type {Uint8Array} */ compact) => {
+            const storedKeys = compressTermContentZstd(compact, null, 1);
+            const columnsOffset = 48 + ((storedKeys.byteLength + 3) & ~3);
+            const payload = new Uint8Array(columnsOffset + 4 + ((storedColumns.byteLength + 3) & ~3));
+            // V9 flags 2 and 8 select a uniform sequence and byte-sized key lengths.
+            const flags = 2 | 8 | V9_FLAG_OMIT_DERIVED | V9_FLAG_ZSTD_KEYS | V9_FLAG_ZSTD_BASE_COLUMNS | V9_FLAG_COMPACT_KANA_KEYS;
+            new Uint32Array(payload.buffer).set([
+                0x37494c4d,
+                9,
+                payload.byteLength - 16,
+                0,
+                rowCount,
+                keyTexts.length,
+                canonicalKeys.byteLength,
+                9,
+                1,
+                1,
+                flags,
+                storedKeys.byteLength,
+            ]);
+            payload.set(storedKeys, 48);
+            new DataView(payload.buffer).setUint32(columnsOffset, storedColumns.byteLength, true);
+            payload.set(storedColumns, columnsOffset + 4);
+            rememberNativeTermLookupEncoding(payload, {...nativeProof(payload), derivedHash: 0});
+            const chunk = new Uint8Array(40 + payload.byteLength);
+            const proof = getNativeTermLookupEncoding(payload);
+            if (proof === null) { throw new Error('Expected native writer proof'); }
+            copyTermLookupWriterPayload(chunk, 40, payload, proof);
+            return {chunk, baseHash: proof.baseHash, derivedHash: proof.derivedHash};
+        };
+        const retained = makeRetainedPayload(compactKeys);
+        const lookup = (query = 'にほん', evidence = retained, predecodedZstdKeyBytes = /** @type {Uint8Array|null} */ (null)) => {
+            const queryBytes = bytes(query);
+            return parseChecksummedPersistedTermLookupIndex(evidence.chunk.subarray(40), null, evidence, [
+                {bytes: queryBytes, hash: hashTermLookupKeyBytes(queryBytes)},
+            ], {compactMatchedRowsOnly: true, predecodedZstdKeyBytes});
+        };
+
+        try {
+            let nativeQueries = 0;
+            registerNativeLookupIndexAccelerators({
+                queryBaseExact: (params) => {
+                    expect(params.useCompactKanaKeys).toBe(true);
+                    expect(params.storedKeyBytes).toEqual(compactKeys);
+                    ++nativeQueries;
+                    return queryBaseExact(params);
+                },
+                decodeCompactKana: () => { throw new Error('Unexpected standalone kana decode'); },
+            });
+            const hit = lookup();
+            expect(hit.exactOnlyMatches?.map(({expressionRows, readingRows}) => [expressionRows, readingRows])).toEqual([[[1], [0]]]);
+            expect(hit.exactMatchedRows?.get(0)).toEqual({expressionBytes: bytes('日本'), readingBytes: bytes('にほん'), sequence: 42});
+            expect(lookup('きつね').exactOnlyMatches).toEqual([]);
+            // The compact byte for か (0x8b) occurs inside る, 之 and 🐋.
+            expect(lookup('か').exactOnlyMatches).toEqual([]);
+            expect(nativeQueries).toBe(1);
+            expect(lookup('にほん', retained, compactKeys).exactOnlyMatches).toEqual(hit.exactOnlyMatches);
+            expect(nativeQueries).toBe(2);
+
+            registerNativeLookupIndexAccelerators({queryBaseExact: () => null});
+            expect(lookup().exactOnlyMatches).toEqual(hit.exactOnlyMatches);
+
+            registerNativeLookupIndexAccelerators({queryBaseExact});
+            const malformed = new Uint8Array(compactKeys);
+            malformed[malformed.byteLength - 1] = 0xf8;
+            expect(() => lookup('にほん', makeRetainedPayload(malformed))).toThrow('Invalid Zstd lookup key block');
+        } finally {
+            registerNativeLookupIndexAccelerators(null);
+        }
     });
 
     test('round-trips V9_FLAG_COMPACT_KANA_KEYS via decodeCompactKanaLookupKeys and native querySortedFcBucketExact', async () => {

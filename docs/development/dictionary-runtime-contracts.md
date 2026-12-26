@@ -10,9 +10,14 @@ physical storage names are not publication identities.
 Durable `dictionaryStorageHealth` rows bind to that generation. A replacement
 moves the old title to its recovery title and the staging title to the final title
 in one metadata transaction, including health and auxiliary rows. Runtime mappings
-publish after commit; old physical storage cleanup is best effort. Existing record
-formats do not change. Legacy unbound health can apply only to legacy summaries,
-not summaries with a new publication identity.
+publish after commit. Cleanup of old physical storage is best effort. Legacy
+unbound health applies only to legacy summaries.
+
+New imports can store delta-coded inline block runs inside compressed MRF6
+records. Readers restore the original run offsets before validating MRF5 fields.
+Existing dictionaries remain readable without migration. If you downgrade to a
+build that predates the delta flag, you may need to reimport dictionaries written
+with that flag.
 
 A recovered rollback whose journal cannot yet be removed remains a mutation
 barrier. Reads stay available, but dictionary deletion, title replacement and

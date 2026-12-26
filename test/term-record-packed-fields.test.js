@@ -16,12 +16,13 @@
  */
 
 import {readFile} from 'node:fs/promises';
-import {beforeAll, expect, test} from 'vitest';
+import {beforeAll, expect, test, vi} from 'vitest';
 import {buildTermLookupFilter, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js';
 import {decodeLz4LookupKeys} from '../ext/js/dictionary/term-lookup-index.js';
 import {createNativePackedLz4RecordFieldsValidator} from '../ext/js/dictionary/term-lookup-native-validation.js';
 import {encodePrecompressedPackedRecordFieldsNative, packPrecompressedContentSpansNative} from '../ext/js/dictionary/term-bank-wasm-parser.js';
-import {encodePrecompressedPackedRecordFields} from '../ext/js/dictionary/term-record-packed-fields.js';
+import {compressPackedRecordFields, encodePrecompressedPackedRecordFields, restorePackedRecordFieldDeltas} from '../ext/js/dictionary/term-record-packed-fields.js';
+import * as zstd from '../ext/js/dictionary/zstd-term-content.js';
 import {initializeTermContentZstd, decompressTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 
 const parserWasmAsset = new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url);
@@ -342,4 +343,60 @@ test('encodePrecompressedPackedRecordFieldsNative matches JS encoder bit-for-bit
     expect((header.getUint32(16, true) & 16) === 0).toBe(true); // mutually exclusive with U8_LENGTHS
     expect((header.getUint32(16, true) & 32) !== 0).toBe(true); // MRF5_FLAG_INLINE_BLOCK_RUNS
     expect(header.getUint32(24, true)).toBe(2); // two 600-row inline runs (lifted > 256 cap)
+});
+
+test('MRF6 delta runs preserve backward references, block transitions and score columns in both encoders', () => {
+    const rowCount = 4096;
+    const uniqueCount = 3072;
+    // Each group advances three entries, then points into the previous group.
+    const uniqueIndexList = Uint32Array.from({length: rowCount}, (_, i) => {
+        const base = Math.floor(i / 4) * 3;
+        return i % 4 === 3 ? Math.max(0, base - 1) : base + i % 4;
+    });
+    const params = {
+        rowCount,
+        uniqueIndexList,
+        uniqueLengths: new Uint32Array(uniqueCount).fill(1),
+        blockStartIndexes: new Uint32Array([0, 1536, uniqueCount]),
+        blockUncompressedLengths: new Uint32Array([16384, 16384]),
+        scoreList: Int32Array.from({length: rowCount}, (_, i) => i % 3),
+        inlineBlockOffsets: true,
+    };
+    wasm.wasm_reset_heap();
+    const encoded = encodePrecompressedPackedRecordFields(params);
+    expect(encodePrecompressedPackedRecordFieldsNative(wasm, params)).toEqual(encoded);
+    if (encoded?.format !== 6) { throw new Error('Expected a compressed MRF6 frame'); }
+    const frame = new Uint32Array(encoded.bytes.buffer, encoded.bytes.byteOffset, 5);
+    const raw = decompressTermContentZstd(encoded.bytes.subarray(20, 20 + frame[4]), null, {maxOutputSize: frame[2]});
+    const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
+    expect(words[4] & 128).toBe(128);
+    const runs = 7 + words[2];
+    expect([...raw.subarray(runs * 4, runs * 4 + 4)]).toEqual([0, 3, 0, 4]);
+    expect(raw[runs * 4 + words[6] * 4]).toBe(5); // Three sequential entries.
+    expect(() => restorePackedRecordFieldDeltas(raw.subarray(0, (runs + 2) * 4))).toThrow(/delta runs/u);
+    restorePackedRecordFieldDeltas(raw);
+    expect(words[4] & 128).toBe(0);
+    const canonical = new Uint8Array(raw);
+    restorePackedRecordFieldDeltas(raw);
+    expect(raw).toEqual(canonical);
+    const scoreStart = (runs + 2 * words[6]) * 4;
+    let row = 0;
+    for (let i = 0; i < words[6]; ++i) {
+        const start = words[runs + i * 2];
+        const run = words[runs + i * 2 + 1];
+        for (let k = 0; k <= (run & 0x7fffffff); ++k, ++row) {
+            const u = uniqueIndexList[row];
+            expect(start + (run >>> 31) * k).toBe(u < 1536 ? u : (1 << 20) + u - 1536);
+            expect(words[7 + raw[scoreStart + row]]).toBe(params.scoreList[row]);
+        }
+    }
+    expect(row).toBe(rowCount);
+    expect(encoded.bytes.byteLength).toBeLessThan(zstd.compressTermContentZstd(canonical, null, 4).byteLength);
+    const compressor = vi.spyOn(zstd, 'compressTermContentZstd').mockImplementationOnce(() => { throw new Error('codec failure'); });
+    try {
+        expect(compressPackedRecordFields(raw, rowCount, 4)).toBeNull();
+        expect(raw).toEqual(canonical);
+    } finally {
+        compressor.mockRestore();
+    }
 });
