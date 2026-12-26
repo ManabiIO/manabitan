@@ -47,7 +47,7 @@ const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 7;
+const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 6;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 256 * 1024;
 const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
@@ -527,7 +527,7 @@ async function initialize(data) {
         const optionalZstdInit = ensureZstdInitialized(data.zstdModule, data.zstdDictionary, false);
         await Promise.all([initialization, optionalZstdInit]);
         try {
-            // Warm hot WASM parse, columnar packing, and Zstd L1/L5 paths during
+            // Warm hot WASM parse, columnar packing, and Zstd L1/L5/L6 paths during
             // idle settle so Wave 1 does not run cold under V8 Liftoff.
             const warmupJson = new TextEncoder().encode(
                 '[["日本","にほん","n","",100,["Japan"],1,""],' +
@@ -540,9 +540,8 @@ async function initialize(data) {
                 prepareLookupIndexes: true,
             });
             compressTermContentZstd(warmupJson, null, 1);
-            compressTermContentZstd(warmupJson, null, 3);
+            compressTermContentZstd(warmupJson, null, 5);
             compressTermContentZstd(warmupJson, null, 6);
-            compressTermContentZstd(warmupJson, null, 7);
         } catch (_) {
             // Best-effort warmup; real imports report errors normally.
         }
