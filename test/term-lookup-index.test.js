@@ -9,7 +9,7 @@
 
 import {readFile} from 'node:fs/promises';
 import {describe, expect, test} from 'vitest';
-import {buildTermLookupFilterFromBase, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js';
+import {buildTermLookupFilterFromBase, buildTermLookupLeadByteMask, termLookupFilterMayContain, termLookupLeadByteMaskMayContain} from '../ext/js/dictionary/term-lookup-route.js';
 import {compressTermContentZstd, decompressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
@@ -1704,5 +1704,34 @@ describe('compact v9 persisted term lookup index', () => {
         } finally {
             registerNativeLookupIndexAccelerators(null);
         }
+    });
+
+    test('buildTermLookupLeadByteMask filters ASCII vs UTF-8 kana lead bytes and handles empty inputs', () => {
+        const enc = new TextEncoder();
+        const items = ['alpha', 'Beta', '123', ''].map((s) => enc.encode(s));
+        let total = 0;
+        const offsets = new Uint32Array(items.length);
+        const lengths = new Uint16Array(items.length);
+        for (let i = 0; i < items.length; ++i) {
+            offsets[i] = total;
+            lengths[i] = items[i].byteLength;
+            total += items[i].byteLength;
+        }
+        const buf = new Uint8Array(total);
+        for (let i = 0; i < items.length; ++i) {
+            buf.set(items[i], offsets[i]);
+        }
+        const mask = buildTermLookupLeadByteMask(buf, offsets, lengths);
+        expect(mask).not.toBeNull();
+        if (mask === null) { return; }
+        expect(termLookupLeadByteMaskMayContain(mask, enc.encode('apple'))).toBe(true);
+        expect(termLookupLeadByteMaskMayContain(mask, enc.encode('Big'))).toBe(true);
+        expect(termLookupLeadByteMaskMayContain(mask, enc.encode('1st'))).toBe(true);
+        expect(termLookupLeadByteMaskMayContain(mask, enc.encode('zebra'))).toBe(false);
+        expect(termLookupLeadByteMaskMayContain(mask, enc.encode('にほん'))).toBe(false);
+        expect(termLookupLeadByteMaskMayContain(mask, enc.encode('日本'))).toBe(false);
+        expect(termLookupLeadByteMaskMayContain(mask, new Uint8Array(0))).toBe(false);
+        expect(buildTermLookupLeadByteMask(new Uint8Array(0), new Uint32Array(0), new Uint16Array(0))).toBeNull();
+        expect(buildTermLookupLeadByteMask(new Uint8Array(0), new Uint32Array([0]), new Uint16Array([0]))).toBeNull();
     });
 });

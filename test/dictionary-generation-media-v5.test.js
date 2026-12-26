@@ -224,6 +224,30 @@ describe('Generation media v5 block template compaction', () => {
                 expect(new Uint8Array(/** @type {{content: ArrayBuffer}} */ (got).content)).toEqual(originals[i]);
             }
 
+            // restrictGenerationMediaIndex returns the original index by reference
+            // when all occupied slots are kept even with sparse holes (count < slotCount).
+            const holeyPaths = ['img/cc1.webp', 'img/cc2.webp', 'img/cc3.webp', 'img/cc5.webp'];
+            const holeyWriter = createGenerationMediaV5IndexWriter(holeyPaths.length, (i) => holeyPaths[i]);
+            expect(holeyWriter).not.toBeNull();
+            if (holeyWriter !== null) {
+                let off = 0;
+                for (let i = 0; i < holeyPaths.length; ++i) {
+                    const raw = Uint8Array.from([i + 1, i + 2, i + 3, i + 4]);
+                    expect(holeyWriter.write(i, holeyPaths[i], off, raw.byteLength, raw.byteLength, 0, computeGenerationMediaCrc(raw), 0)).toBe(true);
+                    off += raw.byteLength;
+                }
+                const holeyPlan = holeyWriter.finish(off);
+                expect(holeyPlan).not.toBeNull();
+                if (holeyPlan !== null) {
+                    expect(holeyPlan.descriptor.count).toBe(4);
+                    expect(holeyPlan.descriptor.slotCount).toBe(5);
+                    const keptAll = restrictGenerationMediaIndex(holeyPlan, holeyPaths);
+                    expect(keptAll).not.toBeNull();
+                    expect(keptAll?.index).toBe(holeyPlan.index);
+                    expect(keptAll?.descriptor.count).toBe(4);
+                }
+            }
+
             // restrictGenerationMediaIndex drops excluded slots while keeping remaining v5 readback intact.
             const keptPaths = [paths[0], paths[5], paths[10]];
             const restricted = restrictGenerationMediaIndex(plan, keptPaths);

@@ -1927,6 +1927,8 @@ export class DictionaryImporter {
         let sourcePackedMediaEarlyPayload = false;
         /** @type {Promise<import('dictionary-database').Tag[]>|null} */
         let prefetchedTagBank = null;
+        /** @type {Promise<string>|null} */
+        let prefetchedStyles = null;
         const convertTag = this._convertTagBankEntry.bind(this);
         const firstTagBank = tagFiles[0];
         const discardStagedSourceMedia = async () => {
@@ -2033,6 +2035,23 @@ export class DictionaryImporter {
             }
             if (startParallelTermBankPrestart !== null) {
                 startParallelTermBankPrestart();
+            }
+            if (compressedImportRunPlan !== null && !earlyPrunesArchive && fileMap.has('styles.css')) {
+                const stylesFile = fileMap.get('styles.css');
+                if (typeof stylesFile !== 'undefined') {
+                    const stylesMetadata = /** @type {{uncompressedSize?: unknown, compressedSize?: unknown}} */ (/** @type {unknown} */ (stylesFile));
+                    const uncompressedSize = stylesMetadata.uncompressedSize;
+                    const compressedSize = stylesMetadata.compressedSize;
+                    if (
+                        typeof uncompressedSize === 'number' && Number.isSafeInteger(uncompressedSize) &&
+                        uncompressedSize >= 0 && uncompressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES &&
+                        typeof compressedSize === 'number' && Number.isSafeInteger(compressedSize) &&
+                        compressedSize >= 0 && compressedSize <= INLINE_TEXT_ENTRY_MAX_BYTES
+                    ) {
+                        prefetchedStyles = this._getData(stylesFile, new TextWriter());
+                        void prefetchedStyles.catch(() => {});
+                    }
+                }
             }
             if (parallelTermBankPrestarted) {
                 await flushPrestartedParallelTermBankDispatch(compressedImportRunPlan?.loaders ?? null);
@@ -3367,17 +3386,27 @@ export class DictionaryImporter {
                         totalDeferredMediaCount >= (prepared.plan.descriptor.version === 3 ? MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT : MIN_SOURCE_ZIP_IMAGE_COUNT)
                     ) {
                         const hasProjectedChunks = deferredProjectedMediaChunks.length > 0;
-                        const deferredPaths = (function *iterateDeferredPaths() {
+                        /** @type {string[]} */
+                        let deferredPaths;
+                        if (deferredNoMetadataMediaRequirements.length === 0 && deferredProjectedMediaChunks.length === 1) {
+                            deferredPaths = deferredProjectedMediaChunks[0].paths;
+                        } else {
+                            let totalLen = deferredNoMetadataMediaRequirements.length;
+                            for (let chunkIndex = 0; chunkIndex < deferredProjectedMediaChunks.length; ++chunkIndex) {
+                                totalLen += deferredProjectedMediaChunks[chunkIndex].paths.length;
+                            }
+                            deferredPaths = /** @type {string[]} */ (Array.from({length: totalLen}));
+                            let out = 0;
                             for (let i = 0; i < deferredNoMetadataMediaRequirements.length; ++i) {
-                                yield deferredNoMetadataMediaRequirements[i].source.path;
+                                deferredPaths[out++] = deferredNoMetadataMediaRequirements[i].source.path;
                             }
                             for (let chunkIndex = 0; chunkIndex < deferredProjectedMediaChunks.length; ++chunkIndex) {
                                 const {paths} = deferredProjectedMediaChunks[chunkIndex];
                                 for (let i = 0; i < paths.length; ++i) {
-                                    yield paths[i];
+                                    deferredPaths[out++] = paths[i];
                                 }
                             }
-                        })();
+                        }
                         const plan = restrictGenerationMediaIndex(prepared.plan, deferredPaths, hasProjectedChunks);
                         if (plan !== null) {
                             packedCandidate = {...prepared, plan};
@@ -3812,6 +3841,12 @@ export class DictionaryImporter {
                 if (cssErrors.length > 0) {
                     throw cssErrors[0];
                 }
+            } else if (prefetchedStyles !== null) {
+                styles = await prefetchedStyles;
+                const cssErrors = this._validateCss(styles);
+                if (cssErrors.length > 0) {
+                    throw cssErrors[0];
+                }
             } else {
                 const stylesFile = fileMap.get(stylesFileName);
                 if (typeof stylesFile !== 'undefined') {
@@ -3858,6 +3893,7 @@ export class DictionaryImporter {
             // direct reads before waiting for prefetch or closing the archive.
             await this._directZipReads?.dispose();
             await prefetchedTagBank?.catch(() => {});
+            await prefetchedStyles?.catch(() => {});
             await mediaPrefetch;
             rawZipPayloadReader?.dispose();
             if (this._activeRawZipPayloadReader === rawZipPayloadReader) {

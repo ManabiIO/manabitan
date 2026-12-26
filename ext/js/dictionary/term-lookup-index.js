@@ -1215,7 +1215,7 @@ export function hasPersistedTermLookupWriterProof(bytes, chunk, baseHash, derive
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null] Optional exact query set for single-use exact lookup views.
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null, sortedFcBucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1333,7 +1333,7 @@ function undoV9BaseColumnDeltas(expressionKeys, readingKeys, sequenceRowKeys, se
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {boolean} [hasNativeWriterProof=false]
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null]
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null, sortedFcBucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1538,6 +1538,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             sliceBaseColumns,
             predecodedBaseColumns,
             predecodedBuckets: exactOptions?.predecodedSortedFcBuckets ?? null,
+            bucketMatchCache: exactOptions?.sortedFcBucketMatchCache ?? null,
         });
         return createExactOnlyPersistedTermLookupIndex({
             noReadings,
@@ -1560,7 +1561,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             useZstdBaseColumns &&
             !useLz4Keys &&
             hasNativeWriterProof &&
-            exactQueryKeys.length <= 8 &&
+            exactQueryKeys.length <= 64 &&
             !anyExactQueryKeyBytesPresent(nativeKeyBytes, exactQueryKeys)
         ) {
             return createExactOnlyPersistedTermLookupIndex({
@@ -4684,9 +4685,10 @@ function parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength) {
  * @param {Uint8Array} bytes
  * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
  * @param {Map<number, Uint8Array|DecodedSortedFcBucket>} predecodedBuckets
+ * @param {Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null} [bucketMatchCache=null]
  * @returns {boolean}
  */
-export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predecodedBuckets) {
+export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predecodedBuckets, bucketMatchCache = null) {
     if (
         exactQueryKeys.length === 0 ||
         bytes.byteLength < CONTAINER_HEADER_BYTES + BASE_HEADER_BYTES ||
@@ -4732,7 +4734,7 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
         return true;
     }
     const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
-    /** @type {Map<number, Uint8Array[]>} */
+    /** @type {Map<number, Array<{qIdx: number, qBytes: Uint8Array}>>} */
     const bucketQueries = new Map();
     for (let q = 0; q < exactQueryKeys.length; ++q) {
         const rawBytes = exactQueryKeys[q].bytes;
@@ -4746,7 +4748,7 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
             list = [];
             bucketQueries.set(b, list);
         }
-        list.push(qBytes);
+        list.push({qIdx: q, qBytes});
     }
     for (const [b, qList] of bucketQueries) {
         const cached = predecodedBuckets.get(b);
@@ -4754,13 +4756,16 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
         if (cached instanceof Uint8Array && typeof nativeLookupAccelerators?.querySortedFcBucketExact === 'function') {
             const rawLen = container.bucketRawLengths[b];
             if (cached.byteLength === rawLen) {
-                const sorted = [...qList].sort((a, c) => compareByteRanges(a, 0, a.byteLength, c, 0, c.byteLength));
+                const sorted = [...qList].sort((a, c) => compareByteRanges(a.qBytes, 0, a.qBytes.byteLength, c.qBytes, 0, c.qBytes.byteLength));
                 /** @type {Uint8Array[]} */
                 const deduped = [];
+                /** @type {number[]} */
+                const itemToUnique = new Array(sorted.length);
                 for (let i = 0; i < sorted.length; ++i) {
-                    if (i === 0 || compareByteRanges(sorted[i - 1], 0, sorted[i - 1].byteLength, sorted[i], 0, sorted[i].byteLength) !== 0) {
-                        deduped.push(sorted[i]);
+                    if (i === 0 || compareByteRanges(sorted[i - 1].qBytes, 0, sorted[i - 1].qBytes.byteLength, sorted[i].qBytes, 0, sorted[i].qBytes.byteLength) !== 0) {
+                        deduped.push(sorted[i].qBytes);
                     }
+                    itemToUnique[i] = deduped.length - 1;
                 }
                 const expectedFkStart = container.bucketFirstKeyByteOffsets[b];
                 const expectedFkEnd = container.bucketFirstKeyByteOffsets[b + 1];
@@ -4777,6 +4782,17 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
                     skipValidation: true,
                 });
                 if (streamed !== null) {
+                    if (bucketMatchCache !== null) {
+                        /** @type {Array<{qIdx: number, localId: number}>} */
+                        const matches = [];
+                        for (let i = 0; i < sorted.length; ++i) {
+                            const localId = streamed.localIds[itemToUnique[i]];
+                            if (localId !== 0xffffffff) {
+                                matches.push({qIdx: sorted[i].qIdx, localId});
+                            }
+                        }
+                        bucketMatchCache.set(b, {queryKeysRef: exactQueryKeys, matches});
+                    }
                     if (streamed.matched > 0) { return true; }
                     continue;
                 }
@@ -4795,7 +4811,7 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
             decoded = cached;
         }
         for (let i = 0; i < qList.length; ++i) {
-            if (findKeyInDecodedSortedBucket(decoded.keyBytes, decoded.keyOffsets, qList[i]) >= 0) {
+            if (findKeyInDecodedSortedBucket(decoded.keyBytes, decoded.keyOffsets, qList[i].qBytes) >= 0) {
                 return true;
             }
         }
@@ -5113,6 +5129,7 @@ function findSortedFcBucketForKeyId(bucketFirstKeyIds, bucketCount, keyId) {
  *   sliceBaseColumns: (colsBuf: Uint8Array) => {keyLengths: Uint8Array|Uint16Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceRowKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, uniformSequence: number|null},
  *   predecodedBaseColumns?: Uint8Array|null,
  *   predecodedBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null,
+ *   bucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null,
  * }} params
  * @returns {{
  *   hasMatch: boolean,
@@ -5142,6 +5159,7 @@ function querySortedFcBaseExact({
     sliceBaseColumns,
     predecodedBaseColumns = null,
     predecodedBuckets = null,
+    bucketMatchCache = null,
 }) {
     const container = parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength);
     const maxKeyLen = useU8KeyLengths ? 255 : (U16_NULL - 1);
@@ -5211,6 +5229,25 @@ function querySortedFcBaseExact({
     let maxMatchedKey = -1;
 
     for (const [b, qItems] of queriesByBucket) {
+        if (skipRowValidation && bucketMatchCache !== null) {
+            const cachedMatch = bucketMatchCache.get(b);
+            if (typeof cachedMatch !== 'undefined' && cachedMatch.queryKeysRef === exactQueryKeys) {
+                const firstKeyId = container.bucketFirstKeyIds[b];
+                for (let i = 0; i < cachedMatch.matches.length; ++i) {
+                    const {qIdx, localId} = cachedMatch.matches[i];
+                    const keyId = firstKeyId + localId;
+                    if (!matchedKeyMap.has(keyId)) {
+                        const q = exactQueryKeys[qIdx];
+                        const entry = {bytes: q.bytes, hash: q.hash, expressionRows: [], readingRows: []};
+                        matchedKeyMap.set(keyId, entry);
+                        exactOnlyMatches.push(entry);
+                        if (keyId < minMatchedKey) { minMatchedKey = keyId; }
+                        if (keyId > maxMatchedKey) { maxMatchedKey = keyId; }
+                    }
+                }
+                continue;
+            }
+        }
         const predecoded = predecodedBuckets?.get(b) ?? null;
         if (
             (predecoded === null || predecoded instanceof Uint8Array) &&

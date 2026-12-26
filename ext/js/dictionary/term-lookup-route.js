@@ -87,6 +87,52 @@ export function buildTermLookupFilter(hashes) {
 }
 
 /**
+ * Builds a 32-byte (256-bit) first-UTF8-byte presence mask over the unencoded
+ * lookup keys of a chunk so multi-script query sets (e.g. ja-mode fullwidth and
+ * kana variants on an English dictionary) skip irrelevant Bloom probes and
+ * SORTED_FC buckets entirely.
+ * @param {Uint8Array|undefined} stringsBuffer
+ * @param {Uint32Array|undefined} stringOffsets
+ * @param {Uint16Array|Uint32Array|undefined} stringLengths
+ * @returns {Uint32Array|null}
+ */
+export function buildTermLookupLeadByteMask(stringsBuffer, stringOffsets, stringLengths) {
+    if (
+        !(stringsBuffer instanceof Uint8Array) ||
+        !(stringOffsets instanceof Uint32Array) ||
+        (!(stringLengths instanceof Uint16Array) && !(stringLengths instanceof Uint32Array)) ||
+        stringLengths.length === 0 ||
+        stringOffsets.length < stringLengths.length
+    ) {
+        return null;
+    }
+    const mask = new Uint32Array(8);
+    const totalLen = stringsBuffer.byteLength;
+    let hasAny = false;
+    for (let i = 0; i < stringLengths.length; ++i) {
+        const len = stringLengths[i];
+        if (len === 0) { continue; }
+        const off = stringOffsets[i];
+        if (off >= totalLen) { return null; }
+        const b = stringsBuffer[off];
+        mask[b >>> 5] |= 1 << (b & 31);
+        hasAny = true;
+    }
+    return hasAny ? mask : null;
+}
+
+/**
+ * @param {Uint32Array} mask
+ * @param {Uint8Array} bytes
+ * @returns {boolean}
+ */
+export function termLookupLeadByteMaskMayContain(mask, bytes) {
+    if (bytes.byteLength === 0) { return false; }
+    const b = bytes[0];
+    return (mask[b >>> 5] & (1 << (b & 31))) !== 0;
+}
+
+/**
  * Uses interned key bytes for the chunks whose writer has no parser hashes.
  * Runs on the base section of the just-encoded, owned lookup index.
  * @param {Uint8Array} base
