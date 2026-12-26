@@ -21,7 +21,7 @@ import {Worker} from 'node:worker_threads'
 import {createHash} from 'node:crypto'
 import {crc32, deflateRawSync} from 'node:zlib'
 import {afterAll, beforeAll, describe, expect, test, vi} from 'vitest'
-import {V9_FLAG_COMPACT_KANA_KEYS} from '../ext/js/dictionary/term-lookup-index.js'
+import {V9_FLAG_COMPACT_KANA_KEYS, V9_FLAG_DELTA_PLANES} from '../ext/js/dictionary/term-lookup-index.js'
 import {snapshotTermBankExperiments, getTermBankExperimentMask} from '../ext/js/dictionary/term-bank-experiments.js'
 import {
     consumeLastTermBankWasmParseProfile,
@@ -992,7 +992,7 @@ describe('compression experiment admission', () => {
 })
 
 describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
-    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 3 keys / level 1 cols', async () => {
+    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 3 keys and columns', async () => {
         const wasmBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url))
         const module = await WebAssembly.compile(wasmBytes)
         const instance = await WebAssembly.instantiate(module, {env: {}})
@@ -1060,7 +1060,7 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         ])
 
         // Uniform-sequence SORTED_FC with high shared-prefix ratio compresses
-        // key buckets at Zstd level 3 and delta columns at level 1.
+        // both key buckets and interleaved columns at Zstd level 3.
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
@@ -1105,12 +1105,13 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         expect(preparedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
         expect(seenLevels[0]).toBe(3)
-        expect(seenLevels.at(-1)).toBe(1)
+        expect(seenLevels.at(-1)).toBe(3)
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const v9Flags = dv.getUint32(40, true)
             expect(v9Flags & (128 | 256 | 512)).toBe(128 | 256 | 512)
+            expect(v9Flags & V9_FLAG_DELTA_PLANES).toBe(0)
             const parsed = parseChecksummedPersistedTermLookupIndex(resolvedBytes)
             const decoder = new TextDecoder()
             /**
@@ -1128,7 +1129,7 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
 })
 
 describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
-    test('compactStorageTarget true with non-uniform sequences encodes SORTED_FC level 5 and handles tail keys', async () => {
+    test('compact SORTED_FC uses level 5 keys and level 3 delta planes and handles tail keys', async () => {
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
@@ -1182,11 +1183,12 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
         expect(seenLevels[0]).toBe(5)
-        expect(seenLevels.at(-1)).toBe(5)
+        expect(seenLevels.at(-1)).toBe(3)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const v9Flags = dv.getUint32(40, true)
             expect(v9Flags & (128 | 256 | 512)).toBe(128 | 256 | 512)
+            expect(v9Flags & V9_FLAG_DELTA_PLANES).toBe(V9_FLAG_DELTA_PLANES)
             const parsed = parseChecksummedPersistedTermLookupIndex(resolvedBytes)
             const decoder = new TextDecoder()
             /**
