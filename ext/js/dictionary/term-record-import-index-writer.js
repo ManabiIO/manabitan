@@ -241,6 +241,20 @@ export class SyncImportIndexWriter {
                     // Keep each OPFS request the same size as a coalesced write.
                     await this._writeBytes(first.subarray(sourceOffset, sourceOffset + length), allowYield);
                     sourceOffset += length;
+                } else if (
+                    first.byteLength - sourceOffset < 64 * 1024 &&
+                    sourceIndex + 1 < ownedChunks.length &&
+                    ownedChunks[sourceIndex + 1].byteLength >= Math.min(256 * 1024, this._maxWriteBytes)
+                ) {
+                    // Flush a tiny leading header chunk (e.g. 40-byte .mbti header)
+                    // directly so the following large chunk takes the zero-copy path.
+                    const smallLen = first.byteLength - sourceOffset;
+                    await this._writeBytes(first.subarray(sourceOffset, first.byteLength), allowYield);
+                    ++sourceIndex;
+                    sourceOffset = 0;
+                    completed += smallLen;
+                    if (allowYield && completed < total) { await this._yieldIfNeeded(); }
+                    continue;
                 } else {
                     scratch ??= new Uint8Array(Math.min(this._maxWriteBytes, total));
                     let filled = 0;

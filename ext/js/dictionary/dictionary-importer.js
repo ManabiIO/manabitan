@@ -1549,9 +1549,16 @@ export class DictionaryImporter {
             null;
         const expectedTermRecordImportBytes = this._getExpectedTermRecordImportBytes(totalArtifactTermRows);
         const rawTermBankSourceBytes = useTermArtifactFiles || usePackedTermArtifact ? null : this._getRawTermBankSourceBytes(termFiles);
-        const allowNativeImageProjection = isNativeImageProjectionSourceSizeEligible(rawTermBankSourceBytes);
-        this._prepareExactLookupRoute = (rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES;
         const earlyArchiveHasImageMediaFiles = this._archiveHasImageMediaFiles(fileMap);
+        const allowNativeImageProjection = (
+            isNativeImageProjectionSourceSizeEligible(rawTermBankSourceBytes) ||
+            (
+                earlyArchiveHasImageMediaFiles &&
+                rawTermBankSourceBytes !== null &&
+                fileMap.size >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT
+            )
+        );
+        this._prepareExactLookupRoute = (rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES;
         /** @type {import('dictionary-importer').ImportExperiments & {termContentStorageMode: 'baseline'|'raw-bytes', expectedTermContentImportBytes?: number, expectedTermRecordImportBytes?: number, rawTermBankSourceBytes?: number, artifactFixedPackMinTotalRows: number|null, queueTermContentWrites: boolean, mediaHintFastScan?: boolean}} */
         const importOptimizationOptions = {
             ...snapshotTermBankExperiments(details),

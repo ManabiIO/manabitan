@@ -19,7 +19,8 @@ import assert from 'node:assert/strict';
 import {describe, expect, test, vi} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 import {createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js';
-import {encodePersistedTermLookupIndex, hashTermLookupKeyBytes, parseChecksummedPersistedTermLookupIndex, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
+import {checkPredecodedSortedFcBucketMatch, encodePersistedTermLookupIndex, hashTermLookupKeyBytes, parseChecksummedPersistedTermLookupIndex, rememberNativeTermLookupEncoding, splitPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
+import {SyncImportIndexWriter} from '../ext/js/dictionary/term-record-import-index-writer.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
@@ -8416,5 +8417,29 @@ describe('TermRecordOpfsStore persisted reference-table fields', () => {
                 entryContentDictName: dictName,
             });
         }
+    });
+
+    test('SyncImportIndexWriter flushes tiny 40-byte header separately so large payload writes stay zero-copy', async () => {
+        /** @type {Uint8Array[]} */
+        const writes = [];
+        const writer = new SyncImportIndexWriter({
+            write(view) {
+                writes.push(view);
+                return view.byteLength;
+            },
+            truncate() {},
+            flush() {},
+            close() {},
+        }, false, 16 * 1024 * 1024, 16 * 1024 * 1024);
+        const header = new Uint8Array(40).fill(0x11);
+        const payload = new Uint8Array(512 * 1024).fill(0x22);
+        await writer.writeChunks([header, payload], false);
+        await writer.close();
+        expect(writes).toHaveLength(2);
+        expect(writes[0].byteLength).toBe(40);
+        expect(writes[1].buffer).toBe(payload.buffer);
+        expect(writes[1].byteLength).toBe(payload.byteLength);
+        // Ensure checkPredecodedSortedFcBucketMatch stays exported and conservative on empty/non-v9 inputs.
+        expect(checkPredecodedSortedFcBucketMatch(new Uint8Array(8), [], new Map())).toBe(true);
     });
 });

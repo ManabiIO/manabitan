@@ -2179,6 +2179,14 @@ export class TermContentBlockStore {
                     results[index] = {status: 'corrupt', reason: 'Term content block reference is invalid'};
                     continue;
                 }
+                const cachedHeader = readContext === null ? this._packedBlockHeaderCache.get(decodedWord.headerOffset) : void 0;
+                if (cachedHeader instanceof Uint8Array) {
+                    const cachedReference = decodeRawTermContentPackedBlockHeader(cachedHeader, decodedWord.entryOffset, contentLength);
+                    if (cachedReference !== null && cachedReference.entryLength === contentLength) {
+                        addGroupEntry(index, request, compressionDictName, cachedReference);
+                        continue;
+                    }
+                }
                 if (!uniqueHeaderIndexByOffset.has(decodedWord.headerOffset)) {
                     uniqueHeaderIndexByOffset.set(decodedWord.headerOffset, uniqueHeaderSlices.length);
                     uniqueHeaderSlices.push({offset: decodedWord.headerOffset, length: RAW_TERM_CONTENT_PACKED_BLOCK_HEADER_BYTES});
@@ -2352,7 +2360,7 @@ export class TermContentBlockStore {
                     if (
                         hasParallelDecode &&
                         decodeRequests.length >= 2 &&
-                        totalUncompressedBytes >= 2 * 1024 * 1024
+                        totalUncompressedBytes >= 256 * 1024
                     ) {
                         decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
                         if (generation !== this._cacheGeneration) {

@@ -13,6 +13,11 @@ import {describe, expect, test} from 'vitest';
 
 import createZstdModule from '../dev/lib/zstd-simd-module.js';
 import {hashTermEntryContentBytesPair} from '../ext/js/dictionary/term-entry-content-hash.js';
+import {
+    ZSTD_JMDICT_DECODER_WARMUP_FRAME,
+    decompressTermContentZstd,
+    initializeTermContentZstd,
+} from '../ext/js/dictionary/zstd-term-content.js';
 
 describe('zstd native block envelope', () => {
     test('matches the portable XXH32 integrity hash across boundary lengths', async () => {
@@ -38,5 +43,14 @@ describe('zstd native block envelope', () => {
                 module._free(pointer);
             }
         }
+    });
+
+    test('round-trips ZSTD_JMDICT_DECODER_WARMUP_FRAME with jmdict dictionary', async () => {
+        const wasmBytes = await fs.readFile(new URL('../ext/lib/zstd.wasm', import.meta.url));
+        const dictBytes = new Uint8Array(await fs.readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)));
+        const compiled = await WebAssembly.compile(wasmBytes);
+        await initializeTermContentZstd({module: compiled, dictionary: dictBytes}, {prewarmWorkers: false});
+        const decoded = decompressTermContentZstd(ZSTD_JMDICT_DECODER_WARMUP_FRAME, 'jmdict', {maxOutputSize: 4096});
+        expect(new TextDecoder().decode(decoded)).toBe('["日本","にほん",{"type":"structured-content","content":"Japan"}]');
     });
 });
