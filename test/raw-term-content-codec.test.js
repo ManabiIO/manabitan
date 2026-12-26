@@ -238,7 +238,7 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x1f]), 0, 3, decoder)).toBeNull();
-        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x43]), 0, 3, decoder)).toBeNull();
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x4a]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x7f]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x1f]), 0, 2, decoder)).toBeNull();

@@ -25,13 +25,15 @@ let moduleInstance = null;
 let initialization = null;
 /** @type {WebAssembly.Module|null} */
 let compiledModule = null;
-/** @type {Map<number, {source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, envelopeHashes: number, prepared: object|null, configuredFastLevel: number}>} */
+/** @typedef {{source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, envelopeHashes: number, prepared: object|null, configuredFastLevel: number, primaryLevelKey: number, levelContexts: Map<number, {cctx: number, configuredFastLevel: number}>}} ContextBuffers */
+/** @type {Map<number, ContextBuffers>} */
 const contextBuffers = new Map();
 /** @type {Array<{dictionary: Uint8Array, byteLength: number, level: number, pointer: number}>} */
 const cdictCache = [];
 /** @type {Array<{dictionary: Uint8Array, byteLength: number, pointer: number}>} */
 const ddictCache = [];
 const MAX_CACHED_DICTS = 8;
+const MAX_SECONDARY_LEVEL_CCTXS = 3;
 const MIN_CACHED_DICT_BYTES = 1024;
 const MAX_RETAINED_DECODE_BUFFER_BYTES = 4 * 1024 * 1024;
 const TERM_CONTENT_BLOCK_ENVELOPE_BYTES = 12;
@@ -229,7 +231,7 @@ function getOrCreateDDict(module, dictionary) {
  */
 function configureFastDictlessContext(module, context, buffers, level, sourceBytes = 0) {
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
-    const disableRowMatchFinder = level === 5 || level === 6;
+    const disableRowMatchFinder = level === 6;
     if (
         (level > -1 && !capLargeLevel1 && !disableRowMatchFinder) ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
@@ -261,18 +263,65 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
 }
 
 /**
+ * @param {import('./zstd-simd-module.js').ZstdModule} module
+ * @param {number} primaryContext
+ * @param {ContextBuffers} buffers
+ * @param {number} level
+ * @param {number} sourceBytes
+ * @returns {{cctx: number, state: {configuredFastLevel: number}, useFastCompress2: boolean}}
+ */
+function resolveDictlessCompressTarget(module, primaryContext, buffers, level, sourceBytes) {
+    const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
+    const disableRowMatchFinder = level === 6;
+    let fastKey = 0;
+    if (disableRowMatchFinder) {
+        fastKey = 2000 + level;
+    } else if (capLargeLevel1) {
+        fastKey = 1001;
+    } else if (level <= -1) {
+        fastKey = level;
+    }
+    const cacheKey = fastKey !== 0 ? fastKey : (10000 + level);
+    let targetCctx = primaryContext;
+    /** @type {{configuredFastLevel: number}} */
+    let targetState = buffers;
+    if (buffers.primaryLevelKey === 0 || buffers.primaryLevelKey === cacheKey) {
+        buffers.primaryLevelKey = cacheKey;
+    } else {
+        let entry = buffers.levelContexts.get(cacheKey);
+        if (typeof entry === 'undefined' && buffers.levelContexts.size < MAX_SECONDARY_LEVEL_CCTXS) {
+            const extra = module._ZSTD_createCCtx();
+            if (extra !== 0) {
+                entry = {cctx: extra, configuredFastLevel: 0};
+                buffers.levelContexts.set(cacheKey, entry);
+            }
+        }
+        if (typeof entry !== 'undefined') {
+            targetCctx = entry.cctx;
+            targetState = entry;
+        } else {
+            buffers.primaryLevelKey = cacheKey;
+            buffers.configuredFastLevel = 0;
+        }
+    }
+    const useFastCompress2 = configureFastDictlessContext(module, targetCctx, targetState, level, sourceBytes);
+    if (!useFastCompress2) { targetState.configuredFastLevel = 0; }
+    return {cctx: targetCctx, state: targetState, useFastCompress2};
+}
+
+/**
  * @param {number} context
  * @param {number} sourceSize
  * @param {number} destinationSize
  * @param {number} dictionarySize
- * @returns {{source: number, sourceCapacity: number, destination: number, destinationCapacity: number, dictionary: number, dictionaryCapacity: number, envelopeHashes: number, prepared: object|null, configuredFastLevel: number}}
+ * @returns {ContextBuffers}
  * @throws {Error} If a required buffer cannot be allocated.
  */
 function ensureContextBuffers(context, sourceSize, destinationSize, dictionarySize) {
     const module = getModule();
     let buffers = contextBuffers.get(context);
     if (typeof buffers === 'undefined') {
-        buffers = {source: 0, sourceCapacity: 0, destination: 0, destinationCapacity: 0, dictionary: 0, dictionaryCapacity: 0, envelopeHashes: 0, prepared: null, configuredFastLevel: 0};
+        buffers = {source: 0, sourceCapacity: 0, destination: 0, destinationCapacity: 0, dictionary: 0, dictionaryCapacity: 0, envelopeHashes: 0, prepared: null, configuredFastLevel: 0, primaryLevelKey: 0, levelContexts: new Map()};
         contextBuffers.set(context, buffers);
     }
     // Invalidate the previous operation before any copy, free or allocation.
@@ -315,6 +364,10 @@ function releaseContextBuffers(context) {
     if (buffers.destination !== 0) { module._free(buffers.destination); }
     if (buffers.dictionary !== 0) { module._free(buffers.dictionary); }
     if (buffers.envelopeHashes !== 0) { module._free(buffers.envelopeHashes); }
+    for (const entry of buffers.levelContexts.values()) {
+        if (entry.cctx !== 0) { module._ZSTD_freeCCtx(entry.cctx); }
+    }
+    buffers.levelContexts.clear();
     contextBuffers.delete(context);
 }
 
@@ -417,8 +470,14 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
     if (prefixBytes > 0 && !writeBlockEnvelope) {
         module.HEAPU8.fill(0, buffers.destination, buffers.destination + prefixBytes);
     }
-    const useFastCompress2 = useCompressCCtx && configureFastDictlessContext(module, context, buffers, level, content.byteLength);
-    if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
+    const dictlessTarget = useCompressCCtx ?
+        resolveDictlessCompressTarget(module, context, buffers, level, content.byteLength) :
+        null;
+    if (dictlessTarget === null) {
+        buffers.configuredFastLevel = 0;
+        buffers.primaryLevelKey = 0;
+    }
+    const useFastCompress2 = dictlessTarget !== null && dictlessTarget.useFastCompress2;
     let size;
     if (cdict !== 0) {
         size = /** @type {NonNullable<typeof module._ZSTD_compress_usingCDict>} */ (module._ZSTD_compress_usingCDict)(
@@ -429,17 +488,17 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
             content.byteLength,
             cdict,
         );
-    } else if (useFastCompress2) {
+    } else if (useFastCompress2 && dictlessTarget !== null) {
         size = /** @type {NonNullable<typeof module._ZSTD_compress2>} */ (module._ZSTD_compress2)(
-            context,
+            dictlessTarget.cctx,
             buffers.destination + prefixBytes,
             buffers.destinationCapacity - prefixBytes,
             buffers.source,
             content.byteLength,
         );
-    } else if (useCompressCCtx) {
+    } else if (useCompressCCtx && dictlessTarget !== null) {
         size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
-            context,
+            dictlessTarget.cctx,
             buffers.destination + prefixBytes,
             buffers.destinationCapacity - prefixBytes,
             buffers.source,
@@ -458,7 +517,7 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
             level,
         );
     }
-    if (useFastCompress2 && module._ZSTD_isError(size) !== 0) { buffers.configuredFastLevel = 0; }
+    if (useFastCompress2 && dictlessTarget !== null && module._ZSTD_isError(size) !== 0) { dictlessTarget.state.configuredFastLevel = 0; }
     checkResult(size);
     if (writeBlockEnvelope && module._manabitan_write_block_envelope(buffers.destination, prefixBytes + size) !== 1) {
         throw new Error('Failed to write Zstd block integrity envelope');
@@ -744,8 +803,14 @@ export function finishPreparedBatchSpanCompression(prepared) {
     for (let i = 0; i < blockLengths.length; ++i) {
         if (blockLengths[i] > maxBlockLength) { maxBlockLength = blockLengths[i]; }
     }
-    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level, maxBlockLength);
-    if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
+    const dictlessTarget = cdict === 0 && useCompressCCtx ?
+        resolveDictlessCompressTarget(module, context, buffers, level, maxBlockLength) :
+        null;
+    if (dictlessTarget === null) {
+        buffers.configuredFastLevel = 0;
+        buffers.primaryLevelKey = 0;
+    }
+    const useFastCompress2 = dictlessTarget !== null && dictlessTarget.useFastCompress2;
     for (let i = 0; i < blockLengths.length; ++i) {
         const blockLength = blockLengths[i];
         const remainingCapacity = destinationEnd - destinationCursor - prefixBytes;
@@ -762,17 +827,17 @@ export function finishPreparedBatchSpanCompression(prepared) {
                 blockLength,
                 cdict,
             );
-        } else if (useFastCompress2) {
+        } else if (useFastCompress2 && dictlessTarget !== null) {
             size = /** @type {NonNullable<typeof module._ZSTD_compress2>} */ (module._ZSTD_compress2)(
-                context,
+                dictlessTarget.cctx,
                 destinationCursor + prefixBytes,
                 remainingCapacity,
                 sourceCursor,
                 blockLength,
             );
-        } else if (useCompressCCtx) {
+        } else if (useCompressCCtx && dictlessTarget !== null) {
             size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
-                context,
+                dictlessTarget.cctx,
                 destinationCursor + prefixBytes,
                 remainingCapacity,
                 sourceCursor,
@@ -791,7 +856,7 @@ export function finishPreparedBatchSpanCompression(prepared) {
                 level,
             );
         }
-        if (useFastCompress2 && module._ZSTD_isError(size) !== 0) { buffers.configuredFastLevel = 0; }
+        if (useFastCompress2 && dictlessTarget !== null && module._ZSTD_isError(size) !== 0) { dictlessTarget.state.configuredFastLevel = 0; }
         checkResult(size);
         const totalBlockBytes = prefixBytes + size;
         if (writeBlockEnvelope && module._manabitan_write_block_envelope(destinationCursor, totalBlockBytes) !== 1) {
@@ -826,8 +891,14 @@ export function finishPreparedSpanCompression(prepared) {
         ensureContextBuffers(context, 0, 0, dictionaryBytes);
         module.HEAPU8.set(dictionary, buffers.dictionary);
     }
-    const useFastCompress2 = cdict === 0 && useCompressCCtx && configureFastDictlessContext(module, context, buffers, level, contentBytes);
-    if (!useFastCompress2) { buffers.configuredFastLevel = 0; }
+    const dictlessTarget = cdict === 0 && useCompressCCtx ?
+        resolveDictlessCompressTarget(module, context, buffers, level, contentBytes) :
+        null;
+    if (dictlessTarget === null) {
+        buffers.configuredFastLevel = 0;
+        buffers.primaryLevelKey = 0;
+    }
+    const useFastCompress2 = dictlessTarget !== null && dictlessTarget.useFastCompress2;
     let size;
     if (cdict !== 0) {
         size = /** @type {NonNullable<typeof module._ZSTD_compress_usingCDict>} */ (module._ZSTD_compress_usingCDict)(
@@ -838,17 +909,17 @@ export function finishPreparedSpanCompression(prepared) {
             contentBytes,
             cdict,
         );
-    } else if (useFastCompress2) {
+    } else if (useFastCompress2 && dictlessTarget !== null) {
         size = /** @type {NonNullable<typeof module._ZSTD_compress2>} */ (module._ZSTD_compress2)(
-            context,
+            dictlessTarget.cctx,
             buffers.destination + prefixBytes,
             buffers.destinationCapacity - prefixBytes,
             sourcePointer,
             contentBytes,
         );
-    } else if (useCompressCCtx) {
+    } else if (useCompressCCtx && dictlessTarget !== null) {
         size = /** @type {NonNullable<typeof module._ZSTD_compressCCtx>} */ (module._ZSTD_compressCCtx)(
-            context,
+            dictlessTarget.cctx,
             buffers.destination + prefixBytes,
             buffers.destinationCapacity - prefixBytes,
             sourcePointer,
@@ -867,7 +938,7 @@ export function finishPreparedSpanCompression(prepared) {
             level,
         );
     }
-    if (useFastCompress2 && module._ZSTD_isError(size) !== 0) { buffers.configuredFastLevel = 0; }
+    if (useFastCompress2 && dictlessTarget !== null && module._ZSTD_isError(size) !== 0) { dictlessTarget.state.configuredFastLevel = 0; }
     checkResult(size);
     if (writeBlockEnvelope && module._manabitan_write_block_envelope(buffers.destination, prefixBytes + size) !== 1) {
         throw new Error('Failed to write Zstd block integrity envelope');
