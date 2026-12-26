@@ -180,7 +180,7 @@ function createHelperWorkerSession(signal, onPortCreated = null, onAbnormalDispo
     let readyPromise = null;
     /** @type {((value: MessagePort|null) => void)|null} */
     let resolvePoolReady = null;
-    /** @type {Map<number, {resolve: (value: {result: import('./source-zip-media-pack.js').PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[]}) => void, reject: (error: Error) => void, onValidatedRange?: import('./source-zip-media-pack.js').EmitValidatedMediaRange, onDirectRange?: (offset: number, size: number, expectedTotalBytes?: number) => void}>} */
+    /** @type {Map<number, {resolve: (value: {result: import('./source-zip-media-pack.js').PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[], directBaseOffset?: number, directByteLength?: number}) => void, reject: (error: Error) => void, onValidatedRange?: import('./source-zip-media-pack.js').EmitValidatedMediaRange, onDirectRange?: (offset: number, size: number, expectedTotalBytes?: number) => void}>} */
     const pending = new Map();
 
     const failAll = () => {
@@ -296,7 +296,16 @@ function createHelperWorkerSession(signal, onPortCreated = null, onAbnormalDispo
                     const value = /** @type {import('./source-zip-media-pack.js').PackedSourceZipMediaSliceResult|null} */ (rawValue);
                     const rawChunks = /** @type {unknown} */ (Reflect.get(rawMessage, 'payloadChunks'));
                     const payloadChunks = Array.isArray(rawChunks) ? /** @type {Uint8Array[]} */ (rawChunks) : void 0;
-                    entry.resolve(payloadChunks !== void 0 ? {result: value, payloadChunks} : {result: value});
+                    const rawDirectBaseOffset = /** @type {unknown} */ (Reflect.get(rawMessage, 'directBaseOffset'));
+                    const rawDirectByteLength = /** @type {unknown} */ (Reflect.get(rawMessage, 'directByteLength'));
+                    const directBaseOffset = typeof rawDirectBaseOffset === 'number' ? rawDirectBaseOffset : void 0;
+                    const directByteLength = typeof rawDirectByteLength === 'number' ? rawDirectByteLength : void 0;
+                    entry.resolve({
+                        result: value,
+                        ...(payloadChunks !== void 0 ? {payloadChunks} : {}),
+                        ...(directBaseOffset !== void 0 ? {directBaseOffset} : {}),
+                        ...(directByteLength !== void 0 ? {directByteLength} : {}),
+                    });
                     return;
                 }
                 entry.resolve({result: null});
@@ -333,14 +342,14 @@ function createHelperWorkerSession(signal, onPortCreated = null, onAbnormalDispo
         async ready() {
             return (await ensureReady()) !== null;
         },
-        attachDirectSubPort(subPort, payloadOffset, maxDataBytes) {
+        attachDirectSubPort(subPort, payloadOffset, maxDataBytes, appendMode = false) {
             if (disposed || port === null || directSubPortAttached) {
                 try { subPort.postMessage({type: 'direct-sub-port-end'}); } catch (_) { /* ignore */ }
                 try { subPort.close(); } catch (_) { /* ignore */ }
                 return false;
             }
             try {
-                port.postMessage({type: 'set-direct-write-port', port: subPort, payloadOffset, maxDataBytes}, [subPort]);
+                port.postMessage({type: 'set-direct-write-port', port: subPort, payloadOffset, maxDataBytes, ...(appendMode ? {appendMode: true} : {})}, [subPort]);
                 directSubPortAttached = true;
                 return true;
             } catch {
@@ -617,6 +626,19 @@ async function prepare(payload) {
         /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
         let directWriteGeometry = null;
         let directWriteCount = 0;
+        let legacyFallbackRangeEmitted = false;
+        let nextDirectAppendRequestId = 1;
+        /** @type {Map<number, {resolve: (value: {offset: number, byteLength: number}) => void, reject: (error: Error) => void}>} */
+        const pendingDirectAppends = new Map();
+        const rejectPendingDirectAppends = (/** @type {string} */ message) => {
+            if (pendingDirectAppends.size === 0) { return; }
+            const error = new Error(message);
+            const waiters = [...pendingDirectAppends.values()];
+            pendingDirectAppends.clear();
+            for (const waiter of waiters) {
+                waiter.reject(error);
+            }
+        };
         let nextSubPortId = 1;
         /** @type {Map<import('./source-zip-media-pack.js').MediaHelperWorkerSession, number>} */
         const sessionSubPortIds = new Map();
@@ -626,14 +648,14 @@ async function prepare(payload) {
         let activeGeometry = null;
         /**
          * Attaches a direct write sub-port from `directWritePort` to one helper
-         * slice worker session when direct writing is active for deterministic v3.
+         * slice worker session when direct writing is active for v3 or v5.
          * @param {import('./source-zip-media-pack.js').MediaHelperWorkerSession} session
          */
         const tryAttachDirectSubPortToSession = (session) => {
             if (
                 directWritePort === null ||
                 activeGeometry === null ||
-                activeGeometry.version !== 3 ||
+                !(activeGeometry.version === 3 || (activeGeometry.version === 5 && !legacyFallbackRangeEmitted)) ||
                 !geometryMatchesDirect(activeGeometry) ||
                 typeof session.attachDirectSubPort !== 'function' ||
                 session.hasDirectSubPort?.() === true ||
@@ -643,9 +665,10 @@ async function prepare(payload) {
             }
             const subChannel = new MessageChannel();
             const subPortId = nextSubPortId++;
+            const appendMode = activeGeometry.version === 5;
             try {
                 directWritePort.postMessage({type: 'attach-sub-port', port: subChannel.port1, subPortId}, [subChannel.port1]);
-                if (session.attachDirectSubPort(subChannel.port2, directPayloadOffset, directMaxDataBytes)) {
+                if (session.attachDirectSubPort(subChannel.port2, directPayloadOffset, directMaxDataBytes, appendMode)) {
                     sessionSubPortIds.set(session, subPortId);
                 } else {
                     try { directWritePort.postMessage({type: 'detach-sub-port', subPortId}); } catch { /* ignore */ }
@@ -659,6 +682,8 @@ async function prepare(payload) {
             if (directWritePort === null) { return; }
             const port = directWritePort;
             directWritePort = null;
+            rejectPendingDirectAppends('Direct media write port closed');
+            try { port.onmessage = null; } catch (_) { /* ignore */ }
             try {
                 port.postMessage({
                     type: 'direct-write-end',
@@ -735,6 +760,27 @@ async function prepare(payload) {
                         directPayloadOffset = payloadOffset;
                         directMaxDataBytes = maxDataBytes;
                         directWriteGeometry = /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} */ (geometry);
+                        port.onmessage = (ackEvent) => {
+                            const ack = /** @type {unknown} */ (ackEvent.data);
+                            if (ack === null || typeof ack !== 'object') { return; }
+                            const ackType = /** @type {unknown} */ (Reflect.get(ack, 'type'));
+                            const reqId = /** @type {unknown} */ (Reflect.get(ack, 'requestId'));
+                            if (typeof reqId !== 'number') { return; }
+                            const waiter = pendingDirectAppends.get(reqId);
+                            if (typeof waiter === 'undefined') { return; }
+                            pendingDirectAppends.delete(reqId);
+                            if (ackType === 'appendChunks-ack') {
+                                const offset = /** @type {unknown} */ (Reflect.get(ack, 'offset'));
+                                const byteLength = /** @type {unknown} */ (Reflect.get(ack, 'byteLength'));
+                                if (typeof offset === 'number' && typeof byteLength === 'number') {
+                                    waiter.resolve({offset, byteLength});
+                                    return;
+                                }
+                            }
+                            const errMsg = /** @type {unknown} */ (Reflect.get(ack, 'error'));
+                            waiter.reject(new Error(typeof errMsg === 'string' ? errMsg : 'Direct media append failed'));
+                        };
+                        port.start?.();
                         for (const session of activeHelperSessions) {
                             tryAttachDirectSubPortToSession(session);
                         }
@@ -833,6 +879,63 @@ async function prepare(payload) {
                     ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {}),
                 })
             },
+            appendElidedChunksDirect: async (geometry, chunks) => {
+                if (
+                    directWritePort === null ||
+                    legacyFallbackRangeEmitted ||
+                    geometry.version !== 5 ||
+                    !geometryMatchesDirect(geometry)
+                ) {
+                    return null
+                }
+                /** @type {Uint8Array[]} */
+                const ownedChunks = []
+                /** @type {Set<ArrayBuffer>} */
+                const transferBuffers = new Set()
+                let totalBytes = 0
+                for (const item of chunks) {
+                    let owned
+                    if (item instanceof Uint8Array) {
+                        const buf = item.buffer
+                        owned = (
+                            buf instanceof ArrayBuffer &&
+                            Reflect.get(buf, 'resizable') !== true &&
+                            item.byteOffset === 0 &&
+                            item.byteLength <= buf.byteLength &&
+                            !transferBuffers.has(buf)
+                        ) ?
+                            item :
+                            Uint8Array.from(item)
+                    } else {
+                        owned = new Uint8Array(await item.arrayBuffer())
+                    }
+                    if (owned.byteLength <= 0) { continue }
+                    transferBuffers.add(owned.buffer)
+                    ownedChunks.push(owned)
+                    totalBytes += owned.byteLength
+                }
+                if (totalBytes <= 0) { return {offset: 0, byteLength: 0} }
+                const requestId = nextDirectAppendRequestId++
+                const activePort = directWritePort
+                if (activePort === null) { return null }
+                const ack = await /** @type {Promise<{offset: number, byteLength: number}>} */ (new Promise((resolve, reject) => {
+                    pendingDirectAppends.set(requestId, {resolve, reject})
+                    try {
+                        activePort.postMessage({type: 'appendChunks', requestId, chunks: ownedChunks}, [...transferBuffers])
+                    } catch (error) {
+                        pendingDirectAppends.delete(requestId)
+                        reject(error instanceof Error ? error : new Error(String(error)))
+                    }
+                }))
+                ++directWriteCount
+                self.postMessage({
+                    type: 'payload-range-direct',
+                    geometry,
+                    offset: ack.offset,
+                    size: ack.byteLength,
+                })
+                return ack
+            },
         }
         const rawReader = new RawZipPayloadReader(archive)
         /**
@@ -876,6 +979,7 @@ async function prepare(payload) {
                 })
                 return
             }
+            legacyFallbackRangeEmitted = true
             if (
                 rangeData instanceof Uint8Array &&
                 rangeData.buffer instanceof ArrayBuffer &&

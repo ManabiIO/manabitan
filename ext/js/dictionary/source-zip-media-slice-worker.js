@@ -80,12 +80,28 @@ function handleValidateSlicePool(port) {
     let directSubPort = null;
     let directPayloadOffset = 0;
     let directMaxDataBytes = 0;
+    let directAppendMode = false;
+    let nextAppendRequestId = 1;
+    /** @type {Map<number, {resolve: (value: {offset: number, byteLength: number}) => void, reject: (error: Error) => void}>} */
+    const pendingAppends = new Map();
     let shuttingDown = false;
     let unitQueue = Promise.resolve();
+    const rejectPendingAppends = (/** @type {string} */ message) => {
+        if (pendingAppends.size === 0) { return; }
+        const error = new Error(message);
+        const waiters = [...pendingAppends.values()];
+        pendingAppends.clear();
+        for (const waiter of waiters) {
+            waiter.reject(error);
+        }
+    };
     const closeDirectSubPort = () => {
         if (directSubPort === null) { return; }
         const target = directSubPort;
         directSubPort = null;
+        directAppendMode = false;
+        rejectPendingAppends('Direct media sub-port closed');
+        try { target.onmessage = null; } catch (_) { /* ignore */ }
         try { target.postMessage({type: 'direct-sub-port-end'}); } catch (_) { /* ignore */ }
         try { target.close(); } catch (_) { /* ignore */ }
     };
@@ -104,6 +120,7 @@ function handleValidateSlicePool(port) {
             const subPort = /** @type {unknown} */ (Reflect.get(data, 'port'));
             const payloadOffset = /** @type {unknown} */ (Reflect.get(data, 'payloadOffset'));
             const maxDataBytes = /** @type {unknown} */ (Reflect.get(data, 'maxDataBytes'));
+            const appendMode = Reflect.get(data, 'appendMode') === true;
             if (
                 subPort instanceof MessagePort &&
                 directSubPort === null &&
@@ -113,6 +130,30 @@ function handleValidateSlicePool(port) {
                 directSubPort = subPort;
                 directPayloadOffset = payloadOffset;
                 directMaxDataBytes = maxDataBytes;
+                directAppendMode = appendMode;
+                if (appendMode) {
+                    subPort.onmessage = (ackEvent) => {
+                        const msg = /** @type {unknown} */ (ackEvent.data);
+                        if (msg === null || typeof msg !== 'object') { return; }
+                        const ackType = /** @type {unknown} */ (Reflect.get(msg, 'type'));
+                        const reqId = /** @type {unknown} */ (Reflect.get(msg, 'requestId'));
+                        if (typeof reqId !== 'number') { return; }
+                        const waiter = pendingAppends.get(reqId);
+                        if (typeof waiter === 'undefined') { return; }
+                        pendingAppends.delete(reqId);
+                        if (ackType === 'appendChunks-ack') {
+                            const offset = /** @type {unknown} */ (Reflect.get(msg, 'offset'));
+                            const byteLength = /** @type {unknown} */ (Reflect.get(msg, 'byteLength'));
+                            if (typeof offset === 'number' && typeof byteLength === 'number') {
+                                waiter.resolve({offset, byteLength});
+                                return;
+                            }
+                        }
+                        const errMsg = /** @type {unknown} */ (Reflect.get(msg, 'error'));
+                        waiter.reject(new Error(typeof errMsg === 'string' ? errMsg : 'Direct media append failed'));
+                    };
+                    subPort.start?.();
+                }
             } else if (subPort instanceof MessagePort) {
                 try { subPort.postMessage({type: 'direct-sub-port-end'}); } catch (_) { /* ignore */ }
                 try { subPort.close(); } catch (_) { /* ignore */ }
@@ -205,16 +246,64 @@ function handleValidateSlicePool(port) {
                 if (collectPayload) {
                     /** @type {Uint8Array[]} */
                     const payloadChunks = [];
+                    /** @type {Set<ArrayBuffer>} */
+                    const payloadBuffers = new Set();
+                    let totalBytes = 0;
+                    const useDirectAppend = allowDirectSubPort && directAppendMode && directSubPort !== null;
                     for (const item of collectedRaw) {
                         const owned = await toOwnedTransferChunk(item);
-                        if (owned.byteLength > 0 && owned.buffer instanceof ArrayBuffer && !transferSet.has(owned.buffer)) {
-                            transferSet.add(owned.buffer);
+                        if (owned.byteLength <= 0) { continue; }
+                        if (owned.buffer instanceof ArrayBuffer && !transferSet.has(owned.buffer) && !payloadBuffers.has(owned.buffer)) {
+                            payloadBuffers.add(owned.buffer);
                             payloadChunks.push(owned);
-                        } else if (owned.byteLength > 0) {
+                        } else {
                             const copy = Uint8Array.from(owned);
-                            transferSet.add(copy.buffer);
+                            payloadBuffers.add(copy.buffer);
                             payloadChunks.push(copy);
                         }
+                        totalBytes += owned.byteLength;
+                    }
+                    if (useDirectAppend && directSubPort !== null) {
+                        if (totalBytes === 0) {
+                            port.postMessage({type: 'unit-result', unitId, value: result, directBaseOffset: 0, directByteLength: 0}, [...transferSet]);
+                            return;
+                        }
+                        const requestId = nextAppendRequestId++;
+                        const activeSubPort = directSubPort;
+                        const appendPromise = /** @type {Promise<{offset: number, byteLength: number}>} */ (new Promise((resolve, reject) => {
+                            pendingAppends.set(requestId, {resolve, reject});
+                            try {
+                                activeSubPort.postMessage({type: 'appendChunks', requestId, chunks: payloadChunks}, [...payloadBuffers]);
+                            } catch (error) {
+                                pendingAppends.delete(requestId);
+                                reject(error instanceof Error ? error : new Error(String(error)));
+                            }
+                        }));
+                        const transfers = [...transferSet];
+                        void appendPromise.then(
+                            (appendResult) => {
+                                port.postMessage({type: 'unit-range-direct', unitId, offset: appendResult.offset, size: appendResult.byteLength});
+                                port.postMessage({
+                                    type: 'unit-result',
+                                    unitId,
+                                    value: result,
+                                    directBaseOffset: appendResult.offset,
+                                    directByteLength: appendResult.byteLength,
+                                }, transfers);
+                            },
+                            (/** @type {unknown} */ error) => {
+                                port.postMessage({
+                                    type: 'unit-error',
+                                    unitId,
+                                    name: error instanceof Error ? error.name : 'Error',
+                                    message: error instanceof Error ? error.message : String(error),
+                                });
+                            },
+                        );
+                        return;
+                    }
+                    for (const buffer of payloadBuffers) {
+                        transferSet.add(buffer);
                     }
                     port.postMessage({type: 'unit-result', unitId, value: result, payloadChunks}, [...transferSet]);
                     return;

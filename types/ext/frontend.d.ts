@@ -48,6 +48,8 @@ export type ConstructorDetails = {
     browser: Environment.Browser | null;
     /** Whether this frontend should refresh automatically on databaseUpdated events. */
     listenToDatabaseUpdated?: boolean;
+    /** Whether this frontend should refresh automatically on optionsUpdated events. */
+    listenToOptionsUpdated?: boolean;
 };
 
 export type PageType = 'web' | 'popup' | 'search';

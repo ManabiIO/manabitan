@@ -1491,7 +1491,7 @@ const DECODE_WORKER_COUNT = Math.min(
             4) - 1,
     ),
 );
-/** @type {Array<{worker: Worker, ready: boolean, nextId: number, pending: Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void}>}>} */
+/** @type {Array<{worker: Worker, ready: boolean, inFlightBytes: number, nextId: number, pending: Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void, workBytes: number}>}>} */
 const decodeWorkers = [];
 let decodeWorkersInitStarted = false;
 let decodeWorkerRoundRobin = 0;
@@ -1548,13 +1548,15 @@ export function prewarmTermContentDecodeWorkers() {
         const entry = {
             worker,
             ready: false,
+            inFlightBytes: 0,
             nextId: 1,
-            /** @type {Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void}>} */
+            /** @type {Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void, workBytes: number}>} */
             pending: new Map(),
         };
         let disposed = false;
         const failAll = (/** @type {Error} */ error) => {
             entry.ready = false;
+            entry.inFlightBytes = 0;
             const pending = [...entry.pending.values()];
             entry.pending.clear();
             for (const item of pending) { item.reject(error); }
@@ -1580,6 +1582,7 @@ export function prewarmTermContentDecodeWorkers() {
             const waiter = entry.pending.get(id);
             if (typeof waiter === 'undefined') { return; }
             entry.pending.delete(id);
+            entry.inFlightBytes = Math.max(0, entry.inFlightBytes - waiter.workBytes);
             if (data.decoded instanceof ArrayBuffer) {
                 waiter.resolve(new Uint8Array(data.decoded));
             } else {
@@ -1627,6 +1630,28 @@ export function prewarmTermContentDecodeWorkers() {
         }
         decodeWorkers.push(entry);
     }
+}
+
+/**
+ * Picks the ready decode worker with the fewest queued in-flight bytes, using
+ * round-robin as a tie-breaker so heavy blocks do not pile onto one worker.
+ * @template {{inFlightBytes: number}} T
+ * @param {T[]} readyWorkers
+ * @returns {T}
+ */
+function pickLeastLoadedDecodeWorker(readyWorkers) {
+    const len = readyWorkers.length;
+    const start = decodeWorkerRoundRobin++ % len;
+    let best = readyWorkers[start];
+    let bestBytes = best.inFlightBytes;
+    for (let k = 1; k < len; ++k) {
+        const candidate = readyWorkers[(start + k) % len];
+        if (candidate.inFlightBytes < bestBytes) {
+            best = candidate;
+            bestBytes = candidate.inFlightBytes;
+        }
+    }
+    return best;
 }
 
 /**
@@ -1698,7 +1723,8 @@ export async function decompressTermContentZstdBatchParallel(requests) {
     const remotePromises = new Array(count).fill(null);
     for (const i of remoteIndices) {
         const req = requests[i];
-        const workerEntry = readyWorkers[decodeWorkerRoundRobin++ % readyWorkers.length];
+        const workBytes = req.defaultHeapSize ?? req.maxOutputSize ?? (req.content.byteLength * 3);
+        const workerEntry = pickLeastLoadedDecodeWorker(readyWorkers);
         const id = workerEntry.nextId++;
         const canTransferDirect = (
             req.transfer === true &&
@@ -1708,7 +1734,8 @@ export async function decompressTermContentZstdBatchParallel(requests) {
         );
         const owned = canTransferDirect ? req.content : new Uint8Array(req.content);
         remotePromises[i] = new Promise((resolve, reject) => {
-            workerEntry.pending.set(id, {resolve, reject});
+            workerEntry.pending.set(id, {resolve, reject, workBytes});
+            workerEntry.inFlightBytes += workBytes;
             try {
                 workerEntry.worker.postMessage({
                     id,
@@ -1722,6 +1749,7 @@ export async function decompressTermContentZstdBatchParallel(requests) {
                 }, [owned.buffer]);
             } catch (error) {
                 workerEntry.pending.delete(id);
+                workerEntry.inFlightBytes = Math.max(0, workerEntry.inFlightBytes - workBytes);
                 reject(error instanceof Error ? error : new Error(`${error}`));
             }
         });
@@ -1762,7 +1790,8 @@ export async function decompressTermContentZstdBatchParallel(requests) {
 export function dispatchTermContentZstdDecodeWorker(req) {
     const readyWorkers = decodeWorkers.filter((w) => w.ready);
     if (readyWorkers.length === 0) { return null; }
-    const workerEntry = readyWorkers[decodeWorkerRoundRobin++ % readyWorkers.length];
+    const workBytes = req.defaultHeapSize ?? req.maxOutputSize ?? (req.content.byteLength * 3);
+    const workerEntry = pickLeastLoadedDecodeWorker(readyWorkers);
     const id = workerEntry.nextId++;
     const canTransferDirect = (
         req.transfer === true &&
@@ -1773,9 +1802,11 @@ export function dispatchTermContentZstdDecodeWorker(req) {
     const owned = canTransferDirect ? req.content : new Uint8Array(req.content);
     return new Promise((resolve) => {
         workerEntry.pending.set(id, {
+            workBytes,
             resolve: (value) => resolve({status: 'fulfilled', value}),
             reject: (reason) => resolve({status: 'rejected', reason}),
         });
+        workerEntry.inFlightBytes += workBytes;
         try {
             workerEntry.worker.postMessage({
                 id,
@@ -1789,6 +1820,7 @@ export function dispatchTermContentZstdDecodeWorker(req) {
             }, [owned.buffer]);
         } catch (error) {
             workerEntry.pending.delete(id);
+            workerEntry.inFlightBytes = Math.max(0, workerEntry.inFlightBytes - workBytes);
             resolve({status: 'rejected', reason: error instanceof Error ? error : new Error(`${error}`)});
         }
     });

@@ -336,6 +336,37 @@ static __attribute__((noinline)) void crc32_simd_transpose16(
     }
 }
 
+static __attribute__((noinline)) void crc32_simd_transpose16_ptrs(
+    const uint8_t* const ptrs[16], uint32_t off, uint32_t count16, v128_t* out
+) {
+    for (uint32_t t = 0u; t < count16; ++t, off += 16u, out += 16u) {
+        v128_t r0 = wasm_v128_load(ptrs[0] + off);
+        v128_t r1 = wasm_v128_load(ptrs[1] + off);
+        v128_t r2 = wasm_v128_load(ptrs[2] + off);
+        v128_t r3 = wasm_v128_load(ptrs[3] + off);
+        v128_t r4 = wasm_v128_load(ptrs[4] + off);
+        v128_t r5 = wasm_v128_load(ptrs[5] + off);
+        v128_t r6 = wasm_v128_load(ptrs[6] + off);
+        v128_t r7 = wasm_v128_load(ptrs[7] + off);
+        v128_t r8 = wasm_v128_load(ptrs[8] + off);
+        v128_t r9 = wasm_v128_load(ptrs[9] + off);
+        v128_t r10 = wasm_v128_load(ptrs[10] + off);
+        v128_t r11 = wasm_v128_load(ptrs[11] + off);
+        v128_t r12 = wasm_v128_load(ptrs[12] + off);
+        v128_t r13 = wasm_v128_load(ptrs[13] + off);
+        v128_t r14 = wasm_v128_load(ptrs[14] + off);
+        v128_t r15 = wasm_v128_load(ptrs[15] + off);
+        CRC32_TRANSPOSE_4X4_8(r0, r1, r2, r3);
+        CRC32_TRANSPOSE_4X4_8(r4, r5, r6, r7);
+        CRC32_TRANSPOSE_4X4_8(r8, r9, r10, r11);
+        CRC32_TRANSPOSE_4X4_8(r12, r13, r14, r15);
+        CRC32_STORE_QUAD(out, 0u, r0, r4, r8, r12);
+        CRC32_STORE_QUAD(out, 4u, r1, r5, r9, r13);
+        CRC32_STORE_QUAD(out, 8u, r2, r6, r10, r14);
+        CRC32_STORE_QUAD(out, 12u, r3, r7, r11, r15);
+    }
+}
+
 static __attribute__((noinline)) void crc32_simd_step32(
     v128_t st[8], const v128_t* a, const v128_t* b, uint32_t count
 ) {
@@ -528,6 +559,99 @@ static uint32_t crc32_update_bytes(uint32_t crc, const uint8_t* data, uint32_t l
 
 static uint32_t crc32_bytes(const uint8_t* data, uint32_t length) {
     return crc32_update_bytes(0u, data, length);
+}
+
+static int crc32_verify_batch_simd32(
+    const uint8_t* const* bufs,
+    const uint32_t* lens,
+    const uint32_t* sigs,
+    uint32_t count
+) {
+#if defined(__wasm_simd128__)
+    if (count >= 32u) {
+        crc32_ensure_tables();
+        crc32_ensure_simd_tables();
+        uint32_t base = 0u;
+        while (base < count) {
+            const uint32_t n = (count - base) > 64u ? 64u : (count - base);
+            if (n < 32u) {
+                for (uint32_t k = 0u; k < n; ++k) {
+                    if (crc32_bytes(bufs[base + k], lens[base + k]) != sigs[base + k]) { return 0; }
+                }
+                break;
+            }
+            uint8_t order[64];
+            for (uint32_t k = 0u; k < n; ++k) { order[k] = (uint8_t)k; }
+            for (uint32_t k = 1u; k < n; ++k) {
+                const uint8_t key = order[k];
+                const uint32_t klen = lens[base + key];
+                uint32_t j = k;
+                while (j > 0u && lens[base + order[j - 1u]] < klen) {
+                    order[j] = order[j - 1u];
+                    --j;
+                }
+                order[j] = key;
+            }
+            uint32_t g = 0u;
+            for (; g + 32u <= n; g += 32u) {
+                const uint32_t min_len = lens[base + order[g + 31u]];
+                const uint32_t simd_len = min_len & ~15u;
+                if (simd_len < 64u || simd_len > 8192u) {
+                    for (uint32_t j = 0u; j < 32u; ++j) {
+                        const uint32_t idx = base + order[g + j];
+                        if (crc32_bytes(bufs[idx], lens[idx]) != sigs[idx]) { return 0; }
+                    }
+                    continue;
+                }
+                const uint8_t* ptrs_a[16];
+                const uint8_t* ptrs_b[16];
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    ptrs_a[j] = bufs[base + order[g + j]];
+                    ptrs_b[j] = bufs[base + order[g + 16u + j]];
+                }
+                const v128_t ff = wasm_i8x16_splat((int8_t)0xff);
+                v128_t st[8] = {ff, ff, ff, ff, ff, ff, ff, ff};
+                for (uint32_t off = 0u; off < simd_len; ) {
+                    const uint32_t rem = simd_len - off;
+                    const uint32_t step = rem >= 64u ? 64u : rem;
+                    const uint32_t tiles = step >> 4u;
+                    crc32_simd_transpose16_ptrs(ptrs_a, off, tiles, crc32_simd_tile_a);
+                    crc32_simd_transpose16_ptrs(ptrs_b, off, tiles, crc32_simd_tile_b);
+                    crc32_simd_step32(st, crc32_simd_tile_a, crc32_simd_tile_b, step);
+                    off += step;
+                }
+                uint8_t out[8][16];
+                for (uint32_t s = 0u; s < 8u; ++s) { wasm_v128_store(out[s], st[s]); }
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint32_t idx = base + order[g + (half << 4u) + j];
+                        uint32_t crc = ~(
+                            (uint32_t)out[half * 4u][j] |
+                            ((uint32_t)out[half * 4u + 1u][j] << 8u) |
+                            ((uint32_t)out[half * 4u + 2u][j] << 16u) |
+                            ((uint32_t)out[half * 4u + 3u][j] << 24u)
+                        );
+                        const uint32_t tail_len = lens[idx] - simd_len;
+                        if (tail_len > 0u) {
+                            crc = crc32_update_bytes(crc, bufs[idx] + simd_len, tail_len);
+                        }
+                        if (crc != sigs[idx]) { return 0; }
+                    }
+                }
+            }
+            for (; g < n; ++g) {
+                const uint32_t idx = base + order[g];
+                if (crc32_bytes(bufs[idx], lens[idx]) != sigs[idx]) { return 0; }
+            }
+            base += n;
+        }
+        return 1;
+    }
+#endif
+    for (uint32_t k = 0u; k < count; ++k) {
+        if (crc32_bytes(bufs[k], lens[k]) != sigs[k]) { return 0; }
+    }
+    return 1;
 }
 
 #if defined(TERM_BANK_CRC_TEST)
@@ -1039,6 +1163,10 @@ int32_t pack_raw_zip_media_batch(
     uint8_t* scratch = (uint8_t*)(uintptr_t)scratch_ptr;
     uint32_t* out_data_offsets = (uint32_t*)(uintptr_t)out_data_offsets_ptr;
     uint32_t cursor = 0u;
+    const uint8_t* crc_bufs[64];
+    uint32_t crc_lens[64];
+    uint32_t crc_sigs[64];
+    uint32_t crc_count = 0u;
 
     for (uint32_t i = 0u; i < source_count; ++i) {
         const uint32_t fn_start = raw_filename_offsets[i];
@@ -1072,7 +1200,13 @@ int32_t pack_raw_zip_media_batch(
             if (uncompressed_length > 0u) {
                 __builtin_memcpy(output + cursor, src, uncompressed_length);
             }
-            if (crc32_bytes(output + cursor, uncompressed_length) != signatures[i]) { return -4; }
+            crc_bufs[crc_count] = output + cursor;
+            crc_lens[crc_count] = uncompressed_length;
+            crc_sigs[crc_count] = signatures[i];
+            if (++crc_count == 64u) {
+                if (!crc32_verify_batch_simd32(crc_bufs, crc_lens, crc_sigs, crc_count)) { return -4; }
+                crc_count = 0u;
+            }
             cursor += uncompressed_length;
         } else if (method == 8u) {
             if (uncompressed_length <= compressed_length) {
@@ -1089,7 +1223,13 @@ int32_t pack_raw_zip_media_batch(
                     const int32_t status = term_bank_inflate(src, compressed_length, dst, uncompressed_length);
                     if (status != 0) { return status; }
                 }
-                if (crc32_bytes(dst, uncompressed_length) != signatures[i]) { return -4; }
+                crc_bufs[crc_count] = dst;
+                crc_lens[crc_count] = uncompressed_length;
+                crc_sigs[crc_count] = signatures[i];
+                if (++crc_count == 64u) {
+                    if (!crc32_verify_batch_simd32(crc_bufs, crc_lens, crc_sigs, crc_count)) { return -4; }
+                    crc_count = 0u;
+                }
                 cursor += uncompressed_length;
             } else {
                 if (compressed_length > 0x7fffffffu - cursor || compressed_length > output_capacity - cursor) {
@@ -1108,6 +1248,7 @@ int32_t pack_raw_zip_media_batch(
             return -1;
         }
     }
+    if (crc_count > 0u && !crc32_verify_batch_simd32(crc_bufs, crc_lens, crc_sigs, crc_count)) { return -4; }
     return (int32_t)cursor;
 }
 
@@ -1505,6 +1646,8 @@ int32_t pack_raw_zip_media_batch_webp_compact_v5(
         if (run_len > 64u) { return -1; }
 
         const uint8_t* entry_bufs[64];
+        uint32_t entry_uncomp_lens[64];
+        uint32_t entry_sigs[64];
         uint8_t entry_modes[64];
         uint16_t entry_v4_lens[64];
         uint32_t scratch_cursor = 0u;
@@ -1564,7 +1707,6 @@ int32_t pack_raw_zip_media_batch_webp_compact_v5(
             } else {
                 return -1;
             }
-            if (crc32_bytes(check_buf, uncompressed_length) != signatures[k]) { return -4; }
 
             uint32_t mode = 0u;
             uint32_t v4_len = uncompressed_length;
@@ -1596,6 +1738,8 @@ int32_t pack_raw_zip_media_batch_webp_compact_v5(
                 }
             }
             entry_bufs[local] = check_buf;
+            entry_uncomp_lens[local] = uncompressed_length;
+            entry_sigs[local] = signatures[k];
             entry_modes[local] = (uint8_t)mode;
             entry_v4_lens[local] = (uint16_t)v4_len;
             if (mode == 1u || mode == 2u) {
@@ -1617,6 +1761,7 @@ int32_t pack_raw_zip_media_batch_webp_compact_v5(
                 }
             }
         }
+        if (!crc32_verify_batch_simd32(entry_bufs, entry_uncomp_lens, entry_sigs, run_len)) { return -4; }
 
         int do_compact = 0;
         uint32_t packed_bytes = 24u;
@@ -1761,6 +1906,10 @@ int32_t validate_raw_zip_media_batch(
     const uint32_t* const raw_filename_offsets = (const uint32_t*)(uintptr_t)raw_filename_offsets_ptr;
     uint8_t* const inflate_scratch = (uint8_t*)(uintptr_t)inflate_scratch_ptr;
     uint32_t* const out_data_offsets = (uint32_t*)(uintptr_t)out_data_offsets_ptr;
+    const uint8_t* crc_bufs[64];
+    uint32_t crc_lens[64];
+    uint32_t crc_sigs[64];
+    uint32_t crc_count = 0u;
 
     for (uint32_t i = 0u; i < source_count; ++i) {
         const uint32_t fn_start = raw_filename_offsets[i];
@@ -1788,11 +1937,23 @@ int32_t validate_raw_zip_media_batch(
         const uint8_t* const src = raw + data_offset;
         if (method == 0u) {
             if (compressed_length != uncompressed_length) { return -3; }
-            if (crc32_bytes(src, uncompressed_length) != signatures[i]) { return -4; }
+            crc_bufs[crc_count] = src;
+            crc_lens[crc_count] = uncompressed_length;
+            crc_sigs[crc_count] = signatures[i];
+            if (++crc_count == 64u) {
+                if (!crc32_verify_batch_simd32(crc_bufs, crc_lens, crc_sigs, crc_count)) { return -4; }
+                crc_count = 0u;
+            }
         } else if (method == 8u) {
             const uint8_t* const stored = single_stored_deflate_body(src, compressed_length, uncompressed_length);
             if (stored != 0) {
-                if (crc32_bytes(stored, uncompressed_length) != signatures[i]) { return -4; }
+                crc_bufs[crc_count] = stored;
+                crc_lens[crc_count] = uncompressed_length;
+                crc_sigs[crc_count] = signatures[i];
+                if (++crc_count == 64u) {
+                    if (!crc32_verify_batch_simd32(crc_bufs, crc_lens, crc_sigs, crc_count)) { return -4; }
+                    crc_count = 0u;
+                }
             } else {
                 if (inflate_scratch == 0 || uncompressed_length > inflate_scratch_capacity) { return -1; }
                 const int32_t status = term_bank_inflate(src, compressed_length, inflate_scratch, uncompressed_length);
@@ -1803,6 +1964,7 @@ int32_t validate_raw_zip_media_batch(
             return -1;
         }
     }
+    if (crc_count > 0u && !crc32_verify_batch_simd32(crc_bufs, crc_lens, crc_sigs, crc_count)) { return -4; }
     return 0;
 }
 
@@ -7354,10 +7516,11 @@ static uint32_t encode_structured_content_glossary_tokens(
     const v128_t v_lbrace = wasm_i8x16_splat('{');
     const v128_t v_rbrace = wasm_i8x16_splat('}');
     const v128_t v_comma = wasm_i8x16_splat(',');
+    const v128_t v_quote = wasm_i8x16_splat('"');
     const v128_t v_bslash = wasm_i8x16_splat('\\');
 
     if (mode == 2) {
-        while (i + 16u <= glossary_len) {
+        while (i + 17u <= glossary_len) {
             while (i < glossary_len) {
                 const uint8_t c0 = g[i];
                 if (c0 == '{' || c0 == '\\') {
@@ -7392,12 +7555,16 @@ static uint32_t encode_structured_content_glossary_tokens(
                 }
                 break;
             }
-            if (i + 16u > glossary_len) { break; }
+            if (i + 17u > glossary_len) { break; }
             const v128_t v = wasm_v128_load(g + i);
+            const v128_t v_next1 = wasm_v128_load(g + i + 1u);
             wasm_v128_store(dst, v);
             const v128_t is_hit = wasm_v128_or(
                 wasm_v128_or(wasm_u8x16_lt(v, v_0x20), wasm_i8x16_eq(v, v_bslash)),
-                wasm_v128_or(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v, v_comma))
+                wasm_v128_or(
+                    wasm_i8x16_eq(v, v_lbrace),
+                    wasm_v128_and(wasm_i8x16_eq(v, v_comma), wasm_i8x16_eq(v_next1, v_quote))
+                )
             );
             uint32_t mask = (uint32_t)wasm_i8x16_bitmask(is_hit);
             if (mask == 0u) {
@@ -11510,7 +11677,7 @@ int32_t encode_precompressed_packed_record_fields_lz4(
         }
     }
     if (mrf5_len > out_capacity) { return 0; }
-    for (uint32_t i = 0u; i < mrf5_len; ++i) { out[i] = mrf5[i]; }
+    __builtin_memcpy(out, mrf5, mrf5_len);
     summary[0] = mrf5_len;
     summary[1] = MRF5_FORMAT_P;
     summary[2] = hash_term_lookup_index_section(out_ptr, mrf5_len);
@@ -11646,6 +11813,8 @@ static int block_has_kana_sample(
 ) {
     if (gloss_bytes_total < 16384ull) { return 1; }
     const uint32_t stride = block_entries > 64u ? (block_entries >> 6u) : 1u;
+    uint32_t sampled_bytes = 0u;
+    uint32_t kana_bytes = 0u;
 #if defined(__wasm_simd128__)
     const v128_t target_e3 = wasm_i8x16_splat((int8_t)0xe3);
 #endif
@@ -11653,6 +11822,7 @@ static int block_has_kana_sample(
         const uint8_t* const p = src + entry_gloss_offs[e];
         const uint32_t glen = entry_gloss_lens[e];
         const uint32_t scan_len = glen < 512u ? glen : 512u;
+        sampled_bytes += scan_len;
         uint32_t j = 0u;
 #if defined(__wasm_simd128__)
         for (; j + 16u <= scan_len; j += 16u) {
@@ -11664,7 +11834,7 @@ static int block_has_kana_sample(
                 if (glen - pos >= 3u) {
                     const uint8_t b1 = p[pos + 1u];
                     if (b1 == 0x81u || b1 == 0x82u || b1 == 0x83u) {
-                        return 1;
+                        kana_bytes += 3u;
                     }
                 }
                 mask &= mask - 1u;
@@ -11675,12 +11845,12 @@ static int block_has_kana_sample(
             if (p[j] == 0xe3u) {
                 const uint8_t b1 = p[j + 1u];
                 if (b1 == 0x81u || b1 == 0x82u || b1 == 0x83u) {
-                    return 1;
+                    kana_bytes += 3u;
                 }
             }
         }
     }
-    return 0;
+    return sampled_bytes > 0u && kana_bytes * 100u >= sampled_bytes ? 1 : 0;
 }
 
 static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, uint8_t* dst) {
@@ -12231,45 +12401,14 @@ int32_t pack_columnar_content_blocks(
             prev_meta_off = meta_off;
             prev_meta_len = meta_len;
 
-            /* Check for exact literal glossary backref (never chains). */
-            uint32_t backref_delta = 0u;
+            /* Check for literal 0x07 byte; backref hashing runs after meta scan
+             * only when unique_meta_count > 1 (single-meta unique rows cannot
+             * share a glossary). */
             if (enable_compact_dedup != 0u) {
                 if (gp[0] == 0x07u) {
                     has_literal_0x07 = 1u;
-                } else if (gloss_len >= 6u) {
-                    const uint32_t gh = hash_content_xxh32(gp, gloss_len, FNV1A_OFFSET);
-                    uint32_t gslot = (gh ^ (gh >> 16u)) & MBC5_GLOSS_HASH_MASK;
-                    uint32_t empty_slot = 0xffffffffu;
-                    for (uint32_t probes = 0u; probes < 8u; ++probes) {
-                        const uint32_t gstored = gloss_hash_table[gslot];
-                        if ((gstored & 0xfffe0000u) != gloss_tag) {
-                            empty_slot = gslot;
-                            break;
-                        }
-                        const uint32_t prev = (gstored & 0x1ffffu) - 1u;
-                        if (
-                            entry_gloss_backref[prev] == 0u &&
-                            entry_gloss_lens[prev] == gloss_len &&
-                            content_bytes_equal(src, entry_gloss_offs[prev], gloss_off, gloss_len)
-                        ) {
-                            const uint32_t delta = block_entries - prev;
-                            const uint32_t ref_bytes = 2u + mbc5_leb128_size(delta);
-                            if (ref_bytes < gloss_len + 1u) {
-                                backref_delta = delta;
-                                backref_saved_bytes += (uint64_t)(gloss_len + 1u - ref_bytes);
-                            }
-                            break;
-                        }
-                        gslot = (gslot + 1u) & MBC5_GLOSS_HASH_MASK;
-                    }
-                    if (backref_delta == 0u && empty_slot != 0xffffffffu) {
-                        gloss_hash_table[empty_slot] = gloss_tag | (block_entries + 1u);
-                    }
                 }
-                if (backref_delta != 0u) {
-                    ++backref_hit_count;
-                }
-                entry_gloss_backref[block_entries] = backref_delta;
+                entry_gloss_backref[block_entries] = 0u;
             }
 
             unique_hash1s[u] = content_meta[mi + 2u];
@@ -12285,8 +12424,49 @@ int32_t pack_columnar_content_blocks(
             ++u;
         }
         ++meta_gen;
-        if (enable_compact_dedup != 0u) { ++gloss_gen; }
         if (block_entries == 0u || unique_meta_count == 0u) { return 0; }
+
+        if (enable_compact_dedup != 0u && has_literal_0x07 == 0u && unique_meta_count > 1u) {
+            for (uint32_t e = 0u; e < block_entries; ++e) {
+                const uint32_t e_off = entry_gloss_offs[e];
+                const uint32_t e_len = entry_gloss_lens[e];
+                if (e_len < 6u) { continue; }
+                const uint32_t gh = hash_content_xxh32(src + e_off, e_len, FNV1A_OFFSET);
+                uint32_t gslot = (gh ^ (gh >> 16u)) & MBC5_GLOSS_HASH_MASK;
+                uint32_t empty_slot = 0xffffffffu;
+                uint32_t backref_delta = 0u;
+                for (uint32_t probes = 0u; probes < 8u; ++probes) {
+                    const uint32_t gstored = gloss_hash_table[gslot];
+                    if ((gstored & 0xfffe0000u) != gloss_tag) {
+                        empty_slot = gslot;
+                        break;
+                    }
+                    const uint32_t prev = (gstored & 0x1ffffu) - 1u;
+                    if (
+                        entry_gloss_backref[prev] == 0u &&
+                        entry_gloss_lens[prev] == e_len &&
+                        content_bytes_equal(src, entry_gloss_offs[prev], e_off, e_len)
+                    ) {
+                        const uint32_t delta = e - prev;
+                        const uint32_t ref_bytes = 2u + mbc5_leb128_size(delta);
+                        if (ref_bytes < e_len + 1u) {
+                            backref_delta = delta;
+                            backref_saved_bytes += (uint64_t)(e_len + 1u - ref_bytes);
+                        }
+                        break;
+                    }
+                    gslot = (gslot + 1u) & MBC5_GLOSS_HASH_MASK;
+                }
+                if (backref_delta == 0u && empty_slot != 0xffffffffu) {
+                    gloss_hash_table[empty_slot] = gloss_tag | (e + 1u);
+                }
+                if (backref_delta != 0u) {
+                    ++backref_hit_count;
+                    entry_gloss_backref[e] = backref_delta;
+                }
+            }
+            ++gloss_gen;
+        }
 
         const uint32_t use_gloss_backrefs = (enable_compact_dedup != 0u && has_literal_0x07 == 0u && backref_hit_count > 0u) ? 1u : 0u;
         if (use_gloss_backrefs != 0u) {

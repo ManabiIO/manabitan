@@ -145,12 +145,13 @@ async function handleRequest(value) {
                         }
                         throw new TypeError('Invalid direct import index write port attachment');
                     }
-                    /** @type {{ports: Set<MessagePort>, subPortsById: Map<number, MessagePort>, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, primaryEnded: boolean, openSubPorts: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
+                    /** @type {{ports: Set<MessagePort>, subPortsById: Map<number, MessagePort>, minOffset: number, maxEnd: number, appendCursor: number, receivedCount: number, endCount: number, primaryEnded: boolean, openSubPorts: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
                     const state = {
                         ports: new Set([port]),
                         subPortsById: new Map(),
                         minOffset,
                         maxEnd,
+                        appendCursor: minOffset,
                         receivedCount: 0,
                         endCount: -1,
                         primaryEnded: false,
@@ -202,6 +203,58 @@ async function handleRequest(value) {
                                 return;
                             }
                             const msgType = /** @type {unknown} */ (Reflect.get(raw, 'type'));
+                            if (msgType === 'appendChunks') {
+                                const requestId = /** @type {unknown} */ (Reflect.get(raw, 'requestId'));
+                                const rawChunks = /** @type {unknown} */ (Reflect.get(raw, 'chunks'));
+                                const hasValidId = typeof requestId === 'number' && Number.isSafeInteger(requestId);
+                                /** @type {Uint8Array[]} */
+                                const typedChunks = [];
+                                let totalBytes = 0;
+                                let valid = hasValidId && Array.isArray(rawChunks) && rawChunks.length > 0;
+                                if (valid && Array.isArray(rawChunks)) {
+                                    for (let i = 0; i < rawChunks.length; ++i) {
+                                        const item = /** @type {unknown} */ (rawChunks[i]);
+                                        if (!(item instanceof Uint8Array) || item.byteLength <= 0) {
+                                            valid = false;
+                                            break;
+                                        }
+                                        typedChunks.push(item);
+                                        totalBytes += item.byteLength;
+                                    }
+                                }
+                                if (
+                                    !valid ||
+                                    totalBytes <= 0 ||
+                                    !Number.isSafeInteger(totalBytes) ||
+                                    state.appendCursor < state.minOffset ||
+                                    state.appendCursor + totalBytes > state.maxEnd
+                                ) {
+                                    const err = new RangeError('Invalid direct import index append range');
+                                    state.error ??= err;
+                                    if (hasValidId) {
+                                        try { targetPort.postMessage({type: 'appendChunks-error', requestId, error: err.message}); } catch (_) { /* ignore */ }
+                                    }
+                                    notifyWaiters();
+                                    return;
+                                }
+                                const assignedOffset = state.appendCursor;
+                                state.appendCursor = assignedOffset + totalBytes;
+                                ++state.receivedCount;
+                                try {
+                                    targetPort.postMessage({
+                                        type: 'appendChunks-ack',
+                                        requestId,
+                                        offset: assignedOffset - state.minOffset,
+                                        byteLength: totalBytes,
+                                    });
+                                } catch (_) { /* ignore */ }
+                                void writer.writeChunksAt(assignedOffset, typedChunks, 0, false).catch((error) => {
+                                    state.error ??= toError(error);
+                                    notifyWaiters();
+                                });
+                                notifyWaiters();
+                                return;
+                            }
                             if (msgType === 'writeAt') {
                                 const offset = /** @type {unknown} */ (Reflect.get(raw, 'offset'));
                                 const chunk = /** @type {unknown} */ (Reflect.get(raw, 'chunk'));
@@ -289,7 +342,9 @@ async function handleRequest(value) {
                         throw new TypeError('Invalid direct import index expected write count');
                     }
                     if (expectedCount === 0) {
+                        const existingError = directPorts.get(writerId)?.error ?? null;
                         closeDirectPort(writerId);
+                        if (existingError !== null) { throw existingError; }
                         await writer.waitQueued();
                         result = {knownSize: writer.knownSize};
                         break;
