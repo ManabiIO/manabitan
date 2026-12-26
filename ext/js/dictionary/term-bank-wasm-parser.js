@@ -93,6 +93,40 @@ const OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES = 512 * 1024 * 1024;
 const LOW_MEMORY_PARALLEL_SOURCE_LIMIT_BYTES = 64 * 1024 * 1024;
 const MAX_WASM32_BUFFER_BYTES = 0xffffffff;
 const MAX_WASM_MEDIA_BATCH_BYTES = 4 * 1024 * 1024;
+const MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES = 6 * 1024 * 1024;
+/** @type {Uint8Array} */
+let reusableMediaPackedPaths = new Uint8Array(0);
+
+/**
+ * Checks common lowercase ASCII image extensions before falling back to the
+ * general media-type lookup helper.
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isKnownImageExtensionFast(path) {
+    const len = path.length;
+    if (len < 5) { return false; }
+    const last = path.charCodeAt(len - 1);
+    if (last === 0x70) { // p (.webp)
+        return path.charCodeAt(len - 5) === 0x2e && path.charCodeAt(len - 4) === 0x77 && path.charCodeAt(len - 3) === 0x65 && path.charCodeAt(len - 2) === 0x62;
+    }
+    if (last === 0x67) { // g (.png, .jpg, .jpeg, .svg)
+        const c4 = path.charCodeAt(len - 4);
+        if (c4 === 0x2e) {
+            const c3 = path.charCodeAt(len - 3);
+            const c2 = path.charCodeAt(len - 2);
+            return (c3 === 0x70 && c2 === 0x6e) || (c3 === 0x6a && c2 === 0x70) || (c3 === 0x73 && c2 === 0x76);
+        }
+        return path.charCodeAt(len - 5) === 0x2e && c4 === 0x6a && path.charCodeAt(len - 3) === 0x70 && path.charCodeAt(len - 2) === 0x65;
+    }
+    if (last === 0x66) { // f (.gif, .avif)
+        if (path.charCodeAt(len - 4) === 0x2e) {
+            return path.charCodeAt(len - 3) === 0x67 && path.charCodeAt(len - 2) === 0x69;
+        }
+        return path.charCodeAt(len - 5) === 0x2e && path.charCodeAt(len - 4) === 0x61 && path.charCodeAt(len - 3) === 0x76 && path.charCodeAt(len - 2) === 0x69;
+    }
+    return false;
+}
 // Match the source-media packer's existing maximum relative range overhead.
 // eslint-disable-next-line @stylistic/semi
 const MAX_WASM_MEDIA_INPUT_GAP_RATIO = 1 / 8
@@ -121,7 +155,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, getReadyWorkers?: () => Worker[]|null, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -319,10 +353,13 @@ async function getWasm() {
             inflate_zip_media_batch: exports.inflate_zip_media_batch,
             pack_zip_media_batch: typeof exports.pack_zip_media_batch === 'function' ? exports.pack_zip_media_batch : void 0,
             pack_zip_media_batch_webp_compact: typeof exports.pack_zip_media_batch_webp_compact === 'function' ? exports.pack_zip_media_batch_webp_compact : void 0,
+            pack_raw_zip_media_batch: typeof exports.pack_raw_zip_media_batch === 'function' ? exports.pack_raw_zip_media_batch : void 0,
+            pack_raw_zip_media_batch_webp_compact: typeof exports.pack_raw_zip_media_batch_webp_compact === 'function' ? exports.pack_raw_zip_media_batch_webp_compact : void 0,
             project_single_glossary_image_path: typeof exports.project_single_glossary_image_path === 'function' ? exports.project_single_glossary_image_path : void 0,
             get_media_batch_rows_ptr: typeof exports.get_media_batch_rows_ptr === 'function' ? exports.get_media_batch_rows_ptr : void 0,
             get_media_batch_spans_ptr: typeof exports.get_media_batch_spans_ptr === 'function' ? exports.get_media_batch_spans_ptr : void 0,
             project_glossary_image_paths_batch: typeof exports.project_glossary_image_paths_batch === 'function' ? exports.project_glossary_image_paths_batch : void 0,
+            pack_media_diagnostic_keys: typeof exports.pack_media_diagnostic_keys === 'function' ? exports.pack_media_diagnostic_keys : void 0,
             parse_term_bank: exports.parse_term_bank,
             parse_term_bank_with_media_hints: exports.parse_term_bank_with_media_hints,
             parse_and_encode_term_bank_token_binary_dedup: exports.parse_and_encode_term_bank_token_binary_dedup,
@@ -767,6 +804,298 @@ export async function validateAndPackCompressedZipMediaBatchWebpCompactWasm(sour
         bytes.set(wasmSlice);
     }
     return {bytes, modesAndLengths, inflateMs, compressedBytes, uncompressedBytes};
+}
+
+/**
+ * Validates raw ZIP local headers, CRC32-verifies, and losslessly strips exact
+ * 20-byte WebP `RIFF/VP8 ` headers in a single WASM call over a raw ZIP span.
+ * @param {{
+ *   rawBytes: Uint8Array,
+ *   baseOffset: number,
+ *   offsets: Float64Array,
+ *   compressedSizes: Uint32Array,
+ *   uncompressedSizes: Uint32Array,
+ *   compressionMethods: Uint8Array,
+ *   signatures: Uint32Array,
+ *   rawFilenamesData: Uint8Array,
+ *   rawFilenameOffsets: Uint32Array,
+ *   start: number,
+ *   end: number,
+ *   targetBuffer?: Uint8Array|null,
+ *   targetOffset?: number,
+ * }} params
+ * @returns {Promise<{status: 'fallback'|'retry-window'|'integrity-fallback'}|{status: 'ok', bytes: Uint8Array, modesAndLengths: Uint16Array, dataOffsets: Uint32Array, inflateMs: number, uncompressedBytes: number}>}
+ */
+export async function validateAndPackRawZipMediaBatchWebpCompactWasm(params) {
+    const {
+        rawBytes,
+        baseOffset,
+        offsets,
+        compressedSizes,
+        uncompressedSizes,
+        compressionMethods,
+        signatures,
+        rawFilenamesData,
+        rawFilenameOffsets,
+        start,
+        end,
+        targetBuffer = null,
+        targetOffset = 0,
+    } = params;
+    const batchLen = end - start;
+    if (batchLen <= 0 || batchLen > RAW_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
+        return {status: 'fallback'};
+    }
+    let compressedBytes = 0;
+    let uncompressedBytes = 0;
+    for (let i = start; i < end; ++i) {
+        const cSize = compressedSizes[i];
+        const uSize = uncompressedSizes[i];
+        const method = compressionMethods[i];
+        if (uSize <= 0 || uSize > 16383 || (method === 8 && uSize > cSize)) {
+            return {status: 'fallback'};
+        }
+        const relOff = offsets[i] - baseOffset;
+        if (!Number.isSafeInteger(relOff) || relOff < 0 || relOff > 0xffffffff) {
+            return {status: 'fallback'};
+        }
+        compressedBytes += cSize;
+        uncompressedBytes += uSize;
+    }
+    if (
+        !Number.isSafeInteger(compressedBytes) || compressedBytes > MAX_WASM_MEDIA_BATCH_BYTES ||
+        !Number.isSafeInteger(uncompressedBytes) || uncompressedBytes > MAX_WASM_MEDIA_BATCH_BYTES
+    ) {
+        return {status: 'fallback'};
+    }
+    const fnBase = rawFilenameOffsets[start];
+    const fnEnd = rawFilenameOffsets[end];
+    const fnLen = fnEnd - fnBase;
+    if (!Number.isSafeInteger(fnLen) || fnLen < 0 || fnEnd > rawFilenamesData.byteLength) {
+        return {status: 'fallback'};
+    }
+    const wasm = await getWasm();
+    if (typeof wasm.pack_raw_zip_media_batch_webp_compact !== 'function') {
+        return {status: 'fallback'};
+    }
+    wasm.wasm_reset_heap();
+    const rawPtr = allocateWasmBuffer(wasm, rawBytes.byteLength, 'raw ZIP media input');
+    const headerOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP header offsets');
+    const compressedLengthsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP compressed lengths');
+    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP uncompressed lengths');
+    const methodsPtr = allocateWasmBuffer(wasm, batchLen, 'raw ZIP compression methods');
+    const signaturesPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP signatures');
+    const fnPtr = allocateWasmBuffer(wasm, Math.max(1, fnLen), 'raw ZIP filenames');
+    const fnOffsetsPtr = allocateWasmBuffer(wasm, (batchLen + 1) * 4, 'raw ZIP filename offsets');
+    const outputPtr = allocateWasmBuffer(wasm, Math.max(1, uncompressedBytes), 'raw ZIP compact output');
+    const modesAndLengthsPtr = allocateWasmBuffer(wasm, batchLen * 2, 'raw ZIP WebP modes');
+    const dataOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP data offsets');
+    const memBytes = new Uint8Array(wasm.memory.buffer);
+    memBytes.set(rawBytes, rawPtr);
+    if (fnLen > 0) {
+        memBytes.set(rawFilenamesData.subarray(fnBase, fnEnd), fnPtr);
+    }
+    const headerOffsetsView = new Uint32Array(wasm.memory.buffer, headerOffsetsPtr, batchLen);
+    const fnOffsetsView = new Uint32Array(wasm.memory.buffer, fnOffsetsPtr, batchLen + 1);
+    for (let k = 0; k < batchLen; ++k) {
+        headerOffsetsView[k] = offsets[start + k] - baseOffset;
+        fnOffsetsView[k] = rawFilenameOffsets[start + k] - fnBase;
+    }
+    fnOffsetsView[batchLen] = fnLen;
+    new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, batchLen).set(compressedSizes.subarray(start, end));
+    new Uint32Array(wasm.memory.buffer, uncompressedLengthsPtr, batchLen).set(uncompressedSizes.subarray(start, end));
+    new Uint8Array(wasm.memory.buffer, methodsPtr, batchLen).set(compressionMethods.subarray(start, end));
+    new Uint32Array(wasm.memory.buffer, signaturesPtr, batchLen).set(signatures.subarray(start, end));
+    const startedAt = safePerformance.now();
+    const outputLength = wasm.pack_raw_zip_media_batch_webp_compact(
+        rawPtr,
+        rawBytes.byteLength,
+        headerOffsetsPtr,
+        compressedLengthsPtr,
+        uncompressedLengthsPtr,
+        methodsPtr,
+        signaturesPtr,
+        fnPtr,
+        fnLen,
+        fnOffsetsPtr,
+        batchLen,
+        outputPtr,
+        uncompressedBytes,
+        modesAndLengthsPtr,
+        dataOffsetsPtr,
+    );
+    const inflateMs = Math.max(0, safePerformance.now() - startedAt);
+    if (outputLength === -10) { return {status: 'retry-window'}; }
+    if (outputLength === -11 || outputLength === -12 || outputLength === -13) { return {status: 'integrity-fallback'}; }
+    if (outputLength < 0) { throwCompressedZipMediaValidationError(outputLength); }
+    if (outputLength > uncompressedBytes) {
+        throw new Error('Compact WebP raw ZIP media batch returned an invalid byte length');
+    }
+    const modesAndLengths = new Uint16Array(new Uint16Array(wasm.memory.buffer, modesAndLengthsPtr, batchLen));
+    const dataOffsets = new Uint32Array(new Uint32Array(wasm.memory.buffer, dataOffsetsPtr, batchLen));
+    const wasmSlice = new Uint8Array(wasm.memory.buffer, outputPtr, outputLength);
+    /** @type {Uint8Array} */
+    let bytes;
+    if (
+        targetBuffer instanceof Uint8Array &&
+        targetOffset >= 0 &&
+        targetOffset + outputLength <= targetBuffer.byteLength
+    ) {
+        targetBuffer.set(wasmSlice, targetOffset);
+        bytes = targetBuffer.subarray(targetOffset, targetOffset + outputLength);
+    } else {
+        bytes = new Uint8Array(new ArrayBuffer(outputLength));
+        bytes.set(wasmSlice);
+    }
+    return {status: 'ok', bytes, modesAndLengths, dataOffsets, inflateMs, uncompressedBytes};
+}
+
+/**
+ * Validates raw ZIP local headers, CRC32-verifies, and compact-packs stored or
+ * DEFLATE entries in a single WASM call over a raw ZIP span.
+ * @param {{
+ *   rawBytes: Uint8Array,
+ *   baseOffset: number,
+ *   offsets: Float64Array,
+ *   compressedSizes: Uint32Array,
+ *   uncompressedSizes: Uint32Array,
+ *   compressionMethods: Uint8Array,
+ *   signatures: Uint32Array,
+ *   rawFilenamesData: Uint8Array,
+ *   rawFilenameOffsets: Uint32Array,
+ *   start: number,
+ *   end: number,
+ *   targetBuffer?: Uint8Array|null,
+ *   targetOffset?: number,
+ * }} params
+ * @returns {Promise<{status: 'fallback'|'retry-window'|'integrity-fallback'}|{status: 'ok', bytes: Uint8Array, dataOffsets: Uint32Array, inflateMs: number, compactBytes: number, uncompressedBytes: number}>}
+ */
+export async function validateAndPackRawZipMediaBatchWasm(params) {
+    const {
+        rawBytes,
+        baseOffset,
+        offsets,
+        compressedSizes,
+        uncompressedSizes,
+        compressionMethods,
+        signatures,
+        rawFilenamesData,
+        rawFilenameOffsets,
+        start,
+        end,
+        targetBuffer = null,
+        targetOffset = 0,
+    } = params;
+    const batchLen = end - start;
+    if (batchLen <= 0 || batchLen > RAW_ZIP_BATCH_MAX_FILES || rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_WASM_RAW_ZIP_MEDIA_INPUT_BYTES) {
+        return {status: 'fallback'};
+    }
+    let compressedBytes = 0;
+    let uncompressedBytes = 0;
+    let compactBytes = 0;
+    let maxScratchBytes = 0;
+    for (let i = start; i < end; ++i) {
+        const cSize = compressedSizes[i];
+        const uSize = uncompressedSizes[i];
+        const method = compressionMethods[i];
+        const relOff = offsets[i] - baseOffset;
+        if (!Number.isSafeInteger(relOff) || relOff < 0 || relOff > 0xffffffff) {
+            return {status: 'fallback'};
+        }
+        compressedBytes += cSize;
+        uncompressedBytes += uSize;
+        compactBytes += method === 8 ? Math.min(cSize, uSize) : uSize;
+        if (method === 8 && cSize < uSize && uSize > maxScratchBytes) {
+            maxScratchBytes = uSize;
+        }
+    }
+    if (
+        !Number.isSafeInteger(compressedBytes) || compressedBytes > MAX_WASM_MEDIA_BATCH_BYTES ||
+        !Number.isSafeInteger(uncompressedBytes) || uncompressedBytes > MAX_WASM_MEDIA_BATCH_BYTES ||
+        !Number.isSafeInteger(compactBytes) || compactBytes > MAX_WASM_MEDIA_BATCH_BYTES
+    ) {
+        return {status: 'fallback'};
+    }
+    const fnBase = rawFilenameOffsets[start];
+    const fnEnd = rawFilenameOffsets[end];
+    const fnLen = fnEnd - fnBase;
+    if (!Number.isSafeInteger(fnLen) || fnLen < 0 || fnEnd > rawFilenamesData.byteLength) {
+        return {status: 'fallback'};
+    }
+    const wasm = await getWasm();
+    if (typeof wasm.pack_raw_zip_media_batch !== 'function') {
+        return {status: 'fallback'};
+    }
+    wasm.wasm_reset_heap();
+    const rawPtr = allocateWasmBuffer(wasm, rawBytes.byteLength, 'raw ZIP media input');
+    const headerOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP header offsets');
+    const compressedLengthsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP compressed lengths');
+    const uncompressedLengthsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP uncompressed lengths');
+    const methodsPtr = allocateWasmBuffer(wasm, batchLen, 'raw ZIP compression methods');
+    const signaturesPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP signatures');
+    const fnPtr = allocateWasmBuffer(wasm, Math.max(1, fnLen), 'raw ZIP filenames');
+    const fnOffsetsPtr = allocateWasmBuffer(wasm, (batchLen + 1) * 4, 'raw ZIP filename offsets');
+    const outputPtr = allocateWasmBuffer(wasm, Math.max(1, compactBytes), 'raw ZIP compact output');
+    const scratchPtr = maxScratchBytes > 0 ? allocateWasmBuffer(wasm, maxScratchBytes, 'raw ZIP scratch') : 0;
+    const dataOffsetsPtr = allocateWasmBuffer(wasm, batchLen * 4, 'raw ZIP data offsets');
+    const memBytes = new Uint8Array(wasm.memory.buffer);
+    memBytes.set(rawBytes, rawPtr);
+    if (fnLen > 0) {
+        memBytes.set(rawFilenamesData.subarray(fnBase, fnEnd), fnPtr);
+    }
+    const headerOffsetsView = new Uint32Array(wasm.memory.buffer, headerOffsetsPtr, batchLen);
+    const fnOffsetsView = new Uint32Array(wasm.memory.buffer, fnOffsetsPtr, batchLen + 1);
+    for (let k = 0; k < batchLen; ++k) {
+        headerOffsetsView[k] = offsets[start + k] - baseOffset;
+        fnOffsetsView[k] = rawFilenameOffsets[start + k] - fnBase;
+    }
+    fnOffsetsView[batchLen] = fnLen;
+    new Uint32Array(wasm.memory.buffer, compressedLengthsPtr, batchLen).set(compressedSizes.subarray(start, end));
+    new Uint32Array(wasm.memory.buffer, uncompressedLengthsPtr, batchLen).set(uncompressedSizes.subarray(start, end));
+    new Uint8Array(wasm.memory.buffer, methodsPtr, batchLen).set(compressionMethods.subarray(start, end));
+    new Uint32Array(wasm.memory.buffer, signaturesPtr, batchLen).set(signatures.subarray(start, end));
+    const startedAt = safePerformance.now();
+    const outputLength = wasm.pack_raw_zip_media_batch(
+        rawPtr,
+        rawBytes.byteLength,
+        headerOffsetsPtr,
+        compressedLengthsPtr,
+        uncompressedLengthsPtr,
+        methodsPtr,
+        signaturesPtr,
+        fnPtr,
+        fnLen,
+        fnOffsetsPtr,
+        batchLen,
+        outputPtr,
+        compactBytes,
+        scratchPtr,
+        maxScratchBytes,
+        dataOffsetsPtr,
+    );
+    const inflateMs = Math.max(0, safePerformance.now() - startedAt);
+    if (outputLength === -10) { return {status: 'retry-window'}; }
+    if (outputLength === -11 || outputLength === -12 || outputLength === -13) { return {status: 'integrity-fallback'}; }
+    if (outputLength < 0) { throwCompressedZipMediaValidationError(outputLength); }
+    if (outputLength !== compactBytes) {
+        throw new Error('Compact raw ZIP media batch returned an invalid byte length');
+    }
+    const dataOffsets = new Uint32Array(new Uint32Array(wasm.memory.buffer, dataOffsetsPtr, batchLen));
+    const wasmSlice = new Uint8Array(wasm.memory.buffer, outputPtr, outputLength);
+    /** @type {Uint8Array} */
+    let bytes;
+    if (
+        targetBuffer instanceof Uint8Array &&
+        targetOffset >= 0 &&
+        targetOffset + outputLength <= targetBuffer.byteLength
+    ) {
+        targetBuffer.set(wasmSlice, targetOffset);
+        bytes = targetBuffer.subarray(targetOffset, targetOffset + outputLength);
+    } else {
+        bytes = new Uint8Array(new ArrayBuffer(outputLength));
+        bytes.set(wasmSlice);
+    }
+    return {status: 'ok', bytes, dataOffsets, inflateMs, compactBytes, uncompressedBytes};
 }
 
 /**
@@ -2249,7 +2578,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
+                    const sortedFcKeyZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 6 : 1) : 1;
                     const sortedFcColsZstdLevel = isUniformSequence ? (fcTotalBytes * 2 < keyBytesLength ? 3 : 1) : 1;
                     for (let b = 0; b < bucketCount; ++b) {
                         const rStart = rawOffsets[b];
@@ -3488,7 +3817,12 @@ null :
                         /** @type {string[]|null} */
                         let decodedPaths = null;
                         if (unescapedCount > 0) {
-                            const packedPaths = new Uint8Array(totalPathBytes);
+                            if (reusableMediaPackedPaths.byteLength < totalPathBytes) {
+                                let nextCap = Math.max(4096, reusableMediaPackedPaths.byteLength);
+                                while (nextCap < totalPathBytes) { nextCap *= 2; }
+                                reusableMediaPackedPaths = new Uint8Array(nextCap);
+                            }
+                            const packedPaths = reusableMediaPackedPaths;
                             let packedCursor = 0;
                             for (let bi = 0; bi < batchLen; ++bi) {
                                 const spanLenFlags = batchSpansView[bi * 2 + 1];
@@ -3496,28 +3830,10 @@ null :
                                 const spanStart = batchSpansView[bi * 2];
                                 const innerLen = (spanLenFlags & 0x7fffffff) - 2;
                                 const innerStart = spanStart + 1;
-                                if (innerLen <= 64) {
-                                    for (let k = 0; k < innerLen; ++k) {
-                                        const b = source[innerStart + k];
-                                        if (b === 0) {
-                                            failed = true;
-                                            break;
-                                        }
-                                        packedPaths[packedCursor++] = b;
-                                    }
-                                    if (failed) { break; }
-                                } else {
-                                    const sub = source.subarray(innerStart, innerStart + innerLen);
-                                    if (sub.includes(0)) {
-                                        failed = true;
-                                        break;
-                                    }
-                                    packedPaths.set(sub, packedCursor);
-                                    packedCursor += innerLen;
-                                }
+                                packedPaths.set(source.subarray(innerStart, innerStart + innerLen), packedCursor);
+                                packedCursor += innerLen;
                                 packedPaths[packedCursor++] = 0;
                             }
-                            if (failed) { break; }
                             decodedPaths = textDecoder.decode(packedPaths.subarray(0, packedCursor > 0 ? packedCursor - 1 : 0)).split('\0');
                             if (decodedPaths.length !== unescapedCount) {
                                 failed = true;
@@ -3543,7 +3859,7 @@ null :
                                 const path = (spanLenFlags & 0x80000000) !== 0 ?
                                     /** @type {string[]} */ (decodedPaths)[unescapedIdx++] :
                                     decodeJsonStringToken(source, batchSpansView[bi * 2], spanLenFlags);
-                                if (getImageMediaTypeFromFileName(path) === null) {
+                                if (!isKnownImageExtensionFast(path) && getImageMediaTypeFromFileName(path) === null) {
                                     failed = true;
                                     break;
                                 }
@@ -3585,41 +3901,93 @@ null :
                     if (!failed && projectedCount === 0) {
                         batchProjectionComplete = true;
                     } else if (!failed && projectedCount > 0 && Number.isSafeInteger(diagByteLen) && diagByteLen <= 0xffffffff) {
-                        const diagBytes = new Uint8Array(diagByteLen);
-                        const diagSpans = new Uint32Array(projectedCount * 4);
-                        let diagOffset = 0;
-                        for (let pi = 0; pi < projectedCount; ++pi) {
-                            const rowIndex = projectedRowIndexes[pi];
-                            const eKey = fExprIdx[rowIndex];
-                            const eOff = fOffsets[eKey];
-                            const eLen = fLengths[eKey];
-                            const exprOutOff = diagOffset;
-                            if (eLen <= 64) {
-                                for (let k = 0; k < eLen; ++k) { diagBytes[diagOffset + k] = fStrings[eOff + k]; }
-                            } else {
-                                diagBytes.set(fStrings.subarray(eOff, eOff + eLen), diagOffset);
-                            }
-                            diagOffset += eLen;
-                            const rEq = fReadEq[rowIndex] === 1;
-                            let readOutOff = exprOutOff;
-                            let rLen = eLen;
-                            if (!rEq) {
-                                const rKey = fReadIdx[rowIndex];
-                                const rOff = fOffsets[rKey];
-                                rLen = fLengths[rKey];
-                                readOutOff = diagOffset;
-                                if (rLen <= 64) {
-                                    for (let k = 0; k < rLen; ++k) { diagBytes[diagOffset + k] = fStrings[rOff + k]; }
-                                } else {
-                                    diagBytes.set(fStrings.subarray(rOff, rOff + rLen), diagOffset);
+                        /** @type {Uint8Array|null} */
+                        let diagBytes = null;
+                        /** @type {Uint32Array|null} */
+                        let diagSpans = null;
+                        if (
+                            typeof parsed.wasm.pack_media_diagnostic_keys === 'function' &&
+                            typeof parsed.wasm.wasm_get_heap_ptr === 'function' &&
+                            typeof parsed.wasm.wasm_set_heap_ptr === 'function' &&
+                            typeof parsed.wasm.wasm_alloc_no_grow === 'function' &&
+                            fStrings.buffer === parsed.wasm.memory.buffer &&
+                            fOffsets.buffer === parsed.wasm.memory.buffer &&
+                            fLengths.buffer === parsed.wasm.memory.buffer &&
+                            fExprIdx.buffer === parsed.wasm.memory.buffer &&
+                            fReadIdx.buffer === parsed.wasm.memory.buffer &&
+                            fReadEq.buffer === parsed.wasm.memory.buffer
+                        ) {
+                            const savedHeap = parsed.wasm.wasm_get_heap_ptr();
+                            try {
+                                const rowIdxPtr = parsed.wasm.wasm_alloc_no_grow(projectedCount * 4);
+                                const outBytesPtr = parsed.wasm.wasm_alloc_no_grow(Math.max(1, diagByteLen));
+                                const outSpansPtr = parsed.wasm.wasm_alloc_no_grow(projectedCount * 16);
+                                if (rowIdxPtr !== 0 && outBytesPtr !== 0 && outSpansPtr !== 0) {
+                                    new Uint32Array(parsed.wasm.memory.buffer, rowIdxPtr, projectedCount).set(projectedRowIndexes.subarray(0, projectedCount));
+                                    const written = parsed.wasm.pack_media_diagnostic_keys(
+                                        rowIdxPtr,
+                                        projectedCount,
+                                        rowCount,
+                                        fExprIdx.byteOffset,
+                                        fReadIdx.byteOffset,
+                                        fReadEq.byteOffset,
+                                        fOffsets.byteOffset,
+                                        fLengths.byteOffset,
+                                        fLengths.length,
+                                        fStrings.byteOffset,
+                                        fStrings.byteLength,
+                                        outBytesPtr,
+                                        diagByteLen,
+                                        outSpansPtr,
+                                    );
+                                    if (written === diagByteLen) {
+                                        diagBytes = new Uint8Array(diagByteLen);
+                                        diagBytes.set(new Uint8Array(parsed.wasm.memory.buffer, outBytesPtr, diagByteLen));
+                                        diagSpans = new Uint32Array(projectedCount * 4);
+                                        diagSpans.set(new Uint32Array(parsed.wasm.memory.buffer, outSpansPtr, projectedCount * 4));
+                                    }
                                 }
-                                diagOffset += rLen;
+                            } finally {
+                                parsed.wasm.wasm_set_heap_ptr(savedHeap);
                             }
-                            const si = pi * 4;
-                            diagSpans[si] = exprOutOff;
-                            diagSpans[si + 1] = eLen;
-                            diagSpans[si + 2] = readOutOff;
-                            diagSpans[si + 3] = rLen;
+                        }
+                        if (diagBytes === null || diagSpans === null) {
+                            diagBytes = new Uint8Array(diagByteLen);
+                            diagSpans = new Uint32Array(projectedCount * 4);
+                            let diagOffset = 0;
+                            for (let pi = 0; pi < projectedCount; ++pi) {
+                                const rowIndex = projectedRowIndexes[pi];
+                                const eKey = fExprIdx[rowIndex];
+                                const eOff = fOffsets[eKey];
+                                const eLen = fLengths[eKey];
+                                const exprOutOff = diagOffset;
+                                if (eLen <= 64) {
+                                    for (let k = 0; k < eLen; ++k) { diagBytes[diagOffset + k] = fStrings[eOff + k]; }
+                                } else {
+                                    diagBytes.set(fStrings.subarray(eOff, eOff + eLen), diagOffset);
+                                }
+                                diagOffset += eLen;
+                                const rEq = fReadEq[rowIndex] === 1;
+                                let readOutOff = exprOutOff;
+                                let rLen = eLen;
+                                if (!rEq) {
+                                    const rKey = fReadIdx[rowIndex];
+                                    const rOff = fOffsets[rKey];
+                                    rLen = fLengths[rKey];
+                                    readOutOff = diagOffset;
+                                    if (rLen <= 64) {
+                                        for (let k = 0; k < rLen; ++k) { diagBytes[diagOffset + k] = fStrings[rOff + k]; }
+                                    } else {
+                                        diagBytes.set(fStrings.subarray(rOff, rOff + rLen), diagOffset);
+                                    }
+                                    diagOffset += rLen;
+                                }
+                                const si = pi * 4;
+                                diagSpans[si] = exprOutOff;
+                                diagSpans[si + 1] = eLen;
+                                diagSpans[si + 2] = readOutOff;
+                                diagSpans[si + 3] = rLen;
+                            }
                         }
                         batchProjectedMedia = {
                             rowIndexes: projectedCount === projectedRowIndexes.length ? projectedRowIndexes : projectedRowIndexes.slice(0, projectedCount),

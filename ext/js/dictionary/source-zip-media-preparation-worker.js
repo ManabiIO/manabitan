@@ -639,7 +639,7 @@ async function prepare(payload) {
         const parallelSliceCount = hardwareConcurrency >= 12 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
         let boostedWorkerCount = 2
         if (hardwareConcurrency >= 12) {
-            boostedWorkerCount = 7
+            boostedWorkerCount = 8
         } else if (hardwareConcurrency >= 8) {
             boostedWorkerCount = 6
         } else if (hardwareConcurrency >= 4) {

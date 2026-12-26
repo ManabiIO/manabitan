@@ -10,7 +10,7 @@ import {crc32, deflateRawSync} from 'node:zlib'
 import {beforeAll, describe, expect, test, vi} from 'vitest'
 import {createGenerationMediaIndex} from '../ext/js/dictionary/dictionary-generation-media-store.js'
 import {preparePackedSourceZipMedia, preparePackedSourceZipMediaEntries, preparePackedSourceZipMediaIndex, preparePackedSourceZipMediaPathIndex, validatePackedSourceZipMediaSlice} from '../ext/js/dictionary/source-zip-media-pack.js'
-import {setTermBankWasmModule, validateAndPackCompressedZipMediaBatchWasm} from '../ext/js/dictionary/term-bank-wasm-parser.js'
+import {setTermBankWasmModule, validateAndPackCompressedZipMediaBatchWasm, validateAndPackCompressedZipMediaBatchWebpCompactWasm, validateAndPackRawZipMediaBatchWasm, validateAndPackRawZipMediaBatchWebpCompactWasm} from '../ext/js/dictionary/term-bank-wasm-parser.js'
 import {RawZipPayloadReader} from '../ext/js/dictionary/term-bank-source-pipeline.js'
 
 /** @typedef {Parameters<typeof preparePackedSourceZipMediaEntries>[1][number]} ZipEntry */
@@ -670,4 +670,244 @@ describe('direct source ZIP media entries', () => {
         }
         expect(expectedCursor).toBe(indexed.plan.descriptor.dataBytes)
     }, 30000)
+
+    test('validateAndPackRawZipMediaBatchWebpCompactWasm and validateAndPackRawZipMediaBatchWasm match compressed encoders bit-for-bit and reject invalid headers', async () => {
+        const vp8PayloadLength = 256
+        const webpTotal = 20 + vp8PayloadLength
+        const webp = new Uint8Array(webpTotal)
+        const wdv = new DataView(webp.buffer)
+        wdv.setUint32(0, 0x46464952, true)
+        wdv.setUint32(4, webpTotal - 8, true)
+        wdv.setUint32(8, 0x50424557, true)
+        wdv.setUint32(12, 0x20385056, true)
+        wdv.setUint32(16, vp8PayloadLength, true)
+        for (let i = 0; i < vp8PayloadLength; ++i) { webp[20 + i] = (i * 31 + 7) & 0xff }
+        webp[23] = 0x9d
+        webp[24] = 0x01
+        webp[25] = 0x2a
+        const webpCrc = crc32(webp) >>> 0
+        const rawEntries = [
+            {name: 'img/c1.webp', data: webp, method: /** @type {0|8} */ (0), extra: new Uint8Array([0xaa, 0xbb]), crc: webpCrc},
+            {name: 'img/c2.png', data: image, method: /** @type {0|8} */ (8), extra: new Uint8Array(0), crc: checksum >>> 0},
+        ]
+        /** @type {Uint8Array[]} */
+        const entryChunks = []
+        /** @type {Uint8Array[]} */
+        const fnChunks = []
+        const offsets = new Float64Array(rawEntries.length)
+        const compressedSizes = new Uint32Array(rawEntries.length)
+        const uncompressedSizes = new Uint32Array(rawEntries.length)
+        const compressionMethods = new Uint8Array(rawEntries.length)
+        const signatures = new Uint32Array(rawEntries.length)
+        const rawFilenameOffsets = new Uint32Array(rawEntries.length + 1)
+        const expectedDataOffsets = new Uint32Array(rawEntries.length)
+        /** @type {Array<{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number}>} */
+        const sources = []
+        let rawCursor = 0
+        let fnCursor = 0
+        for (let i = 0; i < rawEntries.length; ++i) {
+            const entry = rawEntries[i]
+            const payload = entry.method === 8 ? new Uint8Array(deflateRawSync(entry.data)) : entry.data
+            const fnBytes = encoder.encode(entry.name)
+            const hdr = new Uint8Array(30 + fnBytes.byteLength + entry.extra.byteLength)
+            const hdv = new DataView(hdr.buffer)
+            hdv.setUint32(0, 0x04034b50, true)
+            hdv.setUint16(8, entry.method, true)
+            hdv.setUint16(26, fnBytes.byteLength, true)
+            hdv.setUint16(28, entry.extra.byteLength, true)
+            hdr.set(fnBytes, 30)
+            hdr.set(entry.extra, 30 + fnBytes.byteLength)
+            offsets[i] = rawCursor
+            expectedDataOffsets[i] = rawCursor + hdr.byteLength
+            compressedSizes[i] = payload.byteLength
+            uncompressedSizes[i] = entry.data.byteLength
+            compressionMethods[i] = entry.method
+            signatures[i] = entry.crc
+            rawFilenameOffsets[i] = fnCursor
+            fnChunks.push(fnBytes)
+            fnCursor += fnBytes.byteLength
+            entryChunks.push(hdr, payload)
+            rawCursor += hdr.byteLength + payload.byteLength
+            sources.push({
+                bytes: payload,
+                compressionMethod: entry.method,
+                compressedSize: payload.byteLength,
+                uncompressedSize: entry.data.byteLength,
+                signature: entry.crc,
+            })
+        }
+        rawFilenameOffsets[rawEntries.length] = fnCursor
+        const rawBytes = new Uint8Array(rawCursor)
+        let p = 0
+        for (const chunk of entryChunks) {
+            rawBytes.set(chunk, p)
+            p += chunk.byteLength
+        }
+        const rawFilenamesData = new Uint8Array(fnCursor)
+        p = 0
+        for (const chunk of fnChunks) {
+            rawFilenamesData.set(chunk, p)
+            p += chunk.byteLength
+        }
+
+        const common = {
+            rawBytes,
+            baseOffset: 0,
+            offsets,
+            compressedSizes,
+            uncompressedSizes,
+            compressionMethods,
+            signatures,
+            rawFilenamesData,
+            rawFilenameOffsets,
+            start: 0,
+            end: rawEntries.length,
+        }
+        const refCompact = await validateAndPackCompressedZipMediaBatchWasm(sources)
+        const gotCompact = await validateAndPackRawZipMediaBatchWasm(common)
+        expect(gotCompact.status).toBe('ok')
+        if (gotCompact.status === 'ok') {
+            expect(gotCompact.bytes).toStrictEqual(refCompact.bytes)
+            expect(gotCompact.dataOffsets).toStrictEqual(expectedDataOffsets)
+        }
+
+        const webpOnly = {
+            ...common,
+            start: 0,
+            end: 1,
+        }
+        const refWebp = await validateAndPackCompressedZipMediaBatchWebpCompactWasm([sources[0]])
+        const gotWebp = await validateAndPackRawZipMediaBatchWebpCompactWasm(webpOnly)
+        expect(gotWebp.status).toBe('ok')
+        if (gotWebp.status === 'ok') {
+            expect(gotWebp.bytes).toStrictEqual(refWebp.bytes)
+            expect(gotWebp.modesAndLengths).toStrictEqual(refWebp.modesAndLengths)
+            expect(gotWebp.dataOffsets).toStrictEqual(expectedDataOffsets.subarray(0, 1))
+        }
+
+        // Bad local header signature -> integrity-fallback (-11).
+        const badSig = Uint8Array.from(rawBytes)
+        badSig[0] ^= 1
+        expect((await validateAndPackRawZipMediaBatchWasm({...common, rawBytes: badSig})).status).toBe('integrity-fallback')
+
+        // Encrypted flag -> integrity-fallback (-12).
+        const badFlag = Uint8Array.from(rawBytes)
+        badFlag[6] |= 1
+        expect((await validateAndPackRawZipMediaBatchWasm({...common, rawBytes: badFlag})).status).toBe('integrity-fallback')
+
+        // Filename mismatch -> integrity-fallback (-13).
+        const badName = Uint8Array.from(rawBytes)
+        badName[30] ^= 1
+        expect((await validateAndPackRawZipMediaBatchWasm({...common, rawBytes: badName})).status).toBe('integrity-fallback')
+
+        // Truncated raw window -> retry-window (-10).
+        expect((await validateAndPackRawZipMediaBatchWasm({...common, rawBytes: rawBytes.subarray(0, rawBytes.byteLength - 4)})).status).toBe('retry-window')
+
+        // Bad CRC32 throws.
+        const badSigs = Uint32Array.from(signatures)
+        badSigs[0] ^= 1
+        await expect(validateAndPackRawZipMediaBatchWasm({...common, signatures: badSigs})).rejects.toThrow(/CRC32/)
+    })
+
+    test('validatePackedSourceZipMediaSlice handles coalesced-window extra-field retry and corrupt filename', async () => {
+        const count = 4096
+        const vp8PayloadLength = 128
+        const webpTotal = 20 + vp8PayloadLength
+        const webp = new Uint8Array(webpTotal)
+        const wdv = new DataView(webp.buffer)
+        wdv.setUint32(0, 0x46464952, true)
+        wdv.setUint32(4, webpTotal - 8, true)
+        wdv.setUint32(8, 0x50424557, true)
+        wdv.setUint32(12, 0x20385056, true)
+        wdv.setUint32(16, vp8PayloadLength, true)
+        for (let i = 0; i < vp8PayloadLength; ++i) { webp[20 + i] = (i * 13 + 5) & 0xff }
+        webp[23] = 0x9d
+        webp[24] = 0x01
+        webp[25] = 0x2a
+        const webpCrc = crc32(webp) >>> 0
+        /** @type {BlobPart[]} */
+        const parts = []
+        const offsets = new Float64Array(count)
+        const compressedSizes = new Uint32Array(count)
+        const uncompressedSizes = new Uint32Array(count)
+        const compressionMethods = new Uint8Array(count)
+        const signatures = new Uint32Array(count)
+        const rawFilenameOffsets = new Uint32Array(count + 1)
+        /** @type {Uint8Array[]} */
+        const fnChunks = []
+        let fnCursor = 0
+        let offset = 0
+        for (let i = 0; i < count; ++i) {
+            const filename = `img/c${i + 1}.webp`
+            const rawFilename = encoder.encode(filename)
+            const extraLen = i === count - 1 ? 64 : 0
+            const header = new Uint8Array(30 + rawFilename.length + extraLen)
+            const view = new DataView(header.buffer)
+            view.setUint32(0, 0x04034b50, true)
+            view.setUint16(8, 0, true)
+            view.setUint16(26, rawFilename.length, true)
+            view.setUint16(28, extraLen, true)
+            header.set(rawFilename, 30)
+            offsets[i] = offset
+            compressedSizes[i] = webp.byteLength
+            uncompressedSizes[i] = webp.byteLength
+            compressionMethods[i] = 0
+            signatures[i] = webpCrc
+            rawFilenameOffsets[i] = fnCursor
+            fnChunks.push(rawFilename)
+            fnCursor += rawFilename.byteLength
+            parts.push(header, webp)
+            offset += header.length + webp.byteLength
+        }
+        rawFilenameOffsets[count] = fnCursor
+        const rawFilenamesData = new Uint8Array(fnCursor)
+        let fp = 0
+        for (const chunk of fnChunks) {
+            rawFilenamesData.set(chunk, fp)
+            fp += chunk.byteLength
+        }
+        const archive = new SparseMediaArchive(parts)
+        const res = await validatePackedSourceZipMediaSlice({
+            archive,
+            rangeStart: 0,
+            earlySpanEnd: offset,
+            maxSpan: offset,
+            isArchiveTail: true,
+            offsets,
+            compressedSizes,
+            uncompressedSizes,
+            compressionMethods,
+            signatures,
+            rawFilenamesData,
+            rawFilenameOffsets,
+            elideWebpHeaders: true,
+        }, () => {}, () => {})
+        expect(res).not.toBeNull()
+        expect(res?.packedLengths.length).toBe(count)
+        expect(res?.packedLengths[0]).toBe(webpTotal - 23)
+
+        // Corrupt a local filename byte in the first entry -> DictionarySourceIntegrityError.
+        const corruptParts = parts.map((part, idx) => {
+            if (idx !== 0 || !(part instanceof Uint8Array)) { return part }
+            const copy = Uint8Array.from(part)
+            copy[30] ^= 1
+            return copy
+        })
+        const corruptArchive = new SparseMediaArchive(corruptParts)
+        await expect(validatePackedSourceZipMediaSlice({
+            archive: corruptArchive,
+            rangeStart: 0,
+            earlySpanEnd: offset,
+            maxSpan: offset,
+            isArchiveTail: true,
+            offsets,
+            compressedSizes,
+            uncompressedSizes,
+            compressionMethods,
+            signatures,
+            rawFilenamesData,
+            rawFilenameOffsets,
+            elideWebpHeaders: true,
+        }, () => {}, () => {})).rejects.toThrow(/filename|integrity|disagrees/i)
+    })
 })

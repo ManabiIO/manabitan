@@ -18,7 +18,7 @@
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {DictionarySourceIntegrityError} from './dictionary-source-integrity-error.js';
 import {RAW_ZIP_BATCH_MAX_FILES, RAW_ZIP_BATCH_MAX_PAYLOAD_BYTES, RAW_ZIP_BATCH_MAX_RANGE_BYTES} from './term-bank-source-pipeline.js';
-import {validateAndPackCompressedZipMediaBatchWasm, validateAndPackCompressedZipMediaBatchWebpCompactWasm, validateCompressedZipMediaBatchWasm} from './term-bank-wasm-parser.js';
+import {validateAndPackCompressedZipMediaBatchWasm, validateAndPackCompressedZipMediaBatchWebpCompactWasm, validateAndPackRawZipMediaBatchWasm, validateAndPackRawZipMediaBatchWebpCompactWasm, validateCompressedZipMediaBatchWasm} from './term-bank-wasm-parser.js';
 // eslint-disable-next-line @stylistic/semi
 import {createGenerationMediaCompactIndexWriter, createGenerationMediaIndexWriter, createGenerationMediaPathIndexWriter} from './dictionary-generation-media-store.js'
 
@@ -37,7 +37,7 @@ const MAX_V3_PACKED_MEDIA_BYTES = 1024 * 1024 * 1024;
 const MAX_EXTERNAL_PACKED_MEDIA_BYTES = 1024 * 1024 * 1024;
 const MAX_LOCAL_EXTRA_GAP_BYTES = 256;
 const PACKED_MEDIA_WINDOW_BYTES = 16 * 1024 * 1024;
-const MAX_PARALLEL_SOURCE_ZIP_MEDIA_SLICES = 6;
+const MAX_PARALLEL_SOURCE_ZIP_MEDIA_SLICES = 8;
 const MAX_PREFETCH_MEDIA_WINDOWS_SINGLE = 3;
 const MAX_PREFETCH_MEDIA_WINDOWS_PARALLEL = 2;
 const ZIP_LOCAL_HEADER_BYTES = 30;
@@ -46,7 +46,7 @@ const MAX_RELATIVE_RANGE_OVERHEAD = 1 / 8;
 const MIN_COMPACT_MEDIA_WASTE_BYTES = 2 * 1024 * 1024;
 const MIN_COMPACT_MEDIA_WASTE_PERCENT = 3;
 const COMPACT_STAGING_CAPACITY_BYTES = 16 * 1024 * 1024;
-const V4_WORK_UNIT_TARGET_BYTES = 15 * 1024 * 1024;
+const V4_WORK_UNIT_TARGET_BYTES = 12 * 1024 * 1024;
 const V3_WORK_UNIT_TARGET_MIN_BYTES = 8 * 1024 * 1024;
 const V3_WORK_UNIT_MAX_COUNT = 24;
 const V3_WORK_UNIT_MIN_TAIL_ENTRIES = 256;
@@ -639,6 +639,221 @@ export async function validatePackedSourceZipMediaSlice(request, checkCancellati
             }
 
             const batchLen = end - start;
+            if (elideWebpHeaders || compactPayloads) {
+                const rereadBatchWithoutWindow = async () => {
+                    usedWindow = false;
+                    activeWindow = null;
+                    prefetchEnabled = false;
+                    await drainPrefetchQueue();
+                    checkCancellation();
+                    let maxUpperEnd = firstOffset;
+                    for (let i = start; i < end; ++i) {
+                        const fnLen = rawFilenameOffsets[i + 1] - rawFilenameOffsets[i];
+                        const upperEnd = offsets[i] + Math.min(archiveSize - offsets[i], ZIP_LOCAL_HEADER_BYTES + fnLen + 0xffff + compressedSizes[i]);
+                        if (upperEnd > maxUpperEnd) { maxUpperEnd = upperEnd; }
+                    }
+                    const boundedEnd = Math.min(archiveSize, maxUpperEnd);
+                    const rangeLen = boundedEnd - firstOffset;
+                    if (!Number.isSafeInteger(rangeLen) || rangeLen <= 0 || rangeLen > RAW_ZIP_BATCH_MAX_RANGE_BYTES) {
+                        return false;
+                    }
+                    const buf = await archive.slice(firstOffset, boundedEnd).arrayBuffer();
+                    if (buf.byteLength !== rangeLen) { return false; }
+                    baseOffset = firstOffset;
+                    batchBytes = new Uint8Array(buf);
+                    ++rangeReadCount;
+                    rangeReadBytes += rangeLen;
+                    return true;
+                };
+                let fusedDone = false;
+                for (let attempt = 0; attempt < 2 && !fusedDone; ++attempt) {
+                    let batchUpperEnd = firstOffset;
+                    if (usedWindow && end < count && offsets[end] > firstOffset) {
+                        batchUpperEnd = offsets[end];
+                    } else {
+                        for (let i = start; i < end; ++i) {
+                            const fnLen = rawFilenameOffsets[i + 1] - rawFilenameOffsets[i];
+                            const upperEnd = offsets[i] + Math.min(archiveSize - offsets[i], ZIP_LOCAL_HEADER_BYTES + fnLen + 0xffff + compressedSizes[i]);
+                            if (upperEnd > batchUpperEnd) { batchUpperEnd = upperEnd; }
+                        }
+                    }
+                    const rawSpanLen = Math.min(batchBytes.byteLength, Math.max(0, Math.min(archiveSize, batchUpperEnd) - firstOffset));
+                    const rawSpan = rawSpanLen > 0 ? batchBytes.subarray(0, rawSpanLen) : batchBytes;
+                    if (elideWebpHeaders) {
+                        const batchCompactStart = compactCursor;
+                        let batchMaxBytes = 0;
+                        for (let i = start; i < end; ++i) {
+                            batchMaxBytes += uncompressedSizes[i];
+                        }
+                        /** @type {Uint8Array|null} */
+                        let stagingTarget = null;
+                        let stagingWriteOffset = 0;
+                        if (typeof onValidatedRange === 'function' && batchMaxBytes > 0) {
+                            if (
+                                compactStagingBuffer !== null &&
+                                (compactStagingOffset + compactStagingLength !== batchCompactStart ||
+                                compactStagingLength + batchMaxBytes > compactStagingBuffer.byteLength)
+                            ) {
+                                flushPendingCompactRange();
+                            }
+                            if (batchMaxBytes <= stagingCapacity) {
+                                if (compactStagingBuffer === null) {
+                                    compactStagingBuffer = new Uint8Array(new ArrayBuffer(stagingCapacity));
+                                    compactStagingOffset = batchCompactStart;
+                                    compactStagingLength = 0;
+                                }
+                                stagingTarget = compactStagingBuffer;
+                                stagingWriteOffset = compactStagingLength;
+                            }
+                        }
+                        const validationStart = Date.now();
+                        const fused = await validateAndPackRawZipMediaBatchWebpCompactWasm({
+                            rawBytes: rawSpan,
+                            baseOffset,
+                            offsets,
+                            compressedSizes,
+                            uncompressedSizes,
+                            compressionMethods,
+                            signatures,
+                            rawFilenamesData,
+                            rawFilenameOffsets,
+                            start,
+                            end,
+                            targetBuffer: stagingTarget,
+                            targetOffset: stagingWriteOffset,
+                        });
+                        checkCancellation();
+                        if (fused.status === 'retry-window' && usedWindow && attempt === 0) {
+                            if (!await rereadBatchWithoutWindow()) { return null; }
+                            continue;
+                        }
+                        if (fused.status === 'ok') {
+                            readMs += Math.max(0, validationStart - readStart);
+                            validationMs += Math.max(0, Date.now() - validationStart);
+                            uncompressedBytes += unpackedBytes;
+                            for (let k = 0; k < batchLen; ++k) {
+                                const idx = start + k;
+                                if (offsets[idx] < sliceRangeEnd) { return null; }
+                                const absDataOffset = baseOffset + fused.dataOffsets[k];
+                                sliceRangeEnd = absDataOffset + compressedSizes[idx];
+                                if (sliceRangeEnd - rangeStart > maxSpan) { return null; }
+                                const ml = fused.modesAndLengths[k];
+                                const mode = ml >>> 14;
+                                const storedLen = ml & 0x3fff;
+                                packedOffsets[idx] = compactCursor;
+                                packedLengths[idx] = storedLen;
+                                uncompressedLengths[idx] = uncompressedSizes[idx];
+                                outMethods[idx] = 0;
+                                outSignatures[idx] = signatures[idx];
+                                if (webpModes !== null) { webpModes[idx] = mode; }
+                                compactCursor += storedLen;
+                            }
+                            if (activeWindow !== null && usedWindow && end === activeWindow.endIndex) {
+                                activeWindow = null;
+                            }
+                            if (typeof onValidatedRange === 'function' && fused.bytes.byteLength > 0) {
+                                if (stagingTarget !== null) {
+                                    compactStagingLength += fused.bytes.byteLength;
+                                    if (compactStagingLength >= stagingCapacity) {
+                                        flushPendingCompactRange();
+                                    }
+                                } else {
+                                    onValidatedRange(batchCompactStart, fused.bytes, expectedTotalBytes);
+                                }
+                            }
+                            fusedDone = true;
+                        }
+                        break;
+                    }
+                    const batchCompactStart = compactCursor;
+                    let batchCompactBytes = 0;
+                    for (let i = start; i < end; ++i) {
+                        batchCompactBytes += getCompactMediaEntryLength(compressionMethods[i], compressedSizes[i], uncompressedSizes[i]);
+                    }
+                    /** @type {Uint8Array|null} */
+                    let stagingTarget = null;
+                    let stagingWriteOffset = 0;
+                    if (typeof onValidatedRange === 'function' && batchCompactBytes > 0) {
+                        if (
+                            compactStagingBuffer !== null &&
+                            (compactStagingOffset + compactStagingLength !== batchCompactStart ||
+                            compactStagingLength + batchCompactBytes > compactStagingBuffer.byteLength)
+                        ) {
+                            flushPendingCompactRange();
+                        }
+                        if (batchCompactBytes <= stagingCapacity) {
+                            if (compactStagingBuffer === null) {
+                                compactStagingBuffer = new Uint8Array(new ArrayBuffer(stagingCapacity));
+                                compactStagingOffset = batchCompactStart;
+                                compactStagingLength = 0;
+                            }
+                            stagingTarget = compactStagingBuffer;
+                            stagingWriteOffset = compactStagingLength;
+                        }
+                    }
+                    const validationStart = Date.now();
+                    const fused = await validateAndPackRawZipMediaBatchWasm({
+                        rawBytes: rawSpan,
+                        baseOffset,
+                        offsets,
+                        compressedSizes,
+                        uncompressedSizes,
+                        compressionMethods,
+                        signatures,
+                        rawFilenamesData,
+                        rawFilenameOffsets,
+                        start,
+                        end,
+                        targetBuffer: stagingTarget,
+                        targetOffset: stagingWriteOffset,
+                    });
+                    checkCancellation();
+                    if (fused.status === 'retry-window' && usedWindow && attempt === 0) {
+                        if (!await rereadBatchWithoutWindow()) { return null; }
+                        continue;
+                    }
+                    if (fused.status === 'ok') {
+                        readMs += Math.max(0, validationStart - readStart);
+                        validationMs += Math.max(0, Date.now() - validationStart);
+                        uncompressedBytes += unpackedBytes;
+                        for (let k = 0; k < batchLen; ++k) {
+                            const idx = start + k;
+                            if (offsets[idx] < sliceRangeEnd) { return null; }
+                            const absDataOffset = baseOffset + fused.dataOffsets[k];
+                            sliceRangeEnd = absDataOffset + compressedSizes[idx];
+                            if (sliceRangeEnd - rangeStart > maxSpan) { return null; }
+                            const method = compressionMethods[idx];
+                            const storedLen = getCompactMediaEntryLength(method, compressedSizes[idx], uncompressedSizes[idx]);
+                            const storedMethod = method === 8 && uncompressedSizes[idx] <= compressedSizes[idx] ? 0 : method;
+                            packedOffsets[idx] = compactCursor;
+                            packedLengths[idx] = storedLen;
+                            uncompressedLengths[idx] = uncompressedSizes[idx];
+                            outMethods[idx] = storedMethod;
+                            outSignatures[idx] = signatures[idx];
+                            compactCursor += storedLen;
+                        }
+                        if (activeWindow !== null && usedWindow && end === activeWindow.endIndex) {
+                            activeWindow = null;
+                        }
+                        if (typeof onValidatedRange === 'function' && fused.bytes.byteLength > 0) {
+                            if (stagingTarget !== null) {
+                                compactStagingLength += fused.bytes.byteLength;
+                                if (compactStagingLength >= stagingCapacity) {
+                                    flushPendingCompactRange();
+                                }
+                            } else {
+                                onValidatedRange(batchCompactStart, fused.bytes, expectedTotalBytes);
+                            }
+                        }
+                        fusedDone = true;
+                    }
+                    break;
+                }
+                if (fusedDone) {
+                    start = end;
+                    continue;
+                }
+            }
             /** @type {Array<{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number}>} */
             const batchSources = new Array(batchLen);
             const batchArchiveOffsets = new Float64Array(batchLen);
@@ -1882,7 +2097,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
 
             const spawnBoostHelpers = () => {
                 const remainingUnits = unitCount - nextUnitIndex;
-                const targetHelpers = Math.min(maxHelpers, Math.floor(remainingUnits / 2));
+                const targetHelpers = Math.min(maxHelpers, Math.max(0, remainingUnits - 1));
                 while (!aborted && spawnedHelperCount < targetHelpers && nextUnitIndex < unitCount) {
                     spawnHelperWorker();
                 }
