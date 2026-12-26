@@ -23,6 +23,7 @@ const MAX_LZ4_WORK_BYTES = 32 * 1024 * 1024;
 const REQUEST_WORD_COUNT = 22;
 const BUILD_DERIVED_REQUEST_WORD_COUNT = 27;
 const QUERY_BASE_EXACT_REQUEST_WORD_COUNT = 33;
+const QUERY_SORTED_FC_COLUMNS_REQUEST_WORD_COUNT = 16;
 const EMPTY_U8 = new Uint8Array(0);
 const EMPTY_U16 = new Uint16Array(0);
 const EMPTY_U32 = new Uint32Array(0);
@@ -305,12 +306,14 @@ export function loadNativeLookupChecks() {
         const validatePackedRecordFields = createNativePackedRecordFieldsValidator(instance);
         const validatePackedLz4RecordFields = createNativePackedLz4RecordFieldsValidator(instance);
         const decodeSortedFcBucket = createNativeSortedFcBucketDecoder(instance);
+        const querySortedFcColumns = createNativeSortedFcColumnsQuerier(instance);
         if (
             decompressLz4 !== null ||
             decodeBaseColumns !== null ||
             buildDerived !== null ||
             queryBaseExact !== null ||
-            decodeSortedFcBucket !== null
+            decodeSortedFcBucket !== null ||
+            querySortedFcColumns !== null
         ) {
             registerNativeLookupIndexAccelerators({
                 ...(decompressLz4 !== null ? {decompressLz4} : {}),
@@ -318,6 +321,7 @@ export function loadNativeLookupChecks() {
                 ...(buildDerived !== null ? {buildDerived} : {}),
                 ...(queryBaseExact !== null ? {queryBaseExact} : {}),
                 ...(decodeSortedFcBucket !== null ? {decodeSortedFcBucket} : {}),
+                ...(querySortedFcColumns !== null ? {querySortedFcColumns} : {}),
             });
         }
         // Best-effort warmup of WASM exports so V8 Liftoff compiles hot exact-lookup
@@ -343,6 +347,31 @@ export function loadNativeLookupChecks() {
                     sequenceRowKeys: new Uint16Array(0),
                     useUniformSequence: true,
                     exactQueryKeys: [{bytes: warmKey, hash: 0}],
+                    skipRowValidation: true,
+                    compactMatchedRowsOnly: true,
+                });
+            }
+            if (decodeSortedFcBucket !== null) {
+                decodeSortedFcBucket({
+                    fc: new Uint8Array([0, 1, 0x61]),
+                    bucketKeyCount: 1,
+                    maxKeyLen: 1,
+                    maxTotalKeyBytes: 1,
+                    expectedFirstKey: warmKey,
+                    nextFirstKey: null,
+                });
+            }
+            if (querySortedFcColumns !== null) {
+                querySortedFcColumns({
+                    rawDeltaBaseColumns: new Uint8Array(4),
+                    rowCount: 1,
+                    keyCount: 1,
+                    readingPostingCount: 0,
+                    noReadings: true,
+                    sequenceKeyCount: 0,
+                    useUniformSequence: true,
+                    deltaSequenceKeys: false,
+                    matchedKeys: [{keyId: 0, queryIndex: 0}],
                     skipRowValidation: true,
                     compactMatchedRowsOnly: true,
                 });
@@ -1520,5 +1549,189 @@ export function createNativeSortedFcBucketDecoder(instance) {
             }
         }
         return null;
+    };
+}
+
+/**
+ * Decodes delta-encoded SORTED_FC base columns in WASM memory (never mutating
+ * caller buffers) and matches pre-resolved unique keyIds with SIMD128 scans.
+ * Returns null if unavailable, malformed, or exceeding workspace budget so the
+ * caller falls back to JS and preserves exact validation error messages.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NonNullable<import('./term-lookup-index.js').NativeLookupIndexAccelerators['querySortedFcColumns']>|null}
+ */
+export function createNativeSortedFcColumnsQuerier(instance) {
+    const {memory, __heap_base: heapBase, querySortedFcColumns} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof querySortedFcColumns !== 'function'
+    ) {
+        return null;
+    }
+    const requestStart = Math.ceil(heapBase.value / 8) * 8;
+    const dataStart = Math.ceil((requestStart + QUERY_SORTED_FC_COLUMNS_REQUEST_WORD_COUNT * 4) / 16) * 16;
+    return (params) => {
+        const {
+            rawDeltaBaseColumns,
+            rowCount,
+            keyCount,
+            readingPostingCount,
+            noReadings,
+            sequenceKeyCount,
+            useUniformSequence,
+            deltaSequenceKeys = false,
+            matchedKeys,
+            skipRowValidation,
+            compactMatchedRowsOnly = true,
+        } = params;
+        const colsLen = rawDeltaBaseColumns.byteLength;
+        const matchedCount = matchedKeys.length;
+        if (
+            colsLen <= 0 ||
+            rowCount <= 0 ||
+            rowCount >= 0xffff ||
+            keyCount <= 0 ||
+            keyCount >= 0xffff ||
+            matchedCount > 0xffff ||
+            sequenceKeyCount < 0 ||
+            sequenceKeyCount >= 0xffff
+        ) {
+            return null;
+        }
+        if (matchedCount === 0 && skipRowValidation) {
+            return {exprRows: [], readRows: [], matchedRowMeta: null, decodedBaseColumns: null};
+        }
+        try {
+            let cursor = dataStart;
+            const colsPtr = cursor;
+            cursor += align4(colsLen);
+            const matchedKeysPtr = cursor;
+            cursor += align4(matchedCount * 2);
+            const matchedQidxPtr = cursor;
+            cursor += align4(matchedCount * 2);
+            const outExprPtr = cursor;
+            cursor += matchedCount > 0 ? rowCount * 4 : 0;
+            const outReadPtr = cursor;
+            cursor += (matchedCount > 0 && !noReadings) ? rowCount * 4 : 0;
+            const outCountsPtr = cursor;
+            cursor += 16;
+            let seqScratchPtr = 0;
+            if (!useUniformSequence && !skipRowValidation && sequenceKeyCount > 0) {
+                seqScratchPtr = cursor;
+                let seqSlots = 1;
+                while (seqSlots < Math.floor((sequenceKeyCount + 3) / 4)) { seqSlots <<= 1; }
+                const headsOff = align4(sequenceKeyCount);
+                cursor += headsOff + align4((seqSlots + sequenceKeyCount) * 2);
+            }
+            if (cursor - dataStart > MAX_LZ4_WORK_BYTES) { return null; }
+            const missing = cursor - memory.buffer.byteLength;
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            const buf = memory.buffer;
+            new Uint8Array(buf, colsPtr, colsLen).set(rawDeltaBaseColumns);
+            let maxQueryIndex = -1;
+            if (matchedCount > 0) {
+                const mk = new Uint16Array(buf, matchedKeysPtr, matchedCount);
+                const mq = new Uint16Array(buf, matchedQidxPtr, matchedCount);
+                for (let i = 0; i < matchedCount; ++i) {
+                    const {keyId, queryIndex} = matchedKeys[i];
+                    if (keyId < 0 || keyId >= keyCount || queryIndex < 0 || queryIndex > 0xffff) {
+                        return null;
+                    }
+                    mk[i] = keyId;
+                    mq[i] = queryIndex;
+                    if (queryIndex > maxQueryIndex) { maxQueryIndex = queryIndex; }
+                }
+            }
+            const uniformFlags = (useUniformSequence ? 1 : 0) | (deltaSequenceKeys ? 2 : 0);
+            new Uint32Array(buf, requestStart, QUERY_SORTED_FC_COLUMNS_REQUEST_WORD_COUNT).set([
+                colsPtr,
+                colsLen,
+                rowCount,
+                keyCount,
+                readingPostingCount,
+                noReadings ? 1 : 0,
+                sequenceKeyCount,
+                uniformFlags,
+                skipRowValidation ? 1 : 0,
+                matchedKeysPtr,
+                matchedQidxPtr,
+                matchedCount,
+                outExprPtr,
+                outReadPtr,
+                outCountsPtr,
+                seqScratchPtr,
+            ]);
+            if (Number(querySortedFcColumns(requestStart)) !== 1) { return null; }
+            const liveBuf = memory.buffer;
+            const outCounts = new Uint32Array(liveBuf, outCountsPtr, 3);
+            const exprMatchCount = outCounts[1];
+            const readMatchCount = outCounts[2];
+            const bucketCount = maxQueryIndex + 1;
+            /** @type {number[][]} */
+            const exprRows = Array.from({length: bucketCount}, () => []);
+            /** @type {number[][]} */
+            const readRows = Array.from({length: bucketCount}, () => []);
+            if (exprMatchCount > 0) {
+                const exprOut = new Uint32Array(liveBuf, outExprPtr, exprMatchCount);
+                for (let i = 0; i < exprMatchCount; ++i) {
+                    const packed = exprOut[i];
+                    exprRows[packed >>> 16].push(packed & 0xffff);
+                }
+            }
+            if (readMatchCount > 0) {
+                const readOut = new Uint32Array(liveBuf, outReadPtr, readMatchCount);
+                for (let i = 0; i < readMatchCount; ++i) {
+                    const packed = readOut[i];
+                    readRows[packed >>> 16].push(packed & 0xffff);
+                }
+            }
+            /** @type {Map<number, {expressionKey: number, readingKey: number, sequence: number|null}>|null} */
+            let matchedRowMeta = null;
+            if (compactMatchedRowsOnly && matchedCount > 0) {
+                matchedRowMeta = new Map();
+                const colCount = 1 + (noReadings ? 0 : 1) + (useUniformSequence ? 0 : 1);
+                const seqOff = align4(rowCount * colCount * 2);
+                const exprCol = new Uint16Array(liveBuf, colsPtr, rowCount);
+                const readCol = noReadings ? null : new Uint16Array(liveBuf, colsPtr + rowCount * 2, rowCount);
+                const seqRowCol = useUniformSequence ?
+                    null :
+                    new Uint16Array(liveBuf, colsPtr + (noReadings ? rowCount * 2 : rowCount * 4), rowCount);
+                const seqKeysCol = sequenceKeyCount > 0 ?
+                    new Int32Array(liveBuf, colsPtr + seqOff, sequenceKeyCount) :
+                    null;
+                const uniformSeqVal = useUniformSequence ?
+                    ((seqKeysCol !== null && seqKeysCol[0] >= 0) ? seqKeysCol[0] : null) :
+                    null;
+                const addRowMeta = (/** @type {number} */ row) => {
+                    if (matchedRowMeta === null || matchedRowMeta.has(row)) { return; }
+                    const expressionKey = exprCol[row];
+                    const readingKey = readCol === null ? 0xffff : readCol[row];
+                    let sequence = null;
+                    if (useUniformSequence) {
+                        sequence = uniformSeqVal;
+                    } else if (seqRowCol !== null) {
+                        const sk = seqRowCol[row];
+                        sequence = (sk === 0xffff || seqKeysCol === null) ? null : seqKeysCol[sk];
+                    }
+                    matchedRowMeta.set(row, {expressionKey, readingKey, sequence});
+                };
+                for (let q = 0; q < bucketCount; ++q) {
+                    const er = exprRows[q];
+                    for (let i = 0; i < er.length; ++i) { addRowMeta(er[i]); }
+                    const rr = readRows[q];
+                    for (let i = 0; i < rr.length; ++i) { addRowMeta(rr[i]); }
+                }
+            }
+            const decodedBaseColumns = (!compactMatchedRowsOnly && matchedCount > 0) ?
+                new Uint8Array(liveBuf.slice(colsPtr, colsPtr + colsLen)) :
+                null;
+            return {exprRows, readRows, matchedRowMeta, decodedBaseColumns};
+        } catch (_) {
+            return null;
+        }
     };
 }

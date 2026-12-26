@@ -504,4 +504,50 @@ describe('direct source ZIP media entries', () => {
         const badSources = sources.map((s, i) => (i === 1 ? {...s, signature: (s.signature ^ 1) >>> 0} : s))
         await expect(validateAndPackCompressedZipMediaBatchWasm(badSources)).rejects.toThrow(/CRC32/)
     })
+
+    test('packSourceZipMediaSlice produces identical rawFilenamesData for contiguous shared-buffer and separate rawFilename views', async () => {
+        const {archive, files} = fixture()
+        const totalNameBytes = files.reduce((sum, f) => sum + f.rawFilename.byteLength, 0)
+        const sharedArena = new Uint8Array(totalNameBytes)
+        let arenaPos = 0
+        const contiguousFiles = files.map((file) => {
+            const rf = file.rawFilename
+            sharedArena.set(rf, arenaPos)
+            const view = sharedArena.subarray(arenaPos, arenaPos + rf.byteLength)
+            arenaPos += rf.byteLength
+            return {...file, rawFilename: view}
+        })
+        /** @type {Uint8Array[]} */
+        const capturedContiguous = []
+        /** @type {Uint8Array[]} */
+        const capturedSeparate = []
+        await preparePackedSourceZipMediaPathIndex(
+            archive,
+            contiguousFiles,
+            new RawZipPayloadReader(archive),
+            () => {},
+            () => {},
+            async (req) => {
+                capturedContiguous.push(new Uint8Array(req.rawFilenamesData))
+                return null
+            },
+            false,
+            2,
+        )
+        await preparePackedSourceZipMediaPathIndex(
+            archive,
+            files,
+            new RawZipPayloadReader(archive),
+            () => {},
+            () => {},
+            async (req) => {
+                capturedSeparate.push(new Uint8Array(req.rawFilenamesData))
+                return null
+            },
+            false,
+            2,
+        )
+        expect(capturedContiguous.length).toBeGreaterThan(0)
+        expect(capturedContiguous).toStrictEqual(capturedSeparate)
+    })
 })

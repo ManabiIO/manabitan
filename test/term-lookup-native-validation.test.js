@@ -40,6 +40,7 @@ import {
     createNativePackedLz4RecordFieldsValidator,
     createNativePackedOffsetRecordFieldsEncoder,
     createNativePackedRecordFieldsValidator,
+    createNativeSortedFcColumnsQuerier,
 } from '../ext/js/dictionary/term-lookup-native-validation.js';
 
 const encoder = new TextEncoder();
@@ -1003,4 +1004,149 @@ test('createNativeBloomAccelerator rejects mismatched hash1s/hash2s column lengt
     } finally {
         bloom.release();
     }
+});
+
+test('createNativeSortedFcColumnsQuerier matches 0/1/2/3+ keys across layouts without mutating caller buffers and rejects corrupted inputs', async () => {
+    const {instance: qInstance} = await WebAssembly.instantiate(await readFile(validatorAsset));
+    const querySortedFcColumns = createNativeSortedFcColumnsQuerier(qInstance);
+    if (querySortedFcColumns === null) { throw new Error('Missing querySortedFcColumns export'); }
+
+    /**
+     * @param {{expr: number[], read: number[]|null, seqRow: number[]|null, seqKeys: number[], deltaSeqKeys: boolean}} spec
+     * @returns {Uint8Array}
+     */
+    const encodeDeltaCols = ({expr, read, seqRow, seqKeys, deltaSeqKeys}) => {
+        const rowCount = expr.length;
+        const colCount = 1 + (read !== null ? 1 : 0) + (seqRow !== null ? 1 : 0);
+        const u16Bytes = (rowCount * colCount * 2 + 3) & ~3;
+        const out = new Uint8Array(u16Bytes + seqKeys.length * 4);
+        const dv = new DataView(out.buffer);
+        let prevE = 0;
+        for (let r = 0; r < rowCount; ++r) {
+            dv.setUint16(r * 2, (expr[r] - prevE) & 0xffff, true);
+            prevE = expr[r];
+        }
+        let colOff = rowCount * 2;
+        if (read !== null) {
+            let prevR = 0;
+            for (let r = 0; r < rowCount; ++r) {
+                if (read[r] === 0xffff) {
+                    dv.setUint16(colOff + r * 2, 0xffff, true);
+                } else {
+                    const cur = read[r];
+                    const d = cur >= prevR ? (cur - prevR) : (65535 + cur - prevR);
+                    dv.setUint16(colOff + r * 2, d, true);
+                    prevR = cur;
+                }
+            }
+            colOff += rowCount * 2;
+        }
+        if (seqRow !== null) {
+            let prevS = 0;
+            for (let r = 0; r < rowCount; ++r) {
+                dv.setUint16(colOff + r * 2, (seqRow[r] - prevS) & 0xffff, true);
+                prevS = seqRow[r];
+            }
+        }
+        for (let k = 0; k < seqKeys.length; ++k) {
+            const val = (deltaSeqKeys && k > 0) ? (seqKeys[k] - seqKeys[k - 1]) | 0 : seqKeys[k] | 0;
+            dv.setInt32(u16Bytes + k * 4, val, true);
+        }
+        return out;
+    };
+
+    const rowCount = 18;
+    const expr = Array.from({length: rowCount}, (_, i) => i % 6);
+    const read = Array.from({length: rowCount}, (_, i) => (i % 3 === 0 ? 0xffff : ((i + 2) % 6)));
+    const seqRow = Array.from({length: rowCount}, (_, i) => (i < 16 ? i % 3 : 0xffff));
+    const seqKeys = [100, 200, 350];
+    const readingPostingCount = read.filter((r) => r !== 0xffff).length;
+
+    for (const noReadings of [false, true]) {
+        for (const useUniformSequence of [false, true]) {
+            for (const deltaSequenceKeys of (useUniformSequence ? [false] : [false, true])) {
+                const rawDelta = encodeDeltaCols({
+                    expr,
+                    read: noReadings ? null : read,
+                    seqRow: useUniformSequence ? null : seqRow,
+                    seqKeys: useUniformSequence ? [777] : seqKeys,
+                    deltaSeqKeys: deltaSequenceKeys,
+                });
+                const snapshot = new Uint8Array(rawDelta);
+                for (const matchedKeys of [
+                    [],
+                    [{keyId: 2, queryIndex: 0}],
+                    [{keyId: 1, queryIndex: 0}, {keyId: 4, queryIndex: 1}],
+                    [{keyId: 0, queryIndex: 0}, {keyId: 2, queryIndex: 1}, {keyId: 5, queryIndex: 2}],
+                ]) {
+                    for (const compactMatchedRowsOnly of [true, false]) {
+                        for (const skipRowValidation of [true, false]) {
+                            const res = querySortedFcColumns({
+                                rawDeltaBaseColumns: rawDelta,
+                                rowCount,
+                                keyCount: 6,
+                                readingPostingCount: noReadings ? 0 : readingPostingCount,
+                                noReadings,
+                                sequenceKeyCount: useUniformSequence ? 1 : seqKeys.length,
+                                useUniformSequence,
+                                deltaSequenceKeys,
+                                matchedKeys,
+                                skipRowValidation,
+                                compactMatchedRowsOnly,
+                            });
+                            expect(rawDelta).toEqual(snapshot);
+                            expect(res).not.toBeNull();
+                            if (res === null) { continue; }
+                            for (const {keyId, queryIndex} of matchedKeys) {
+                                const expExpr = expr.flatMap((k, r) => (k === keyId ? [r] : []));
+                                const expRead = noReadings ? [] : read.flatMap((k, r) => (k === keyId ? [r] : []));
+                                expect(res.exprRows[queryIndex]).toEqual(expExpr);
+                                expect(res.readRows[queryIndex]).toEqual(expRead);
+                                if (compactMatchedRowsOnly) {
+                                    for (const r of [...expExpr, ...expRead]) {
+                                        const meta = res.matchedRowMeta?.get(r);
+                                        expect(meta).toEqual({
+                                            expressionKey: expr[r],
+                                            readingKey: noReadings ? 0xffff : read[r],
+                                            sequence: useUniformSequence ? 777 : (seqRow[r] === 0xffff ? null : seqKeys[seqRow[r]]),
+                                        });
+                                    }
+                                }
+                            }
+                            if (!compactMatchedRowsOnly && matchedKeys.length > 0) {
+                                expect(res.decodedBaseColumns).not.toBeNull();
+                                expect(res.decodedBaseColumns?.byteLength).toBe(rawDelta.byteLength);
+                            } else {
+                                expect(res.decodedBaseColumns).toBeNull();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Negative validation cases when skipRowValidation=false.
+    const validFull = encodeDeltaCols({expr, read, seqRow, seqKeys, deltaSeqKeys: true});
+    const baseOpts = {
+        rawDeltaBaseColumns: validFull,
+        rowCount,
+        keyCount: 6,
+        readingPostingCount,
+        noReadings: false,
+        sequenceKeyCount: seqKeys.length,
+        useUniformSequence: false,
+        deltaSequenceKeys: true,
+        matchedKeys: [{keyId: 1, queryIndex: 0}],
+        skipRowValidation: false,
+        compactMatchedRowsOnly: true,
+    };
+    expect(querySortedFcColumns({...baseOpts, keyCount: 4})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, readingPostingCount: readingPostingCount + 1})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: validFull.subarray(0, validFull.byteLength - 2)})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow, seqKeys: [100, 100, 350], deltaSeqKeys: false}), deltaSequenceKeys: false})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: new Array(rowCount).fill(0), seqKeys: [100, 200], deltaSeqKeys: false}), sequenceKeyCount: 2, deltaSequenceKeys: false})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: new Array(rowCount).fill(0), seqKeys: [], deltaSeqKeys: false}), sequenceKeyCount: 0, deltaSequenceKeys: false})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: new Array(rowCount).fill(0xffff), seqKeys: [100], deltaSeqKeys: false}), sequenceKeyCount: 1, deltaSequenceKeys: false})).toBeNull();
+    expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: null, seqKeys: [-1], deltaSeqKeys: false}), useUniformSequence: true, sequenceKeyCount: 1, deltaSequenceKeys: false})).toBeNull();
 });

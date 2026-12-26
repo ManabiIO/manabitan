@@ -10,7 +10,7 @@
 import {readFile} from 'node:fs/promises';
 import {describe, expect, test} from 'vitest';
 import {buildTermLookupFilterFromBase, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js';
-import {compressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
+import {compressTermContentZstd, decompressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
 import {createTermRecordPreinternedPlanBuilder} from '../ext/js/dictionary/term-record-preinterned-plan.js';
 import {
     V9_FLAG_DELTA_SEQUENCE_KEYS,
@@ -1545,6 +1545,30 @@ describe('compact v9 persisted term lookup index', () => {
         expect(jobs?.baseColumns).not.toBeNull();
         // rowCount=512, baseRowColumns=2 (expr + seq, noReadings=true), sequenceKeyCount=2 -> 512*2*2 + 2*4 = 2056.
         expect(jobs?.baseColumns?.maxOutputSize).toBe(2056);
+
+        // 5) skipBaseColumnsIfNoBuckets skips baseColumns decode when no bucket can match the query.
+        const outOfRangeQuery = bytes('000_before_first_bucket_000000000000000000000000000');
+        const outOfRangeHash = hashTermLookupKeyBytes(outOfRangeQuery);
+        expect(inspectPersistedTermLookupSortedFcZstdJobs(validSortedFc, [{bytes: outOfRangeQuery, hash: outOfRangeHash}], true)).toBeNull();
+        const jobsWithoutSkip = inspectPersistedTermLookupSortedFcZstdJobs(validSortedFc, [{bytes: outOfRangeQuery, hash: outOfRangeHash}], false);
+        expect(jobsWithoutSkip?.buckets).toHaveLength(0);
+        expect(jobsWithoutSkip?.baseColumns).not.toBeNull();
+
+        // 6) predecodedZstdBaseColumns passed to SORTED_FC exact lookup must never be mutated in place.
+        const colsJob = jobs?.baseColumns;
+        if (!colsJob) { throw new Error('Expected baseColumns job'); }
+        const rawDeltaCols = decompressTermContentZstd(colsJob.src, null, {maxOutputSize: colsJob.maxOutputSize});
+        const rawDeltaColsSnapshot = new Uint8Array(rawDeltaCols);
+        const parsedFromPredecoded = parseChecksummedPersistedTermLookupIndex(
+            validSortedFc,
+            null,
+            null,
+            [{bytes: qBytes, hash: qHash}],
+            {predecodedZstdBaseColumns: rawDeltaCols},
+        );
+        expect(rawDeltaCols).toEqual(rawDeltaColsSnapshot);
+        expect(parsedFromPredecoded.exactOnlyMatches).toHaveLength(1);
+        expect(parsedFromPredecoded.exactOnlyMatches?.[0].expressionRows.length).toBeGreaterThan(0);
     });
 
     test('rejects READING_EQUALS_EXPRESSION_U32 when readingEqualsExpression is false and mismatched validatedReadingPostingCount', () => {

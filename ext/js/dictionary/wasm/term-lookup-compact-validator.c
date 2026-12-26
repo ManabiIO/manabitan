@@ -2060,3 +2060,343 @@ int32_t decodeSortedFcBucket(
     out_offsets[bucket_key_count] = out_pos;
     return (int32_t)out_pos;
 }
+
+typedef struct {
+    uint32_t cols_buf;
+    uint32_t cols_len;
+    uint32_t row_count;
+    uint32_t key_count;
+    uint32_t reading_rows_count;
+    uint32_t no_readings;
+    uint32_t sequence_count;
+    uint32_t uniform_sequence;
+    uint32_t skip_row_validation;
+    uint32_t matched_keys;
+    uint32_t matched_qidx;
+    uint32_t matched_count;
+    uint32_t out_expr_rows;
+    uint32_t out_read_rows;
+    uint32_t out_counts;
+    uint32_t seq_scratch;
+} QuerySortedFcColumnsRequest;
+
+_Static_assert(sizeof(QuerySortedFcColumnsRequest) == 16 * sizeof(uint32_t), "QuerySortedFcColumnsRequest ABI");
+
+/* Decodes delta-encoded SORTED_FC base columns in place (key_lengths_bytes = 0),
+ * optionally validates every row and sequence invariant, and matches pre-resolved
+ * unique keyIds using SIMD128 scans. Returns 1 on success, 0 on invalid input. */
+int32_t querySortedFcColumns(const QuerySortedFcColumnsRequest* req) {
+    uint8_t* const cols_buf = (uint8_t*)(uintptr_t)req->cols_buf;
+    const uint32_t cols_len = req->cols_len;
+    const uint32_t row_count = req->row_count;
+    const uint32_t key_count = req->key_count;
+    const int no_readings = req->no_readings != 0u;
+    const uint32_t uniform_sequence_flags = req->uniform_sequence;
+    const int uniform_sequence = (uniform_sequence_flags & BASE_SEQ_FLAG_UNIFORM) != 0u;
+    const int delta_sequence_keys = (uniform_sequence_flags & BASE_SEQ_FLAG_DELTA_KEYS) != 0u;
+    const int skip_validation = req->skip_row_validation != 0u;
+    const uint32_t sequence_count = req->sequence_count;
+    const uint32_t matched_count = req->matched_count;
+    uint32_t* const out_counts = (uint32_t*)(uintptr_t)req->out_counts;
+
+    const uint32_t col_count = 1u + (no_readings ? 0u : 1u) + (uniform_sequence ? 0u : 1u);
+    if (row_count == 0u || row_count >= MISSING || key_count == 0u || key_count >= MISSING) {
+        return 0;
+    }
+    if (row_count > cols_len / (2u * col_count)) {
+        return 0;
+    }
+    const uint32_t used_cols_bytes = row_count * (2u * col_count);
+    const uint32_t seq_pad = (4u - (used_cols_bytes & 3u)) & 3u;
+    if (seq_pad > cols_len - used_cols_bytes) {
+        return 0;
+    }
+    const uint32_t seq_off = used_cols_bytes + seq_pad;
+    const uint32_t seq_tail = cols_len - seq_off;
+    if (sequence_count > (seq_tail >> 2u)) {
+        return 0;
+    }
+    if (delta_sequence_keys && !uniform_sequence &&
+        ((seq_tail & 3u) != 0u || (seq_tail >> 2u) != sequence_count)) {
+        return 0;
+    }
+
+    if (matched_count == 0u && skip_validation) {
+        out_counts[0] = 0u;
+        out_counts[1] = 0u;
+        out_counts[2] = 0u;
+        return 1;
+    }
+
+    if (!decode_base_column_deltas(cols_buf, cols_len, 0u, row_count, no_readings, uniform_sequence_flags)) {
+        return 0;
+    }
+
+    const uint16_t* const expression_keys = (const uint16_t*)cols_buf;
+    const uint16_t* const reading_keys = no_readings ? (const uint16_t*)0 : (expression_keys + row_count);
+    const uint16_t* const sequence_row_keys = uniform_sequence ?
+        (const uint16_t*)0 :
+        (expression_keys + (no_readings ? row_count : row_count * 2u));
+    const int32_t* const sequence_keys = (const int32_t*)(cols_buf + seq_off);
+
+    uint8_t* const seq_used = (!uniform_sequence && !skip_validation && sequence_count > 0u) ?
+        (uint8_t*)(uintptr_t)req->seq_scratch : (uint8_t*)0;
+
+    if (!skip_validation) {
+        if (uniform_sequence) {
+            if (sequence_count > 1u || (sequence_count == 1u && sequence_keys[0] < 0)) { return 0; }
+        } else if (sequence_count > 0u) {
+            int strictly_increasing = delta_sequence_keys && sequence_keys[0] >= 0;
+            if (strictly_increasing) {
+                for (uint32_t k = 1u; k < sequence_count; ++k) {
+                    if (sequence_keys[k] <= sequence_keys[k - 1u]) {
+                        strictly_increasing = 0;
+                        break;
+                    }
+                }
+            }
+            if (!strictly_increasing) {
+                uint32_t seq_slots = 1u;
+                while (seq_slots < (sequence_count + 3u) / 4u) { seq_slots <<= 1u; }
+                const uint32_t heads_off = (sequence_count + 3u) & ~3u;
+                uint16_t* const seq_heads = (uint16_t*)(seq_used + heads_off);
+                uint16_t* const seq_next = seq_heads + seq_slots;
+                const uint32_t seq_mask = seq_slots - 1u;
+                for (uint32_t s = 0u; s < seq_slots; ++s) { seq_heads[s] = MISSING; }
+                for (uint32_t k = 0u; k < sequence_count; ++k) {
+                    const int32_t value = sequence_keys[k];
+                    if (value < 0) { return 0; }
+                    const uint32_t slot = hash_sequence((uint32_t)value) & seq_mask;
+                    for (uint32_t prev = seq_heads[slot]; prev != MISSING; prev = seq_next[prev]) {
+                        if (sequence_keys[prev] == value) { return 0; }
+                    }
+                    seq_next[k] = seq_heads[slot];
+                    seq_heads[slot] = (uint16_t)k;
+                }
+            }
+            for (uint32_t k = 0u; k < sequence_count; ++k) { seq_used[k] = 0u; }
+        }
+    }
+
+    if (matched_count == 0u) {
+        uint32_t actual_reading_count = 0u;
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            if (expression_keys[row] >= key_count) { return 0; }
+            if (!no_readings) {
+                const uint32_t rk = reading_keys[row];
+                if (rk != MISSING) {
+                    if (rk >= key_count) { return 0; }
+                    ++actual_reading_count;
+                }
+            }
+            if (seq_used != (uint8_t*)0) {
+                const uint32_t sk = sequence_row_keys[row];
+                if (sk != MISSING) {
+                    if (sk >= sequence_count) { return 0; }
+                    seq_used[sk] = 1u;
+                }
+            } else if (!uniform_sequence) {
+                if (sequence_row_keys[row] != MISSING) { return 0; }
+            }
+        }
+        if (!no_readings && actual_reading_count != req->reading_rows_count) { return 0; }
+        if (seq_used != (uint8_t*)0) {
+            for (uint32_t k = 0u; k < sequence_count; ++k) {
+                if (seq_used[k] == 0u) { return 0; }
+            }
+        }
+        out_counts[0] = 0u;
+        out_counts[1] = 0u;
+        out_counts[2] = 0u;
+        return 1;
+    }
+
+    const uint16_t* const matched_keys = (const uint16_t*)(uintptr_t)req->matched_keys;
+    const uint16_t* const matched_qidx = (const uint16_t*)(uintptr_t)req->matched_qidx;
+    uint32_t* const out_expr_rows = (uint32_t*)(uintptr_t)req->out_expr_rows;
+    uint32_t* const out_read_rows = (uint32_t*)(uintptr_t)req->out_read_rows;
+    uint32_t expr_matches = 0u;
+    uint32_t read_matches = 0u;
+    uint32_t actual_reading_count = 0u;
+
+    if (matched_count == 1u && skip_validation) {
+        const uint16_t target = matched_keys[0];
+        const uint32_t qtag = ((uint32_t)matched_qidx[0]) << 16u;
+        uint32_t row = 0u;
+#ifdef __wasm_simd128__
+        const v128_t tvec = wasm_u16x8_splat(target);
+        for (; row + 8u <= row_count; row += 8u) {
+            uint32_t m = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(wasm_v128_load(expression_keys + row), tvec));
+            while (m != 0u) {
+                const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                out_expr_rows[expr_matches++] = qtag | (row + bit);
+                m &= m - 1u;
+            }
+        }
+#endif
+        for (; row < row_count; ++row) {
+            if (expression_keys[row] == target) {
+                out_expr_rows[expr_matches++] = qtag | row;
+            }
+        }
+        if (!no_readings) {
+            row = 0u;
+#ifdef __wasm_simd128__
+            for (; row + 8u <= row_count; row += 8u) {
+                uint32_t m = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(wasm_v128_load(reading_keys + row), tvec));
+                while (m != 0u) {
+                    const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                    out_read_rows[read_matches++] = qtag | (row + bit);
+                    m &= m - 1u;
+                }
+            }
+#endif
+            for (; row < row_count; ++row) {
+                if (reading_keys[row] == target) {
+                    out_read_rows[read_matches++] = qtag | row;
+                }
+            }
+        }
+    } else if (matched_count == 2u && skip_validation) {
+        const uint16_t t0 = matched_keys[0];
+        const uint16_t t1 = matched_keys[1];
+        const uint32_t qtag0 = ((uint32_t)matched_qidx[0]) << 16u;
+        const uint32_t qtag1 = ((uint32_t)matched_qidx[1]) << 16u;
+        uint32_t row = 0u;
+#ifdef __wasm_simd128__
+        const v128_t tvec0 = wasm_u16x8_splat(t0);
+        const v128_t tvec1 = wasm_u16x8_splat(t1);
+        for (; row + 8u <= row_count; row += 8u) {
+            const v128_t v = wasm_v128_load(expression_keys + row);
+            const uint32_t m0 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec0));
+            const uint32_t m1 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec1));
+            uint32_t m = m0 | m1;
+            while (m != 0u) {
+                const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                const uint32_t bit_mask = 1u << bit;
+                out_expr_rows[expr_matches++] = ((m0 & bit_mask) != 0u ? qtag0 : qtag1) | (row + bit);
+                m &= m - 1u;
+            }
+        }
+#endif
+        for (; row < row_count; ++row) {
+            const uint16_t ek = expression_keys[row];
+            if (ek == t0) {
+                out_expr_rows[expr_matches++] = qtag0 | row;
+            } else if (ek == t1) {
+                out_expr_rows[expr_matches++] = qtag1 | row;
+            }
+        }
+        if (!no_readings) {
+            row = 0u;
+#ifdef __wasm_simd128__
+            for (; row + 8u <= row_count; row += 8u) {
+                const v128_t v = wasm_v128_load(reading_keys + row);
+                const uint32_t m0 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec0));
+                const uint32_t m1 = (uint32_t)wasm_i16x8_bitmask(wasm_i16x8_eq(v, tvec1));
+                uint32_t m = m0 | m1;
+                while (m != 0u) {
+                    const uint32_t bit = (uint32_t)__builtin_ctz(m);
+                    const uint32_t bit_mask = 1u << bit;
+                    out_read_rows[read_matches++] = ((m0 & bit_mask) != 0u ? qtag0 : qtag1) | (row + bit);
+                    m &= m - 1u;
+                }
+            }
+#endif
+            for (; row < row_count; ++row) {
+                const uint16_t rk = reading_keys[row];
+                if (rk == t0) {
+                    out_read_rows[read_matches++] = qtag0 | row;
+                } else if (rk == t1) {
+                    out_read_rows[read_matches++] = qtag1 | row;
+                }
+            }
+        }
+    } else if (matched_count == 1u) {
+        const uint32_t target = matched_keys[0];
+        const uint32_t qtag = ((uint32_t)matched_qidx[0]) << 16u;
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint32_t ek = expression_keys[row];
+            if (ek >= key_count) { return 0; }
+            if (ek == target) { out_expr_rows[expr_matches++] = qtag | row; }
+            if (!no_readings) {
+                const uint32_t rk = reading_keys[row];
+                if (rk != MISSING) {
+                    if (rk >= key_count) { return 0; }
+                    ++actual_reading_count;
+                    if (rk == target) { out_read_rows[read_matches++] = qtag | row; }
+                }
+            }
+            if (seq_used != (uint8_t*)0) {
+                const uint32_t sk = sequence_row_keys[row];
+                if (sk != MISSING) {
+                    if (sk >= sequence_count) { return 0; }
+                    seq_used[sk] = 1u;
+                }
+            } else if (!uniform_sequence) {
+                if (sequence_row_keys[row] != MISSING) { return 0; }
+            }
+        }
+    } else {
+        uint32_t min_k = matched_keys[0];
+        uint32_t max_k = matched_keys[0];
+        for (uint32_t m = 1u; m < matched_count; ++m) {
+            const uint32_t mk = matched_keys[m];
+            if (mk < min_k) { min_k = mk; }
+            if (mk > max_k) { max_k = mk; }
+        }
+        for (uint32_t row = 0u; row < row_count; ++row) {
+            const uint32_t ek = expression_keys[row];
+            if (!skip_validation && ek >= key_count) { return 0; }
+            if (ek >= min_k && ek <= max_k) {
+                for (uint32_t m = 0u; m < matched_count; ++m) {
+                    if (matched_keys[m] == ek) {
+                        out_expr_rows[expr_matches++] = (((uint32_t)matched_qidx[m]) << 16u) | row;
+                        break;
+                    }
+                }
+            }
+            if (!no_readings) {
+                const uint32_t rk = reading_keys[row];
+                if (rk != MISSING) {
+                    if (!skip_validation) {
+                        if (rk >= key_count) { return 0; }
+                        ++actual_reading_count;
+                    }
+                    if (rk >= min_k && rk <= max_k) {
+                        for (uint32_t m = 0u; m < matched_count; ++m) {
+                            if (matched_keys[m] == rk) {
+                                out_read_rows[read_matches++] = (((uint32_t)matched_qidx[m]) << 16u) | row;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!skip_validation) {
+                if (seq_used != (uint8_t*)0) {
+                    const uint32_t sk = sequence_row_keys[row];
+                    if (sk != MISSING) {
+                        if (sk >= sequence_count) { return 0; }
+                        seq_used[sk] = 1u;
+                    }
+                } else if (!uniform_sequence) {
+                    if (sequence_row_keys[row] != MISSING) { return 0; }
+                }
+            }
+        }
+    }
+
+    if (!skip_validation) {
+        if (!no_readings && actual_reading_count != req->reading_rows_count) { return 0; }
+        if (seq_used != (uint8_t*)0) {
+            for (uint32_t k = 0u; k < sequence_count; ++k) {
+                if (seq_used[k] == 0u) { return 0; }
+            }
+        }
+    }
+    out_counts[0] = matched_count;
+    out_counts[1] = expr_matches;
+    out_counts[2] = read_matches;
+    return 1;
+}

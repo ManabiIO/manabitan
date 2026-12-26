@@ -7531,6 +7531,256 @@ describe('TermRecordOpfsStore persisted reference-table fields', () => {
         }
     });
 
+    test('pre-decodes single-chunk MRF6 recordFields in parallel Zstd batch and rejects bad hash or padding', async () => {
+        const {readFile: readFsFile} = await import('node:fs/promises');
+        const origFetch = globalThis.fetch;
+        vi.stubGlobal('fetch', async (/** @type {RequestInfo|URL} */ input) => {
+            const url = input instanceof URL ? input : new URL(String(input));
+            return url.protocol === 'file:' ? new Response(await readFsFile(url)) : origFetch(input);
+        });
+        const zstdMod = await import('../ext/js/dictionary/zstd-term-content.js');
+        const {
+            initializeTermContentZstd,
+            compressTermContentZstd: actualCompress,
+            decompressTermContentZstd: actualDecompress,
+        } = /** @type {typeof import('../ext/js/dictionary/zstd-term-content.js')} */ (
+            await vi.importActual('../ext/js/dictionary/zstd-term-content.js')
+        );
+        const readySpy = vi.spyOn(zstdMod, 'getReadyTermContentDecodeWorkerCount').mockReturnValue(2);
+        /** @type {Array<{dictName: string|null, maxOutputSize?: number}>} */
+        const capturedJobs = [];
+        const batchSpy = vi.spyOn(zstdMod, 'decompressTermContentZstdBatchParallel').mockImplementation(async (requests) => {
+            capturedJobs.push(...requests.map(({dictName, maxOutputSize}) => ({dictName, maxOutputSize})));
+            return requests.map((req) => {
+                try {
+                    return {status: 'fulfilled', value: actualDecompress(req.content, req.dictName, {maxOutputSize: req.maxOutputSize})};
+                } catch (reason) {
+                    return {status: 'rejected', reason};
+                }
+            });
+        });
+        const initSpy = vi.spyOn(zstdMod, 'isTermContentZstdInitialized').mockReturnValue(true);
+        try {
+            await initializeTermContentZstd(void 0, {prewarmWorkers: false});
+            const dictionary = 'Single Chunk Parallel MRF6';
+            const files = new Map();
+            const directory = createFakeDirectoryHandle(files, {
+                fileFactory: (name, bytes) => (typeof File !== 'undefined' ? new File([new Uint8Array(bytes)], name) : null),
+            });
+            const writer = new TermRecordOpfsStore();
+            writer._recordsDirectoryHandle = directory;
+            writer.setRawTermBankSourceBytes(128 * 1024 * 1024);
+            writer.setImportExperiments({experimentalReferenceTableFields: true});
+            const rowCount = 24576;
+            const uniqueCount = 256;
+            const offsets = new Float64Array(uniqueCount);
+            const lengths = new Uint32Array(uniqueCount);
+            for (let u = 0; u < uniqueCount; ++u) {
+                offsets[u] = 1000 + u * 97;
+                lengths[u] = 32 + ((u * 53) % 4096);
+            }
+            const uniqueIndexList = new Uint32Array(rowCount);
+            const expressionBytesList = [];
+            const readingBytesList = [];
+            const scoreList = new Int32Array(rowCount);
+            const sequenceList = new Int32Array(rowCount);
+            const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+            const prefixes = [
+                'mrf6-entry-prefix-alpha-',
+                'mrf6-entry-prefix-bravo-',
+                'mrf6-entry-prefix-charl-',
+                'mrf6-entry-prefix-delta-',
+            ];
+            const encoder = new TextEncoder();
+            let rng = 0x12345678;
+            const nextRand = () => {
+                rng ^= rng << 13;
+                rng ^= rng >>> 17;
+                rng ^= rng << 5;
+                return rng >>> 0;
+            };
+            let queryTerm = '';
+            for (let i = 0; i < rowCount; ++i) {
+                uniqueIndexList[i] = (i * 73) % uniqueCount;
+                let suffix = '';
+                for (let k = 0; k < 10; ++k) {
+                    suffix += alphabet[nextRand() % 36];
+                }
+                const key = `${prefixes[i & 3]}${suffix}-${i.toString(36).padStart(4, '0')}`;
+                if (i === 100) { queryTerm = key; }
+                expressionBytesList.push(encoder.encode(key));
+                readingBytesList.push(new Uint8Array(0));
+                scoreList[i] = ((i * 31) % 400) - 200;
+                sequenceList[i] = i + 1;
+            }
+            await writer.beginImportSession();
+            await writer.appendBatchFromArtifactChunkResolvedContent(
+                createArtifactTermRecordChunkWithResolvedContent(
+                    {
+                        dictionary,
+                        dictionaryTotalRows: rowCount,
+                        rowCount,
+                        expressionBytesList,
+                        readingBytesList,
+                        readingEqualsExpressionList: new Uint8Array(rowCount).fill(1),
+                        scoreList,
+                        sequenceList,
+                        termRecordPreinternedPlan: null,
+                    },
+                    uniqueIndexList,
+                    offsets,
+                    lengths,
+                ),
+                [],
+                [],
+                'raw',
+            );
+            await writer.endImportSession();
+
+            const indexEntry = [...files.entries()].find(([name]) => name.endsWith('.mbti'));
+            expect(indexEntry).toBeDefined();
+            const [indexName, indexBytes] = /** @type {[string, Uint8Array]} */ (indexEntry);
+            // Upgrade the single chunk's recordFields to MRF6 only if not already MRF6,
+            // and make sure total compressed payload >= 64 KiB for parallel Zstd pre-decode.
+            const iv = new DataView(indexBytes.buffer, indexBytes.byteOffset, indexBytes.byteLength);
+            const payloadLength = iv.getUint32(40 + 16, true);
+            const formatFlags = iv.getUint32(40 + 36, true);
+            const rfStart = 40 + 40 + payloadLength;
+            expect(formatFlags).toBe(6);
+            const rfSlice = indexBytes.subarray(rfStart);
+            const rfHdr = new Uint32Array(rfSlice.buffer, rfSlice.byteOffset, 5);
+            const compRfLen = rfHdr[4];
+            expect(rfHdr[0]).toBe(0x3646524d);
+
+            // Upgrade the single chunk's payload keys to Zstd so keyBytes + MRF6 recordFields >= 64 KiB.
+            const lookupIdxMod = await import('../ext/js/dictionary/term-lookup-index.js');
+            const origBasePayload = indexBytes.subarray(80, 80 + payloadLength);
+            const parsedBase = parseChecksummedPersistedTermLookupIndex(origBasePayload);
+            const zstdPayload = lookupIdxMod.recompressTermLookupIndexKeysWithZstd(
+                origBasePayload,
+                parsedBase.keyBytes,
+                (content, dictName, level) => actualCompress(content, dictName, level),
+            );
+            if (zstdPayload === null) { throw new Error('Expected recompressTermLookupIndexKeysWithZstd to produce Zstd payload'); }
+            const zstdSections = splitPersistedTermLookupIndex(zstdPayload);
+            const upgradedIndexBytes = new Uint8Array(80 + zstdPayload.byteLength + rfSlice.byteLength);
+            upgradedIndexBytes.set(indexBytes.subarray(0, 80), 0);
+            upgradedIndexBytes.set(zstdPayload, 80);
+            upgradedIndexBytes.set(rfSlice, 80 + zstdPayload.byteLength);
+            const upgradedDv = new DataView(upgradedIndexBytes.buffer, upgradedIndexBytes.byteOffset, upgradedIndexBytes.byteLength);
+            upgradedDv.setUint32(40 + 16, zstdPayload.byteLength, true);
+            upgradedDv.setUint32(40 + 20, zstdSections.base.byteLength, true);
+            upgradedDv.setUint32(40 + 24, hashTermLookupKeyBytes(zstdSections.base), true);
+            upgradedDv.setUint32(40 + 28, zstdSections.derived.byteLength === 0 ? 0 : hashTermLookupKeyBytes(zstdSections.derived), true);
+            files.set(indexName, upgradedIndexBytes);
+            const basePayload = upgradedIndexBytes.subarray(80, 80 + zstdPayload.byteLength);
+            const upgradedRfStart = 80 + zstdPayload.byteLength;
+            const baseDv = new DataView(basePayload.buffer, basePayload.byteOffset, basePayload.byteLength);
+            const baseLen = baseDv.getUint32(8, true);
+            const v9KeyBytesLen = baseDv.getUint32(16 + 8, true);
+            const v9Flags = baseDv.getUint32(16 + 24, true);
+            expect(baseLen).toBeGreaterThan(0);
+            expect(v9KeyBytesLen).toBeGreaterThan(0);
+            expect((v9Flags & lookupIdxMod.V9_FLAG_ZSTD_KEYS) !== 0).toBe(true);
+
+            const state = writer._getDictionaryShardStates(dictionary)[0];
+            writer.publishExactLookupRoute(dictionary);
+            const route = Reflect.get(writer, '_exactLookupRoute');
+            if (route === null) { throw new Error('Expected published exact lookup route'); }
+            const shard = route.shards.get(state);
+            if (typeof shard === 'undefined') { throw new Error('Expected shard in exact lookup route'); }
+            const chunk = shard.chunks[0];
+            const queryBytes = encoder.encode(queryTerm);
+            const queryKeys = [{bytes: queryBytes, hash: hashTermLookupKeyBytes(queryBytes)}];
+            const upgradedChunkHeader = upgradedIndexBytes.subarray(40, 80);
+            const chunks = await writer._readPersistentDictionaryIndex(
+                directory,
+                dictionary,
+                [state],
+                () => true,
+                new Map([[state, {
+                    end: upgradedIndexBytes.byteLength,
+                    generationId: shard.generationId,
+                    recordCount: shard.recordCount,
+                    chunkCount: shard.chunks.length,
+                    chunks: [{firstId: chunk.firstId, count: chunk.count, start: 40, end: upgradedIndexBytes.byteLength, header: upgradedChunkHeader, bytes: null}],
+                    indexFileHandle: null,
+                }]]),
+                queryKeys,
+            );
+            const zstdInfo = lookupIdxMod.inspectPersistedTermLookupZstdSections(basePayload);
+            const actualJobCompressedBytes = (
+                (zstdInfo?.keyBytes?.src.byteLength ?? 0) +
+                (zstdInfo?.baseColumns?.src.byteLength ?? 0) +
+                compRfLen
+            );
+            expect(chunks).not.toBeNull();
+            expect(chunks?.length).toBe(1);
+            expect(actualJobCompressedBytes).toBeGreaterThanOrEqual(64 * 1024);
+            expect(capturedJobs.length).toBeGreaterThanOrEqual(2);
+            expect(capturedJobs.some((j) => j.maxOutputSize === rfHdr[2])).toBe(true);
+
+            // Tamper with MRF6 rawRfLen (bump by 4 bytes) and update recordFieldsHash;
+            // pre-decode must reject the length mismatch and fall back to validateRecordFields error.
+            const badRawLenBytes = Uint8Array.from(upgradedIndexBytes);
+            const badRawLenDv = new DataView(badRawLenBytes.buffer, badRawLenBytes.byteOffset, badRawLenBytes.byteLength);
+            badRawLenDv.setUint32(upgradedRfStart + 8, rfHdr[2] + 4, true);
+            badRawLenDv.setUint32(40 + 32, hashTermLookupKeyBytes(badRawLenBytes.subarray(upgradedRfStart)), true);
+            files.set(indexName, badRawLenBytes);
+            capturedJobs.length = 0;
+            await expect(writer._readPersistentDictionaryIndex(
+                directory,
+                dictionary,
+                [state],
+                () => true,
+                new Map([[state, {
+                    end: badRawLenBytes.byteLength,
+                    generationId: shard.generationId,
+                    recordCount: shard.recordCount,
+                    chunkCount: shard.chunks.length,
+                    chunks: [{firstId: chunk.firstId, count: chunk.count, start: 40, end: badRawLenBytes.byteLength, header: badRawLenBytes.subarray(40, 80), bytes: null}],
+                    indexFileHandle: null,
+                }]]),
+                queryKeys,
+            )).rejects.toThrow(/decoded length mismatch|invalid/i);
+            expect(capturedJobs.some((j) => j.maxOutputSize === rfHdr[2] + 4)).toBe(true);
+
+            // Tamper with MRF6 trailing padding byte (if present) or checksum.
+            const badHashBytes = Uint8Array.from(upgradedIndexBytes);
+            badHashBytes[40 + 32] ^= 1;
+            files.set(indexName, badHashBytes);
+            await expect(writer._readPersistentDictionaryIndex(
+                directory,
+                dictionary,
+                [state],
+                () => true,
+                null,
+                null,
+            )).rejects.toThrow(/record fields checksum/i);
+
+            if (compRfLen % 4 !== 0) {
+                const badPadBytes = Uint8Array.from(upgradedIndexBytes);
+                badPadBytes[upgradedRfStart + 20 + compRfLen] = 0x7f;
+                const badPadDv = new DataView(badPadBytes.buffer, badPadBytes.byteOffset, badPadBytes.byteLength);
+                badPadDv.setUint32(40 + 32, hashTermLookupKeyBytes(badPadBytes.subarray(upgradedRfStart)), true);
+                files.set(indexName, badPadBytes);
+                await expect(writer._readPersistentDictionaryIndex(
+                    directory,
+                    dictionary,
+                    [state],
+                    () => true,
+                    null,
+                    null,
+                )).rejects.toThrow(/record fields|padding/i);
+            }
+        } finally {
+            readySpy.mockRestore();
+            batchSpy.mockRestore();
+            initSpy.mockRestore();
+            vi.unstubAllGlobals();
+        }
+    });
+
     test('preserves uniformScore across sliced chunks and reopens highly compressed shards below 4 bytes per record', async () => {
         const dictionary = 'Compact Uniform Score';
         const files = new Map();

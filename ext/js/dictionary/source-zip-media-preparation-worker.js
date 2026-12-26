@@ -328,7 +328,7 @@ async function prepare(payload) {
             imageEntries.length >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
             typeof Worker === 'function'
         )
-        const parallelSliceCount = hardwareConcurrency >= 8 ? 3 : 2
+        const parallelSliceCount = hardwareConcurrency >= 12 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
         const rawReader = new RawZipPayloadReader(archive)
         /**
          * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry

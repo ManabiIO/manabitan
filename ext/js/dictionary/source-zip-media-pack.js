@@ -37,7 +37,7 @@ const MAX_V3_PACKED_MEDIA_BYTES = 1024 * 1024 * 1024;
 const MAX_EXTERNAL_PACKED_MEDIA_BYTES = 1024 * 1024 * 1024;
 const MAX_LOCAL_EXTRA_GAP_BYTES = 256;
 const PACKED_MEDIA_WINDOW_BYTES = 16 * 1024 * 1024;
-const MAX_PARALLEL_SOURCE_ZIP_MEDIA_SLICES = 3;
+const MAX_PARALLEL_SOURCE_ZIP_MEDIA_SLICES = 6;
 const MAX_PREFETCH_MEDIA_WINDOWS_SINGLE = 3;
 const MAX_PREFETCH_MEDIA_WINDOWS_PARALLEL = 2;
 const ZIP_LOCAL_HEADER_BYTES = 30;
@@ -333,6 +333,10 @@ function packSourceZipMediaSlice(archive, files, start, end, rangeStart, earlySp
     const signatures = new Uint32Array(count);
     const rawFilenameOffsets = new Uint32Array(count + 1);
     let totalNameBytes = 0;
+    const firstRawFilename = count > 0 ? files[start].rawFilename : null;
+    const firstBuffer = firstRawFilename !== null ? firstRawFilename.buffer : null;
+    const firstByteOffset = firstRawFilename !== null ? firstRawFilename.byteOffset : 0;
+    let contiguousFilenames = firstRawFilename !== null;
     for (let i = 0; i < count; ++i) {
         const file = files[start + i];
         offsets[i] = file.offset;
@@ -341,12 +345,20 @@ function packSourceZipMediaSlice(archive, files, start, end, rangeStart, earlySp
         compressionMethods[i] = file.compressionMethod;
         signatures[i] = file.signature >>> 0;
         rawFilenameOffsets[i] = totalNameBytes;
-        totalNameBytes += file.rawFilename.byteLength;
+        const rf = file.rawFilename;
+        if (contiguousFilenames && (rf.buffer !== firstBuffer || rf.byteOffset !== firstByteOffset + totalNameBytes)) {
+            contiguousFilenames = false;
+        }
+        totalNameBytes += rf.byteLength;
     }
     rawFilenameOffsets[count] = totalNameBytes;
     const rawFilenamesData = new Uint8Array(totalNameBytes);
-    for (let i = 0; i < count; ++i) {
-        rawFilenamesData.set(files[start + i].rawFilename, rawFilenameOffsets[i]);
+    if (contiguousFilenames && firstBuffer !== null && totalNameBytes > 0) {
+        rawFilenamesData.set(new Uint8Array(firstBuffer, firstByteOffset, totalNameBytes), 0);
+    } else {
+        for (let i = 0; i < count; ++i) {
+            rawFilenamesData.set(files[start + i].rawFilename, rawFilenameOffsets[i]);
+        }
     }
     return {
         archive,
