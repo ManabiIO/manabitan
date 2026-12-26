@@ -1346,6 +1346,337 @@ int32_t compact_webp_block_headers_v5(
     return (int32_t)write_cursor;
 }
 
+__attribute__((visibility("default")))
+int32_t pack_raw_zip_media_batch_webp_compact_v5(
+    uint32_t raw_ptr,
+    uint32_t raw_len,
+    uint32_t header_offsets_ptr,
+    uint32_t compressed_lengths_ptr,
+    uint32_t uncompressed_lengths_ptr,
+    uint32_t compression_methods_ptr,
+    uint32_t signatures_ptr,
+    uint32_t raw_filenames_ptr,
+    uint32_t raw_filenames_len,
+    uint32_t raw_filename_offsets_ptr,
+    uint32_t block_ids_ptr,
+    uint32_t source_count,
+    uint32_t output_ptr,
+    uint32_t output_capacity,
+    uint32_t scratch_ptr,
+    uint32_t scratch_capacity,
+    uint32_t out_modes_and_lengths_ptr,
+    uint32_t out_data_offsets_ptr,
+    uint32_t out_block_ids_ptr,
+    uint32_t out_templates_ptr,
+    uint32_t out_compacted_block_count_ptr
+) {
+    if (
+        source_count == 0u ||
+        block_ids_ptr == 0u ||
+        out_modes_and_lengths_ptr == 0u ||
+        out_data_offsets_ptr == 0u ||
+        out_block_ids_ptr == 0u ||
+        out_templates_ptr == 0u ||
+        out_compacted_block_count_ptr == 0u
+    ) {
+        return -1;
+    }
+    const uint8_t* const raw = (const uint8_t*)(uintptr_t)raw_ptr;
+    const uint32_t* const header_offsets = (const uint32_t*)(uintptr_t)header_offsets_ptr;
+    const uint32_t* const compressed_lengths = (const uint32_t*)(uintptr_t)compressed_lengths_ptr;
+    const uint32_t* const uncompressed_lengths = (const uint32_t*)(uintptr_t)uncompressed_lengths_ptr;
+    const uint8_t* const compression_methods = (const uint8_t*)(uintptr_t)compression_methods_ptr;
+    const uint32_t* const signatures = (const uint32_t*)(uintptr_t)signatures_ptr;
+    const uint8_t* const raw_filenames = (const uint8_t*)(uintptr_t)raw_filenames_ptr;
+    const uint32_t* const raw_filename_offsets = (const uint32_t*)(uintptr_t)raw_filename_offsets_ptr;
+    const uint32_t* const block_ids = (const uint32_t*)(uintptr_t)block_ids_ptr;
+    uint8_t* const output = (uint8_t*)(uintptr_t)output_ptr;
+    uint8_t* const scratch = (uint8_t*)(uintptr_t)scratch_ptr;
+    uint16_t* const out_modes_and_lengths = (uint16_t*)(uintptr_t)out_modes_and_lengths_ptr;
+    uint32_t* const out_data_offsets = (uint32_t*)(uintptr_t)out_data_offsets_ptr;
+    uint32_t* const out_block_ids = (uint32_t*)(uintptr_t)out_block_ids_ptr;
+    uint8_t* const out_templates = (uint8_t*)(uintptr_t)out_templates_ptr;
+    uint32_t* const out_comp_count = (uint32_t*)(uintptr_t)out_compacted_block_count_ptr;
+
+    uint32_t write_cursor = 0u;
+    uint32_t comp_count = 0u;
+    uint32_t i = 0u;
+
+    while (i < source_count) {
+        const uint32_t block_id = block_ids[i];
+        uint32_t group_end = i + 1u;
+        while (group_end < source_count && block_ids[group_end] == block_id) {
+            ++group_end;
+        }
+        const uint32_t run_len = group_end - i;
+        if (run_len > 64u) { return -1; }
+
+        const uint8_t* entry_bufs[64];
+        uint8_t entry_modes[64];
+        uint16_t entry_v4_lens[64];
+        uint32_t scratch_cursor = 0u;
+        uint32_t vp8_count = 0u;
+        int all_long_enough = 1;
+        uint64_t or0 = 0ull, or1 = 0ull, or2 = 0ull;
+        uint64_t and0 = ~0ull, and1 = ~0ull, and2 = ~0ull;
+
+        for (uint32_t local = 0u; local < run_len; ++local) {
+            const uint32_t k = i + local;
+            const uint32_t fn_start = raw_filename_offsets[k];
+            const uint32_t fn_end = raw_filename_offsets[k + 1u];
+            if (fn_end < fn_start) { return -13; }
+            const uint32_t fn_len = fn_end - fn_start;
+            const uint32_t method = (uint32_t)compression_methods[k];
+            const uint32_t compressed_length = compressed_lengths[k];
+            const uint32_t uncompressed_length = uncompressed_lengths[k];
+            uint32_t data_offset = 0u;
+            const int32_t hdr_status = validate_raw_zip_local_entry(
+                raw,
+                raw_len,
+                header_offsets[k],
+                method,
+                compressed_length,
+                raw_filenames,
+                raw_filenames_len,
+                fn_start,
+                fn_len,
+                &data_offset
+            );
+            if (hdr_status != 0) { return hdr_status; }
+            out_data_offsets[k] = data_offset;
+            if (
+                uncompressed_length == 0u ||
+                uncompressed_length > 16383u ||
+                (method == 8u && uncompressed_length > compressed_length)
+            ) {
+                return -1;
+            }
+            const uint8_t* const src = raw + data_offset;
+            const uint8_t* check_buf = 0;
+            if (method == 0u) {
+                if (compressed_length != uncompressed_length) { return -3; }
+                check_buf = src;
+            } else if (method == 8u) {
+                const uint8_t* const stored = single_stored_deflate_body(src, compressed_length, uncompressed_length);
+                if (stored != 0) {
+                    check_buf = stored;
+                } else {
+                    if (scratch == 0 || uncompressed_length > scratch_capacity - scratch_cursor) { return -1; }
+                    uint8_t* const inf_dst = scratch + scratch_cursor;
+                    const int32_t status = term_bank_inflate(src, compressed_length, inf_dst, uncompressed_length);
+                    if (status != 0) { return status; }
+                    check_buf = inf_dst;
+                    scratch_cursor += uncompressed_length;
+                }
+            } else {
+                return -1;
+            }
+            if (crc32_bytes(check_buf, uncompressed_length) != signatures[k]) { return -4; }
+
+            uint32_t mode = 0u;
+            uint32_t v4_len = uncompressed_length;
+            if (
+                uncompressed_length >= 26u &&
+                check_buf[0] == 'R' && check_buf[1] == 'I' && check_buf[2] == 'F' && check_buf[3] == 'F' &&
+                check_buf[8] == 'W' && check_buf[9] == 'E' && check_buf[10] == 'B' && check_buf[11] == 'P' &&
+                check_buf[12] == 'V' && check_buf[13] == 'P' && check_buf[14] == '8' && check_buf[15] == ' ' &&
+                check_buf[23] == 0x9du && check_buf[24] == 0x01u && check_buf[25] == 0x2au
+            ) {
+                uint32_t riff_len = 0u;
+                uint32_t vp8_len = 0u;
+                __builtin_memcpy(&riff_len, check_buf + 4u, 4u);
+                __builtin_memcpy(&vp8_len, check_buf + 16u, 4u);
+                if (riff_len == uncompressed_length - 8u) {
+                    if (vp8_len == uncompressed_length - 20u && vp8_len >= 6u) {
+                        mode = 1u;
+                        v4_len = vp8_len - 3u;
+                    } else if (
+                        uncompressed_length >= 27u &&
+                        vp8_len == uncompressed_length - 21u &&
+                        vp8_len >= 6u &&
+                        (vp8_len & 1u) == 1u &&
+                        check_buf[uncompressed_length - 1u] == 0u
+                    ) {
+                        mode = 2u;
+                        v4_len = vp8_len - 3u;
+                    }
+                }
+            }
+            entry_bufs[local] = check_buf;
+            entry_modes[local] = (uint8_t)mode;
+            entry_v4_lens[local] = (uint16_t)v4_len;
+            if (mode == 1u || mode == 2u) {
+                ++vp8_count;
+                if (v4_len < 25u) {
+                    all_long_enough = 0;
+                } else {
+                    uint8_t hdr24[24];
+                    hdr24[0] = check_buf[20];
+                    hdr24[1] = check_buf[21];
+                    hdr24[2] = check_buf[22];
+                    __builtin_memcpy(hdr24 + 3u, check_buf + 26u, 21u);
+                    uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull;
+                    __builtin_memcpy(&w0, hdr24, 8u);
+                    __builtin_memcpy(&w1, hdr24 + 8u, 8u);
+                    __builtin_memcpy(&w2, hdr24 + 16u, 8u);
+                    or0 |= w0; or1 |= w1; or2 |= w2;
+                    and0 &= w0; and1 &= w1; and2 &= w2;
+                }
+            }
+        }
+
+        int do_compact = 0;
+        uint32_t packed_bytes = 24u;
+        uint64_t mask0 = 0ull, mask1 = 0ull, mask2 = 0ull;
+        uint8_t bit_src_byte[192];
+        uint8_t bit_src_shift[192];
+        uint32_t nbits = 0u;
+        if (vp8_count >= 3u && all_long_enough) {
+            mask0 = or0 ^ and0;
+            mask1 = or1 ^ and1;
+            mask2 = or2 ^ and2;
+            const uint32_t var_bits =
+                (uint32_t)__builtin_popcountll(mask0) +
+                (uint32_t)__builtin_popcountll(mask1) +
+                (uint32_t)__builtin_popcountll(mask2);
+            packed_bytes = (var_bits + 7u) >> 3u;
+            if (packed_bytes < 24u && vp8_count * (24u - packed_bytes) > 48u) {
+                do_compact = 1;
+                out_block_ids[comp_count] = block_id;
+                uint8_t* const tmpl = out_templates + (comp_count * 48u);
+                __builtin_memcpy(tmpl, &and0, 8u);
+                __builtin_memcpy(tmpl + 8u, &and1, 8u);
+                __builtin_memcpy(tmpl + 16u, &and2, 8u);
+                __builtin_memcpy(tmpl + 24u, &mask0, 8u);
+                __builtin_memcpy(tmpl + 32u, &mask1, 8u);
+                __builtin_memcpy(tmpl + 40u, &mask2, 8u);
+                ++comp_count;
+                for (uint32_t j = 0u; j < 24u; ++j) {
+                    uint8_t m = tmpl[24u + j];
+                    while (m != 0u) {
+                        const uint32_t b = (uint32_t)__builtin_ctz((uint32_t)m);
+                        bit_src_byte[nbits] = (uint8_t)(j < 3u ? (20u + j) : (23u + j));
+                        bit_src_shift[nbits] = (uint8_t)b;
+                        ++nbits;
+                        m &= (uint8_t)(m - 1u);
+                    }
+                }
+            }
+        }
+
+        for (uint32_t local = 0u; local < run_len; ++local) {
+            const uint32_t k = i + local;
+            const uint8_t* const check_buf = entry_bufs[local];
+            const uint32_t mode = (uint32_t)entry_modes[local];
+            const uint32_t v4_len = (uint32_t)entry_v4_lens[local];
+            if (do_compact && (mode == 1u || mode == 2u)) {
+                const uint32_t rem = v4_len - 24u;
+                const uint32_t new_len = packed_bytes + rem;
+                if (new_len > 0x7fffffffu - write_cursor || new_len > output_capacity - write_cursor) { return -1; }
+                uint8_t* const dst = output + write_cursor;
+                for (uint32_t z = 0u; z < packed_bytes; ++z) { dst[z] = 0u; }
+                for (uint32_t t = 0u; t < nbits; ++t) {
+                    dst[t >> 3u] |= (uint8_t)(((check_buf[bit_src_byte[t]] >> bit_src_shift[t]) & 1u) << (t & 7u));
+                }
+                __builtin_memcpy(dst + packed_bytes, check_buf + 47u, rem);
+                out_modes_and_lengths[k] = (uint16_t)((mode << 14u) | new_len);
+                write_cursor += new_len;
+            } else if (mode == 1u || mode == 2u) {
+                if (v4_len > 0x7fffffffu - write_cursor || v4_len > output_capacity - write_cursor) { return -1; }
+                uint8_t* const dst = output + write_cursor;
+                dst[0] = check_buf[20];
+                dst[1] = check_buf[21];
+                dst[2] = check_buf[22];
+                __builtin_memcpy(dst + 3u, check_buf + 26u, v4_len - 3u);
+                out_modes_and_lengths[k] = (uint16_t)((mode << 14u) | v4_len);
+                write_cursor += v4_len;
+            } else {
+                if (v4_len > 0x7fffffffu - write_cursor || v4_len > output_capacity - write_cursor) { return -1; }
+                __builtin_memcpy(output + write_cursor, check_buf, v4_len);
+                out_modes_and_lengths[k] = (uint16_t)v4_len;
+                write_cursor += v4_len;
+            }
+        }
+        i = group_end;
+    }
+
+    *out_comp_count = comp_count;
+    return (int32_t)write_cursor;
+}
+
+__attribute__((visibility("default")))
+int32_t validate_raw_zip_media_batch(
+    uint32_t raw_ptr,
+    uint32_t raw_len,
+    uint32_t header_offsets_ptr,
+    uint32_t compressed_lengths_ptr,
+    uint32_t uncompressed_lengths_ptr,
+    uint32_t compression_methods_ptr,
+    uint32_t signatures_ptr,
+    uint32_t raw_filenames_ptr,
+    uint32_t raw_filenames_len,
+    uint32_t raw_filename_offsets_ptr,
+    uint32_t source_count,
+    uint32_t inflate_scratch_ptr,
+    uint32_t inflate_scratch_capacity,
+    uint32_t out_data_offsets_ptr
+) {
+    if (source_count == 0u || out_data_offsets_ptr == 0u) { return -1; }
+    const uint8_t* const raw = (const uint8_t*)(uintptr_t)raw_ptr;
+    const uint32_t* const header_offsets = (const uint32_t*)(uintptr_t)header_offsets_ptr;
+    const uint32_t* const compressed_lengths = (const uint32_t*)(uintptr_t)compressed_lengths_ptr;
+    const uint32_t* const uncompressed_lengths = (const uint32_t*)(uintptr_t)uncompressed_lengths_ptr;
+    const uint8_t* const compression_methods = (const uint8_t*)(uintptr_t)compression_methods_ptr;
+    const uint32_t* const signatures = (const uint32_t*)(uintptr_t)signatures_ptr;
+    const uint8_t* const raw_filenames = (const uint8_t*)(uintptr_t)raw_filenames_ptr;
+    const uint32_t* const raw_filename_offsets = (const uint32_t*)(uintptr_t)raw_filename_offsets_ptr;
+    uint8_t* const inflate_scratch = (uint8_t*)(uintptr_t)inflate_scratch_ptr;
+    uint32_t* const out_data_offsets = (uint32_t*)(uintptr_t)out_data_offsets_ptr;
+
+    for (uint32_t i = 0u; i < source_count; ++i) {
+        const uint32_t fn_start = raw_filename_offsets[i];
+        const uint32_t fn_end = raw_filename_offsets[i + 1u];
+        if (fn_end < fn_start) { return -13; }
+        const uint32_t fn_len = fn_end - fn_start;
+        const uint32_t method = (uint32_t)compression_methods[i];
+        const uint32_t compressed_length = compressed_lengths[i];
+        const uint32_t uncompressed_length = uncompressed_lengths[i];
+        uint32_t data_offset = 0u;
+        const int32_t hdr_status = validate_raw_zip_local_entry(
+            raw,
+            raw_len,
+            header_offsets[i],
+            method,
+            compressed_length,
+            raw_filenames,
+            raw_filenames_len,
+            fn_start,
+            fn_len,
+            &data_offset
+        );
+        if (hdr_status != 0) { return hdr_status; }
+        out_data_offsets[i] = data_offset;
+        const uint8_t* const src = raw + data_offset;
+        if (method == 0u) {
+            if (compressed_length != uncompressed_length) { return -3; }
+            if (crc32_bytes(src, uncompressed_length) != signatures[i]) { return -4; }
+        } else if (method == 8u) {
+            const uint8_t* const stored = single_stored_deflate_body(src, compressed_length, uncompressed_length);
+            if (stored != 0) {
+                if (crc32_bytes(stored, uncompressed_length) != signatures[i]) { return -4; }
+            } else {
+                if (inflate_scratch == 0 || uncompressed_length > inflate_scratch_capacity) { return -1; }
+                const int32_t status = term_bank_inflate(src, compressed_length, inflate_scratch, uncompressed_length);
+                if (status != 0) { return status; }
+                if (crc32_bytes(inflate_scratch, uncompressed_length) != signatures[i]) { return -4; }
+            }
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 typedef struct {
     uint32_t expression_start;
     uint32_t expression_length;

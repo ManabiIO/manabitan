@@ -216,6 +216,6 @@ describe('ZIP media validation scratch', () => {
         await expect(validateCompressedZipMediaBatchWasm(Array.from({length: 1025}, () => empty))).rejects.toThrow('source count budget')
         await expect(validateCompressedZipMediaBatchWasm([{...empty, compressedSize: 1}])).rejects.toThrow('metadata is invalid')
         const one = source(payload(1024 * 1024 + 1), 8)
-        await expect(validateCompressedZipMediaBatchWasm([one, one, one, one])).rejects.toThrow('memory budget')
+        await expect(validateCompressedZipMediaBatchWasm(Array.from({length: 8}, () => one))).rejects.toThrow('memory budget')
     })
 })

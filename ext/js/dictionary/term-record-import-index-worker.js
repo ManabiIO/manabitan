@@ -32,7 +32,7 @@ self.postMessage({type: 'ready'});
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     /** @type {(() => boolean)|null} */
     let releaseCheck = null;
@@ -94,6 +94,14 @@ async function handleRequest(value) {
             switch (data.action) {
                 case 'writeChunks':
                     await writer.writeChunks(/** @type {Uint8Array[]} */ (data.chunks), data.allowYield !== false);
+                    break;
+                case 'writeAt':
+                    await writer.writeChunksAt(
+                        /** @type {number} */ (data.offset),
+                        /** @type {Uint8Array[]} */ (data.chunks),
+                        typeof data.minSize === 'number' ? data.minSize : 0,
+                        data.allowYield !== false,
+                    );
                     break;
                 case 'finalizeWithHeader':
                     if (!(data.header instanceof Uint8Array)) {

@@ -382,6 +382,33 @@ export class WorkerImportIndexWriter {
     }
 
     /**
+     * Atomically ensures file size >= `minSize` (when > 0), seeks to `offset`,
+     * and transfers ownership of `chunks` inside a single worker RPC round-trip.
+     * @param {number} offset
+     * @param {Uint8Array[]} chunks
+     * @param {number} [minSize=0]
+     * @param {boolean} [allowYield=true]
+     */
+    async writeOwnedChunksAt(offset, chunks, minSize = 0, allowYield = true) {
+        this._validatePosition(offset);
+        if (minSize > 0) { this._validatePosition(minSize); }
+        if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
+        const owned = [...chunks];
+        /** @type {Set<ArrayBuffer>} */
+        const buffers = new Set();
+        let length = 0;
+        for (const chunk of owned) {
+            if (!isTransferableOwnedBuffer(chunk) || buffers.has(chunk.buffer)) {
+                throw new TypeError('Import index transfer requires independently owned complete buffers');
+            }
+            buffers.add(chunk.buffer);
+            length += chunk.byteLength;
+            if (!Number.isSafeInteger(length)) { throw new RangeError('Import index chunk length overflow'); }
+        }
+        await this._enqueue('writeAt', {offset, chunks: owned, minSize, allowYield}, [...buffers], () => { this._position = offset + length; });
+    }
+
+    /**
      * Writes the finalized header at offset 0, flushes, and closes the remote
      * worker handle in a single RPC round-trip without detaching `header`.
      * @param {Uint8Array} header

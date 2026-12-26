@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "8ac2123aeff4412531e2785abf95eb929b920c3276e3f7794528aec106367fd5",
+    "sourceDigest": "51ba8d53d8e07062e082dae9e7f06e951181d873c2c722d3d723599f25cc0014",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -62,6 +62,8 @@
                 "-Wl,--export=pack_raw_zip_media_batch",
                 "-Wl,--export=pack_raw_zip_media_batch_webp_compact",
                 "-Wl,--export=compact_webp_block_headers_v5",
+                "-Wl,--export=pack_raw_zip_media_batch_webp_compact_v5",
+                "-Wl,--export=validate_raw_zip_media_batch",
                 "-Wl,--export=project_single_glossary_image_path",
                 "-Wl,--export=get_media_batch_rows_ptr",
                 "-Wl,--export=get_media_batch_spans_ptr",
@@ -88,7 +90,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "9501cb1bab80fd734ff2975f971a160fb4eb75f066dcdff12c4dc3abfabbe8f6"
+            "sha256": "f29a2d622c981b04d295f0b03f7e7f0f81c6aa920e66e113c9e3a793d3d7c34d"
         },
         {
             "name": "term-lookup-compact-validator.wasm",

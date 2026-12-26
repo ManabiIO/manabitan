@@ -16,3 +16,5 @@
  */
 
 export const RAW_ZIP_BATCH_MAX_FILES = 1024;
+
+export const MEDIA_ZIP_BATCH_MAX_FILES = 4096;

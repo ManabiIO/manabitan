@@ -8,6 +8,7 @@ import {deflateRawSync} from 'node:zlib';
 import {beforeAll, describe, expect, test} from 'vitest';
 import {
     computeGenerationMediaCrc,
+    createGenerationMediaPathIndexWriter,
     createGenerationMediaV5IndexWriter,
     DictionaryGenerationMediaStore,
     encodeGenerationMediaDescriptor,
@@ -17,6 +18,7 @@ import {
 import {
     setTermBankWasmModule,
     validateAndPackCompressedZipMediaBatchWebpCompactWasm,
+    validateAndPackRawZipMediaBatchWebpCompactWasm,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js';
 
 /**
@@ -271,6 +273,168 @@ describe('Generation media v5 block template compaction', () => {
             await expect(store2.read(genId, plan.descriptor, paths[0])).rejects.toThrow(/checksum/);
         } finally {
             Object.defineProperty(globalThis, 'navigator', {configurable: true, value: prevNav});
+        }
+    });
+
+    test('fused raw v5 WASM matches two-pass v5 output/templates and rawFilenames writers match string writers bit-for-bit', async () => {
+        const enc = new TextEncoder();
+        /** @type {Uint8Array[]} */
+        const originals = [];
+        /** @type {string[]} */
+        const paths = [];
+        /** @type {number[]} */
+        const blockIds = [];
+        for (let i = 0; i < 64; ++i) {
+            originals.push(i === 10 ? Uint8Array.from([9, 8, 7, 6, 5, 4, 3, 2, 1]) : makeWebpVp8((i & 1) === 0 ? 80 : 81, i, false));
+            paths.push(`img/cc${i + 1}.webp`);
+            blockIds.push(0);
+        }
+        for (let i = 0; i < 64; ++i) {
+            originals.push(makeWebpVp8(64, i + 100, true));
+            paths.push(`img/cc${65 + i}.webp`);
+            blockIds.push(1);
+        }
+        for (let i = 0; i < 64; ++i) {
+            originals.push(makeWebpVp8(20, i, false));
+            paths.push(`img/cc${129 + i}.webp`);
+            blockIds.push(2);
+        }
+        for (let i = 0; i < 2; ++i) {
+            originals.push(makeWebpVp8(64, i, false));
+            paths.push(`img/cc${193 + i}.webp`);
+            blockIds.push(3);
+        }
+        const count = paths.length;
+        const offsets = new Float64Array(count);
+        const compressedSizes = new Uint32Array(count);
+        const uncompressedSizes = new Uint32Array(count);
+        const compressionMethods = new Uint8Array(count);
+        const signatures = new Uint32Array(count);
+        const rawFilenameOffsets = new Uint32Array(count + 1);
+        /** @type {Uint8Array[]} */
+        const rawNameParts = [];
+        /** @type {Uint8Array[]} */
+        const rawZipParts = [];
+        /** @type {Array<{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number}>} */
+        const twoPassSources = [];
+        let cursor = 0;
+        let nameCursor = 0;
+        for (let i = 0; i < count; ++i) {
+            const orig = originals[i];
+            const crc = computeGenerationMediaCrc(orig);
+            let body = orig;
+            let method = /** @type {0|8} */ (0);
+            if (i === 1 || i === 15) {
+                const def = new Uint8Array(deflateRawSync(orig));
+                if (def.byteLength < orig.byteLength) {
+                    body = def;
+                    method = 8;
+                }
+            }
+            const nameBytes = enc.encode(paths[i]);
+            rawNameParts.push(nameBytes);
+            rawFilenameOffsets[i] = nameCursor;
+            nameCursor += nameBytes.byteLength;
+            const localHdr = new Uint8Array(30 + nameBytes.byteLength);
+            const dv = new DataView(localHdr.buffer);
+            dv.setUint32(0, 0x04034b50, true);
+            dv.setUint16(8, method, true);
+            dv.setUint32(18, body.byteLength, true);
+            dv.setUint16(26, nameBytes.byteLength, true);
+            localHdr.set(nameBytes, 30);
+            offsets[i] = cursor;
+            compressedSizes[i] = body.byteLength;
+            uncompressedSizes[i] = orig.byteLength;
+            compressionMethods[i] = method;
+            signatures[i] = crc;
+            rawZipParts.push(localHdr, body);
+            cursor += localHdr.byteLength + body.byteLength;
+            twoPassSources.push({bytes: body, compressionMethod: method, compressedSize: body.byteLength, uncompressedSize: orig.byteLength, signature: crc});
+        }
+        rawFilenameOffsets[count] = nameCursor;
+        const rawFilenamesData = new Uint8Array(nameCursor);
+        for (let i = 0; i < count; ++i) { rawFilenamesData.set(rawNameParts[i], rawFilenameOffsets[i]); }
+        const rawBytes = new Uint8Array(cursor);
+        let zOff = 0;
+        for (const p of rawZipParts) {
+            rawBytes.set(p, zOff);
+            zOff += p.byteLength;
+        }
+        const blockIdArr = Uint32Array.from(blockIds);
+        const twoPass = await validateAndPackCompressedZipMediaBatchWebpCompactWasm(twoPassSources, null, 0, blockIdArr);
+        const fused = await validateAndPackRawZipMediaBatchWebpCompactWasm({
+            rawBytes,
+            baseOffset: 0,
+            offsets,
+            compressedSizes,
+            uncompressedSizes,
+            compressionMethods,
+            signatures,
+            rawFilenamesData,
+            rawFilenameOffsets,
+            start: 0,
+            end: count,
+            blockIds: blockIdArr,
+        });
+        expect(fused.status).toBe('ok');
+        if (fused.status !== 'ok') { return; }
+        expect(fused.bytes).toEqual(twoPass.bytes);
+        expect(fused.modesAndLengths).toEqual(twoPass.modesAndLengths);
+        expect(fused.blockTemplateIds).toEqual(twoPass.blockTemplateIds);
+        expect(fused.blockTemplates).toEqual(twoPass.blockTemplates);
+
+        // Corrupted CRC must throw identically on the fused path.
+        const badSigs = Uint32Array.from(signatures);
+        badSigs[12] ^= 1;
+        await expect(validateAndPackRawZipMediaBatchWebpCompactWasm({
+            rawBytes,
+            baseOffset: 0,
+            offsets,
+            compressedSizes,
+            uncompressedSizes,
+            compressionMethods,
+            signatures: badSigs,
+            rawFilenamesData,
+            rawFilenameOffsets,
+            start: 0,
+            end: count,
+            blockIds: blockIdArr,
+        })).rejects.toThrow();
+
+        // rawFilenames + writeTrustedIndex produces bit-identical v5 and v3 indexes.
+        const strV5 = createGenerationMediaV5IndexWriter(count, (i) => paths[i]);
+        const rawV5 = createGenerationMediaV5IndexWriter(count, (i) => paths[i], {data: rawFilenamesData, offsets: rawFilenameOffsets});
+        expect(strV5).not.toBeNull();
+        expect(rawV5).not.toBeNull();
+        if (strV5 !== null && rawV5 !== null) {
+            if (fused.blockTemplateIds && fused.blockTemplates) {
+                expect(strV5.setBlockTemplate(fused.blockTemplateIds[0], fused.blockTemplates)).toBe(true);
+                expect(rawV5.setBlockTemplate(fused.blockTemplateIds[0], fused.blockTemplates)).toBe(true);
+            }
+            let pos = 0;
+            for (let i = 0; i < count; ++i) {
+                const ml = fused.modesAndLengths[i];
+                const mode = ml >>> 14;
+                const len = ml & 0x3fff;
+                expect(strV5.write(i, paths[i], pos, len, originals[i].byteLength, 0, signatures[i], mode)).toBe(true);
+                expect(rawV5.writeTrustedIndex(i, pos, len, originals[i].byteLength, 0, signatures[i], mode)).toBe(true);
+                pos += len;
+            }
+            expect(rawV5.finish(pos)?.index).toEqual(strV5.finish(pos)?.index);
+        }
+
+        const strV3 = createGenerationMediaPathIndexWriter(count, (i) => paths[i]);
+        const rawV3 = createGenerationMediaPathIndexWriter(count, (i) => paths[i], {data: rawFilenamesData, offsets: rawFilenameOffsets});
+        expect(strV3).not.toBeNull();
+        expect(rawV3).not.toBeNull();
+        if (strV3 !== null && rawV3 !== null) {
+            let pos = 0;
+            for (let i = 0; i < count; ++i) {
+                expect(strV3.write(i, paths[i], pos, compressedSizes[i], originals[i].byteLength, compressionMethods[i], signatures[i])).toBe(true);
+                expect(rawV3.writeTrustedIndex(i, pos, compressedSizes[i], originals[i].byteLength, compressionMethods[i], signatures[i])).toBe(true);
+                pos += compressedSizes[i];
+            }
+            expect(rawV3.finish(pos)?.index).toEqual(strV3.finish(pos)?.index);
         }
     });
 });
