@@ -33,14 +33,35 @@ export class PopupFrequencyBlurController {
         this._getDictionaryInfoToken = null;
         /** @type {number} */
         this._optionsRenderRequest = 0;
+        /** @type {ReturnType<typeof setTimeout>|null} */
+        this._importDatabaseUpdateTimer = null;
     }
 
     /** */
     async prepare() {
-        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdated(details).catch((error) => { log.error(error); }));
+        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdatedEvent(details));
         this._settingsController.on('optionsChanged', this._onOptionsChanged.bind(this));
 
         await this._onDatabaseUpdated();
+    }
+
+    /** @param {import('application').EventArgument<'databaseUpdated'>} details */
+    _onDatabaseUpdatedEvent(details) {
+        if (details?.cause === 'import') {
+            if (this._importDatabaseUpdateTimer !== null) {
+                clearTimeout(this._importDatabaseUpdateTimer);
+            }
+            this._importDatabaseUpdateTimer = setTimeout(() => {
+                this._importDatabaseUpdateTimer = null;
+                void this._onDatabaseUpdated(details).catch((error) => { log.error(error); });
+            }, 100);
+            return;
+        }
+        if (this._importDatabaseUpdateTimer !== null) {
+            clearTimeout(this._importDatabaseUpdateTimer);
+            this._importDatabaseUpdateTimer = null;
+        }
+        void this._onDatabaseUpdated(details).catch((error) => { log.error(error); });
     }
 
     /** @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate] */

@@ -3552,6 +3552,7 @@ await readContext.resolveFrame(identity) :
         let inlineHeaderSlab = null;
         let inlineHeaderPadBytes = 0;
         let referenceMs = 0;
+        const transferOwned = columnarBlocks && inlinePlan !== null;
         const phaseStart = safePerformance.now();
         // Append the contiguous precompressed batch buffers directly so OPFS
         // sync writers skip per-block subarray tracking and scratch coalescing.
@@ -3593,7 +3594,7 @@ await readContext.resolveFrame(identity) :
                             blockOffsets,
                             blockLengths,
                         );
-                        inlineHeaderSlab = headerSlab;
+                        inlineHeaderSlab = transferOwned ? Uint8Array.from(headerSlab) : headerSlab;
                         referenceMs += safePerformance.now() - referenceStart;
                         return [headerSlab];
                     }
@@ -3618,6 +3619,7 @@ await readContext.resolveFrame(identity) :
                 referenceMs += safePerformance.now() - referenceStart;
                 return referenceSlabs;
             },
+            transferOwned ? {omitOverlay: true, transferOwnedChunks: true} : void 0,
         );
         const opfsAppendMs = safePerformance.now() - phaseStart - referenceMs;
         const inlineBlockOffsetsUsed = inlineHeaderBaseSlot >= 0;

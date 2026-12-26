@@ -40,11 +40,13 @@ export class SecondarySearchDictionaryController {
         this._eventListeners = new EventListenerCollection();
         /** @type {HTMLElement} */
         this._container = querySelectorNotNull(document, '#secondary-search-dictionary-list');
+        /** @type {ReturnType<typeof setTimeout>|null} */
+        this._importDatabaseUpdateTimer = null;
     }
 
     /** */
     async prepare() {
-        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdated(details).catch((error) => { log.error(error); }));
+        this._settingsController.application.on('databaseUpdated', (details) => this._onDatabaseUpdatedEvent(details));
         this._settingsController.on('optionsChanged', this._onOptionsChanged.bind(this));
         // Reorder events carry {source}, not the internal database refresh token.
         this._settingsController.on('dictionarySettingsReordered', () => this._onDictionarySettingsReordered().catch((error) => { log.error(error); }));
@@ -53,6 +55,25 @@ export class SecondarySearchDictionaryController {
     }
 
     // Private
+
+    /** @param {import('application').EventArgument<'databaseUpdated'>} details */
+    _onDatabaseUpdatedEvent(details) {
+        if (details?.cause === 'import') {
+            if (this._importDatabaseUpdateTimer !== null) {
+                clearTimeout(this._importDatabaseUpdateTimer);
+            }
+            this._importDatabaseUpdateTimer = setTimeout(() => {
+                this._importDatabaseUpdateTimer = null;
+                void this._onDatabaseUpdated(details).catch((error) => { log.error(error); });
+            }, 100);
+            return;
+        }
+        if (this._importDatabaseUpdateTimer !== null) {
+            clearTimeout(this._importDatabaseUpdateTimer);
+            this._importDatabaseUpdateTimer = null;
+        }
+        void this._onDatabaseUpdated(details).catch((error) => { log.error(error); });
+    }
 
     /** @param {import('application').EventArgument<'databaseUpdated'>} [databaseUpdate] */
     async _onDatabaseUpdated(databaseUpdate) {

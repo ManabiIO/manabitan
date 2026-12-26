@@ -1529,15 +1529,17 @@ export class DictionaryGenerationMediaStore {
         const dispatchWorkerBytes = (offset, end, bytes, _payloadComplete) => {
             const writer = /** @type {import('./term-record-import-index-worker-client.js').WorkerImportIndexWriter} */ (workerWriter);
             const start = safePerformance.now();
-            const desiredEnd = payloadOffset + Math.max(end, preallocatedTotalBytes);
+            const targetPosition = payloadOffset + offset;
+            const truncateTarget = preallocatedTotalBytes > 0 ?
+                (payloadOffset + preallocatedTotalBytes) :
+                targetPosition;
             /** @type {Promise<void>|null} */
             let truncPromise = null;
-            if (desiredEnd > workerTruncatedSize) {
-                workerTruncatedSize = desiredEnd;
-                truncPromise = writer.truncate(desiredEnd);
+            if (truncateTarget > workerTruncatedSize) {
+                workerTruncatedSize = truncateTarget;
+                truncPromise = writer.truncate(truncateTarget);
                 void truncPromise.catch(() => {});
             }
-            const targetPosition = payloadOffset + offset;
             /** @type {Promise<void>|null} */
             let seekPromise = null;
             if (targetPosition !== workerCursor) {
@@ -1558,6 +1560,9 @@ export class DictionaryGenerationMediaStore {
                 Uint8Array.from(bytes);
             const writePromise = writer.writeOwnedChunks([owned], false);
             workerCursor = payloadOffset + end;
+            if (workerCursor > workerTruncatedSize) {
+                workerTruncatedSize = workerCursor;
+            }
             void writePromise.catch(() => {});
             const completion = (async () => {
                 if (truncPromise !== null) { await truncPromise; }
