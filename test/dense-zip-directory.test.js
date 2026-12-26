@@ -416,5 +416,18 @@ describe('compact dense ZIP catalog', () => {
         expect(storedWithHint?.has('images/sample.webp')).toBe(true)
         expect(await readDenseZipFileMap(buildStoredFlagArchive(0x01), getData, () => {}, {allowSmallArchive: true})).toBeNull()
     })
+
+    test('inline streaming index rejects non-ASCII bytes and defers duplicate errors until validation finishes', async () => {
+        const archive = new SparseZipDirectory()
+        archive.directory.copyWithin(54 + 46, 46, 46 + filenameLength)
+        await expect(readDenseZipFileMap(archive, getData)).rejects.toThrow("Duplicate archive filename: '0000.png'")
+        archive.directory[46] = 0x80
+        expect(await readDenseZipFileMap(archive, getData)).toBeNull()
+
+        const malformedLate = new SparseZipDirectory()
+        malformedLate.directory.copyWithin(54 + 46, 46, 46 + filenameLength)
+        new DataView(malformedLate.directory.buffer).setUint32((count - 1) * 54 + 42, 0xffffffff, true)
+        expect(await readDenseZipFileMap(malformedLate, getData)).toBeNull()
+    })
 })
 /* eslint-enable @stylistic/semi */

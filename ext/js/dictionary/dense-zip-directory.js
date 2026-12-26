@@ -144,6 +144,11 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
     const filenameBytes = new Uint8Array(length - count * DIRECTORY_HEADER_BYTES)
     const fileMap = getData === null ? null : new DenseZipFileMap(count, filenameBytes, getData)
     if (fileMap !== null) { fileMap.beginDirectoryIndex() }
+    const indexState = fileMap !== null ? fileMap.getStreamingIndexState() : null
+    const indexMetadata = indexState !== null ? indexState.metadata : null
+    const indexHashSlots = indexState !== null ? indexState.hashSlots : null
+    const indexHashMask = indexState !== null ? indexState.hashMask : 0
+    const indexHashTagged = indexState !== null ? indexState.hashTagged : false
     /** @type {string|null} */
     let duplicateFilename = null
     /** @type {DenseZipEntry[]} */
@@ -241,13 +246,51 @@ async function readDenseZipDirectoryInternal(archive, checkCancellation, getData
             })
         } else {
             let hash = (2166136261 ^ filenameLength) | 0
-            for (let i = 0; i < filenameLength; ++i) {
-                const value = bytes[filenameStart + i]
-                if (value < 0x20 || value > 0x7e) { return null; }
-                filenameBytes[filenamePosition + i] = value
+            for (let src = filenameStart, dst = filenamePosition; src < filenameEnd; ++src, ++dst) {
+                const value = bytes[src]
+                if (((value - 0x20) >>> 0) > 0x5e) { return null }
+                filenameBytes[dst] = value
                 hash = Math.imul(hash ^ value, 16777619)
             }
-            fileMap.addDirectoryMetadataIndexed(fileRow, filenamePosition, filenameLength, hash, localOffset, compressedSize, uncompressedSize, compressionMethod, signature)
+            if (indexMetadata !== null && indexHashSlots !== null) {
+                const base = fileRow * 6
+                indexMetadata[base] = localOffset
+                indexMetadata[base + 1] = compressedSize
+                indexMetadata[base + 2] = uncompressedSize
+                indexMetadata[base + 3] = compressionMethod
+                indexMetadata[base + 4] = signature
+                indexMetadata[base + 5] = filenamePosition
+                const tag = indexHashTagged ? ((hash & 0xfff00000) >>> 0) : 0
+                let slot = hash & indexHashMask
+                for (;;) {
+                    const stored = indexHashSlots[slot]
+                    if (stored === 0) {
+                        indexHashSlots[slot] = (tag | (fileRow + 1)) >>> 0
+                        break
+                    }
+                    if (!indexHashTagged || ((stored & 0xfff00000) >>> 0) === tag) {
+                        const prev = (indexHashTagged ? (stored & 0x000fffff) : stored) - 1
+                        const prevStart = indexMetadata[prev * 6 + 5]
+                        const prevEnd = indexMetadata[(prev + 1) * 6 + 5]
+                        if (prevEnd - prevStart === filenameLength) {
+                            let equal = true
+                            for (let i = 0; i < filenameLength; ++i) {
+                                if (filenameBytes[prevStart + i] !== filenameBytes[filenamePosition + i]) {
+                                    equal = false
+                                    break
+                                }
+                            }
+                            if (equal) {
+                                fileMap.recordStreamingDuplicate(filenamePosition, filenamePosition + filenameLength)
+                                break
+                            }
+                        }
+                    }
+                    slot = (slot + 1) & indexHashMask
+                }
+            } else {
+                fileMap.addDirectoryMetadataIndexed(fileRow, filenamePosition, filenameLength, hash, localOffset, compressedSize, uncompressedSize, compressionMethod, signature)
+            }
         }
         ++fileRow
         position = recordEnd;

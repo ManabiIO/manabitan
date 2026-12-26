@@ -1083,16 +1083,20 @@ export class DictionaryDatabase {
         if (this._pendingEarlyTermContentCompletions.length > 0 || this._pendingEarlyTermContentError !== null) {
             await this._drainPendingEarlyTermContentCompletions({throwOnError: false});
         }
+        const earlyContent = this._earlyTermContentEndPromise;
+        this._earlyTermContentEndPromise = null;
+        const earlyRecord = this._earlyTermRecordEndPromise;
+        this._earlyTermRecordEndPromise = null;
         const operations = [];
         if (endTermContentSession) {
-            const earlyContent = this._earlyTermContentEndPromise;
-            this._earlyTermContentEndPromise = null;
             operations.push(earlyContent ?? Promise.resolve().then(() => this._termContentStore.endImportSession()));
+        } else if (earlyContent !== null) {
+            operations.push(earlyContent);
         }
         if (endTermRecordSession) {
-            const earlyRecord = this._earlyTermRecordEndPromise;
-            this._earlyTermRecordEndPromise = null;
             operations.push(earlyRecord ?? Promise.resolve().then(() => this._termRecordStore.endImportSession()));
+        } else if (earlyRecord !== null) {
+            operations.push(earlyRecord);
         }
         const results = await Promise.allSettled(operations);
         for (const result of results) {
@@ -1131,6 +1135,18 @@ export class DictionaryDatabase {
             await this._endBulkImportStoreSessions(errors, rollbackTermContent, rollbackTermRecords);
             this._importJournalRecoveryPending = true;
             return false;
+        }
+        // Join any in-flight early store session ends before OPFS rollback runs
+        // so endImportSession() cannot race rollbackImportSession() truncation.
+        const earlyContent = this._earlyTermContentEndPromise;
+        this._earlyTermContentEndPromise = null;
+        const earlyRecord = this._earlyTermRecordEndPromise;
+        this._earlyTermRecordEndPromise = null;
+        const pendingEarlyEnds = [];
+        if (earlyContent !== null) { pendingEarlyEnds.push(earlyContent); }
+        if (earlyRecord !== null) { pendingEarlyEnds.push(earlyRecord); }
+        if (pendingEarlyEnds.length > 0) {
+            await Promise.allSettled(pendingEarlyEnds);
         }
 
         const operations = [this._rollbackGenerationMedia(journalRecord.sessionId)];

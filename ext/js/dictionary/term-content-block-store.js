@@ -2486,6 +2486,9 @@ export class TermContentBlockStore {
                             const promise = tryReadDirect(reference.blockOffset, reference.blockCompressedLength);
                             if (promise === null) {
                                 allDirect = false;
+                                for (let j = 0; j < ci; ++j) {
+                                    void directReads[j]?.catch(() => {});
+                                }
                                 break;
                             }
                             directReads[ci] = promise;
@@ -2556,9 +2559,9 @@ export class TermContentBlockStore {
                                     } catch (error) {
                                         return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
                                     }
-                                }, (/** @type {unknown} */ error) => {
+                                }, () => {
                                     if (ci !== localCi) { markRemoteDispatched(); }
-                                    return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                                    return null;
                                 })
                             )));
                             if (generation !== this._cacheGeneration) {

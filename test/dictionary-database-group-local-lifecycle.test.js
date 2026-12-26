@@ -188,6 +188,63 @@ describe('group-local content ownership lifecycle', () => {
         expectIdle(database);
     });
 
+    test('abort joins pending early store session ends before rollbackImportSession runs', async () => {
+        const database = new DictionaryDatabase();
+        Reflect.set(database, '_db', {exec: vi.fn(), close: vi.fn()});
+        Reflect.get(database, '_beginBulkImportLifecycle').call(database);
+        Reflect.set(database, '_bulkImportJournalRecord', {
+            version: 1,
+            sessionId: 'early-end-abort-session',
+            contentCheckpoint: {segments: []},
+            recordCheckpoint: {shards: []},
+            createdAt: 0,
+        });
+        Reflect.set(database, '_rollbackBulkImportSqlite', () => true);
+        Reflect.set(database, '_rollbackGenerationMedia', vi.fn(async () => {}));
+        Reflect.set(database, '_importJournal', {clear: vi.fn(async () => {})});
+        Reflect.set(database, '_restoreRuntimeAfterBulkImportFailure', () => {});
+        Reflect.set(database, '_quarantineBulkImportConnection', () => {});
+        const earlyContentGate = deferred();
+        const earlyRecordGate = deferred();
+        /** @type {string[]} */
+        const events = [];
+        const content = Reflect.get(database, '_termContentStore');
+        const records = Reflect.get(database, '_termRecordStore');
+        Reflect.set(content, 'endImportSession', vi.fn(async () => {
+            await earlyContentGate.promise;
+            events.push('early-content-end-done');
+        }));
+        Reflect.set(records, 'endImportSession', vi.fn(async () => {
+            await earlyRecordGate.promise;
+            events.push('early-record-end-done');
+        }));
+        Reflect.set(content, 'rollbackImportSession', vi.fn(async () => {
+            events.push('content-rollback');
+        }));
+        Reflect.set(records, 'rollbackImportSession', vi.fn(async () => {
+            events.push('record-rollback');
+        }));
+
+        database.beginEarlyTermContentImportSessionEnd();
+        database.beginEarlyTermRecordImportSessionEnd();
+        const aborting = database.abortBulkImport();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(events).toEqual([]);
+        earlyContentGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(events).toEqual(['early-content-end-done']);
+        earlyRecordGate.resolve();
+        await aborting;
+        expect(events.slice(0, 2)).toEqual(['early-content-end-done', 'early-record-end-done']);
+        expect(events).toContain('content-rollback');
+        expect(events).toContain('record-rollback');
+        expect(Reflect.get(database, '_earlyTermContentEndPromise')).toBeNull();
+        expect(Reflect.get(database, '_earlyTermRecordEndPromise')).toBeNull();
+        expectIdle(database);
+    });
+
     test('close rejects new owners and joins the current owner before releasing storage', async () => {
         const {database, runOwner, endSessions} = createDatabase();
         const gate = deferred();

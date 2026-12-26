@@ -156,6 +156,35 @@ export class DenseZipFileMap {
     }
 
     /**
+     * Exposes the active streaming open-addressing index buffers so the
+     * directory reader can inline sequential row insertion without per-entry
+     * method calls.
+     * @returns {{metadata: Uint32Array, hashSlots: Uint32Array, hashMask: number, hashTagged: boolean}|null}
+     */
+    getStreamingIndexState() {
+        if (!this._streamingIndexed) { return null }
+        return {
+            metadata: this._metadata,
+            hashSlots: this._hashSlots,
+            hashMask: this._hashMask,
+            hashTagged: this._hashTagged,
+        }
+    }
+
+    /**
+     * Records the first duplicate filename span encountered during streaming
+     * directory indexing. Reporting remains deferred to `finishDirectory()`.
+     * @param {number} start
+     * @param {number} end
+     */
+    recordStreamingDuplicate(start, end) {
+        if (this._streamingIndexed && this._firstDuplicateEnd === 0) {
+            this._firstDuplicateStart = start
+            this._firstDuplicateEnd = end
+        }
+    }
+
+    /**
      * Records a sequential directory entry and inserts its precomputed FNV-1a
      * hash directly into the open-addressing table. Defers duplicate reporting
      * to `finishDirectory()` so later malformed headers still return `null`.
