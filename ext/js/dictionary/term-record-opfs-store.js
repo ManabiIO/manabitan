@@ -6723,10 +6723,13 @@ EMPTY_BYTES;
                             entry.recordFieldsVerified = true;
                         }
                     };
+                    let phase2Bytes = 0;
+                    for (const job of phase2Candidates) { phase2Bytes += job.content.byteLength; }
                     const coalesceIntoOneWave = (
                         sortedFcChunks.length > 0 &&
-                        sortedFcChunks.length <= 4 &&
-                        sortedFcBucketJobs.length <= 8
+                        sortedFcChunks.length <= 6 &&
+                        sortedFcBucketJobs.length <= 12 &&
+                        phase2Bytes <= 2 * 1024 * 1024
                     );
                     if (coalesceIntoOneWave) {
                         const allJobs = [...sortedFcBucketJobs, ...phase2Candidates];

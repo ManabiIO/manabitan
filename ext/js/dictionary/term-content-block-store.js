@@ -1893,6 +1893,20 @@ export class TermContentBlockStore {
     }
 
     /**
+     * Returns whether an inline packed block's 16-byte header is already cached
+     * in memory, letting single-row lookups bypass `warmSlices()` safely.
+     * @param {number} contentOffset
+     * @param {string} contentDictName
+     * @returns {boolean}
+     */
+    hasCachedInlineBlockHeader(contentOffset, contentDictName) {
+        if (!isRawTermContentInlineBlockDictName(contentDictName)) { return false; }
+        const decodedInline = decodeRawTermContentInlineBlockOffset(contentOffset);
+        if (decodedInline === null) { return false; }
+        return this._packedBlockHeaderCache.has(decodedInline.headerOffset);
+    }
+
+    /**
      * Reads one 16-byte packed block header directly from the backing store
      * (used only for cross-import `raw-block-v4` header aliasing).
      * @param {number} headerOffset
@@ -2404,6 +2418,11 @@ export class TermContentBlockStore {
             Object.hasOwn(zstdTermContent, 'decompressTermContentZstdBatchParallel') &&
             typeof zstdTermContent.decompressTermContentZstdBatchParallel === 'function'
         );
+        const hasStreamingDecode = (
+            hasParallelDecode &&
+            Object.hasOwn(zstdTermContent, 'dispatchTermContentZstdDecodeWorker') &&
+            typeof zstdTermContent.dispatchTermContentZstdDecodeWorker === 'function'
+        );
         const hasLocalEnvelopeDecode = (
             Object.hasOwn(zstdTermContent, 'decompressEnvelopedTermContentZstd') &&
             typeof zstdTermContent.decompressEnvelopedTermContentZstd === 'function'
@@ -2411,7 +2430,7 @@ export class TermContentBlockStore {
         if (
             readContext === null &&
             (this._onlineFrameResolver === null || (typeof this._isLegacyRoot === 'function' && this._isLegacyRoot())) &&
-            groupList.length >= 2 &&
+            groupList.length > 0 &&
             (hasParallelDecode || hasLocalEnvelopeDecode)
         ) {
             /** @type {number[]} */
@@ -2427,7 +2446,7 @@ export class TermContentBlockStore {
                     coldGroupIndices.push(i);
                 }
             }
-            if (coldGroupIndices.length >= 2) {
+            if (coldGroupIndices.length > 0) {
                 /** @type {Array<{key: string, promise: Promise<Uint8Array|null>, resolve: (value: Uint8Array|null) => void, resolvedValue: Uint8Array|null}>} */
                 const registeredFlights = [];
                 for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
@@ -2441,80 +2460,193 @@ export class TermContentBlockStore {
                     registeredFlights.push({key: flightKey, promise: flightPromise, resolve: resolveFlight, resolvedValue: null});
                 }
                 try {
-                    /** @type {Array<Uint8Array|null>} */
-                    const rawSlices = new Array(coldGroupIndices.length).fill(null);
-                    /** @type {number[]} */
-                    const asyncPositions = [];
-                    /** @type {Array<{offset: number, length: number}>} */
-                    const asyncSpans = [];
-                    const canReadSync = typeof this._contentStore.tryReadSliceSync === 'function';
-                    for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
-                        const {reference} = groupList[coldGroupIndices[ci]];
-                        const syncBytes = canReadSync ?
-                            this._contentStore.tryReadSliceSync(reference.blockOffset, reference.blockCompressedLength) :
-                            null;
-                        if (syncBytes instanceof Uint8Array) {
-                            rawSlices[ci] = syncBytes;
-                        } else {
-                            asyncPositions.push(ci);
-                            asyncSpans.push({offset: reference.blockOffset, length: reference.blockCompressedLength});
-                        }
-                    }
-                    if (asyncSpans.length > 0 && typeof this._contentStore.readSlicesDetailed === 'function') {
-                        const asyncResults = await this._contentStore.readSlicesDetailed(asyncSpans, {bypassPageCache: true, preferExactFrame: true});
-                        if (generation !== this._cacheGeneration) {
-                            return requests.map(() => this._createInvalidatedReadFailure());
-                        }
-                        for (let ai = 0; ai < asyncPositions.length; ++ai) {
-                            const res = asyncResults[ai];
-                            if (res?.status === 'ok') {
-                                rawSlices[asyncPositions[ai]] = res.bytes;
-                            }
-                        }
-                    }
                     /** @type {number[]} */
                     const decodePositions = [];
-                    /** @type {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, transfer?: boolean}>} */
-                    const decodeRequests = [];
-                    let totalUncompressedBytes = 0;
-                    for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
-                        const storedBlock = rawSlices[ci];
-                        if (!(storedBlock instanceof Uint8Array)) { continue; }
-                        const {reference, compressionDictName} = groupList[coldGroupIndices[ci]];
-                        totalUncompressedBytes += reference.blockUncompressedLength;
-                        decodePositions.push(ci);
-                        decodeRequests.push({
-                            content: storedBlock,
-                            dictName: compressionDictName,
-                            verifyEnvelope: true,
-                            defaultHeapSize: reference.blockUncompressedLength,
-                            maxOutputSize: reference.blockUncompressedLength,
-                            transfer: true,
-                        });
-                    }
                     /** @type {Array<PromiseSettledResult<Uint8Array>>|null} */
                     let decodeResults = null;
+                    const tryReadDirect = typeof this._contentStore.tryReadDirectColdSpanFromFile === 'function' ?
+                        this._contentStore.tryReadDirectColdSpanFromFile.bind(this._contentStore) :
+                        null;
+                    let totalEstimatedUncompressed = 0;
+                    for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                        totalEstimatedUncompressed += groupList[coldGroupIndices[ci]].reference.blockUncompressedLength;
+                    }
+                    let usedPipelinedDecode = false;
                     if (
-                        hasParallelDecode &&
-                        decodeRequests.length >= 2 &&
-                        totalUncompressedBytes >= 256 * 1024
+                        hasStreamingDecode &&
+                        tryReadDirect !== null &&
+                        coldGroupIndices.length >= 2 &&
+                        totalEstimatedUncompressed >= 256 * 1024
                     ) {
-                        decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
-                        if (generation !== this._cacheGeneration) {
-                            return requests.map(() => this._createInvalidatedReadFailure());
-                        }
-                    } else if (decodeRequests.length > 0 && hasLocalEnvelopeDecode) {
-                        decodeResults = decodeRequests.map((req) => {
-                            try {
-                                const value = zstdTermContent.decompressEnvelopedTermContentZstd(req.content, req.dictName, {
-                                    defaultHeapSize: req.defaultHeapSize,
-                                    maxOutputSize: req.maxOutputSize,
-                                });
-                                return /** @type {PromiseFulfilledResult<Uint8Array>} */ ({status: 'fulfilled', value});
-                            } catch (error) {
-                                return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                        /** @type {Array<Promise<Uint8Array|null>|null>} */
+                        const directReads = new Array(coldGroupIndices.length).fill(null);
+                        let allDirect = true;
+                        for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                            const {reference} = groupList[coldGroupIndices[ci]];
+                            const promise = tryReadDirect(reference.blockOffset, reference.blockCompressedLength);
+                            if (promise === null) {
+                                allDirect = false;
+                                break;
                             }
-                        });
+                            directReads[ci] = promise;
+                        }
+                        if (allDirect) {
+                            usedPipelinedDecode = true;
+                            let localCi = -1;
+                            if (hasLocalEnvelopeDecode) {
+                                localCi = 0;
+                                let smallestUncompressed = groupList[coldGroupIndices[0]].reference.blockUncompressedLength;
+                                for (let ci = 1; ci < coldGroupIndices.length; ++ci) {
+                                    const size = groupList[coldGroupIndices[ci]].reference.blockUncompressedLength;
+                                    if (size < smallestUncompressed) {
+                                        smallestUncompressed = size;
+                                        localCi = ci;
+                                    }
+                                }
+                            }
+                            let remoteRemaining = localCi >= 0 ? coldGroupIndices.length - 1 : 0;
+                            /** @type {() => void} */
+                            let resolveRemoteDispatched = () => {};
+                            /** @type {Promise<void>} */
+                            const allRemoteDispatched = remoteRemaining > 0 ?
+                                new Promise((resolve) => { resolveRemoteDispatched = resolve; }) :
+                                Promise.resolve();
+                            const markRemoteDispatched = () => {
+                                if (remoteRemaining <= 0) { return; }
+                                --remoteRemaining;
+                                if (remoteRemaining === 0) { resolveRemoteDispatched(); }
+                            };
+                            const pipelined = await Promise.all(directReads.map((readPromise, ci) => (
+                                /** @type {Promise<Uint8Array|null>} */ (readPromise).then(async (storedBlock) => {
+                                    const isRemote = ci !== localCi;
+                                    if (!(storedBlock instanceof Uint8Array) || generation !== this._cacheGeneration) {
+                                        if (isRemote) { markRemoteDispatched(); }
+                                        return null;
+                                    }
+                                    const {reference, compressionDictName} = groupList[coldGroupIndices[ci]];
+                                    if (isRemote) {
+                                        const workerPromise = zstdTermContent.dispatchTermContentZstdDecodeWorker({
+                                            content: storedBlock,
+                                            dictName: compressionDictName,
+                                            verifyEnvelope: true,
+                                            defaultHeapSize: reference.blockUncompressedLength,
+                                            maxOutputSize: reference.blockUncompressedLength,
+                                            transfer: true,
+                                        });
+                                        markRemoteDispatched();
+                                        if (workerPromise !== null) {
+                                            return await workerPromise;
+                                        }
+                                        if (!hasLocalEnvelopeDecode) { return null; }
+                                        await allRemoteDispatched;
+                                        if (generation !== this._cacheGeneration) { return null; }
+                                    } else {
+                                        // Wait until every remote block has been posted to its decode
+                                        // worker so synchronous local Zstd never stalls worker dispatch.
+                                        await allRemoteDispatched;
+                                        if (generation !== this._cacheGeneration) { return null; }
+                                    }
+                                    if (!hasLocalEnvelopeDecode) { return null; }
+                                    try {
+                                        const value = zstdTermContent.decompressEnvelopedTermContentZstd(storedBlock, compressionDictName, {
+                                            defaultHeapSize: reference.blockUncompressedLength,
+                                            maxOutputSize: reference.blockUncompressedLength,
+                                        });
+                                        return /** @type {PromiseFulfilledResult<Uint8Array>} */ ({status: 'fulfilled', value});
+                                    } catch (error) {
+                                        return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                                    }
+                                }, (/** @type {unknown} */ error) => {
+                                    if (ci !== localCi) { markRemoteDispatched(); }
+                                    return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                                })
+                            )));
+                            if (generation !== this._cacheGeneration) {
+                                return requests.map(() => this._createInvalidatedReadFailure());
+                            }
+                            /** @type {Array<PromiseSettledResult<Uint8Array>>} */
+                            const collected = [];
+                            for (let ci = 0; ci < pipelined.length; ++ci) {
+                                const res = pipelined[ci];
+                                if (res === null) { continue; }
+                                decodePositions.push(ci);
+                                collected.push(res);
+                            }
+                            decodeResults = collected;
+                        }
+                    }
+                    if (!usedPipelinedDecode) {
+                        /** @type {Array<Uint8Array|null>} */
+                        const rawSlices = new Array(coldGroupIndices.length).fill(null);
+                        /** @type {number[]} */
+                        const asyncPositions = [];
+                        /** @type {Array<{offset: number, length: number}>} */
+                        const asyncSpans = [];
+                        const canReadSync = typeof this._contentStore.tryReadSliceSync === 'function';
+                        for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                            const {reference} = groupList[coldGroupIndices[ci]];
+                            const syncBytes = canReadSync ?
+                                this._contentStore.tryReadSliceSync(reference.blockOffset, reference.blockCompressedLength) :
+                                null;
+                            if (syncBytes instanceof Uint8Array) {
+                                rawSlices[ci] = syncBytes;
+                            } else {
+                                asyncPositions.push(ci);
+                                asyncSpans.push({offset: reference.blockOffset, length: reference.blockCompressedLength});
+                            }
+                        }
+                        if (asyncSpans.length > 0 && typeof this._contentStore.readSlicesDetailed === 'function') {
+                            const asyncResults = await this._contentStore.readSlicesDetailed(asyncSpans, {bypassPageCache: true, preferExactFrame: true});
+                            if (generation !== this._cacheGeneration) {
+                                return requests.map(() => this._createInvalidatedReadFailure());
+                            }
+                            for (let ai = 0; ai < asyncPositions.length; ++ai) {
+                                const res = asyncResults[ai];
+                                if (res?.status === 'ok') {
+                                    rawSlices[asyncPositions[ai]] = res.bytes;
+                                }
+                            }
+                        }
+                        /** @type {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, transfer?: boolean}>} */
+                        const decodeRequests = [];
+                        let totalUncompressedBytes = 0;
+                        for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                            const storedBlock = rawSlices[ci];
+                            if (!(storedBlock instanceof Uint8Array)) { continue; }
+                            const {reference, compressionDictName} = groupList[coldGroupIndices[ci]];
+                            totalUncompressedBytes += reference.blockUncompressedLength;
+                            decodePositions.push(ci);
+                            decodeRequests.push({
+                                content: storedBlock,
+                                dictName: compressionDictName,
+                                verifyEnvelope: true,
+                                defaultHeapSize: reference.blockUncompressedLength,
+                                maxOutputSize: reference.blockUncompressedLength,
+                                transfer: true,
+                            });
+                        }
+                        if (
+                            hasParallelDecode &&
+                            decodeRequests.length >= 2 &&
+                            totalUncompressedBytes >= 256 * 1024
+                        ) {
+                            decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
+                            if (generation !== this._cacheGeneration) {
+                                return requests.map(() => this._createInvalidatedReadFailure());
+                            }
+                        } else if (decodeRequests.length > 0 && hasLocalEnvelopeDecode) {
+                            decodeResults = decodeRequests.map((req) => {
+                                try {
+                                    const value = zstdTermContent.decompressEnvelopedTermContentZstd(req.content, req.dictName, {
+                                        defaultHeapSize: req.defaultHeapSize,
+                                        maxOutputSize: req.maxOutputSize,
+                                    });
+                                    return /** @type {PromiseFulfilledResult<Uint8Array>} */ ({status: 'fulfilled', value});
+                                } catch (error) {
+                                    return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                                }
+                            });
+                        }
                     }
                     if (decodeResults !== null) {
                         for (let di = 0; di < decodePositions.length; ++di) {

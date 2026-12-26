@@ -61,7 +61,7 @@ async function toOwnedTransferChunk(payload) {
             buffer instanceof ArrayBuffer &&
             Reflect.get(buffer, 'resizable') !== true &&
             payload.byteOffset === 0 &&
-            payload.byteLength === buffer.byteLength
+            payload.byteLength <= buffer.byteLength
         ) {
             return payload;
         }
@@ -76,13 +76,44 @@ async function toOwnedTransferChunk(payload) {
  * @param {MessagePort} port
  */
 function handleValidateSlicePool(port) {
+    /** @type {MessagePort|null} */
+    let directSubPort = null;
+    let directPayloadOffset = 0;
+    let directMaxDataBytes = 0;
+    const closeDirectSubPort = () => {
+        if (directSubPort === null) { return; }
+        const target = directSubPort;
+        directSubPort = null;
+        try { target.postMessage({type: 'direct-sub-port-end'}); } catch (_) { /* ignore */ }
+        try { target.close(); } catch (_) { /* ignore */ }
+    };
     port.addEventListener('message', (event) => {
         const data = /** @type {unknown} */ (event.data);
         if (data === null || typeof data !== 'object') { return; }
         const messageType = /** @type {unknown} */ (Reflect.get(data, 'type'));
         if (messageType === 'shutdown') {
+            closeDirectSubPort();
             try { port.close(); } catch (_) { /* ignore */ }
             self.close();
+            return;
+        }
+        if (messageType === 'set-direct-write-port') {
+            const subPort = /** @type {unknown} */ (Reflect.get(data, 'port'));
+            const payloadOffset = /** @type {unknown} */ (Reflect.get(data, 'payloadOffset'));
+            const maxDataBytes = /** @type {unknown} */ (Reflect.get(data, 'maxDataBytes'));
+            if (
+                subPort instanceof MessagePort &&
+                directSubPort === null &&
+                typeof payloadOffset === 'number' && Number.isSafeInteger(payloadOffset) && payloadOffset >= 0 &&
+                typeof maxDataBytes === 'number' && Number.isSafeInteger(maxDataBytes) && maxDataBytes > 0
+            ) {
+                directSubPort = subPort;
+                directPayloadOffset = payloadOffset;
+                directMaxDataBytes = maxDataBytes;
+            } else if (subPort instanceof MessagePort) {
+                try { subPort.postMessage({type: 'direct-sub-port-end'}); } catch (_) { /* ignore */ }
+                try { subPort.close(); } catch (_) { /* ignore */ }
+            }
             return;
         }
         if (messageType !== 'run-unit') { return; }
@@ -92,6 +123,7 @@ function handleValidateSlicePool(port) {
         const request = /** @type {import('./source-zip-media-slice-validator.js').PackedSourceZipMediaSliceRequest} */ (rawRequest);
         const streamRanges = Reflect.get(data, 'streamRanges') === true;
         const collectPayload = Reflect.get(data, 'collectPayload') === true;
+        const allowDirectSubPort = Reflect.get(data, 'allowDirectSubPort') === true;
         void (async () => {
             try {
                 /** @type {Array<Blob|Uint8Array>} */
@@ -103,10 +135,39 @@ function handleValidateSlicePool(port) {
                             return;
                         }
                         if (
+                            allowDirectSubPort &&
+                            directSubPort !== null &&
                             payload instanceof Uint8Array &&
                             payload.buffer instanceof ArrayBuffer &&
+                            Reflect.get(payload.buffer, 'resizable') !== true &&
                             payload.byteOffset === 0 &&
-                            payload.byteLength === payload.buffer.byteLength
+                            payload.byteLength > 0 &&
+                            payload.byteLength <= payload.buffer.byteLength &&
+                            offset + payload.byteLength <= directMaxDataBytes
+                        ) {
+                            const size = payload.byteLength;
+                            const minSize = (
+                                typeof expectedTotalBytes === 'number' &&
+                                Number.isSafeInteger(expectedTotalBytes) &&
+                                expectedTotalBytes > 0 &&
+                                expectedTotalBytes <= directMaxDataBytes
+                            ) ?
+                                (directPayloadOffset + expectedTotalBytes) :
+                                0;
+                            directSubPort.postMessage(
+                                {type: 'writeAt', offset: directPayloadOffset + offset, chunk: payload, minSize},
+                                [payload.buffer],
+                            );
+                            port.postMessage({type: 'unit-range-direct', unitId, offset, size, expectedTotalBytes});
+                            return;
+                        }
+                        if (
+                            payload instanceof Uint8Array &&
+                            payload.buffer instanceof ArrayBuffer &&
+                            Reflect.get(payload.buffer, 'resizable') !== true &&
+                            payload.byteOffset === 0 &&
+                            payload.byteLength > 0 &&
+                            payload.byteLength <= payload.buffer.byteLength
                         ) {
                             port.postMessage({type: 'unit-range', unitId, offset, bytes: payload, expectedTotalBytes}, [payload.buffer]);
                         } else {
@@ -180,8 +241,10 @@ async function handleValidateSlice(request, streamRanges) {
                 if (
                     payload instanceof Uint8Array &&
                     payload.buffer instanceof ArrayBuffer &&
+                    Reflect.get(payload.buffer, 'resizable') !== true &&
                     payload.byteOffset === 0 &&
-                    payload.byteLength === payload.buffer.byteLength
+                    payload.byteLength > 0 &&
+                    payload.byteLength <= payload.buffer.byteLength
                 ) {
                     self.postMessage({type: 'slice-range', offset, bytes: payload, expectedTotalBytes}, [payload.buffer]);
                 } else {

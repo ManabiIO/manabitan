@@ -128,6 +128,7 @@ export class OffscreenDictionaryWorkerHandler {
                 // on empty profiles so the initial import starts immediately.
                 void prewarmParallelTermBankParser();
                 void loadNativeLookupChecks();
+                void this._dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
             }
             this._termContentIdleScheduler.setHold('!database-lifecycle', false);
             this._termContentIdleScheduler.wake();

@@ -164,20 +164,22 @@ function validateSliceInHelperWorker(request, onValidatedRange, signal) {
  * Creates a reusable nested helper worker session communicating over a
  * MessageChannel so work-stealing units avoid repeated worker startup overhead.
  * @param {AbortSignal} [signal]
+ * @param {((port: MessagePort) => void)|null} [onPortCreated=null]
  * @returns {import('./source-zip-media-pack.js').MediaHelperWorkerSession}
  */
-function createHelperWorkerSession(signal) {
+function createHelperWorkerSession(signal, onPortCreated = null) {
     /** @type {Worker|null} */
     let helper = null;
     /** @type {MessagePort|null} */
     let port = null;
     let disposed = signal?.aborted === true;
     let nextUnitId = 1;
+    let directSubPortAttached = false;
     /** @type {Promise<MessagePort|null>|null} */
     let readyPromise = null;
     /** @type {((value: MessagePort|null) => void)|null} */
     let resolvePoolReady = null;
-    /** @type {Map<number, {resolve: (value: {result: import('./source-zip-media-pack.js').PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[]}) => void, reject: (error: Error) => void, onValidatedRange?: import('./source-zip-media-pack.js').EmitValidatedMediaRange}>} */
+    /** @type {Map<number, {resolve: (value: {result: import('./source-zip-media-pack.js').PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[]}) => void, reject: (error: Error) => void, onValidatedRange?: import('./source-zip-media-pack.js').EmitValidatedMediaRange, onDirectRange?: (offset: number, size: number, expectedTotalBytes?: number) => void}>} */
     const pending = new Map();
 
     const failAll = () => {
@@ -231,6 +233,9 @@ function createHelperWorkerSession(signal) {
                 if (rawMessage === null || typeof rawMessage !== 'object') { return; }
                 const messageType = /** @type {unknown} */ (Reflect.get(rawMessage, 'type'));
                 if (messageType === 'pool-ready') {
+                    if (port !== null && typeof onPortCreated === 'function') {
+                        onPortCreated(port);
+                    }
                     if (resolvePoolReady !== null) {
                         const resolve = resolvePoolReady;
                         resolvePoolReady = null;
@@ -242,6 +247,18 @@ function createHelperWorkerSession(signal) {
                 if (typeof unitId !== 'number') { return; }
                 const entry = pending.get(unitId);
                 if (typeof entry === 'undefined') { return; }
+                if (messageType === 'unit-range-direct') {
+                    const cb = entry.onDirectRange;
+                    if (typeof cb === 'function') {
+                        const offset = /** @type {unknown} */ (Reflect.get(rawMessage, 'offset'));
+                        const size = /** @type {unknown} */ (Reflect.get(rawMessage, 'size'));
+                        const expectedTotalBytes = /** @type {unknown} */ (Reflect.get(rawMessage, 'expectedTotalBytes'));
+                        if (typeof offset === 'number' && typeof size === 'number') {
+                            cb(offset, size, typeof expectedTotalBytes === 'number' ? expectedTotalBytes : void 0);
+                        }
+                    }
+                    return;
+                }
                 if (messageType === 'unit-range') {
                     const cb = entry.onValidatedRange;
                     if (typeof cb === 'function') {
@@ -312,17 +329,41 @@ function createHelperWorkerSession(signal) {
         async ready() {
             return (await ensureReady()) !== null;
         },
+        attachDirectSubPort(subPort, payloadOffset, maxDataBytes) {
+            if (disposed || port === null || directSubPortAttached) {
+                try { subPort.postMessage({type: 'direct-sub-port-end'}); } catch (_) { /* ignore */ }
+                try { subPort.close(); } catch (_) { /* ignore */ }
+                return false;
+            }
+            try {
+                port.postMessage({type: 'set-direct-write-port', port: subPort, payloadOffset, maxDataBytes}, [subPort]);
+                directSubPortAttached = true;
+                return true;
+            } catch {
+                try { subPort.close(); } catch { /* ignore */ }
+                return false;
+            }
+        },
+        hasDirectSubPort() {
+            return directSubPortAttached;
+        },
         async runUnit(request, options = {}) {
             const activePort = await ensureReady();
             if (activePort === null || disposed) { return {result: null}; }
             const unitId = nextUnitId++;
             const collectPayload = options.collectPayload === true;
             const streamRanges = collectPayload || typeof options.onValidatedRange === 'function';
+            const allowDirectSubPort = options.allowDirectSubPort === true && directSubPortAttached;
             return await new Promise((resolve, reject) => {
-                pending.set(unitId, {resolve, reject, onValidatedRange: options.onValidatedRange});
+                pending.set(unitId, {
+                    resolve,
+                    reject,
+                    onValidatedRange: options.onValidatedRange,
+                    onDirectRange: options.onDirectRange,
+                });
                 try {
                     activePort.postMessage(
-                        {type: 'run-unit', unitId, request, streamRanges, collectPayload},
+                        {type: 'run-unit', unitId, request, streamRanges, collectPayload, allowDirectSubPort},
                         [
                             request.offsets.buffer,
                             request.compressedSizes.buffer,
@@ -457,20 +498,42 @@ function buildImageCatalogFromCompactDirectory(rawDirectory) {
     const rawFilenameOffsets = new Uint32Array(imageCount + 1);
     const rawFilenamesData = new Uint8Array(totalNameBytes);
     let nameCursor = 0;
+    let compressedTotal = 0;
+    let sortedByOffset = true;
+    let prevOffset = -1;
+    let runByteStart = -1;
+    let runByteEnd = -1;
     for (let i = 0; i < imageCount; ++i) {
         const row = keptRows[i];
         const base = row * COMPACT_METADATA_WORDS;
         const filenameStart = metadata[base + 5];
         const filenameEnd = row + 1 < count ? metadata[base + COMPACT_METADATA_WORDS + 5] : filenames.length;
         const filenameLen = filenameEnd - filenameStart;
-        offsets[i] = metadata[base];
-        compressedSizes[i] = metadata[base + 1];
+        const offset = metadata[base];
+        const cSize = metadata[base + 1];
+        if (offset < prevOffset) { sortedByOffset = false; }
+        prevOffset = offset;
+        compressedTotal += cSize;
+        offsets[i] = offset;
+        compressedSizes[i] = cSize;
         uncompressedSizes[i] = metadata[base + 2];
         compressionMethods[i] = metadata[base + 3];
         signatures[i] = metadata[base + 4] >>> 0;
         rawFilenameOffsets[i] = nameCursor;
-        rawFilenamesData.set(filenames.subarray(filenameStart, filenameEnd), nameCursor);
+        if (runByteStart < 0) {
+            runByteStart = filenameStart;
+            runByteEnd = filenameEnd;
+        } else if (filenameStart === runByteEnd) {
+            runByteEnd = filenameEnd;
+        } else {
+            rawFilenamesData.set(filenames.subarray(runByteStart, runByteEnd), nameCursor - (runByteEnd - runByteStart));
+            runByteStart = filenameStart;
+            runByteEnd = filenameEnd;
+        }
         nameCursor += filenameLen;
+    }
+    if (runByteStart >= 0 && runByteEnd > runByteStart) {
+        rawFilenamesData.set(filenames.subarray(runByteStart, runByteEnd), nameCursor - (runByteEnd - runByteStart));
     }
     rawFilenameOffsets[imageCount] = nameCursor;
     const decodePackedFilename = createDenseZipFilenameDecoder(rawFilenamesData);
@@ -484,6 +547,8 @@ function buildImageCatalogFromCompactDirectory(rawDirectory) {
         signatures,
         rawFilenamesData,
         rawFilenameOffsets,
+        compressedTotal,
+        sortedByOffset,
         getFilename: (index) => decodePackedFilename(rawFilenameOffsets[index], rawFilenameOffsets[index + 1]),
     };
 }
@@ -547,6 +612,36 @@ async function prepare(payload) {
         /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
         let directWriteGeometry = null;
         let directWriteCount = 0;
+        /** @type {Set<import('./source-zip-media-pack.js').MediaHelperWorkerSession>} */
+        const activeHelperSessions = new Set();
+        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
+        let activeGeometry = null;
+        /**
+         * Attaches a direct write sub-port from `directWritePort` to one helper
+         * slice worker session when direct writing is active for deterministic v3.
+         * @param {import('./source-zip-media-pack.js').MediaHelperWorkerSession} session
+         */
+        const tryAttachDirectSubPortToSession = (session) => {
+            if (
+                directWritePort === null ||
+                activeGeometry === null ||
+                activeGeometry.version !== 3 ||
+                !geometryMatchesDirect(activeGeometry) ||
+                typeof session.attachDirectSubPort !== 'function' ||
+                session.hasDirectSubPort?.() === true ||
+                typeof MessageChannel !== 'function'
+            ) {
+                return;
+            }
+            const subChannel = new MessageChannel();
+            try {
+                directWritePort.postMessage({type: 'attach-sub-port', port: subChannel.port1}, [subChannel.port1]);
+                session.attachDirectSubPort(subChannel.port2, directPayloadOffset, directMaxDataBytes);
+            } catch {
+                try { subChannel.port1.close(); } catch { /* ignore */ }
+                try { subChannel.port2.close(); } catch { /* ignore */ }
+            }
+        };
         closeDirectWritePort = () => {
             if (directWritePort === null) { return; }
             const port = directWritePort;
@@ -581,6 +676,10 @@ async function prepare(payload) {
          * @param {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} geometry
          */
         const emitGeometryReady = (geometry) => {
+            activeGeometry = geometry;
+            for (const session of activeHelperSessions) {
+                tryAttachDirectSubPortToSession(session);
+            }
             if (boostPort === null) { return; }
             try {
                 boostPort.postMessage({type: 'geometry-ready', geometry});
@@ -617,6 +716,9 @@ async function prepare(payload) {
                         directPayloadOffset = payloadOffset;
                         directMaxDataBytes = maxDataBytes;
                         directWriteGeometry = /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry} */ (geometry);
+                        for (const session of activeHelperSessions) {
+                            tryAttachDirectSubPortToSession(session);
+                        }
                     } else if (port instanceof MessagePort) {
                         try { port.close(); } catch (_) { /* ignore */ }
                     }
@@ -650,6 +752,10 @@ async function prepare(payload) {
         const imageSources = imageCatalog ?? /** @type {import('@zip.js/zip.js').Entry[]} */ (imageEntries);
         /* eslint-disable @stylistic/semi */
         const hardwareConcurrency = globalThis.navigator?.hardwareConcurrency ?? 0
+        const deviceMemory = typeof navigator !== 'undefined' && typeof Reflect.get(navigator, 'deviceMemory') === 'number' ?
+            Number(Reflect.get(navigator, 'deviceMemory')) :
+            null
+        const lowMemory = deviceMemory !== null && deviceMemory <= 4
         const canSplitValidation = (
             hardwareConcurrency >= 4 &&
             imageCount >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
@@ -657,7 +763,7 @@ async function prepare(payload) {
         )
         const parallelSliceCount = hardwareConcurrency >= 12 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
         let boostedWorkerCount = 2
-        if (hardwareConcurrency >= 12) {
+        if (!lowMemory && hardwareConcurrency >= 10) {
             boostedWorkerCount = 8
         } else if (hardwareConcurrency >= 8) {
             boostedWorkerCount = 6
@@ -676,7 +782,28 @@ async function prepare(payload) {
                 boostListeners.add(listener)
                 return () => { boostListeners.delete(listener) }
             },
-            createWorkerSession: createHelperWorkerSession,
+            createWorkerSession: (signal) => {
+                const session = createHelperWorkerSession(signal, () => {
+                    tryAttachDirectSubPortToSession(session)
+                })
+                activeHelperSessions.add(session)
+                const originalDispose = session.dispose
+                session.dispose = () => {
+                    activeHelperSessions.delete(session)
+                    originalDispose()
+                }
+                return session
+            },
+            onDirectRangeEmitted: (geometry, offset, size, expectedTotalBytes) => {
+                ++directWriteCount
+                self.postMessage({
+                    type: 'payload-range-direct',
+                    geometry,
+                    offset,
+                    size,
+                    ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {}),
+                })
+            },
         }
         const rawReader = new RawZipPayloadReader(archive)
         /**
@@ -692,8 +819,8 @@ async function prepare(payload) {
                 rangeData.buffer instanceof ArrayBuffer &&
                 Reflect.get(rangeData.buffer, 'resizable') !== true &&
                 rangeData.byteOffset === 0 &&
-                rangeData.byteLength === rangeData.buffer.byteLength &&
                 rangeData.byteLength > 0 &&
+                rangeData.byteLength <= rangeData.buffer.byteLength &&
                 offset + rangeData.byteLength <= directMaxDataBytes &&
                 geometryMatchesDirect(geometry)
             ) {
@@ -723,8 +850,10 @@ async function prepare(payload) {
             if (
                 rangeData instanceof Uint8Array &&
                 rangeData.buffer instanceof ArrayBuffer &&
+                Reflect.get(rangeData.buffer, 'resizable') !== true &&
                 rangeData.byteOffset === 0 &&
-                rangeData.byteLength === rangeData.buffer.byteLength
+                rangeData.byteLength > 0 &&
+                rangeData.byteLength <= rangeData.buffer.byteLength
             ) {
                 self.postMessage(
                     {type: 'payload-range', geometry, offset, bytes: rangeData, ...(typeof expectedTotalBytes === 'number' ? {expectedTotalBytes} : {})},
@@ -746,7 +875,8 @@ async function prepare(payload) {
             emittedV2Range = true
             emitPayloadRange(geometry, offset, rangeData, expectedTotalBytes)
         }
-        let packed = allowGenerationMedia ?
+        const exceedsV2PackedCap = imageCatalog !== null && (imageCatalog.compressedTotal ?? 0) > 256 * 1024 * 1024
+        let packed = (allowGenerationMedia && !exceedsV2PackedCap) ?
             await preparePackedSourceZipMediaIndex(
                 archive,
                 imageSources,

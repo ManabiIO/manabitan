@@ -21,6 +21,8 @@ import {toError} from '../core/to-error.js';
 const MAX_WRITE_BYTES = 512 * 1024;
 const MAX_UNFLUSHED_BYTES = 16 * 1024 * 1024;
 const WRITE_TIME_BUDGET_MS = 6;
+const DIRECT_CHUNK_WRITE_MIN_BYTES = 64 * 1024;
+const SMALL_CHUNK_SCRATCH_MAX_BYTES = 256 * 1024;
 
 /**
  * @typedef {object} SyncAccessHandle
@@ -291,6 +293,7 @@ export class SyncImportIndexWriter {
                 return;
             }
             if (total === 0) { return; }
+            const directThreshold = Math.min(DIRECT_CHUNK_WRITE_MIN_BYTES, this._maxWriteBytes);
             /** @type {Uint8Array|null} */
             let scratch = null;
             let sourceIndex = 0;
@@ -302,31 +305,36 @@ export class SyncImportIndexWriter {
                     sourceOffset = 0;
                 }
                 const first = ownedChunks[sourceIndex];
-                if (first.byteLength - sourceOffset >= length) {
+                const firstRemaining = first.byteLength - sourceOffset;
+                let writtenLength = 0;
+                if (firstRemaining >= length) {
                     // The queued chunks own these bytes until the batch finishes.
                     // Keep each OPFS request the same size as a coalesced write.
                     await this._writeBytes(first.subarray(sourceOffset, sourceOffset + length), allowYield);
                     sourceOffset += length;
+                    writtenLength = length;
                 } else if (
-                    first.byteLength - sourceOffset < 64 * 1024 &&
-                    sourceIndex + 1 < ownedChunks.length &&
-                    ownedChunks[sourceIndex + 1].byteLength >= Math.min(256 * 1024, this._maxWriteBytes)
+                    firstRemaining >= directThreshold ||
+                    (sourceIndex + 1 < ownedChunks.length && ownedChunks[sourceIndex + 1].byteLength >= directThreshold)
                 ) {
-                    // Flush a tiny leading header chunk (e.g. 40-byte .mbti header)
-                    // directly so the following large chunk takes the zero-copy path.
-                    const smallLen = first.byteLength - sourceOffset;
+                    // Write large chunks directly to avoid copying multi-MiB payloads
+                    // through scratch, and flush a tiny leading header chunk (e.g.
+                    // 40-byte .mbti header) so the following large chunk stays zero-copy.
                     await this._writeBytes(first.subarray(sourceOffset, first.byteLength), allowYield);
                     ++sourceIndex;
                     sourceOffset = 0;
-                    completed += smallLen;
-                    if (allowYield && completed < total) { await this._yieldIfNeeded(); }
-                    continue;
+                    writtenLength = firstRemaining;
                 } else {
-                    scratch ??= new Uint8Array(Math.min(this._maxWriteBytes, total));
+                    const smallLimit = Math.min(SMALL_CHUNK_SCRATCH_MAX_BYTES, length);
+                    scratch ??= new Uint8Array(Math.min(SMALL_CHUNK_SCRATCH_MAX_BYTES, total));
                     let filled = 0;
-                    while (filled < length) {
+                    while (filled < smallLimit) {
                         const source = ownedChunks[sourceIndex];
-                        const count = Math.min(source.byteLength - sourceOffset, length - filled);
+                        const remaining = source.byteLength - sourceOffset;
+                        if (filled > 0 && remaining >= directThreshold) {
+                            break;
+                        }
+                        const count = Math.min(remaining, smallLimit - filled);
                         scratch.set(source.subarray(sourceOffset, sourceOffset + count), filled);
                         sourceOffset += count;
                         filled += count;
@@ -335,36 +343,103 @@ export class SyncImportIndexWriter {
                             sourceOffset = 0;
                         }
                     }
-                    await this._writeBytes(scratch.subarray(0, length), allowYield);
+                    await this._writeBytes(scratch.subarray(0, filled), allowYield);
+                    writtenLength = filled;
                 }
-                completed += length;
+                completed += writtenLength;
                 if (allowYield && completed < total) { await this._yieldIfNeeded(); }
             }
         }
     }
 
     /**
-     * Writes the finalized header at offset 0, flushes, and closes the handle in
-     * a single queued step to avoid redundant async handoffs during finalization.
+     * Optionally truncates to `truncateSize`, writes the finalized header at
+     * offset 0, flushes, and closes the handle in a single queued step to avoid
+     * redundant async handoffs during finalization.
      * @param {Uint8Array} header
+     * @param {number} [truncateSize=-1]
      * @returns {Promise<void>}
      */
-    async finalizeWithHeader(header) {
-        return await this.finalizeWithChunksAndHeader([], header, false);
+    async finalizeWithHeader(header, truncateSize = -1) {
+        return await this.finalizeWithChunksAndHeader([], header, false, truncateSize);
     }
 
     /**
-     * Optionally writes trailing chunks, writes the finalized header at offset 0,
-     * flushes, and closes the handle in a single queued step to avoid redundant
-     * async handoffs during finalization.
+     * Writes trailing chunks, flushes, and closes the handle in a single queued
+     * step to avoid redundant async handoffs during finalization.
+     * @param {Uint8Array[]} chunks
+     * @param {boolean} [allowYield=false]
+     * @returns {Promise<void>}
+     * @throws {TypeError} If chunks are not an array of Uint8Array instances.
+     * @throws {Error} If the writer is already closed or aborted.
+     */
+    async finalizeWithChunks(chunks, allowYield = false) {
+        if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
+        const ownedChunks = [...chunks];
+        let total = 0;
+        for (const chunk of ownedChunks) {
+            if (!(chunk instanceof Uint8Array)) { throw new TypeError('Import index chunk requires Uint8Array'); }
+            total += chunk.byteLength;
+            if (!Number.isSafeInteger(total)) { throw new RangeError('Import index chunk length overflow'); }
+        }
+        if (this._closePromise !== null) {
+            await this._closePromise;
+            if (this._aborted) {
+                const error = new Error('Import index writer was aborted');
+                error.name = 'AbortError';
+                throw error;
+            }
+            throw new Error('Import index writer is closed');
+        }
+        this._closing = true;
+        this._closePromise = (async () => {
+            await this._queue;
+            this._closeYieldChannel();
+            const errors = this._failure === null ? [] : [this._failure];
+            if (!this._aborted && errors.length === 0) {
+                try {
+                    if (total > 0) {
+                        await this._writeOwnedChunks(ownedChunks, total, allowYield);
+                    }
+                    this._access.flush();
+                } catch (error) {
+                    errors.push(toError(error));
+                }
+            }
+            try {
+                this._access.close();
+            } catch (error) {
+                errors.push(toError(error));
+            }
+            if (errors.length > 0) {
+                this._failure = errors.length === 1 ?
+                    errors[0] :
+                    new AggregateError(errors, 'Failed to finalize import index writer');
+                throw this._failure;
+            }
+        })();
+        await this._closePromise;
+        if (this._aborted) {
+            const error = new Error('Import index writer was aborted');
+            error.name = 'AbortError';
+            throw error;
+        }
+    }
+
+    /**
+     * Optionally writes trailing chunks, optionally truncates to `truncateSize`,
+     * writes the finalized header at offset 0, flushes, and closes the handle in
+     * a single queued step to avoid redundant async handoffs during finalization.
      * @param {Uint8Array[]} chunks
      * @param {Uint8Array} header
      * @param {boolean} [allowYield=false]
+     * @param {number} [truncateSize=-1]
      * @returns {Promise<void>}
      */
-    async finalizeWithChunksAndHeader(chunks, header, allowYield = false) {
+    async finalizeWithChunksAndHeader(chunks, header, allowYield = false, truncateSize = -1) {
         if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
         if (!(header instanceof Uint8Array)) { throw new TypeError('Import index header requires Uint8Array'); }
+        if (truncateSize !== -1) { this._validatePosition(truncateSize); }
         const ownedChunks = [...chunks];
         for (const chunk of ownedChunks) {
             if (!(chunk instanceof Uint8Array)) { throw new TypeError('Import index chunk requires Uint8Array'); }
@@ -389,6 +464,10 @@ export class SyncImportIndexWriter {
                         if (chunk.byteLength > 0) {
                             await this._writeBytes(chunk, allowYield);
                         }
+                    }
+                    if (truncateSize >= 0) {
+                        this._access.truncate(truncateSize);
+                        this._knownSize = truncateSize;
                     }
                     this._position = 0;
                     await this._writeBytes(header, false);

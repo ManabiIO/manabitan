@@ -54,7 +54,7 @@ const MAX_PREFETCH_MEDIA_WINDOWS_SINGLE = 3;
 const MAX_RELATIVE_RANGE_OVERHEAD = 1 / 8;
 const MIN_COMPACT_MEDIA_WASTE_BYTES = 2 * 1024 * 1024;
 const MIN_COMPACT_MEDIA_WASTE_PERCENT = 3;
-const V4_WORK_UNIT_TARGET_BYTES = 6 * 1024 * 1024;
+const V4_WORK_UNIT_TARGET_BYTES = 5 * 1024 * 1024;
 const V3_WORK_UNIT_TARGET_MIN_BYTES = 4 * 1024 * 1024;
 const V3_WORK_UNIT_MAX_COUNT = 48;
 const V3_WORK_UNIT_MIN_TAIL_ENTRIES = 256;
@@ -78,9 +78,16 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
 /**
  * @typedef {{
  *   ready?: () => Promise<boolean>,
+ *   attachDirectSubPort?: (subPort: MessagePort, payloadOffset: number, maxDataBytes: number) => boolean,
+ *   hasDirectSubPort?: () => boolean,
  *   runUnit: (
  *     request: PackedSourceZipMediaSliceRequest,
- *     options?: {onValidatedRange?: EmitValidatedMediaRange, collectPayload?: boolean},
+ *     options?: {
+ *       onValidatedRange?: EmitValidatedMediaRange,
+ *       onDirectRange?: (offset: number, size: number, expectedTotalBytes?: number) => void,
+ *       collectPayload?: boolean,
+ *       allowDirectSubPort?: boolean,
+ *     },
  *   ) => Promise<{result: PackedSourceZipMediaSliceResult|null, payloadChunks?: Uint8Array[]}>,
  *   dispose: () => void,
  * }} MediaHelperWorkerSession
@@ -92,6 +99,7 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
  *   isBoosted: () => boolean,
  *   onBoost: (listener: () => void) => (() => void),
  *   createWorkerSession: (signal?: AbortSignal) => MediaHelperWorkerSession,
+ *   onDirectRangeEmitted?: (geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, offset: number, size: number, expectedTotalBytes?: number) => void,
  *   v4UnitTargetBytes?: number,
  * }} MediaParallelScalingOptions
  */
@@ -107,6 +115,8 @@ function parseV4EntryId(filename, prefixLen, suffixLen) {
  *   signatures: Uint32Array<ArrayBuffer>,
  *   rawFilenamesData: Uint8Array<ArrayBuffer>,
  *   rawFilenameOffsets: Uint32Array<ArrayBuffer>,
+ *   compressedTotal?: number,
+ *   sortedByOffset?: boolean,
  *   getFilename: (index: number) => string,
  * }} CompactImageCatalog
  */
@@ -787,7 +797,7 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
     const parallelMinCount = isPathV3 ? PARALLEL_SOURCE_ZIP_PATH_MEDIA_MIN_COUNT : PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT
     if (sourceLength < minImageCount || archive.size <= minArchiveBytes || (!isPathV3 && !reader.supportsBatchReads())) { return null }
 
-    if (catalog !== null) {
+    if (catalog !== null && catalog.sortedByOffset !== true) {
         for (let i = 1; i < catalog.count; ++i) {
             if (catalog.offsets[i] < catalog.offsets[i - 1]) {
                 return null;
@@ -1442,8 +1452,21 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                 })();
             };
 
-            const maxHelpers = Math.max(0, Math.min(Math.max(activeSliceCount, parallelScaling.maxWorkerCount) - 1, unitCount - 1));
-            const initialHelpers = Math.max(0, Math.min(activeSliceCount - 1, maxHelpers));
+            const maxScaleWorkers = Math.max(activeSliceCount, parallelScaling.maxWorkerCount);
+            const usePureCoordinator = maxScaleWorkers >= 2 && unitCount >= 2;
+            const maxHelpers = usePureCoordinator ?
+                Math.max(0, Math.min(maxScaleWorkers, unitCount)) :
+                Math.max(0, Math.min(maxScaleWorkers - 1, unitCount - 1));
+            const initialHelpers = usePureCoordinator ?
+                Math.max(0, Math.min(activeSliceCount, maxHelpers)) :
+                Math.max(0, Math.min(activeSliceCount - 1, maxHelpers));
+            const PIPELINE_DEPTH = 2;
+            let primaryStarted = false;
+            const ensurePrimaryFallback = () => {
+                if (primaryStarted || aborted || nextUnitIndex >= unitCount) { return; }
+                primaryStarted = true;
+                runPrimaryWorker();
+            };
 
             const spawnHelperWorker = () => {
                 if (aborted || spawnedHelperCount >= maxHelpers || nextUnitIndex >= unitCount) { return; }
@@ -1455,13 +1478,24 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                     try {
                         if (typeof session.ready === 'function') {
                             const ready = await session.ready();
-                            if (!ready || aborted) { return; }
+                            if (!ready || aborted) {
+                                if (!aborted && usePureCoordinator && activeWorkers === 1 && !primaryStarted) {
+                                    ensurePrimaryFallback();
+                                }
+                                return;
+                            }
                         }
-                        while (!aborted) {
+                        let stopWorker = false;
+                        /** @type {Set<Promise<void>>} */
+                        const inFlight = new Set();
+                        const dispatchOne = () => {
+                            if (aborted || stopWorker) { return false; }
                             const u = nextUnitIndex++;
-                            if (u >= unitCount) { break; }
+                            if (u >= unitCount) { return false; }
                             const request = buildUnitRequest(u);
-                            const onUnitRange = !elideWebpHeaders && streamValidatedWindows && onRangeReady !== void 0 ?
+                            const canStream = !elideWebpHeaders && streamValidatedWindows && onRangeReady !== void 0;
+                            const allowDirectSubPort = canStream && !elideWebpHeaders && indexGeometry.version === 3 && typeof parallelScaling.onDirectRangeEmitted === 'function';
+                            const onUnitRange = canStream ?
                                 (/** @type {number} */ offset, /** @type {Blob|Uint8Array} */ data, /** @type {number} */ total) => {
                                     if (aborted || helperAbortController?.signal.aborted === true) { return; }
                                     const dataLength = data instanceof Uint8Array ? data.byteLength : data.size;
@@ -1473,27 +1507,54 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
                                     onRangeReady(indexGeometry, offset, data, total);
                                 } :
                                 void 0;
-                            const reply = await session.runUnit(request, {
+                            const onDirectRange = allowDirectSubPort ?
+                                (/** @type {number} */ offset, /** @type {number} */ size, /** @type {number|undefined} */ expectedTotal) => {
+                                    if (aborted || helperAbortController?.signal.aborted === true) { return; }
+                                    unitEmitted[u] = 1;
+                                    unitEmittedEnd[u] = Math.max(
+                                        unitEmittedEnd[u],
+                                        (compactPayloads ? offset : (rangeStart + offset)) + size,
+                                    );
+                                    parallelScaling.onDirectRangeEmitted?.(indexGeometry, offset, size, expectedTotal);
+                                } :
+                                void 0;
+                            const task = session.runUnit(request, {
                                 onValidatedRange: onUnitRange,
+                                onDirectRange,
+                                allowDirectSubPort,
                                 collectPayload: elideWebpHeaders && streamValidatedWindows && onRangeReady !== void 0,
-                            });
-                            if (aborted) { break; }
-                            const result = reply?.result ?? null;
-                            if (result === null) {
-                                fallbackUnits.push(u);
-                                break;
-                            }
-                            if (elideWebpHeaders) {
-                                const chunks = reply?.payloadChunks ?? [];
-                                if (!commitElidedUnit(u, result, chunks)) {
+                            }).then((reply) => {
+                                if (aborted) { return; }
+                                const result = reply?.result ?? null;
+                                if (result === null) {
                                     fallbackUnits.push(u);
-                                    break;
+                                    stopWorker = true;
+                                    return;
                                 }
-                            } else {
-                                unitResults[u] = result;
-                                unitRangeEnds[u] = result.rangeEnd;
-                                unitDone[u] = 1;
-                            }
+                                if (elideWebpHeaders) {
+                                    const chunks = reply?.payloadChunks ?? [];
+                                    if (!commitElidedUnit(u, result, chunks)) {
+                                        fallbackUnits.push(u);
+                                        stopWorker = true;
+                                        return;
+                                    }
+                                } else {
+                                    unitResults[u] = result;
+                                    unitRangeEnds[u] = result.rangeEnd;
+                                    unitDone[u] = 1;
+                                }
+                            }, (error) => {
+                                abortPool(error, true);
+                                stopWorker = true;
+                            });
+                            inFlight.add(task);
+                            void task.finally(() => { inFlight.delete(task); });
+                            return true;
+                        };
+                        while (inFlight.size < PIPELINE_DEPTH && dispatchOne()) { /* prime pipeline */ }
+                        while (inFlight.size > 0) {
+                            await Promise.race(inFlight);
+                            while (!aborted && !stopWorker && inFlight.size < PIPELINE_DEPTH && dispatchOne()) { /* refill */ }
                         }
                     } catch (error) {
                         abortPool(error, true);
@@ -1505,19 +1566,26 @@ async function preparePackedSourceZipMediaFiles(archive, sources, fileMap, reade
 
             const spawnBoostHelpers = () => {
                 const remainingUnits = unitCount - nextUnitIndex;
-                const targetHelpers = Math.min(maxHelpers, spawnedHelperCount + Math.max(0, remainingUnits - 1));
+                const extraNeeded = usePureCoordinator ? remainingUnits : Math.max(0, remainingUnits - 1);
+                const targetHelpers = Math.min(maxHelpers, spawnedHelperCount + extraNeeded);
                 while (!aborted && spawnedHelperCount < targetHelpers && nextUnitIndex < unitCount) {
                     spawnHelperWorker();
                 }
             };
 
             const unsubscribeBoost = parallelScaling.onBoost(spawnBoostHelpers);
-            runPrimaryWorker();
+            if (!usePureCoordinator) {
+                primaryStarted = true;
+                runPrimaryWorker();
+            }
             for (let h = 0; h < initialHelpers; ++h) {
                 spawnHelperWorker();
             }
             if (parallelScaling.isBoosted()) {
                 spawnBoostHelpers();
+            }
+            if (usePureCoordinator && spawnedHelperCount === 0) {
+                ensurePrimaryFallback();
             }
             finishWorker();
             await allDone;

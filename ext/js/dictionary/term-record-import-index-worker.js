@@ -23,7 +23,7 @@ import {serializeImportIndexWorkerError} from './term-record-import-index-worker
 const writers = new Map();
 /** @type {Map<number, () => boolean>} */
 const writerReleaseChecks = new Map();
-/** @type {Map<number, {port: MessagePort, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}>} */
+/** @type {Map<number, {ports: Set<MessagePort>, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, primaryEnded: boolean, openSubPorts: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}>} */
 const directPorts = new Map();
 /** @type {Set<number>} */
 const opening = new Set();
@@ -31,7 +31,7 @@ const opening = new Set();
 const errors = new Map();
 
 /**
- * Closes and detaches any direct-write MessagePort associated with `writerId`.
+ * Closes and detaches any direct-write MessagePorts associated with `writerId`.
  * @param {number} writerId
  * @param {Error|null} [abortError=null]
  */
@@ -39,8 +39,11 @@ function closeDirectPort(writerId, abortError = null) {
     const state = directPorts.get(writerId);
     if (typeof state === 'undefined') { return; }
     directPorts.delete(writerId);
-    state.port.onmessage = null;
-    try { state.port.close(); } catch (_) { /* ignore */ }
+    for (const port of state.ports) {
+        port.onmessage = null;
+        try { port.close(); } catch (_) { /* ignore */ }
+    }
+    state.ports.clear();
     const waiters = state.drainWaiters.splice(0);
     for (const waiter of waiters) {
         if (abortError !== null) {
@@ -56,7 +59,7 @@ self.postMessage({type: 'ready'});
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, truncateSize?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     /** @type {(() => boolean)|null} */
     let releaseCheck = null;
@@ -142,59 +145,104 @@ async function handleRequest(value) {
                         }
                         throw new TypeError('Invalid direct import index write port attachment');
                     }
-                    /** @type {{port: MessagePort, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
-                    const state = {port, minOffset, maxEnd, receivedCount: 0, endCount: -1, error: null, drainWaiters: []};
+                    /** @type {{ports: Set<MessagePort>, minOffset: number, maxEnd: number, receivedCount: number, endCount: number, primaryEnded: boolean, openSubPorts: number, error: Error|null, drainWaiters: Array<{expectedCount: number, resolve: () => void, reject: (error: Error) => void}>}} */
+                    const state = {
+                        ports: new Set([port]),
+                        minOffset,
+                        maxEnd,
+                        receivedCount: 0,
+                        endCount: -1,
+                        primaryEnded: false,
+                        openSubPorts: 0,
+                        error: null,
+                        drainWaiters: [],
+                    };
                     directPorts.set(writerId, state);
                     const notifyWaiters = () => {
                         for (let i = state.drainWaiters.length - 1; i >= 0; --i) {
                             const waiter = state.drainWaiters[i];
-                            if (state.error !== null || state.receivedCount >= waiter.expectedCount || state.endCount >= 0) {
+                            if (
+                                state.error !== null ||
+                                state.receivedCount >= waiter.expectedCount ||
+                                (state.primaryEnded && state.openSubPorts === 0)
+                            ) {
                                 state.drainWaiters.splice(i, 1);
                                 waiter.resolve();
                             }
                         }
                     };
-                    port.onmessage = (event) => {
-                        const raw = /** @type {unknown} */ (event.data);
-                        if (raw === null || typeof raw !== 'object') {
-                            state.error ??= new TypeError('Invalid direct import index write message');
-                            notifyWaiters();
-                            return;
-                        }
-                        const msgType = /** @type {unknown} */ (Reflect.get(raw, 'type'));
-                        if (msgType === 'writeAt') {
-                            const offset = /** @type {unknown} */ (Reflect.get(raw, 'offset'));
-                            const chunk = /** @type {unknown} */ (Reflect.get(raw, 'chunk'));
-                            const rawMinSize = /** @type {unknown} */ (Reflect.get(raw, 'minSize'));
-                            const minSize = typeof rawMinSize === 'number' ? rawMinSize : 0;
-                            if (
-                                typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < state.minOffset ||
-                                !(chunk instanceof Uint8Array) || chunk.byteLength <= 0 ||
-                                offset + chunk.byteLength > state.maxEnd ||
-                                !Number.isSafeInteger(minSize) || (minSize !== 0 && (minSize < state.minOffset || minSize > state.maxEnd))
-                            ) {
-                                state.error ??= new RangeError('Invalid direct import index write range');
+                    /**
+                     * @param {MessagePort} targetPort
+                     * @param {boolean} isPrimary
+                     */
+                    const attachPortHandlers = (targetPort, isPrimary) => {
+                        targetPort.onmessage = (event) => {
+                            const raw = /** @type {unknown} */ (event.data);
+                            if (raw === null || typeof raw !== 'object') {
+                                state.error ??= new TypeError('Invalid direct import index write message');
                                 notifyWaiters();
                                 return;
                             }
-                            ++state.receivedCount;
-                            void writer.writeChunksAt(offset, [chunk], minSize, false).catch((error) => {
-                                state.error ??= toError(error);
+                            const msgType = /** @type {unknown} */ (Reflect.get(raw, 'type'));
+                            if (msgType === 'writeAt') {
+                                const offset = /** @type {unknown} */ (Reflect.get(raw, 'offset'));
+                                const chunk = /** @type {unknown} */ (Reflect.get(raw, 'chunk'));
+                                const rawMinSize = /** @type {unknown} */ (Reflect.get(raw, 'minSize'));
+                                const minSize = typeof rawMinSize === 'number' ? rawMinSize : 0;
+                                if (
+                                    typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < state.minOffset ||
+                                    !(chunk instanceof Uint8Array) || chunk.byteLength <= 0 ||
+                                    offset + chunk.byteLength > state.maxEnd ||
+                                    !Number.isSafeInteger(minSize) || (minSize !== 0 && (minSize < state.minOffset || minSize > state.maxEnd))
+                                ) {
+                                    state.error ??= new RangeError('Invalid direct import index write range');
+                                    notifyWaiters();
+                                    return;
+                                }
+                                ++state.receivedCount;
+                                void writer.writeChunksAt(offset, [chunk], minSize, false).catch((error) => {
+                                    state.error ??= toError(error);
+                                    notifyWaiters();
+                                });
                                 notifyWaiters();
-                            });
-                            notifyWaiters();
-                            return;
-                        }
-                        if (msgType === 'direct-write-end') {
-                            const rawCount = /** @type {unknown} */ (Reflect.get(raw, 'count'));
-                            state.endCount = (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0) ?
-                                rawCount :
-                                state.receivedCount;
-                            port.onmessage = null;
-                            try { port.close(); } catch (_) { /* ignore */ }
-                            notifyWaiters();
-                        }
+                                return;
+                            }
+                            if (isPrimary && msgType === 'attach-sub-port') {
+                                const subPort = /** @type {unknown} */ (Reflect.get(raw, 'port'));
+                                if (!(subPort instanceof MessagePort)) {
+                                    state.error ??= new TypeError('Invalid direct import index sub-port');
+                                    notifyWaiters();
+                                    return;
+                                }
+                                state.ports.add(subPort);
+                                ++state.openSubPorts;
+                                attachPortHandlers(subPort, false);
+                                subPort.start?.();
+                                return;
+                            }
+                            if (!isPrimary && msgType === 'direct-sub-port-end') {
+                                targetPort.onmessage = null;
+                                try { targetPort.close(); } catch (_) { /* ignore */ }
+                                if (state.ports.delete(targetPort)) {
+                                    state.openSubPorts = Math.max(0, state.openSubPorts - 1);
+                                }
+                                notifyWaiters();
+                                return;
+                            }
+                            if (isPrimary && msgType === 'direct-write-end') {
+                                const rawCount = /** @type {unknown} */ (Reflect.get(raw, 'count'));
+                                state.endCount = (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0) ?
+                                    rawCount :
+                                    state.receivedCount;
+                                state.primaryEnded = true;
+                                targetPort.onmessage = null;
+                                try { targetPort.close(); } catch (_) { /* ignore */ }
+                                state.ports.delete(targetPort);
+                                notifyWaiters();
+                            }
+                        };
                     };
+                    attachPortHandlers(port, true);
                     port.start?.();
                     break;
                 }
@@ -213,7 +261,11 @@ async function handleRequest(value) {
                     if (typeof state === 'undefined') {
                         throw new Error('Direct import index write port is unavailable');
                     }
-                    while (state.error === null && state.receivedCount < expectedCount && state.endCount < 0) {
+                    while (
+                        state.error === null &&
+                        state.receivedCount < expectedCount &&
+                        !(state.primaryEnded && state.openSubPorts === 0)
+                    ) {
                         await new Promise((resolve, reject) => {
                             state.drainWaiters.push({expectedCount, resolve: () => resolve(void 0), reject});
                         });
@@ -233,13 +285,38 @@ async function handleRequest(value) {
                     }
                     try {
                         closeDirectPort(writerId, new Error('Import index writer closed'));
-                        await writer.finalizeWithHeader(data.header);
+                        const truncateSize = typeof data.truncateSize === 'number' ? data.truncateSize : -1;
+                        await writer.finalizeWithHeader(data.header, truncateSize);
                     } finally {
                         closeDirectPort(writerId, new Error('Import index writer closed'));
                         writers.delete(writerId);
                         writerReleaseChecks.delete(writerId);
                     }
                     break;
+                case 'finalizeWithChunks': {
+                    if (!Array.isArray(data.chunks)) {
+                        throw new TypeError('Import index finalize requires chunks array');
+                    }
+                    /** @type {Uint8Array[]} */
+                    const chunks = [];
+                    for (const item of data.chunks) {
+                        if (!(item instanceof Uint8Array)) {
+                            throw new TypeError('Import index chunk requires Uint8Array');
+                        }
+                        chunks.push(item);
+                    }
+                    const candidateCheck = writerReleaseChecks.get(writerId);
+                    releaseCheck = typeof candidateCheck === 'function' ? candidateCheck : null;
+                    try {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
+                        await writer.finalizeWithChunks(chunks, data.allowYield === true);
+                    } finally {
+                        closeDirectPort(writerId, new Error('Import index writer closed'));
+                        writers.delete(writerId);
+                        writerReleaseChecks.delete(writerId);
+                    }
+                    break;
+                }
                 case 'finalizeWithChunksAndHeader': {
                     if (!Array.isArray(data.chunks) || !(data.header instanceof Uint8Array)) {
                         throw new TypeError('Import index finalize requires chunks array and Uint8Array header');

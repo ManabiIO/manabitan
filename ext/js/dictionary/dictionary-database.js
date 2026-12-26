@@ -557,6 +557,18 @@ export class DictionaryDatabase {
         this._lastBulkAddTermsMetrics = null;
         /** @type {TermContentOpfsStore} */
         this._termContentStore = new TermContentOpfsStore();
+        /** @type {Promise<void>|null} */
+        this._earlyTermRecordEndPromise = null;
+        /** @type {number} */
+        this._earlyTermRecordEndMs = 0;
+        /** @type {boolean} */
+        this._earlyTermRecordEndSettled = false;
+        /** @type {Promise<void>|null} */
+        this._earlyTermContentEndPromise = null;
+        /** @type {number} */
+        this._earlyTermContentEndMs = 0;
+        /** @type {boolean} */
+        this._earlyTermContentEndSettled = false;
         /**
          *
          */
@@ -957,6 +969,12 @@ export class DictionaryDatabase {
         this._pendingEarlyTermContentCompletions = [];
         this._pendingEarlyTermContentBytes = 0;
         this._pendingEarlyTermContentError = null;
+        this._earlyTermRecordEndPromise = null;
+        this._earlyTermRecordEndMs = 0;
+        this._earlyTermRecordEndSettled = false;
+        this._earlyTermContentEndPromise = null;
+        this._earlyTermContentEndMs = 0;
+        this._earlyTermContentEndSettled = false;
         if (this._bulkImportState === BULK_IMPORT_STATE_IDLE) { return; }
         if (this._bulkImportState === BULK_IMPORT_STATE_ACTIVE) {
             this._transitionBulkImportState(BULK_IMPORT_STATE_ACTIVE, BULK_IMPORT_STATE_IDLE);
@@ -1013,6 +1031,49 @@ export class DictionaryDatabase {
     }
 
     /**
+     * Starts flushing and closing term-record storage early once all term banks
+     * have finished parsing so its OPFS fsync overlaps with media finalization.
+     */
+    beginEarlyTermRecordImportSessionEnd() {
+        if (this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE || this._earlyTermRecordEndPromise !== null) {
+            return;
+        }
+        const tStart = safePerformance.now();
+        this._earlyTermRecordEndSettled = false;
+        const promise = Promise.resolve()
+            .then(() => this._termRecordStore.endImportSession())
+            .then(() => {
+                this._earlyTermRecordEndSettled = true;
+                this._earlyTermRecordEndMs = safePerformance.now() - tStart;
+            });
+        void promise.catch(() => {});
+        this._earlyTermRecordEndPromise = promise;
+    }
+
+    /**
+     * Starts flushing and closing term-content storage early once generation
+     * media is confirmed and no more term-content writes can occur.
+     */
+    beginEarlyTermContentImportSessionEnd() {
+        if (this._bulkImportState !== BULK_IMPORT_STATE_ACTIVE || this._earlyTermContentEndPromise !== null) {
+            return;
+        }
+        const tStart = safePerformance.now();
+        this._earlyTermContentEndSettled = false;
+        const promise = (async () => {
+            if (this._groupLocalContentDedupTail !== null) {
+                await this._groupLocalContentDedupTail;
+            }
+            await this._drainPendingEarlyTermContentCompletions({throwOnError: true});
+            await this._termContentStore.endImportSession();
+            this._earlyTermContentEndSettled = true;
+            this._earlyTermContentEndMs = safePerformance.now() - tStart;
+        })();
+        void promise.catch(() => {});
+        this._earlyTermContentEndPromise = promise;
+    }
+
+    /**
      * @param {Error[]} errors
      * @param {boolean} endTermContentSession
      * @param {boolean} endTermRecordSession
@@ -1024,10 +1085,14 @@ export class DictionaryDatabase {
         }
         const operations = [];
         if (endTermContentSession) {
-            operations.push(Promise.resolve().then(() => this._termContentStore.endImportSession()));
+            const earlyContent = this._earlyTermContentEndPromise;
+            this._earlyTermContentEndPromise = null;
+            operations.push(earlyContent ?? Promise.resolve().then(() => this._termContentStore.endImportSession()));
         }
         if (endTermRecordSession) {
-            operations.push(Promise.resolve().then(() => this._termRecordStore.endImportSession()));
+            const earlyRecord = this._earlyTermRecordEndPromise;
+            this._earlyTermRecordEndPromise = null;
+            operations.push(earlyRecord ?? Promise.resolve().then(() => this._termRecordStore.endImportSession()));
         }
         const results = await Promise.allSettled(operations);
         for (const result of results) {
@@ -1597,11 +1662,15 @@ export class DictionaryDatabase {
                     this._awaitGenerationMediaPublication(generationMedia) :
                     null;
                 void loadNativeLookupChecks();
+                const earlyContentPromise = this._earlyTermContentEndPromise;
+                this._earlyTermContentEndPromise = null;
                 const tTermContentEndImportSessionStart = safePerformance.now();
-                const termContentEndImportSessionPromise = this._termContentStore.endImportSession()
+                const termContentEndImportSessionPromise = (earlyContentPromise ?? this._termContentStore.endImportSession())
                     .then(() => {
                         termContentSessionEnded = true;
-                        termContentEndImportSessionMs = safePerformance.now() - tTermContentEndImportSessionStart;
+                        termContentEndImportSessionMs = earlyContentPromise !== null && this._earlyTermContentEndSettled ?
+                            this._earlyTermContentEndMs :
+                            (safePerformance.now() - tTermContentEndImportSessionStart);
                         const metrics = this._termContentStore.getLastEndImportSessionMetrics();
                         if (metrics !== null) {
                             termContentEndImportSessionFlushPendingWritesMs = metrics.flushPendingWritesMs;
@@ -1624,11 +1693,15 @@ export class DictionaryDatabase {
                             termContentWriteFlushThresholdBytes = metrics.writeFlushThresholdBytes;
                         }
                     });
+                const earlyRecordPromise = this._earlyTermRecordEndPromise;
+                this._earlyTermRecordEndPromise = null;
                 const tTermRecordEndImportSessionStart = safePerformance.now();
-                const termRecordEndImportSessionPromise = this._termRecordStore.endImportSession()
+                const termRecordEndImportSessionPromise = (earlyRecordPromise ?? this._termRecordStore.endImportSession())
                     .then(() => {
                         termRecordSessionEnded = true;
-                        termRecordEndImportSessionMs = safePerformance.now() - tTermRecordEndImportSessionStart;
+                        termRecordEndImportSessionMs = earlyRecordPromise !== null && this._earlyTermRecordEndSettled ?
+                            this._earlyTermRecordEndMs :
+                            (safePerformance.now() - tTermRecordEndImportSessionStart);
                         const metrics = this._termRecordStore.getLastEndImportSessionMetrics();
                         if (metrics !== null) {
                             termRecordEndImportSessionFlushPendingWritesMs = metrics.flushPendingWritesMs;
@@ -3548,7 +3621,11 @@ null;
             }
         };
         if (matchType === 'exact' && termList.length > 0 && dictionaries.size > 0) {
-            startDirectRead();
+            if (preferFileSnapshots) {
+                void this._termContentStore.ensureLoadedForRead().catch(() => {});
+            } else {
+                startDirectRead();
+            }
         }
         try {
             return await this._findTermsBulk(termList, dictionaries, matchType, observedAvailability, startDirectRead);
@@ -8541,9 +8618,19 @@ db.selectObjects(`
 
     /**
      * @param {Uint8Array} bytes
+     * @param {{omitOverlay?: boolean, transferOwnedChunks?: boolean}} [options]
      * @returns {Promise<{offset: number, length: number}>}
      */
-    async appendMediaContentBytes(bytes) {
+    async appendMediaContentBytes(bytes, options) {
+        if (
+            (options?.omitOverlay === true || options?.transferOwnedChunks === true) &&
+            typeof this._termContentStore.appendBatchWithDerivedChunks === 'function'
+        ) {
+            const result = await this._termContentStore.appendBatchWithDerivedChunks([bytes], () => [], options);
+            return result.primaryLengths.length > 0 ?
+                {offset: result.primaryOffsets[0], length: result.primaryLengths[0]} :
+                {offset: 0, length: 0};
+        }
         const spans = await this._termContentStore.appendBatch([bytes]);
         return spans.length > 0 ? spans[0] : {offset: 0, length: 0};
     }
@@ -15933,9 +16020,24 @@ null :
             /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
             const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
             const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
+            let singleCachedInlineBlock = false;
+            if (preferFileSnapshots && recordsById.size === 1) {
+                const onlyRecord = recordsById.values().next().value;
+                if (
+                    typeof onlyRecord !== 'undefined' &&
+                    onlyRecord.entryContentOffset >= 0 &&
+                    onlyRecord.entryContentLength > 0 &&
+                    this._termContentBlockStore.hasCachedInlineBlockHeader?.(
+                        onlyRecord.entryContentOffset,
+                        onlyRecord.entryContentDictName ?? '',
+                    ) === true
+                ) {
+                    singleCachedInlineBlock = true;
+                }
+            }
             const canBatchReadDirectly = (
                 preferFileSnapshots &&
-                recordsById.size >= 2 &&
+                (recordsById.size >= 2 || singleCachedInlineBlock) &&
                 typeof this._readTermEntryContentBytesDetailedBatch === 'function'
             );
             if (releaseDirectReadSession === null && groupSchedule === null && !canBatchReadDirectly && typeof warmSlices === 'function') {
@@ -15955,7 +16057,7 @@ null :
             /** @type {Map<string, {status: 'ok', bytes: Uint8Array}|{status: 'temporarilyUnavailable'|'corrupt', reason: string}>|null} */
             let prefetchedContentBySpan = null;
             if (
-                recordsById.size >= 2 &&
+                (recordsById.size >= 2 || singleCachedInlineBlock) &&
                 typeof this._readTermEntryContentBytesDetailedBatch === 'function'
             ) {
                 /** @type {Array<{contentOffset: number, contentLength: number, contentDictName: string}>} */
@@ -15980,7 +16082,7 @@ null :
                     batchKeys.push(spanKey);
                     batchRequests.push({contentOffset, contentLength, contentDictName});
                 }
-                if (batchRequests.length >= 2) {
+                if (singleCachedInlineBlock ? batchRequests.length > 0 : batchRequests.length >= 2) {
                     const batchResults = await this._readTermEntryContentBytesDetailedBatch(batchRequests);
                     this._assertTermLookupGeneration(generation);
                     prefetchedContentBySpan = new Map();
