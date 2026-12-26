@@ -30,6 +30,7 @@ import {
     inspectPersistedTermLookupSortedFcZstdJobs,
     parseChecksummedPersistedTermLookupIndex,
     parsePersistedTermLookupIndex,
+    planSortedFcPairedBucketJobs,
     queryDecodedExactLookupIndex,
     rememberNativeTermLookupEncoding,
     rebuildPersistedTermLookupIndexFromBase,
@@ -1858,6 +1859,177 @@ describe('compact v9 persisted term lookup index', () => {
             expect(wasmEncode(new Uint8Array([0xed, 0xa0, 0x80]))).toBe(-1);
             expect(wasmEncode(new Uint8Array([0xe0, 0x9f, 0x80]))).toBe(-1);
         } finally {
+            registerNativeLookupIndexAccelerators(null);
+        }
+    });
+
+    test('planSortedFcPairedBucketJobs matches paired reading/expression buckets and produces identical results via precomputedSortedFcColumns', async () => {
+        const {readFile: readFsFile} = await import('node:fs/promises');
+        const origFetch = globalThis.fetch;
+        const stubFetch = async (/** @type {RequestInfo|URL} */ input) => {
+            const url = input instanceof URL ? input : new URL(String(input));
+            return url.protocol === 'file:' ? new Response(await readFsFile(url)) : origFetch(input);
+        };
+        globalThis.fetch = /** @type {typeof fetch} */ (stubFetch);
+        const {registerNativeLookupIndexAccelerators} = await import('../ext/js/dictionary/term-lookup-index.js');
+        const {createNativeSortedFcBucketExactQuerier, createNativeSortedFcColumnsQuerier, createNativeSortedFcBucketKeyExtractor} = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+        const valBytes = await readFsFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const {instance: vInst} = await WebAssembly.instantiate(valBytes, {});
+        const queryBucket = createNativeSortedFcBucketExactQuerier(vInst);
+        const queryColumns = createNativeSortedFcColumnsQuerier(vInst);
+        const extractKeys = createNativeSortedFcBucketKeyExtractor(vInst);
+        expect(queryBucket).not.toBeNull();
+        expect(queryColumns).not.toBeNull();
+        expect(extractKeys).not.toBeNull();
+        if (queryBucket === null || queryColumns === null || extractKeys === null) { return; }
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false});
+        registerNativeLookupIndexAccelerators({
+            querySortedFcBucketExact: queryBucket,
+            querySortedFcColumns: queryColumns,
+            extractSortedFcKeysByLocalIds: extractKeys,
+        });
+        try {
+            const encoder = new TextEncoder();
+            const encodeBytes = (/** @type {string} */ s) => encoder.encode(s);
+            /**
+             * @param {string} prefix
+             * @param {number} n
+             * @returns {Uint8Array[]}
+             */
+            const makeBucketKeys = (prefix, n) => Array.from({length: n}, (_, i) => encodeBytes(`${prefix}_${String(i).padStart(3, '0')}_entry_padding_0123456789`));
+            const bucket0Keys = makeBucketKeys('aaa', 32);
+            const bucket1Keys = makeBucketKeys('bbb', 32);
+            const allBuckets = [bucket0Keys, bucket1Keys];
+            const bucketCount = allBuckets.length;
+            const keyCount = bucket0Keys.length + bucket1Keys.length;
+            const keyBytesLength = allBuckets.flat().reduce((sum, k) => sum + k.byteLength, 0);
+            const encodeFcBucket = (/** @type {Uint8Array[]} */ keys) => {
+                /** @type {number[]} */
+                const out = [];
+                for (let i = 0; i < keys.length; ++i) {
+                    const key = keys[i];
+                    let shared = 0;
+                    if (i > 0) {
+                        const prev = keys[i - 1];
+                        const max = Math.min(prev.byteLength, key.byteLength, 255);
+                        while (shared < max && prev[shared] === key[shared]) { ++shared; }
+                    }
+                    const suffixLen = key.byteLength - shared;
+                    out.push(shared, suffixLen);
+                    for (let p = shared; p < key.byteLength; ++p) { out.push(key[p]); }
+                }
+                return new Uint8Array(out);
+            };
+            const compBuckets = allBuckets.map((keys) => {
+                const raw = encodeFcBucket(keys);
+                const comp = compressTermContentZstd(raw, null, 1);
+                return {rawLen: raw.byteLength, comp};
+            });
+            const firstKeysBytesLen = allBuckets.reduce((sum, keys) => sum + keys[0].byteLength, 0);
+            const firstIdsOff = 8;
+            const idsBytes = (((bucketCount + 1) * 2) + 3) & ~3;
+            const firstByteOffsOff = firstIdsOff + idsBytes;
+            const compOffsOff = firstByteOffsOff + ((bucketCount + 1) * 4);
+            const rawLensOff = compOffsOff + ((bucketCount + 1) * 4);
+            const firstKeysOff = rawLensOff + (bucketCount * 4);
+            const payloadOff = firstKeysOff + ((firstKeysBytesLen + 3) & ~3);
+            const totalComp = compBuckets.reduce((sum, c) => sum + c.comp.byteLength, 0);
+            const storedKeyBytes = new Uint8Array(payloadOff + totalComp);
+            const skView = new DataView(storedKeyBytes.buffer);
+            skView.setUint32(0, bucketCount, true);
+            skView.setUint32(4, firstKeysBytesLen, true);
+            let keyIdCursor = 0;
+            let fkOff = 0;
+            let compOff = 0;
+            for (let b = 0; b < bucketCount; ++b) {
+                skView.setUint16(firstIdsOff + (b * 2), keyIdCursor, true);
+                skView.setUint32(firstByteOffsOff + (b * 4), fkOff, true);
+                skView.setUint32(compOffsOff + (b * 4), compOff, true);
+                skView.setUint32(rawLensOff + (b * 4), compBuckets[b].rawLen, true);
+                storedKeyBytes.set(allBuckets[b][0], firstKeysOff + fkOff);
+                storedKeyBytes.set(compBuckets[b].comp, payloadOff + compOff);
+                keyIdCursor += allBuckets[b].length;
+                fkOff += allBuckets[b][0].byteLength;
+                compOff += compBuckets[b].comp.byteLength;
+            }
+            skView.setUint16(firstIdsOff + (bucketCount * 2), keyIdCursor, true);
+            skView.setUint32(firstByteOffsOff + (bucketCount * 4), fkOff, true);
+            skView.setUint32(compOffsOff + (bucketCount * 4), compOff, true);
+
+            const rowCount = 64;
+            const exprKeys = new Uint16Array(rowCount);
+            const readKeys = new Uint16Array(rowCount);
+            let readingPostingCount = 0;
+            for (let r = 0; r < rowCount; ++r) {
+                exprKeys[r] = r % bucket0Keys.length;
+                readKeys[r] = bucket0Keys.length + (r % bucket1Keys.length);
+                ++readingPostingCount;
+            }
+            const rawCols = new Uint8Array(rowCount * 4);
+            const rcDv = new DataView(rawCols.buffer);
+            for (let r = 0; r < rowCount; ++r) {
+                const prevE = r === 0 ? 0 : exprKeys[r - 1];
+                rcDv.setUint16(r * 2, (exprKeys[r] - prevE) & 0xffff, true);
+                const prevR = r === 0 ? 0 : readKeys[r - 1];
+                rcDv.setUint16((rowCount + r) * 2, (readKeys[r] - prevR + 65535) % 65535, true);
+            }
+            const compCols = compressTermContentZstd(rawCols, null, 1);
+            const align4Local = (/** @type {number} */ n) => (n + 3) & ~3;
+            const alignedKeyLen = align4Local(storedKeyBytes.byteLength);
+            const alignedColsLen = align4Local(compCols.byteLength);
+            const baseLength = 32 + alignedKeyLen + 4 + alignedColsLen;
+            const payload = new Uint8Array(16 + baseLength);
+            const pv = new DataView(payload.buffer);
+            pv.setUint32(0, 0x37494c4d, true);
+            pv.setUint32(4, 9, true);
+            pv.setUint32(8, baseLength, true);
+            pv.setUint32(12, 0, true);
+            pv.setUint32(16, rowCount, true);
+            pv.setUint32(20, keyCount, true);
+            pv.setUint32(24, keyBytesLength, true);
+            pv.setUint32(28, 9, true);
+            pv.setUint32(32, 0, true);
+            pv.setUint32(36, readingPostingCount, true);
+            // UNIFORM_SEQUENCE(2) | U8_KEY_LENGTHS(8) | OMIT_DERIVED(32) | ZSTD_KEYS(128) | ZSTD_BASE_COLUMNS(256) | SORTED_FC_KEYS(512)
+            pv.setUint32(40, 2 | 8 | 32 | 128 | 256 | 512, true);
+            pv.setUint32(44, storedKeyBytes.byteLength, true);
+            payload.set(storedKeyBytes, 48);
+            pv.setUint32(48 + alignedKeyLen, compCols.byteLength, true);
+            payload.set(compCols, 52 + alignedKeyLen);
+
+            const qBytes = bucket0Keys[0];
+            const exactQueryKeys = [{bytes: qBytes, hash: hashTermLookupKeyBytes(qBytes)}];
+            const jobs = inspectPersistedTermLookupSortedFcZstdJobs(payload, exactQueryKeys, false);
+            expect(jobs?.buckets).toHaveLength(1);
+            expect(jobs?.buckets[0].bucketIndex).toBe(0);
+            const b0Job = /** @type {NonNullable<typeof jobs>['buckets'][number]} */ (jobs?.buckets[0]);
+            const b0Raw = decompressTermContentZstd(b0Job.src, null, {maxOutputSize: b0Job.maxOutputSize});
+            /** @type {Map<number, Uint8Array>} */
+            const predecodedBuckets = new Map([[0, b0Raw]]);
+            const plan = planSortedFcPairedBucketJobs({
+                payload,
+                exactQueryKeys,
+                predecodedBaseColumns: rawCols,
+                predecodedBuckets,
+                skipRowValidation: false,
+            });
+            expect(plan).not.toBeNull();
+            expect(plan?.pairedBuckets).toHaveLength(1);
+            expect(plan?.pairedBuckets[0].bucketIndex).toBe(1);
+            const b1Job = /** @type {NonNullable<typeof plan>['pairedBuckets'][number]} */ (plan?.pairedBuckets[0]);
+            const b1Raw = decompressTermContentZstd(b1Job.src, null, {maxOutputSize: b1Job.maxOutputSize});
+            predecodedBuckets.set(1, b1Raw);
+
+            const expected = parseChecksummedPersistedTermLookupIndex(payload, null, null, exactQueryKeys);
+            const actual = parseChecksummedPersistedTermLookupIndex(payload, null, null, exactQueryKeys, {
+                predecodedZstdBaseColumns: rawCols,
+                predecodedSortedFcBuckets: predecodedBuckets,
+                precomputedSortedFcColumns: plan?.precomputedColumns ?? null,
+            });
+            expect(actual.exactOnlyMatches).toEqual(expected.exactOnlyMatches);
+            expect(actual.exactMatchedRows).toEqual(expected.exactMatchedRows);
+        } finally {
+            globalThis.fetch = origFetch;
             registerNativeLookupIndexAccelerators(null);
         }
     });

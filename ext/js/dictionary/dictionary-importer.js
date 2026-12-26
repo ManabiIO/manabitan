@@ -84,7 +84,7 @@ import {DenseZipFileMap} from './dense-zip-file-map.js'
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT, MIN_SOURCE_ZIP_IMAGE_COUNT, preparePackedSourceZipMedia} from './source-zip-media-pack.js';
 import {createGenerationMediaIndex, restrictGenerationMediaIndex} from './dictionary-generation-media-store.js';
-import {startSourceZipMediaPreparation} from './source-zip-media-preparation.js';
+import {startSmallSourceZipMediaWorker, startSourceZipMediaPreparation} from './source-zip-media-preparation.js';
 import {tryCollectStrictGlossaryImagePaths} from './dictionary-image-references.js';
 
 const BlobReader = /** @type {typeof import('@zip.js/zip.js').BlobReader} */ (/** @type {unknown} */ (BlobReader0));
@@ -1185,13 +1185,14 @@ export class DictionaryImporter {
             if (archiveContent === null) {
                 throw new Error('Archive content is no longer available');
             }
-            // Start caching moderate native Blob archives (1..64 MiB) before index
+            // Start caching moderate native Blob archives (1..24 MiB) before index
             // parsing so archive I/O overlaps index validation and bulk setup.
+            // Larger archives (>= 24 MiB) use worker-direct Blob reads instead.
             if (
                 !this._disableTermBankWasmFastPath &&
                 archiveContent instanceof Blob &&
                 archiveContent.size >= 1024 * 1024 &&
-                archiveContent.size < 64 * 1024 * 1024 &&
+                archiveContent.size < 24 * 1024 * 1024 &&
                 RawZipPayloadReader.supportsArchive(archiveContent)
             ) {
                 earlyRawZipPayloadReader = new RawZipPayloadReader(archiveContent);
@@ -1553,7 +1554,7 @@ export class DictionaryImporter {
             (
                 earlyArchiveHasImageMediaFiles &&
                 rawTermBankSourceBytes !== null &&
-                fileMap.size >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT
+                (fileMap.size >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT || rawTermBankSourceBytes >= 64 * 1024 * 1024)
             )
         );
         this._prepareExactLookupRoute = (rawTermBankSourceBytes ?? 0) >= MIN_EXACT_LOOKUP_SOURCE_BYTES;
@@ -1653,6 +1654,8 @@ export class DictionaryImporter {
         let acceptMediaPrefetch = true;
         /** @type {ReturnType<typeof startSourceZipMediaPreparation>} */
         let sourceMediaPreparation = null;
+        /** @type {ReturnType<typeof startSmallSourceZipMediaWorker>} */
+        let smallSourceMediaPreparation = null;
         const stagedSourceMedia = {
             preparation: /** @type {Promise<import('./source-zip-media-preparation.js').SpeculativeSourceMedia|null>|null} */ (null),
             write: /** @type {ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayload']>|ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayloadRanges']>|null} */ (null),
@@ -1857,9 +1860,79 @@ export class DictionaryImporter {
                     if (sourceMediaPreparation !== null && canWriteGenerationMediaEarly) {
                         dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
                     }
+                } else if (
+                    earlyUseMediaPipeline &&
+                    this._skipImageMetadata &&
+                    termArtifactManifest === null &&
+                    !usePackedTermArtifact &&
+                    !useTermArtifactFiles &&
+                    archiveCatalog === 'dense-zip' &&
+                    archiveContent instanceof Blob &&
+                    rawZipPayloadReader !== null &&
+                    typeof dictionaryDatabase.appendMediaContentBytes === 'function' &&
+                    typeof dictionaryDatabase.bulkAddExternalMediaRows === 'function' &&
+                    typeof dictionaryDatabase.flushMediaContentImportWrites === 'function' &&
+                    typeof Worker === 'function'
+                ) {
+                    /** @type {import('./source-zip-media-preparation.js').SmallSourceZipMediaEntry[]} */
+                    const smallImageEntries = [];
+                    let totalComp = 0;
+                    let totalUncomp = 0;
+                    let smallEligible = true;
+                    for (const [path, entry] of fileMap) {
+                        const mediaType = getImageMediaTypeFromFileName(path);
+                        if (mediaType === null) { continue; }
+                        if (Reflect.has(entry, 'bytes') || Reflect.get(entry, 'encrypted') === true) {
+                            smallEligible = false;
+                            break;
+                        }
+                        const offset = /** @type {unknown} */ (Reflect.get(entry, 'offset'));
+                        const compressedSize = /** @type {unknown} */ (Reflect.get(entry, 'compressedSize'));
+                        const uncompressedSize = /** @type {unknown} */ (Reflect.get(entry, 'uncompressedSize'));
+                        const compressionMethod = /** @type {unknown} */ (Reflect.get(entry, 'compressionMethod'));
+                        const signature = /** @type {unknown} */ (Reflect.get(entry, 'signature'));
+                        if (
+                            typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
+                            typeof compressedSize !== 'number' || !Number.isSafeInteger(compressedSize) || compressedSize < 0 ||
+                            typeof uncompressedSize !== 'number' || !Number.isSafeInteger(uncompressedSize) || uncompressedSize <= 0 ||
+                            (compressionMethod !== 0 && compressionMethod !== 8) ||
+                            typeof signature !== 'number'
+                        ) {
+                            smallEligible = false;
+                            break;
+                        }
+                        totalComp += compressedSize;
+                        totalUncomp += uncompressedSize;
+                        if (totalComp > 32 * 1024 * 1024 || totalUncomp > 32 * 1024 * 1024) {
+                            smallEligible = false;
+                            break;
+                        }
+                        smallImageEntries.push({
+                            filename: path,
+                            mediaType,
+                            offset,
+                            compressedSize,
+                            uncompressedSize,
+                            compressionMethod,
+                            signature: signature >>> 0,
+                        });
+                        if (smallImageEntries.length >= MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT) {
+                            smallEligible = false;
+                            break;
+                        }
+                    }
+                    if (smallEligible && smallImageEntries.length >= 16) {
+                        smallSourceMediaPreparation = startSmallSourceZipMediaWorker(
+                            archiveContent,
+                            smallImageEntries,
+                            getCompiledTermBankWasmModule(),
+                            () => this._isCancelled(),
+                        );
+                    }
                 }
             } catch (error) {
                 sourceMediaPreparation?.cancel();
+                smallSourceMediaPreparation?.cancel();
                 const disposePipeline = termBankSourcePipeline.dispose();
                 await Promise.allSettled([
                     cancelPrestartedParallelTermBankRun(compressedImportRunPlan?.loaders ?? null),
@@ -1903,6 +1976,7 @@ export class DictionaryImporter {
             archiveOwnership.transfer(archiveReader);
         } catch (error) {
             sourceMediaPreparation?.cancel();
+            smallSourceMediaPreparation?.cancel();
             const disposePipeline = termBankSourcePipeline.dispose();
             await Promise.allSettled([
                 cancelPrestartedParallelTermBankRun(compressedImportRunPlan?.loaders ?? null),
@@ -2204,6 +2278,7 @@ export class DictionaryImporter {
                 activeTermFiles.length >= 4 &&
                 archiveContent instanceof Blob &&
                 sourceMediaPreparation === null &&
+                smallSourceMediaPreparation === null &&
                 rawZipPayloadReader !== null
             );
             const enqueueCachedMediaPrefetchBatch = () => {
@@ -2672,7 +2747,7 @@ export class DictionaryImporter {
                     const tResolveNew = tMediaResolveStart;
                     // Let the speculative packer handle images it already reads.
                     // Drain reusable archive bytes after term sinks release borrowed views.
-                    const deferArchiveImages = sourceMediaPreparation !== null || rawZipPayloadReader?.supportsCachedBatchReads() === true;
+                    const deferArchiveImages = sourceMediaPreparation !== null || smallSourceMediaPreparation !== null || rawZipPayloadReader?.supportsCachedBatchReads() === true;
                     const denseFileMap = (
                         this._skipImageMetadata &&
                         deferArchiveImages &&
@@ -3347,6 +3422,13 @@ export class DictionaryImporter {
             if (hasPendingNoMetadataMedia && canPackSourceMedia && canWriteGenerationMedia) {
                 // Overlap .mbti/.mbtr OPFS flush & close with the remaining media validation tail.
                 dictionaryDatabase.beginEarlyTermRecordImportSessionEnd?.();
+            } else if (termMetaFiles.length === 0 && kanjiFiles.length === 0 && kanjiMetaFiles.length === 0) {
+                if (!hasPendingNoMetadataMedia) {
+                    dictionaryDatabase.beginEarlyTermRecordImportSessionEnd?.();
+                    dictionaryDatabase.beginEarlyTermContentImportSessionEnd?.();
+                } else if (!canPackSourceMedia) {
+                    dictionaryDatabase.beginEarlyTermRecordImportSessionEnd?.();
+                }
             }
 
             const materializeDeferredProjectedMedia = () => {
@@ -3533,6 +3615,90 @@ export class DictionaryImporter {
                         externalPackedMediaHandled = true;
                     }
                 }
+                if (
+                    generationMediaPlan === null &&
+                    !externalPackedMediaHandled &&
+                    smallSourceMediaPreparation !== null &&
+                    deferredNoMetadataMediaRequirements.length > 0
+                ) {
+                    const preparedSmall = await smallSourceMediaPreparation.result;
+                    this._throwIfCancelled();
+                    if (preparedSmall !== null) {
+                        /** @type {Map<string, number>} */
+                        const indexByPath = new Map();
+                        for (let i = 0; i < preparedSmall.filenames.length; ++i) {
+                            indexByPath.set(preparedSmall.filenames[i], i);
+                        }
+                        /** @type {Array<{dictionary: string, path: string, mediaType: string, width: number, height: number, bytes: Uint8Array, compressionMethod: number, uncompressedLength: number}>} */
+                        const items = [];
+                        /** @type {Set<string>} */
+                        const seenPaths = new Set();
+                        let allMatched = true;
+                        for (let i = 0; i < deferredNoMetadataMediaRequirements.length; ++i) {
+                            const req = deferredNoMetadataMediaRequirements[i];
+                            if (
+                                req.type !== 'image' &&
+                                req.type !== 'structured-content-image' &&
+                                req.type !== 'image-reference'
+                            ) {
+                                allMatched = false;
+                                break;
+                            }
+                            const path = req.source.path;
+                            if (this._imageMetadataByPath.has(path) || seenPaths.has(path)) { continue; }
+                            if (this._pendingImageMediaByPath.has(path)) {
+                                allMatched = false;
+                                break;
+                            }
+                            const idx = indexByPath.get(path);
+                            if (typeof idx !== 'number') {
+                                allMatched = false;
+                                break;
+                            }
+                            const packedOffset = preparedSmall.packedOffsets[idx];
+                            const packedLength = preparedSmall.packedLengths[idx];
+                            const mediaType = preparedSmall.mediaTypes[idx];
+                            seenPaths.add(path);
+                            items.push({
+                                dictionary: dictionaryTitle,
+                                path,
+                                mediaType,
+                                width: 0,
+                                height: 0,
+                                bytes: preparedSmall.payloadBytes.subarray(packedOffset, packedOffset + packedLength),
+                                compressionMethod: preparedSmall.compressionMethods[idx],
+                                uncompressedLength: preparedSmall.uncompressedLengths[idx],
+                            });
+                        }
+                        if (allMatched && items.length > 0) {
+                            const tMediaWriteStart = Date.now();
+                            const wrote = await this._writeExternalMediaRows(
+                                dictionaryDatabase,
+                                items,
+                                () => !acceptMediaPrefetch || importSession.failed || this._isCancelled(),
+                            );
+                            if (wrote) {
+                                this._throwIfCancelled();
+                                for (let i = 0; i < items.length; ++i) {
+                                    this._imageMetadataByPath.set(items[i].path, {mediaType: items[i].mediaType, width: 0, height: 0});
+                                }
+                                mediaWriteMs += Math.max(0, Date.now() - tMediaWriteStart);
+                                mediaCount += items.length;
+                                counts.media.total += items.length;
+                                const {metrics} = preparedSmall;
+                                step4TimingBreakdown.mediaZipBatchReadMs += metrics.readMs;
+                                step4TimingBreakdown.mediaZipBatchInflateMs += metrics.validationMs;
+                                step4TimingBreakdown.mediaZipBatchCount += metrics.rangeReadCount;
+                                step4TimingBreakdown.mediaZipBatchEntryCount += items.length;
+                                step4TimingBreakdown.mediaZipBatchRangeBytes += metrics.rangeReadBytes;
+                                step4TimingBreakdown.mediaZipBatchCompressedBytes += metrics.compressedBytes;
+                                step4TimingBreakdown.mediaZipBatchUncompressedBytes += metrics.uncompressedBytes;
+                                externalPackedMediaHandled = true;
+                            }
+                        }
+                    }
+                }
+                smallSourceMediaPreparation?.cancel();
                 const mediaProgressTotal = deferredNoMetadataMediaRequirements.length + prefetchedNoMetadataMedia.length;
                 const useExternalDeferredMedia = (
                     mediaProgressTotal >= EXTERNAL_DEFERRED_MEDIA_MIN_COUNT &&
@@ -3894,6 +4060,7 @@ export class DictionaryImporter {
             acceptMediaPrefetch = false;
             rawZipPayloadReader?.stopPrefetch();
             sourceMediaPreparation?.cancel();
+            smallSourceMediaPreparation?.cancel();
             await cancelPrestartedParallelTermBankRun(compressedImportRunPlan?.loaders ?? null);
             pendingMediaGeometry = null;
             pendingEarlyMediaRanges.length = 0;

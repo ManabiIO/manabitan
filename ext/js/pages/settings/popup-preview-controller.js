@@ -100,11 +100,8 @@ export class PopupPreviewController {
         this._invoke('updateSearch', {});
     }
 
-    /**
-     * @param {{type: string}} details
-     */
-    _onDatabaseUpdated({type}) {
-        if (type !== 'dictionary') { return; }
+    /** */
+    _scheduleOptionsContextChange() {
         if (this._databaseUpdatedTimer !== null) {
             clearTimeout(this._databaseUpdatedTimer);
         }
@@ -115,10 +112,18 @@ export class PopupPreviewController {
     }
 
     /**
+     * @param {{type: string}} details
+     */
+    _onDatabaseUpdated({type}) {
+        if (type !== 'dictionary') { return; }
+        this._scheduleOptionsContextChange();
+    }
+
+    /**
      * @param {import('settings-controller').EventArgument<'optionsChanged'>} details
      */
     _onOptionsChanged({options}) {
-        this._onOptionsContextChange();
+        this._scheduleOptionsContextChange();
         this._invoke('setLanguageExampleText', {language: options.general.language});
     }
 

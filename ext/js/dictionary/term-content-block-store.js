@@ -1382,7 +1382,7 @@ export class TermContentBlockImportSession {
      * Appends MBC2-enveloped dictless blocks pre-compressed inside a parser worker.
      * @param {string} dictionary
      * @param {import('./zstd-term-content.js').PrecompressedTermContentBlocks} precompressed
-     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, packedReferencesUsed: boolean, inlineBlockOffsetsUsed: boolean, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
+     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, packedReferencesUsed: boolean, inlineBlockOffsetsUsed: boolean, columnarBlocks: boolean, blockCount: number, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
     async appendPrecompressedBlocks(dictionary, precompressed) {
         if (this._closed) { throw new Error('Term content block import session is closed'); }
@@ -2496,7 +2496,10 @@ export class TermContentBlockStore {
                         if (allDirect) {
                             usedPipelinedDecode = true;
                             let localCi = -1;
-                            if (hasLocalEnvelopeDecode) {
+                            const readyWorkerCount = typeof zstdTermContent.getReadyTermContentDecodeWorkerCount === 'function' ?
+                                zstdTermContent.getReadyTermContentDecodeWorkerCount() :
+                                0;
+                            if (hasLocalEnvelopeDecode && readyWorkerCount < coldGroupIndices.length) {
                                 localCi = 0;
                                 let smallestUncompressed = groupList[coldGroupIndices[0]].reference.blockUncompressedLength;
                                 for (let ci = 1; ci < coldGroupIndices.length; ++ci) {
@@ -3545,7 +3548,7 @@ await readContext.resolveFrame(identity) :
      * @param {import('./zstd-term-content.js').PrecompressedTermContentBlocks} precompressed
      * @param {boolean} [force=false]
      * @param {boolean} [allowSmallInput=false]
-     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, packedReferencesUsed: boolean, inlineBlockOffsetsUsed: boolean, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
+     * @returns {Promise<{contentOffsets: Float64Array, contentLengths: Uint32Array, contentDictName: string, packedReferencesUsed: boolean, inlineBlockOffsetsUsed: boolean, columnarBlocks: boolean, blockCount: number, compressedBytes: number, uncompressedBytes: number, packMs: number, compressMs: number, envelopeMs: number, referenceMs: number, opfsAppendMs: number}|null>}
      */
     async tryAppendPrecompressedBlocks(precompressed, force = false, allowSmallInput = false) {
         if (typeof precompressed !== 'object' || precompressed === null || precompressed.compressionDictName !== null) {
@@ -3787,6 +3790,8 @@ await readContext.resolveFrame(identity) :
                     createRawTermContentCompactBlockDictName(null)),
             packedReferencesUsed: inlineBlockOffsetsUsed || packedPlan !== null,
             inlineBlockOffsetsUsed,
+            columnarBlocks,
+            blockCount,
             ...(inlineBlockOffsetsUsed && inlineHeaderSlab !== null ?
                 {
                     inlineHeaderBaseSlot,
