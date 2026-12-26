@@ -2553,6 +2553,28 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 }
                 return zstdBytes;
             }
+            // Rare fallback when Zstd recompression does not shrink: re-encode with native LZ4.
+            length = wasm.encode_term_lookup_index(
+                plan.stringsBuffer.byteOffset,
+                plan.stringsBuffer.byteLength,
+                plan.stringLengths.byteOffset,
+                plan.stringOffsets.byteOffset,
+                /** @type {Uint32Array} */ (plan.stringHashes).byteOffset,
+                plan.stringLengths.length,
+                plan.expressionIndexes.byteOffset,
+                plan.readingIndexes.byteOffset,
+                readingEqualsPtr,
+                sequenceValuesPtr,
+                rowCount,
+                scratch.outputPtr,
+                scratch.outputCapacity,
+                scratch.sequenceKeysPtr,
+                scratch.sequenceKeyByRowPtr,
+                scratch.sequenceSlotsPtr,
+                scratch.sequenceSlotsCount,
+            );
+            if (length <= 0) { return null; }
+            emitted = new Uint8Array(wasm.memory.buffer, scratch.outputPtr, length);
         }
     }
     const bytes = new Uint8Array(emitted);

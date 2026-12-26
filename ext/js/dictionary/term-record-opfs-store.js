@@ -6933,6 +6933,18 @@ EMPTY_BYTES;
                             lookupIndex.keyOffsets.byteLength +
                             lookupIndex.expressionKeys.byteLength +
                             lookupIndex.readingKeys.byteLength +
+                            lookupIndex.sequenceKeys.byteLength +
+                            lookupIndex.sequenceRowKeys.byteLength +
+                            lookupIndex.keyHeads.byteLength +
+                            lookupIndex.keyNext.byteLength +
+                            lookupIndex.expressionPostingOffsets.byteLength +
+                            lookupIndex.expressionPostingRows.byteLength +
+                            lookupIndex.readingPostingOffsets.byteLength +
+                            lookupIndex.readingPostingRows.byteLength +
+                            lookupIndex.sequenceHeads.byteLength +
+                            lookupIndex.sequenceNext.byteLength +
+                            lookupIndex.sequencePostingOffsets.byteLength +
+                            lookupIndex.sequencePostingRows.byteLength +
                             recordFields.byteLength
                         );
                         const prevBytes = this._exactLookupRoute.decodedExactCacheBytes ?? 0;
@@ -10048,16 +10060,32 @@ null,
     }
 
     /**
+     * Awaits any in-flight fresh-shard binary-header SyncAccessHandle flush so
+     * subsequent SyncAccessHandle or WritableFileStream opens never contend on
+     * the same OPFS file lock or observe stale pending chunks.
+     * @param {TermRecordShardState} state
+     * @returns {Promise<void>}
+     */
+    async _awaitFreshHeaderFlush(state) {
+        const promise = state.freshHeaderFlushPromise;
+        if (promise === null || typeof promise === 'undefined') { return; }
+        try {
+            await promise;
+        } finally {
+            if (state.freshHeaderFlushPromise === promise) {
+                state.freshHeaderFlushPromise = null;
+            }
+        }
+    }
+
+    /**
      * @param {TermRecordShardState} state
      * @returns {Promise<void>}
      */
     async _finalizeShardWritable(state) {
-        if (state.freshHeaderFlushPromise !== null && typeof state.freshHeaderFlushPromise !== 'undefined') {
-            await state.freshHeaderFlushPromise;
-            state.freshHeaderFlushPromise = null;
-            if (state.freshHeaderFlushed && state.pendingWriteChunks.length === 0 && state.pendingWriteBytes === 0) {
-                return;
-            }
+        await this._awaitFreshHeaderFlush(state);
+        if (state.freshHeaderFlushed && state.pendingWriteChunks.length === 0 && state.pendingWriteBytes === 0) {
+            return;
         }
         if (await this._tryFinalizeFreshShardWithSyncAccess(state)) {
             return;
@@ -10111,6 +10139,7 @@ null,
      * @returns {Promise<boolean>}
      */
     async _tryFinalizeFreshShardWithSyncAccess(state) {
+        await this._awaitFreshHeaderFlush(state);
         /** @type {FileSystemFileHandle} */
         let fileHandle;
         try {
@@ -10208,6 +10237,7 @@ null,
      * @returns {Promise<void>}
      */
     async _closeShardWritable(state) {
+        await this._awaitFreshHeaderFlush(state);
         await this._releasePreopenedFreshSyncAccess(state);
         if (state.writable === null) {
             return;
@@ -10241,6 +10271,7 @@ null,
      * @returns {Promise<void>}
      */
     async _reopenShardWritable(state, seekOffset) {
+        await this._awaitFreshHeaderFlush(state);
         await this._releasePreopenedFreshSyncAccess(state);
         const fileHandle = await this._ensureShardFileHandle(state);
         state.writable = await fileHandle.createWritable({keepExistingData: true});
@@ -10678,6 +10709,7 @@ null,
      * @returns {Promise<void>}
      */
     async _flushPendingWritesForShard(state) {
+        await this._awaitFreshHeaderFlush(state);
         if (state.pendingWriteBytes <= 0 || state.pendingWriteChunks.length === 0) {
             return;
         }

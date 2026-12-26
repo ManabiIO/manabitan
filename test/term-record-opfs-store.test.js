@@ -6927,6 +6927,64 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         await reopened.ensureDictionariesLoaded([dictionaryName]);
         assert.deepEqual(reopened.findTermIds(dictionaryName, '猫', 'expression'), [1]);
     });
+
+    test('awaits freshHeaderFlushPromise before flushing or reopening writable shard', async () => {
+        const store = new TermRecordOpfsStore();
+        const headerBytes = new Uint8Array([1, 2, 3, 4]);
+        /** @type {string[]} */
+        const events = [];
+        const createWritable = vi.fn(async () => {
+            events.push('createWritable');
+            return {
+                seek: vi.fn(async () => {}),
+                write: vi.fn(async () => { events.push('write'); }),
+                close: vi.fn(async () => { events.push('close'); }),
+            };
+        });
+        const fileHandle = /** @type {FileSystemFileHandle} */ (/** @type {unknown} */ ({createWritable}));
+        const state = store._createShardState('header-race.mbtr', fileHandle, 0, 'raw', 0);
+        state.fileLength = headerBytes.byteLength;
+        /** @type {() => void} */
+        let releaseFlush = () => {};
+        state.freshHeaderFlushPromise = new Promise((resolve) => {
+            releaseFlush = () => {
+                events.push('headerFlushFailed');
+                state.pendingWriteChunks.unshift(headerBytes);
+                state.pendingWriteBytes += headerBytes.byteLength;
+                resolve();
+            };
+        });
+
+        const flushPromise = Reflect.get(store, '_flushPendingWritesForShard').call(store, state);
+        const reopenPromise = Reflect.get(store, '_reopenShardWritable').call(store, state, headerBytes.byteLength);
+        await Promise.resolve();
+        expect(createWritable).not.toHaveBeenCalled();
+        releaseFlush();
+        await Promise.all([flushPromise, reopenPromise]);
+        expect(state.freshHeaderFlushPromise).toBeNull();
+        expect(events).toContain('headerFlushFailed');
+        expect(events.indexOf('headerFlushFailed')).toBeLessThan(events.indexOf('createWritable'));
+        expect(events).toContain('write');
+
+        // Second case: header flush succeeds with no pending writes -> finalize skips writable creation.
+        const stateOk = store._createShardState('header-ok.mbtr', fileHandle, 0, 'raw', 0);
+        createWritable.mockClear();
+        /** @type {() => void} */
+        let releaseOk = () => {};
+        stateOk.freshHeaderFlushPromise = new Promise((resolve) => {
+            releaseOk = () => {
+                stateOk.freshHeaderFlushed = true;
+                resolve();
+            };
+        });
+        const finalizePromise = Reflect.get(store, '_finalizeShardWritable').call(store, stateOk);
+        await Promise.resolve();
+        expect(createWritable).not.toHaveBeenCalled();
+        releaseOk();
+        await finalizePromise;
+        expect(stateOk.freshHeaderFlushPromise).toBeNull();
+        expect(createWritable).not.toHaveBeenCalled();
+    });
 });
 
 describe('TermRecordOpfsStore exact dictionary identity', () => {

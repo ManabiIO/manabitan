@@ -581,4 +581,103 @@ describe('bounded source-group content dedup', () => {
                 .toThrow('Precompressed term content fallback row metadata length mismatch');
         }
     });
+
+    test('relaxes group-local dedup bounds for columnar precompressed chunks while keeping non-columnar strict', async () => {
+        const makeColumnarChunk = (/** @type {boolean} */ columnarBlocks) => {
+            const {chunk} = createChunk();
+            // Build 40 unique 1-byte entries -> rawBytes = 40.
+            // Second chunk repeats 10 of them (25% duplicate ratio: passes 1/3 for columnar, fails 1/50 default).
+            const makeEntries = (/** @type {number[]} */ ids) => {
+                const count = ids.length;
+                const meta = new Uint32Array(count * 4);
+                const uniqueIdx = new Uint32Array(count);
+                for (let i = 0; i < count; ++i) {
+                    const id = ids[i];
+                    meta[i * 4] = i;
+                    meta[i * 4 + 1] = 1;
+                    meta[i * 4 + 2] = 1000 + id;
+                    meta[i * 4 + 3] = 2000 + id;
+                    uniqueIdx[i] = i;
+                }
+                return {
+                    ...chunk,
+                    rowCount: count,
+                    contentBytesBuffer: new Uint8Array(count),
+                    contentMetaList: meta,
+                    contentUniqueIndexList: uniqueIdx,
+                    contentDedupPlan: /** @type {ContentPlan} */ ({
+                        uniqueCount: count,
+                        sourceRowCount: count,
+                        uniqueRowIndexes: uniqueIdx,
+                        resolvedFlags: new Uint8Array(count),
+                        resolvedOffsets: new Float64Array(count),
+                        resolvedLengths: new Uint32Array(count),
+                        resolvedDictNames: null,
+                        pendingEpochs: null,
+                        pendingIndexes: null,
+                        nextEpoch: 1,
+                        nextUnresolvedUniqueIndex: 0,
+                        persistedLookupRequired: null,
+                    }),
+                    ...(columnarBlocks ?
+                        {
+                            precompressedTermContent: /** @type {ArtifactChunk['precompressedTermContent']} */ ({
+                                columnarBlocks: true,
+                                compressionDictName: null,
+                                blockBatches: [new Uint8Array([1])],
+                                blockBatchCounts: new Uint32Array([1]),
+                                blockCompressedLengths: new Uint32Array([1]),
+                                blockUncompressedLengths: new Uint32Array([count]),
+                                blockStartIndexes: new Uint32Array([0, count]),
+                                uniqueLengths: new Uint32Array(count).fill(1),
+                                uniqueHash1s: new Uint32Array(ids.map((id) => 1000 + id)),
+                                uniqueHash2s: new Uint32Array(ids.map((id) => 2000 + id)),
+                                uncompressedBytes: count,
+                                compressedBytes: 1,
+                                packMs: 0,
+                                compressMs: 0,
+                                envelopeMs: 0,
+                            }),
+                        } :
+                        {}),
+                };
+            };
+            const first = makeEntries(Array.from({length: 40}, (_, i) => i));
+            const second = makeEntries(Array.from({length: 40}, (_, i) => (i < 10 ? i : 100 + i)));
+            return {first, second};
+        };
+
+        const columnar = createDatabase();
+        let nextColumnarOffset = 1000;
+        Reflect.set(columnar.database, '_termContentZstdInitialized', true);
+        Reflect.set(columnar.database, '_termContentBlockImportSession', {
+            appendPrecompressedBlocks: vi.fn(async (_dict, precompressed) => {
+                const count = precompressed.uniqueLengths.length;
+                const offsets = new Float64Array(count);
+                for (let i = 0; i < count; ++i) {
+                    offsets[i] = nextColumnarOffset;
+                    nextColumnarOffset += 10;
+                }
+                return {
+                    contentOffsets: offsets,
+                    contentLengths: precompressed.uniqueLengths,
+                    contentDictName: 'raw-block-v5',
+                    compressedBytes: precompressed.compressedBytes,
+                    uncompressedBytes: precompressed.uncompressedBytes,
+                    packMs: 0,
+                    compressMs: 0,
+                };
+            }),
+        });
+        const columnarChunks = makeColumnarChunk(true);
+        await columnar.run(columnarChunks.first);
+        await columnar.run(columnarChunks.second);
+        expect(getPolicy(columnar.database).getDiagnostics().global).toBe(false);
+
+        const nonColumnar = createDatabase();
+        const nonColumnarChunks = makeColumnarChunk(false);
+        await nonColumnar.run(nonColumnarChunks.first);
+        await nonColumnar.run(nonColumnarChunks.second);
+        expect(getPolicy(nonColumnar.database).getDiagnostics().global).toBe(true);
+    });
 });

@@ -27,6 +27,7 @@ import {
     getPersistedTermSequence,
     getNativeTermLookupEncoding,
     hashTermLookupKeyBytes,
+    inspectPersistedTermLookupSortedFcZstdJobs,
     parseChecksummedPersistedTermLookupIndex,
     parsePersistedTermLookupIndex,
     queryDecodedExactLookupIndex,
@@ -1532,6 +1533,18 @@ describe('compact v9 persisted term lookup index', () => {
             [10, 20],
         );
         expect(() => parseChecksummedPersistedTermLookupIndex(badBoundaryContainer, null, null, [{bytes: qBytes, hash: qHash}])).toThrow(/Unsorted boundary/);
+
+        // 4) inspectPersistedTermLookupSortedFcZstdJobs reports exact rawColsByteLength (without keyLengthsBytes).
+        const validSortedFc = buildSortedFcContainer(
+            [makeBigBucket('aaa', 'aab'), makeBigBucket('ccc', 'ccd')],
+            Array.from({length: 512}, (_, i) => i % 2),
+            [10, 20],
+        );
+        const jobs = inspectPersistedTermLookupSortedFcZstdJobs(validSortedFc, [{bytes: qBytes, hash: qHash}]);
+        expect(jobs).not.toBeNull();
+        expect(jobs?.baseColumns).not.toBeNull();
+        // rowCount=512, baseRowColumns=2 (expr + seq, noReadings=true), sequenceKeyCount=2 -> 512*2*2 + 2*4 = 2056.
+        expect(jobs?.baseColumns?.maxOutputSize).toBe(2056);
     });
 
     test('rejects READING_EQUALS_EXPRESSION_U32 when readingEqualsExpression is false and mismatched validatedReadingPostingCount', () => {
