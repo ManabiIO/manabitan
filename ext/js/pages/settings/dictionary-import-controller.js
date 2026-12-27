@@ -2708,7 +2708,8 @@ export class DictionaryImportController {
                     });
                 }
             }
-            let deferredOptimizationRelease = false;
+            /** @type {Promise<void>|null} */
+            let optimizationDelay = null;
             try {
                 if (this._activeImportOwnerId === importOwnerId) { this._activeImportOwnerId = void 0; }
                 if (this._isImportRunCurrent(importRunGeneration)) {
@@ -2716,16 +2717,11 @@ export class DictionaryImportController {
                     if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, false); }
                     this._setModifying(false);
                     this._showErrors(errors);
-                    const releaseOptimizationHold = importModeEnabled && errors.length === 0;
-                    if (releaseOptimizationHold) { deferredOptimizationRelease = true; }
-                    setTimeout(() => {
-                        this._triggerStorageChanged();
-                        if (releaseOptimizationHold) {
-                            void this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId).catch((error) => {
-                                reportDiagnostics('dictionary-import-optimization-release-deferred', {message: toError(error).message});
-                            });
-                        }
-                    }, 150);
+                    setTimeout(() => { this._triggerStorageChanged(); }, 150);
+                    if (importModeEnabled && errors.length === 0) {
+                        // Let an immediate lookup start while the callback is pending.
+                        optimizationDelay = new Promise((resolve) => { setTimeout(resolve, 150); });
+                    }
                     if (onImportDone) {
                         try {
                             await onImportDone({
@@ -2757,14 +2753,19 @@ export class DictionaryImportController {
                     importedTitles: [...new Set(importedTitles)],
                 });
             } finally {
-                // This notification follows backend refresh, progress dismissal,
-                // error presentation and the complete import callback. On clean
-                // completion it is deferred 150ms so it cannot race ahead of an
-                // immediate post-import lookup.
-                if (importModeEnabled && !deferredOptimizationRelease) {
-                    void this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId).catch((error) => {
-                        reportDiagnostics('dictionary-import-optimization-release-deferred', {message: toError(error).message});
-                    });
+                // An elapsed timer alone cannot release the hold before the
+                // callback finishes. Never block publication on the remaining delay.
+                if (importModeEnabled) {
+                    const release = () => {
+                        void this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId).catch((error) => {
+                            reportDiagnostics('dictionary-import-optimization-release-deferred', {message: toError(error).message});
+                        });
+                    };
+                    if (optimizationDelay === null) {
+                        release();
+                    } else {
+                        void optimizationDelay.then(release);
+                    }
                 }
             }
         }
