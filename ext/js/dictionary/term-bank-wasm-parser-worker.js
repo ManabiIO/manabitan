@@ -49,9 +49,9 @@ const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 2 * 1024 * 1024;
-// Use fast L-3 for small compact groups (<1 MiB, e.g. JMnedict) and ZSTD_dfast L4
-// for >=1 MiB compact groups (e.g. JMdict) to stay under the 10 MB quota without
-// paying L5's 2.2x greedy-matcher CPU cliff.
+// Use fast L-3 for small compact groups (<1 MiB) and ZSTD_dfast L2
+// (h18 c17 s1 m5) for >=1 MiB compact groups (e.g. JMdict) to stay under the
+// 10 MiB quota without paying greedy-matcher CPU overhead.
 // 512 KiB blocks cut cold multi-block first-lookup decompression by ~8-12x.
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
 const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
@@ -61,7 +61,9 @@ const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 4;
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
 const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 1;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
-const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
+// Use fast L1 for small/non-compact groups (e.g. JMnedict) to cut Zstd CPU
+// ~25% and share the warm L1 CCtx.
+const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 1;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
 const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
@@ -301,7 +303,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             targetBytes: columnarTargetBytes,
             compactDedup: useMediumColumnarGroup || (!useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES),
             noNulGuaranteed: true,
-            compactKana: true,
+            compactKana: !useBalancedColumnarGroup,
             deadScratchRegions: chunk.retiredScratchRegions,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
@@ -749,7 +751,7 @@ async function initialize(data) {
         const optionalZstdInit = ensureZstdInitialized(data.zstdModule, data.zstdDictionary, false);
         await Promise.all([initialization, optionalZstdInit]);
         try {
-            // Warm hot WASM parse, columnar packing, and Zstd L1/L5/L6 paths during
+            // Warm hot WASM parse, columnar packing, and Zstd L1/L2/L4 paths during
             // idle settle so Wave 1 does not run cold under V8 Liftoff.
             const warmupJson = new TextEncoder().encode(
                 '[["日本","にほん","n","",100,["Japan"],1,""],' +
@@ -762,8 +764,7 @@ async function initialize(data) {
                 prepareLookupIndexes: true,
             });
             compressTermContentZstd(warmupJson, null, 1);
-            compressTermContentZstd(warmupJson, null, 3);
-            compressTermContentZstd(warmupJson, null, 5);
+            compressTermContentZstd(warmupJson, null, 2);
             const largeWarmup = new Uint8Array(72 * 1024);
             for (let i = 0; i < largeWarmup.byteLength; ++i) {
                 largeWarmup[i] = warmupJson[i % warmupJson.byteLength];
