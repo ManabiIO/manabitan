@@ -9825,7 +9825,7 @@ null;
             const totalChunkBytes = recordFields instanceof Uint8Array ?
                 LOOKUP_INDEX_CHUNK_HEADER_BYTES + lookupIndexBytes.byteLength + recordFields.byteLength :
                 0;
-            const workerMayOwnChunk = (typeof Worker === 'function' && sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES) || this._importIndexWorkerPromise !== null;
+            const workerMayOwnChunk = this._indexWorkerMayOwnChunk(sourceBytes);
             const splitChunkBuffers = (
                 allowSplitChunkBuffers &&
                 this._importSessionActive &&
@@ -9951,7 +9951,7 @@ null;
         };
         const sourceBytes = this._rawTermBankSourceBytes ?? 0;
         const retainedOnly = sourceBytes < MIN_EXACT_LOOKUP_SOURCE_BYTES;
-        const workerMayOwnChunk = (typeof Worker === 'function' && sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES) || this._importIndexWorkerPromise !== null;
+        const workerMayOwnChunk = this._indexWorkerMayOwnChunk(sourceBytes);
         const isSplitInput = (
             splitRecordFields instanceof Uint8Array &&
             chunk.byteLength === LOOKUP_INDEX_CHUNK_HEADER_BYTES &&
@@ -10195,8 +10195,7 @@ null;
             payload,
             this._importSessionActive && !this._exactLookupRouteAbandoned &&
             (this._rawTermBankSourceBytes ?? 0) >= MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES &&
-            (this._rawTermBankSourceBytes ?? 0) < MIN_INDEX_WORKER_SOURCE_BYTES &&
-            this._importIndexWorkerPromise === null ?
+            !this._indexWorkerMayOwnChunk(this._rawTermBankSourceBytes ?? 0) ?
 producerProof :
 null,
         );
@@ -10481,12 +10480,27 @@ null,
     }
 
     /**
+     * @param {number} sourceBytes
+     * @returns {boolean}
+     */
+    _indexWorkerMayOwnChunk(sourceBytes) {
+        return (typeof Worker === 'function' && sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES) || this._importIndexWorkerPromise !== null;
+    }
+
+    /**
      * @returns {Promise<void>}
      */
     async _retireImportIndexWorker() {
         const promise = this._importIndexWorkerPromise;
         this._importIndexWorkerPromise = null;
-        if (promise !== null) { (await promise)?.dispose(); }
+        if (promise === null) { return; }
+        if (this._lookupIndexWriteMetrics.workerFileCount === 0) {
+            // No files were handed off. An unused prestart need not delay
+            // publication or rollback while waiting for its ready message.
+            void promise.then((worker) => worker?.dispose(), () => {});
+            return;
+        }
+        (await promise)?.dispose();
     }
 
     /**
