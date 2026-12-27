@@ -5479,6 +5479,15 @@ describe('term bank wide sequence parity', () => {
             const read = i % 3 === 0 ? '' : `${String.fromCharCode(97 + (i % 26))}_reading_${String(i).padStart(5, '0')}_padding_read_xyz`;
             rows.push([expr, read, '', '', i % 100, ['g'], 1000 + (i % 50), '']);
         }
+        // The bytes after a short key can match the rest of the next sorted
+        // key. Only bytes inside the shorter key count towards its prefix.
+        const shortStart = rows.length;
+        rows.push(
+            ['x', 'yz', '', '', 0, ['short'], 700, ''],
+            ['xyz', 'xyz12345', '', '', 0, ['prefix'], 701, ''],
+            ['xyz123456', 'xyz12345678901234', '', '', 0, ['suffix'], 702, ''],
+            ['zz', 'zq', '', '', 0, ['slab tail'], 703, ''],
+        );
         const sourceBytes = textEncoder.encode(JSON.stringify(rows));
         /** @type {{bytes: Uint8Array|null, routeFilter: Uint32Array|null}} */
         const captured = {bytes: null, routeFilter: null};
@@ -5516,7 +5525,7 @@ describe('term bank wide sequence parity', () => {
         // 1) Full decode (decodeAllSortedFcBuckets) round-trips every row, prefix, and sequence.
         const full = parsePersistedTermLookupIndex(encoded);
         expect(full.expressionKeys.length).toBe(rows.length);
-        for (const rowIdx of [0, 1, 2, 3, 4, 5, 44, 100, 3500, rows.length - 1]) {
+        for (const rowIdx of [0, 1, 2, 3, 4, 5, 44, 100, 3500, shortStart, shortStart + 1, shortStart + 2, rows.length - 1]) {
             const row = rows[rowIdx];
             const expr = row[0];
             const read = row[1];
@@ -5540,6 +5549,13 @@ describe('term bank wide sequence parity', () => {
             `${tiePrefix12}_015_entry`,
             'read_tie_010',
             'a',
+            'x',
+            'xyz',
+            'xyz12345',
+            'xyz123456',
+            'xyz12345678901234',
+            'zz',
+            'zq',
             'not-present-anywhere',
             '\u0000', // lexicographically before all keys (bucket < 0 path)
         ];
