@@ -115,9 +115,10 @@ function snapshotChunk(chunk) {
  * @param {boolean} [preload]
  * @param {boolean} [singleChunk]
  * @param {number} [version]
+ * @param {boolean} [validateGlossaryTypes]
  * @returns {Promise<{rows: SnapshotRow[], profile: NonNullable<ReturnType<typeof consumeLastTermBankWasmParseProfile>>}>}
  */
-async function parse(banks, experiments = {}, preload = false, singleChunk = true, version = 3) {
+async function parse(banks, experiments = {}, preload = false, singleChunk = true, version = 3, validateGlossaryTypes = false) {
     const preloadedSource = preload ?
 await inflateCompressedTermBankSourcesWasm(banks.map((bank, i) => compressed(bank, i % 2 === 0 ? 8 : 0)), experiments) :
 undefined
@@ -134,6 +135,7 @@ undefined
             emitContentSlab: true,
             emitTokenBinaryContent: true,
             mediaHintFastScan: true,
+            validateGlossaryTypes,
             singleChunk,
             prepareLookupIndexes: false},
     )
@@ -443,6 +445,28 @@ describe('span boundaries and validated glossary witnesses', () => {
         expect(result.rows[0].content).not.toEqual(result.rows.at(-1)?.content)
         expect(result.profile.validatedGlossaryReuseCount).toBeGreaterThan(0)
         expect(result.profile.validatedGlossaryReuseCount).toBeLessThan(6)
+    })
+
+    test.each([null, 42])('preserves validated variant tails across banks with sequence %s', async (sequence) => {
+        const glossary = [{type: 'structured-content', content: 'shared'.repeat(90)}, {type: 'image', path: 'a.png'}]
+        const tail = ['n', 'v1', -37, glossary, sequence, 'tag']
+        const banks = [
+            JSON.stringify([['甲', '', ...tail]]),
+            JSON.stringify([
+                ['長い表記', 'ながい', ...tail],
+                ['短', 'みじかい', ...tail],
+                ['別', '', 'n', 'v1', -38, glossary, sequence, 'tag'],
+                ['異', '', 'n', 'v1', -38, glossary, 43, 'tag'],
+                ['末', '', 'n', 'v1', -38, glossary, 43, 'end'],
+            ]),
+        ]
+        const plain = await parse(banks, {experimentalValidatedGlossaryReuse: false}, true, true, 3, true)
+        const fused = await parse(banks, {}, true, true, 3, true)
+        expect(fused.profile.fusedParseFallbacks).toBe(0)
+        expect(fused.profile.validatedGlossaryReuseCount).toBeGreaterThanOrEqual(2)
+        expect(fused.rows).toEqual(plain.rows)
+        const broken = banks[1].slice(0, -3)
+        await expect(parse([banks[0], broken], {}, true, true, 3, true)).rejects.toThrow()
     })
 
     test('active glossary reuse does not collapse rule or tag differences', async () => {
