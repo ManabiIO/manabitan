@@ -741,30 +741,32 @@ async function initialize(data) {
         initialization = initializeTermBankWasmParser();
         const optionalZstdInit = ensureZstdInitialized(data.zstdModule, data.zstdDictionary, false);
         await Promise.all([initialization, optionalZstdInit]);
-        try {
-            // Exercise the same fused, multi-bank route as an import. A
-            // single bank here would compile the fallback parser instead.
-            const rows = Array.from({length: 512}, (_, i) =>
-                `["語${i}","ご${i}","n","",0,[{"type": "structured-content", "content": [{"tag": "li", "content": "word ${i}"}]}],${i},""]`,
-            );
-            const bank = new TextEncoder().encode(`[${rows.join(',')}]`);
-            await parseTermBankWithWasmColumnChunks([bank, bank], 3, () => {}, rows.length * 2, {
-                emitContentSlab: true,
-                emitTokenBinaryContent: true,
-                validateGlossaryTypes: true,
-                prepareLookupIndexes: true,
-                singleChunk: true,
-                minimalDecode: true,
-                skipTagRuleDecode: true,
-                lazyGlossaryDecode: true,
-                ...(zstdReady ? {compressLookupKeys: compressTermContentZstd} : {}),
-            });
-            if (zstdReady) {
-                compressTermContentZstd(bank, null, 1);
-                compressTermContentZstd(bank, null, 3);
+        if (data.prewarm === true) {
+            try {
+                // Exercise the same fused, multi-bank route as an import. A
+                // single bank here would compile the fallback parser instead.
+                const rows = Array.from({length: 512}, (_, i) =>
+                    `["語${i}","ご${i}","n","",0,[{"type": "structured-content", "content": [{"tag": "li", "content": "word ${i}"}]}],${i},""]`,
+                );
+                const bank = new TextEncoder().encode(`[${rows.join(',')}]`);
+                await parseTermBankWithWasmColumnChunks([bank, bank], 3, () => {}, rows.length * 2, {
+                    emitContentSlab: true,
+                    emitTokenBinaryContent: true,
+                    validateGlossaryTypes: true,
+                    prepareLookupIndexes: true,
+                    singleChunk: true,
+                    minimalDecode: true,
+                    skipTagRuleDecode: true,
+                    lazyGlossaryDecode: true,
+                    ...(zstdReady ? {compressLookupKeys: compressTermContentZstd} : {}),
+                });
+                if (zstdReady) {
+                    compressTermContentZstd(bank, null, 1);
+                    compressTermContentZstd(bank, null, 3);
+                }
+            } catch (_) {
+                // Best-effort warmup; real imports report errors normally.
             }
-        } catch (_) {
-            // Best-effort warmup; real imports report errors normally.
         }
         self.postMessage({type: 'ready'});
     } catch (error) {

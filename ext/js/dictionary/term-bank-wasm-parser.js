@@ -4124,7 +4124,7 @@ class ParallelTermBankParserPool {
             const abortController = new AbortController();
             this._workerCreationAbortController = abortController;
             this._workerCount = workerCount;
-            this._workersPromise = createParallelParserWorkers(abortController, workerCount);
+            this._workersPromise = createParallelParserWorkers(abortController, workerCount, expectedDisposalGeneration !== null);
         }
         const promise = this._workersPromise;
         const abortController = this._workerCreationAbortController;
@@ -5412,9 +5412,10 @@ function canUseParallelParserForSourceSize(totalBytes) {
 /**
  * @param {AbortController} abortController
  * @param {number} workerCount
+ * @param {boolean} prewarm
  * @returns {Promise<{workers: Worker[]}>}
  */
-async function createParallelParserWorkers(abortController, workerCount) {
+async function createParallelParserWorkers(abortController, workerCount, prewarm) {
     const {signal} = abortController;
     const module = await waitForParallelParserModule(signal);
     if (signal.aborted) { throw createParallelParserCancellationError(); }
@@ -5429,7 +5430,8 @@ async function createParallelParserWorkers(abortController, workerCount) {
                 {type: 'module', name: `manabitan-term-bank-parser-${i + 1}`},
             );
             workers.push(worker);
-            ready.push(waitForParallelParserWorkerReady(worker, module, signal));
+            // All instances share compiled WASM code. Exercise it only once per idle pool.
+            ready.push(waitForParallelParserWorkerReady(worker, module, signal, prewarm && i === 0));
         }
         await Promise.all(ready);
         return {workers};
@@ -5472,9 +5474,10 @@ function waitForParallelParserModule(signal) {
  * @param {Worker} worker
  * @param {WebAssembly.Module} module
  * @param {AbortSignal} signal
+ * @param {boolean} prewarm
  * @returns {Promise<void>}
  */
-function waitForParallelParserWorkerReady(worker, module, signal) {
+function waitForParallelParserWorkerReady(worker, module, signal, prewarm) {
     return new Promise((resolve, reject) => {
         const timeoutId = setTimeout(() => {
             cleanup();
@@ -5523,9 +5526,9 @@ function waitForParallelParserWorkerReady(worker, module, signal) {
             const zstdAssets = getCompiledTermContentZstdAssets();
             if (zstdAssets !== null) {
                 zstdAssetsSentToWorkers.add(worker);
-                worker.postMessage({type: 'initialize', module, zstdModule: zstdAssets.module, zstdDictionary: zstdAssets.dictionary});
+                worker.postMessage({type: 'initialize', module, prewarm, zstdModule: zstdAssets.module, zstdDictionary: zstdAssets.dictionary});
             } else {
-                worker.postMessage({type: 'initialize', module});
+                worker.postMessage({type: 'initialize', module, prewarm});
             }
         } catch (error) {
             cleanup();
