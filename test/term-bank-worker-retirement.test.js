@@ -188,8 +188,6 @@ describe('final import source worker retirement', () => {
             await sinkRelease.promise;
         });
         try {
-            await vi.waitFor(() => expect(jobs).toHaveLength(3));
-            complete(jobFor(2));
             await vi.waitFor(() => expect(jobs).toHaveLength(4));
             const firstRetired = jobFor(4).worker;
             const stalePrewarm = prewarmParallelTermBankParser();
@@ -197,22 +195,25 @@ describe('final import source worker retirement', () => {
             await firstRetired.retired.promise;
             expect(await stalePrewarm).toBe(false);
             expect(jobFor(1).worker.terminateCount).toBe(0);
+            expect(jobFor(2).worker.terminateCount).toBe(0);
             expect(jobFor(3).worker.terminateCount).toBe(0);
+            complete(jobFor(2));
+            await jobFor(2).worker.retired.promise;
             complete(jobFor(3));
             await jobFor(3).worker.retired.promise;
             expect(jobFor(1).worker.terminateCount).toBe(0);
             complete(jobFor(1));
             await sinkEntered.promise;
-            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1]);
-            expect(workers).toHaveLength(3);
+            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1, 1]);
+            expect(workers).toHaveLength(4);
             sinkRelease.resolve();
             expect(await pending).toBe(true);
-            expect(consumeLastTermBankWasmParseProfile()?.parallelRetiredWorkerCount).toBe(3);
+            expect(consumeLastTermBankWasmParseProfile()?.parallelRetiredWorkerCount).toBe(4);
             expect(content).toEqual([[1, 17, 29], [2, 17, 29], [3, 17, 29], [4, 17, 29]]);
-            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1]);
+            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1, 1]);
             expect(await prewarmParallelTermBankParser()).toBe(true);
-            expect(workers).toHaveLength(6);
-            expect(workers.slice(3).every((worker) => worker.terminateCount === 0)).toBe(true);
+            expect(workers).toHaveLength(8);
+            expect(workers.slice(4).every((worker) => worker.terminateCount === 0)).toBe(true);
         } finally {
             finishJobs();
             sinkRelease.resolve();
@@ -246,7 +247,8 @@ describe('final import source worker retirement', () => {
         try {
             await firstEntered.promise;
             await vi.waitFor(() => expect(jobs).toHaveLength(4));
-            expect(workers.every((worker) => worker.terminateCount === 0)).toBe(true);
+            // Only job 4 still holds an unreleased borrowed lease; job 1 already called releaseBorrowedContent().
+            expect(jobFor(4).worker.terminateCount).toBe(0);
             firstRelease.resolve();
             await finalEntered.promise;
             const finalWorker = jobFor(4).worker;
@@ -254,11 +256,11 @@ describe('final import source worker retirement', () => {
             await Promise.all(workers.filter((worker) => worker !== finalWorker).map((worker) => worker.retired.promise));
             allowFinalConsume.resolve();
             await finalWorker.retired.promise;
-            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1]);
+            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1, 1]);
             expect(await prewarmParallelTermBankParser()).toBe(false);
             finalRelease.resolve();
             expect(await pending).toBe(true);
-            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1]);
+            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1, 1]);
         } finally {
             firstRelease.resolve();
             allowFinalConsume.resolve();
@@ -292,8 +294,8 @@ describe('final import source worker retirement', () => {
             await rejected;
             expect(workers.every((worker) => worker.terminateCount > 0)).toBe(true);
             expect(await prewarmParallelTermBankParser()).toBe(true);
-            expect(workers).toHaveLength(6);
-            expect(workers.slice(3).every((worker) => worker.terminateCount === 0)).toBe(true);
+            expect(workers).toHaveLength(8);
+            expect(workers.slice(4).every((worker) => worker.terminateCount === 0)).toBe(true);
         } finally {
             release.resolve();
             finishJobs();
@@ -319,10 +321,10 @@ describe('final import source worker retirement', () => {
             const rejected = expect(pending).rejects.toMatchObject({name: 'AbortError'});
             release.resolve();
             await rejected;
-            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1]);
+            expect(workers.map((worker) => worker.terminateCount)).toEqual([1, 1, 1, 1]);
             expect(await parse(sourcePlan())).toBe(true);
-            expect(workers).toHaveLength(6);
-            expect(workers.slice(3).every((worker) => worker.terminateCount === 0)).toBe(true);
+            expect(workers).toHaveLength(8);
+            expect(workers.slice(4).every((worker) => worker.terminateCount === 0)).toBe(true);
         } finally {
             release.resolve();
             finishJobs();
@@ -336,14 +338,14 @@ describe('final import source worker retirement', () => {
         expect(consumeLastTermBankWasmParseProfile()?.parallelRetiredWorkerCount).toBe(0);
         expect(await parse(sourcePlan())).toBe(true);
         expect(await prewarmParallelTermBankParser()).toBe(true);
-        expect(workers).toHaveLength(3);
+        expect(workers).toHaveLength(4);
         expect(workers.every((worker) => worker.terminateCount === 0)).toBe(true);
         registerFinalParallelTermBankSourceRun(plan, plan.files, 0);
         expect(await parse(plan)).toBe(true);
         expect(workers.every((worker) => worker.terminateCount === 1)).toBe(true);
         expect(await parse(plan)).toBe(true);
-        expect(workers).toHaveLength(6);
-        expect(workers.slice(3).every((worker) => worker.terminateCount === 0)).toBe(true);
+        expect(workers).toHaveLength(8);
+        expect(workers.slice(4).every((worker) => worker.terminateCount === 0)).toBe(true);
     });
 
     test.each(['partial tail', 'different files', 'copied loaders', 'changed loader', 'copied sizes', 'changed size'])('declines an unproven %s source plan', async (mode) => {
@@ -360,7 +362,7 @@ describe('final import source worker retirement', () => {
         if (mode === 'copied sizes') { plan.estimatedByteLengths = [...plan.estimatedByteLengths]; }
         if (mode === 'changed size') { ++plan.estimatedByteLengths[0]; }
         expect(await parse(plan)).toBe(true);
-        expect(workers).toHaveLength(3);
+        expect(workers).toHaveLength(4);
         expect(workers.every((worker) => worker.terminateCount === 0)).toBe(true);
     });
 
@@ -382,12 +384,12 @@ describe('final import source worker retirement', () => {
         const options = {emitContentSlab: true, precompressTermContentBlocks: true};
         expect(prestartParallelTermBankCompressedLazy(loaders, sizes, 3, options, () => false, false)).toBe(true);
         try {
-            // 3 workers * 2 double-buffered lead groups = 6; stays capped below full lead (9) before sink attaches.
-            await vi.waitFor(() => expect(jobs).toHaveLength(6));
+            // 4 workers * 2 double-buffered lead groups = 8; stays capped below full lead (12) before sink attaches.
+            await vi.waitFor(() => expect(jobs).toHaveLength(8));
             await vi.waitFor(() => expect(jobs.every((job) => job.completed)).toBe(true));
             await new Promise((resolve) => { setTimeout(resolve, 10); });
-            expect(activated).toBe(6);
-            expect(jobs).toHaveLength(6);
+            expect(activated).toBe(8);
+            expect(jobs).toHaveLength(8);
 
             let received = 0;
             expect(await parseTermBankWithWasmColumnChunksParallelCompressedLazy(
@@ -439,7 +441,7 @@ function importDatabase() {
     };
 }
 
-test.each([{count: 4, memory: 8, expected: [3]}, {count: 84, memory: 4, expected: [0, 2]}])(
+test.each([{count: 4, memory: 8, expected: [4]}, {count: 84, memory: 4, expected: [0, 2]}])(
     'the actual importer authorizes only its final source plan ($count files, $memory GiB)',
     async ({count, memory, expected}) => {
         vi.stubGlobal('navigator', {hardwareConcurrency: 4, deviceMemory: memory});

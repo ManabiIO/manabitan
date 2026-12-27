@@ -96,11 +96,11 @@ describe('MBC5 columnar glossary backrefs and split meta planes', () => {
     test('deduplicates repeated glossaries via 0x07 backrefs including delta >= 128', () => {
         const entries = [];
         for (let i = 0; i < 300; ++i) {
-            const gloss = i === 290 ? '["repeated glossary entry payload #0"]' : `["unique glossary entry payload #${i}"]`;
+            const gloss = i === 290 ? '["repeated glossary entry payload with extra padding bytes #0"]' : `["unique glossary entry payload with extra padding bytes #${i}"]`;
             entries.push(makeMbr6('v5', `def${i % 4}`, `term${i % 3}`, gloss));
         }
         // Entry 291 repeats entry 0 (delta = 291, 2-byte LEB128!).
-        entries.push(makeMbr6('v1', 'defX', 'termY', '["unique glossary entry payload #0"]'));
+        entries.push(makeMbr6('v1', 'defX', 'termY', '["unique glossary entry payload with extra padding bytes #0"]'));
 
         const {packed, blocks} = packEntries(entries);
         const dv = new DataView(blocks[0].buffer, blocks[0].byteOffset, 24);
@@ -136,7 +136,7 @@ describe('MBC5 columnar glossary backrefs and split meta planes', () => {
             const rules = `r${i % 4}`;
             const defTags = `def-tag-${i % 32}`;
             const termTags = i % 3 === 0 ? '' : `ichi news${i % 10}k`;
-            const gloss = i % 5 === 0 ? `["shared-gloss-bucket-${i % 15}"]` : `["unique-gloss-${i}"]`;
+            const gloss = i % 5 === 0 ? `["shared-gloss-bucket-with-forty-eight-plus-bytes-${i % 15}"]` : `["unique-gloss-${i}"]`;
             entries.push(makeMbr6(rules, defTags, termTags, gloss));
         }
         const {packed, blocks} = packEntries(entries);

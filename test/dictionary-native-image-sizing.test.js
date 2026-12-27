@@ -59,11 +59,14 @@ async function importNativeGlossary(glossary) {
             }
             const row = await database._deserializeTermRow(storedRow)
             result = row.glossary
-            // A cached sibling must see the same normalized content, including
-            // the serialized cache form used for lazy glossary hydration.
+            // A cached sibling must see the same normalized content; eager
+            // glossaryJson re-serialization is omitted only when normalized.
             expect((await database._deserializeTermRow({...storedRow, id: 2})).glossary).toEqual(result)
             const cached = database._getCachedTermEntryContent(`span:${span.offset}:${span.length}:${chunk.uniformContentDictName}`)
-            expect(JSON.parse(cached?.glossaryJson ?? 'null')).toEqual(result)
+            expect(cached?.glossary).toEqual(result)
+            if (typeof cached?.glossaryJson === 'string') {
+                expect(JSON.parse(cached.glossaryJson)).toEqual(result)
+            }
         },
         source,
     )
