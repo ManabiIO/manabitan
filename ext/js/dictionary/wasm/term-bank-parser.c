@@ -11719,6 +11719,37 @@ static void term_lookup_sort_packed_range(
     }
 }
 
+/*
+ * The initial packed keys are already in ascending ID order. Six stable
+ * byte passes sort the 48-bit prefix and preserve the low 16-bit ID tie
+ * break. Even pass count puts the result back in packed. Equal prefixes
+ * still need the full string comparison in term_lookup_sort_packed_range.
+ */
+static void term_lookup_sort_prefixes(uint64_t* packed, uint64_t* scratch, uint32_t key_count) {
+    uint32_t positions[6][256] = {{0}};
+    for (uint32_t i = 0u; i < key_count; ++i) {
+        const uint64_t v = packed[i];
+        for (uint32_t pass = 0u; pass < 6u; ++pass) {
+            ++positions[pass][(v >> (16u + 8u * pass)) & 255u];
+        }
+    }
+    for (uint32_t pass = 0u; pass < 6u; ++pass) {
+        uint32_t pos = 0u;
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint32_t count = positions[pass][b];
+            positions[pass][b] = pos;
+            pos += count;
+        }
+        const uint64_t* src = (pass & 1u) ? scratch : packed;
+        uint64_t* dst = (pass & 1u) ? packed : scratch;
+        const uint32_t shift = 16u + 8u * pass;
+        for (uint32_t i = 0u; i < key_count; ++i) {
+            const uint64_t v = src[i];
+            dst[positions[pass][(v >> shift) & 255u]++] = v;
+        }
+    }
+}
+
 static void term_lookup_sort_keys(
     uint16_t* order,
     uint64_t* packed,
@@ -11739,7 +11770,11 @@ static void term_lookup_sort_keys(
         packed[k] = pk;
         diff_or |= pk ^ first_p;
     }
-    const uint64_t pdiff = diff_or >> 16u;
+    uint64_t pdiff = diff_or >> 16u;
+    if (pdiff != 0ull && key_count >= 4096u && scratch_cap >= key_count) {
+        term_lookup_sort_prefixes(packed, scratch, key_count);
+        pdiff = 0ull;
+    }
     const uint32_t start_shift = pdiff == 0ull ? 56u : (56u - ((((uint32_t)__builtin_clzll(pdiff) - 16u) >> 3u) * 8u));
     term_lookup_sort_packed_range(packed, order, 0u, key_count, 0u, start_shift, pdiff, strings, strings_length, string_offsets, string_lengths, scratch, scratch_cap);
 }
@@ -11949,14 +11984,17 @@ int32_t prepare_sorted_fc_term_lookup_keys(
         uint32_t diff = 0u;
         if (i > 0u) {
             const uint32_t min_len = prev_len < cur_len ? prev_len : cur_len;
-            while (diff + 8u <= min_len) {
-                uint64_t a_word;
-                uint64_t b_word;
-                __builtin_memcpy(&a_word, prev_ptr + diff, 8u);
-                __builtin_memcpy(&b_word, cur_ptr + diff, 8u);
-                const uint64_t x = a_word ^ b_word;
-                if (x != 0ull) {
-                    diff += (uint32_t)(__builtin_ctzll(x) >> 3u);
+            // Adjacent keys share one validated slab. Read full words within
+            // that slab and cap the match at the end of the shorter key.
+            const uint8_t* const last_word = strings + strings_length - 8u;
+            while (prev_ptr + diff <= last_word && cur_ptr + diff <= last_word) {
+                uint64_t a, b;
+                __builtin_memcpy(&a, prev_ptr + diff, 8u);
+                __builtin_memcpy(&b, cur_ptr + diff, 8u);
+                const uint64_t x = a ^ b;
+                if (x != 0ull || diff + 8u >= min_len) {
+                    diff += x == 0ull ? 8u : (uint32_t)(__builtin_ctzll(x) >> 3u);
+                    if (diff > min_len) { diff = min_len; }
                     break;
                 }
                 diff += 8u;
@@ -12003,10 +12041,15 @@ int32_t prepare_sorted_fc_term_lookup_keys(
             rem >>= 7u;
         }
         fc_out[fc_pos++] = (uint8_t)rem;
-        if (suffix_len > 0u) {
-            copy_term_span(fc_out + fc_pos, cur_ptr + shared, suffix_len);
-            fc_pos += suffix_len;
+        // Only the logical suffix advances the cursor. The next entry
+        // overwrites any extra bytes in the bounded output scratch.
+        const uint8_t* const suffix = cur_ptr + shared;
+        if (suffix_len <= 8u && suffix <= strings + strings_length - 8u && fc_capacity - fc_pos >= 8u) {
+            __builtin_memcpy(fc_out + fc_pos, suffix, 8u);
+        } else {
+            copy_term_span(fc_out + fc_pos, suffix, suffix_len);
         }
+        fc_pos += suffix_len;
         cur_bucket_fc_bytes += entry_bytes;
         prev_ptr = cur_ptr;
         prev_len = cur_len;
