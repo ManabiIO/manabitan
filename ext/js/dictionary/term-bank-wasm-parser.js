@@ -148,7 +148,7 @@ function isKnownImageExtensionFast(path) {
     return false;
 }
 const CRC_REUSE_MIN_SOURCE_BYTES = 4 * 1024 * 1024;
-const CRC_REUSE_MIN_COMPRESSION_RATIO = 32;
+const CRC_REUSE_MIN_COMPRESSION_RATIO = 10;
 const U32_NULL = 0xffffffff;
 const MAX_META_ROW_CAPACITY = Math.floor(0xffffffff / (META_U32_FIELDS * 4));
 const EMPTY_UINT8_ARRAY = new Uint8Array(0);
@@ -206,12 +206,13 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * onWorkersDraining?: () => void,
  * directBlobSource?: import('./term-bank-source-pipeline.js').DirectTermBankBlobSource|null,
  * forbidBorrowedMemory?: boolean,
+ * borrowWasmUniqueRowIndexes?: boolean,
  * deduplicateProjectedMedia?: boolean,
  * }} TermBankColumnParserOptions
  */
 /** @typedef {{stringLengths: Uint16Array, stringOffsets: Uint32Array, stringHashes: Uint32Array, stringsBuffer: Uint8Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array, readingEqualsExpressionList: Uint8Array, scoreList: Int32Array, sequenceList: Int32Array}} FusedTermStringPlan */
 /** @typedef {{experiments?: ReturnType<typeof snapshotTermBankExperiments>, fusedParseAttempts?: number, fusedParseFallbacks?: number, discardedFusedParseMs?: number, discardedFusedRows?: number, bankSpanCount?: number, escapedKeyDecodeCount?: number, validatedGlossaryReuseCount?: number, globalExactContentReuseCount?: number, fastGlossaryNormalizationCount?: number, fastGlossaryNormalizationFallbackCount?: number, fusedSingleBankGroups?: number, maxWasmHeapBytes?: number, compactContentMetadataGroups?: number, compactContentMetadataBytesAvoided?: number, mediaHintRowsSkipped?: number}} TermBankExperimentProfile */
-/** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, mediaHintPresent?: boolean, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
+/** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueRowIndexesPtr?: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, mediaHintPresent?: boolean, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
 const wasmCache = new RetryablePromiseCache();
 const wasmModuleCache = new RetryablePromiseCache();
 /** @type {WebAssembly.Module|null} */
@@ -1156,6 +1157,7 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
             allocateWasmBuffer(wasm, bankSpanCount * 12, 'source bank CRC results') :
             0;
         const contentUniqueIndexesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
+        const contentUniqueRowIndexesPtr = wasm.wasm_alloc(fusedMetaCapacity * 4);
         const contentUniqueCountPtr = wasm.wasm_alloc(4);
         const contentUniqueSignaturesPtr = wasm.wasm_alloc(fusedMetaCapacity * CONTENT_SIGNATURE_U32_FIELDS * 4);
         const rowCountPtr = wasm.wasm_alloc(4);
@@ -1204,7 +1206,7 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
         if (
             outPtr === 0 || contentMetaPtr === 0 || contentHashTablePtr === 0 ||
             (experiments.experimentalGlobalExactContentReuse && (rawContentHashTablePtr === 0 || rawContentHashesPtr === 0)) ||
-            contentUniqueIndexesPtr === 0 || contentUniqueCountPtr === 0 || contentUniqueSignaturesPtr === 0 ||
+            contentUniqueIndexesPtr === 0 || contentUniqueRowIndexesPtr === 0 || contentUniqueCountPtr === 0 || contentUniqueSignaturesPtr === 0 ||
             rowCountPtr === 0 || stringsPtr === 0 || stringLengthsPtr === 0 ||
             stringOffsetsPtr === 0 || stringHashesPtr === 0 || expressionIndexesPtr === 0 ||
             readingIndexesPtr === 0 || stringHashTablePtr === 0 || stringUniqueCountPtr === 0 ||
@@ -1226,6 +1228,8 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
         // Older WASM ignores the optional output argument. Only an explicit
         // native absence result can suppress JavaScript media-hint projection.
         new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0] = 1;
+        // Sentinel detects legacy WASM builds that omit the optional arg 42.
+        new Uint32Array(wasm.memory.buffer, contentUniqueRowIndexesPtr, 1)[0] = 0xffffffff;
         tStart = Date.now();
         const encodedContentBytes = wasm.parse_and_encode_term_bank_token_binary_dedup(
             jsonPtr,
@@ -1269,6 +1273,7 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
             mediaHintPresentPtr,
             sourceCrcResultsPtr,
             preloadedSource?.crcSignaturesPtr ?? 0,
+            contentUniqueRowIndexesPtr,
         );
         // These parser-owned bytes and columns have no writer, callback, or
         // await between the native producer and its one-shot receipt consumer.
@@ -1337,6 +1342,10 @@ Array.from({length: bankSpanCount}, (_, i) => owned.subarray(spans[i * 2], spans
         }
         const rowCount = new Uint32Array(wasm.memory.buffer, rowCountPtr, 1)[0];
         const contentUniqueCount = new Uint32Array(wasm.memory.buffer, contentUniqueCountPtr, 1)[0];
+        const hasNativeUniqueRowIndexes = (
+            contentUniqueCount > 0 &&
+            new Uint32Array(wasm.memory.buffer, contentUniqueRowIndexesPtr, 1)[0] === 0
+        );
         const stringUniqueCount = new Uint32Array(wasm.memory.buffer, stringUniqueCountPtr, 1)[0];
         const stringBytesCount = new Uint32Array(wasm.memory.buffer, stringBytesCountPtr, 1)[0];
         const recentContentDedupHitCount = new Uint32Array(wasm.memory.buffer, recentContentHitsPtr, 1)[0];
@@ -1359,6 +1368,7 @@ Array.from({length: bankSpanCount}, (_, i) => owned.subarray(spans[i * 2], spans
 void 0,
             contentMetasPtr: contentMetaPtr,
             contentUniqueIndexesPtr,
+            contentUniqueRowIndexesPtr: hasNativeUniqueRowIndexes ? contentUniqueRowIndexesPtr : 0,
             contentUniqueSignatures: skipUniqueSignatures ?
                 void 0 :
                 new Uint32Array(new Uint32Array(
@@ -3203,11 +3213,22 @@ null :
     const fusedMedia = hasContentDedupPlan && projectMediaHintsOnly && mediaHintFastScan && mediaHintPresent && normalizedChunkSize >= rowCount ?
         {metas, rows: []} :
         null;
+    const contentUniqueRowIndexesPtr = parsed.contentUniqueRowIndexesPtr ?? 0;
+    const uniqueRowIndexes = (
+        hasContentDedupPlan &&
+        fusedMedia === null &&
+        parsed.wasm !== null &&
+        contentUniqueRowIndexesPtr !== 0
+    ) ?
+        (options.borrowWasmUniqueRowIndexes === true ?
+            new Uint32Array(parsed.wasm.memory.buffer, contentUniqueRowIndexesPtr, contentUniqueCount) :
+            new Uint32Array(new Uint32Array(parsed.wasm.memory.buffer, contentUniqueRowIndexesPtr, contentUniqueCount))) :
+        (hasContentDedupPlan ? buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount, fusedMedia) : EMPTY_UINT32_ARRAY);
     const contentDedupPlan = hasContentDedupPlan ?
         {
             uniqueCount: contentUniqueCount,
             sourceRowCount: rowCount,
-            uniqueRowIndexes: buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount, fusedMedia),
+            uniqueRowIndexes,
             uniqueSignatures: parsed.contentUniqueSignatures,
             // Queued parser results need no storage-resolution scratch. The
             // ordered sink allocates all three columns together on admission.
@@ -6594,8 +6615,27 @@ function copyColumnChunk(chunk, shareContentBytes, projectImagePaths, prepareLoo
             new Float64Array(chunk.scoreList) :
             new Int32Array(chunk.scoreList);
     }
+    const rawDedupPlan = /** @type {unknown} */ (chunk.contentDedupPlan);
+    let copiedDedupPlan = rawDedupPlan;
+    if (typeof rawDedupPlan === 'object' && rawDedupPlan !== null) {
+        const rawUniqueRowIndexes = /** @type {unknown} */ (Reflect.get(rawDedupPlan, 'uniqueRowIndexes'));
+        if (
+            rawUniqueRowIndexes instanceof Uint32Array &&
+            (
+                !(rawUniqueRowIndexes.buffer instanceof ArrayBuffer) ||
+                Reflect.get(rawUniqueRowIndexes.buffer, 'resizable') === true ||
+                rawUniqueRowIndexes.buffer === plan.stringsBuffer.buffer ||
+                rawUniqueRowIndexes.buffer === chunk.contentUniqueIndexList?.buffer ||
+                rawUniqueRowIndexes.byteOffset !== 0 ||
+                rawUniqueRowIndexes.byteLength !== rawUniqueRowIndexes.buffer.byteLength
+            )
+        ) {
+            copiedDedupPlan = {...rawDedupPlan, uniqueRowIndexes: new Uint32Array(rawUniqueRowIndexes)};
+        }
+    }
     return {
         ...chunk,
+        contentDedupPlan: /** @type {TermBankColumnChunk['contentDedupPlan']} */ (copiedDedupPlan),
         expressionBytesList: chunk.expressionBytesList.map((bytes) => new Uint8Array(bytes)),
         readingBytesList: chunk.readingBytesList.map((bytes) => new Uint8Array(bytes)),
         readingEqualsExpressionList: omitUnusedRowColumns ? EMPTY_UINT8_ARRAY : new Uint8Array(chunk.readingEqualsExpressionList),

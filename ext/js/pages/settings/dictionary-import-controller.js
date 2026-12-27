@@ -3086,6 +3086,7 @@ export class DictionaryImportController {
         });
 
         const workerImportStartTime = safePerformance.now();
+        const prefetchedOptionsState = this._startPrefetchOptionsFull(deferredFinalizations, importDetails);
         const detailsAttempt = {
             ...importDetails,
             ...(useImportSession ? {useImportSession: true, finalizeImportSession} : {}),
@@ -3114,6 +3115,7 @@ export class DictionaryImportController {
             localPhaseTimings,
             deferredFinalizations,
             onDatabaseUpdatedTriggered,
+            prefetchedOptionsState,
         });
     }
 
@@ -3157,6 +3159,7 @@ export class DictionaryImportController {
         });
 
         const workerImportStartTime = safePerformance.now();
+        const prefetchedOptionsState = this._startPrefetchOptionsFull(deferredFinalizations, importDetails);
         const detailsAttempt = {
             ...importDetails,
             ...(useImportSession ? {useImportSession: true, finalizeImportSession} : {}),
@@ -3185,6 +3188,7 @@ export class DictionaryImportController {
             localPhaseTimings,
             deferredFinalizations,
             onDatabaseUpdatedTriggered,
+            prefetchedOptionsState,
         });
     }
 
@@ -3217,6 +3221,7 @@ export class DictionaryImportController {
             finalizeImportSession,
         });
         const workerImportStartTime = safePerformance.now();
+        const prefetchedOptionsState = this._startPrefetchOptionsFull(deferredFinalizations, importDetails);
         const detailsAttempt = {
             ...importDetails,
             ...(useImportSession ? {useImportSession: true, finalizeImportSession} : {}),
@@ -3242,6 +3247,7 @@ export class DictionaryImportController {
             localPhaseTimings,
             deferredFinalizations,
             onDatabaseUpdatedTriggered,
+            prefetchedOptionsState,
         });
     }
 
@@ -3263,6 +3269,7 @@ export class DictionaryImportController {
      *   notifyDatabaseUpdated?: boolean|null,
      *   showErrors?: boolean,
      *   onDatabaseUpdatedTriggered?: (() => void)|null,
+     *   prefetchedOptionsState?: {optionsRevision: number, localModifyRevision: number, profileIndexChangeGeneration: number, profileId: string|null, promise: Promise<import('settings').Options|null>}|null,
      * }} context
      * @returns {Promise<{errors: Error[], importedTitle: string|null}>}
      */
@@ -3283,6 +3290,7 @@ export class DictionaryImportController {
         notifyDatabaseUpdated = null,
         showErrors = true,
         onDatabaseUpdatedTriggered = null,
+        prefetchedOptionsState = null,
     }) {
         const recordLocalPhase = this._recordImportLocalPhase.bind(this, dictionaryTitle, localPhaseTimings);
         /**
@@ -3429,7 +3437,26 @@ export class DictionaryImportController {
             sourceDictionaryTitle !== replacementDictionaryTitle
         );
         const addSettingsStartTime = safePerformance.now();
-        const errors2 = shouldAddDictionarySettings ? await this._addDictionarySettings(result, profilesDictionarySettings) : [];
+        let prefetchedOptionsFull = null;
+        if (shouldAddDictionarySettings && replacementDictionaryTitle === null && prefetchedOptionsState !== null) {
+            const isPrefetchStateCurrent = () => (
+                (this._settingsController?.optionsRevision ?? 0) === prefetchedOptionsState.optionsRevision &&
+                (this._settingsController?.localModifyRevision ?? 0) === prefetchedOptionsState.localModifyRevision &&
+                (this._settingsController?.profileIndexChangeGeneration ?? 0) === prefetchedOptionsState.profileIndexChangeGeneration &&
+                (this._settingsController?.getOptionsContext?.()?.profileId ?? null) === prefetchedOptionsState.profileId
+            );
+            if (isPrefetchStateCurrent()) {
+                const candidate = await prefetchedOptionsState.promise;
+                if (candidate && isPrefetchStateCurrent()) {
+                    prefetchedOptionsFull = candidate;
+                }
+            }
+        }
+        const errors2 = shouldAddDictionarySettings ?
+            (prefetchedOptionsFull !== null ?
+                await this._addDictionarySettings(result, profilesDictionarySettings, prefetchedOptionsFull) :
+                await this._addDictionarySettings(result, profilesDictionarySettings)) :
+            [];
         const addSettingsEndTime = safePerformance.now();
         log.log(`[ImportTiming] [${dictionaryTitle}] add dictionary settings ${formatDurationMs(addSettingsEndTime - addSettingsStartTime)}`);
         recordLocalPhase('add-dictionary-settings', addSettingsStartTime, addSettingsEndTime, {
@@ -3691,11 +3718,40 @@ export class DictionaryImportController {
     }
 
     /**
+     * Prefetches optionsFull in parallel with worker import for single-file
+     * non-replacement imports. Invalidated if settings/profile state changes.
+     * @param {DeferredDictionaryFinalization[]|null} deferredFinalizations
+     * @param {import('dictionary-importer').ImportDetails} importDetails
+     * @returns {{optionsRevision: number, localModifyRevision: number, profileIndexChangeGeneration: number, profileId: string|null, promise: Promise<import('settings').Options|null>}|null}
+     */
+    _startPrefetchOptionsFull(deferredFinalizations, importDetails) {
+        if (
+            // A write dispatched before this snapshot may still be pending.
+            // Same-tab completion does not send us an options update.
+            this._settingsController?.hasPendingSettingsWrites === true ||
+            deferredFinalizations !== null ||
+            Boolean(importDetails?.replacementDictionaryTitle) ||
+            typeof this._settingsController?.getOptionsFull !== 'function'
+        ) {
+            return null;
+        }
+        const settingsController = this._settingsController;
+        return {
+            optionsRevision: settingsController.optionsRevision ?? 0,
+            localModifyRevision: settingsController.localModifyRevision ?? 0,
+            profileIndexChangeGeneration: settingsController.profileIndexChangeGeneration ?? 0,
+            profileId: settingsController.getOptionsContext?.()?.profileId ?? null,
+            promise: Promise.resolve().then(() => settingsController.getOptionsFull()).catch(() => null),
+        };
+    }
+
+    /**
      * @param {import('dictionary-importer').Summary} summary
      * @param {import('settings-controller').ProfilesDictionarySettings} profilesDictionarySettings
+     * @param {import('settings').Options|null} [prefetchedOptionsFull=null]
      * @returns {Promise<Error[]>}
      */
-    async _addDictionarySettings(summary, profilesDictionarySettings) {
+    async _addDictionarySettings(summary, profilesDictionarySettings, prefetchedOptionsFull = null) {
         const {title, sequenced, styles} = summary;
         const sourceTitle = (
             typeof summary.sourceTitle === 'string' &&
@@ -3732,14 +3788,16 @@ export class DictionaryImportController {
             }
         };
         const selectorSourceTitle = replacedTitle ?? sourceTitle;
-        let optionsFull;
+        let optionsFull = prefetchedOptionsFull ?? void 0;
         // Workaround Firefox bug sometimes causing getOptionsFull to fail
-        for (let i = 0, success = false; (i < 10) && (success === false); i++) {
-            try {
-                optionsFull = await this._settingsController.getOptionsFull();
-                success = true;
-            } catch (error) {
-                log.error(error);
+        if (!optionsFull) {
+            for (let i = 0, success = false; (i < 10) && (success === false); i++) {
+                try {
+                    optionsFull = await this._settingsController.getOptionsFull();
+                    success = true;
+                } catch (error) {
+                    log.error(error);
+                }
             }
         }
         if (!optionsFull) {

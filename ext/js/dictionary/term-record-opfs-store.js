@@ -6614,12 +6614,18 @@ EMPTY_BYTES;
                         const chunkDecodedCacheKey = sortedFcDecodedCache !== null ?
                             `${state.fileName}:${chunk.start}:${chunk.end}` :
                             null;
-                        const cachedSortedFc = (
+                        const rawCachedSortedFc = (
                             chunkDecodedCacheKey !== null &&
                             sortedFcDecodedCache !== null &&
-                            (sections.derived.byteLength === 0 ? 0 : checksum(sections.derived)) === derivedHash
+                            sortedFcDecodedCache.size > 0
                         ) ?
                             sortedFcDecodedCache.get(chunkDecodedCacheKey) :
+                            void 0;
+                        const cachedSortedFc = (
+                            typeof rawCachedSortedFc !== 'undefined' &&
+                            (sections.derived.byteLength === 0 ? 0 : checksum(sections.derived)) === derivedHash
+                        ) ?
+                            rawCachedSortedFc :
                             void 0;
                         const validCachedSortedFc = (
                             typeof cachedSortedFc !== 'undefined' &&

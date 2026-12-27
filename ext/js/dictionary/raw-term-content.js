@@ -190,6 +190,10 @@ const CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
     /* 0x29 */ '{"content":["see: ",{"content":"',
     /* 0x2a */ '{"content":{"content":["see: ",{"content":"',
     /* 0x2b */ ',"style":{"textAlign":"left"}',
+    /* 0x2c */ ',"lang":"ja"',
+    /* 0x2d */ ',"lang":"en"',
+    /* 0x2e */ ',"lang":"de"',
+    /* 0x2f */ ',"lang":"fr"',
 ]);
 
 const SPACED_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
@@ -292,6 +296,12 @@ const SPACED_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
     /* 0x53 */ '{"tag": "div", "data": {"class": "extra-content", "content": "',
     /* 0x54 */ '"}, "data": {"content": "sense-group"}, "content": [',
     /* 0x55 */ '{"tag": "span", "lang": "ja", "content": [',
+    /* 0x56 */ '"}, "data": {"content": "sense"}, "content": [',
+    /* 0x57 */ '"}, "data": {"content": "sense"}, "content": {',
+    /* 0x58 */ '{"tag": "ul", "lang": "ja", "data": {"content": "sense-groups"}, "content": {',
+    /* 0x59 */ '{"tag": "span", "data": {"class": "form-special"}, "content": "',
+    /* 0x5a */ '{"tag": "th", "data": {"content": "forms-row-senses"}, "content": ',
+    /* 0x5b */ '", "data": {"class": "form-special"}, "content": "',
 ]);
 
 const COMPACT_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
