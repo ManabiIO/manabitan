@@ -6017,6 +6017,49 @@ describe('term bank wide sequence parity', () => {
         }
     });
 
+    maybeTest('fused structured glossaries preserve strict validation, media hints and the token cutoff', async () => {
+        const parse = async (/** @type {string} */ glossary, /** @type {boolean} */ fused) => {
+            const input = '[["foo","","","",0,' + glossary + ',1,""],["bar","","","",0,["more data after the first glossary"],2,""]]';
+            /** @type {Array<{bytes: Uint8Array, media: boolean}>} */
+            const rows = [];
+            await parseTermBankWithWasmColumnChunks(
+                [textEncoder.encode(input)],
+                3,
+                ({contentMetaList, contentBytesBuffer, contentBytesBaseOffset, mediaRows}) => {
+                    if (!contentMetaList || !contentBytesBuffer) { throw new Error('Missing encoded content'); }
+                    const offset = (contentBytesBaseOffset ?? 0) + contentMetaList[0];
+                    rows.push({
+                        bytes: Uint8Array.from(contentBytesBuffer.subarray(offset, offset + contentMetaList[1])),
+                        media: mediaRows.some(({index}) => index === 0),
+                    });
+                },
+                1024,
+                {
+                    experimentalFusedSingleBank: fused,
+                    validateGlossaryTypes: true,
+                    mediaHintFastScan: true,
+                    emitContentSlab: true,
+                    emitTokenBinaryContent: true,
+                    singleChunk: true,
+                },
+            );
+            return rows;
+        };
+        const missing = '[{"content":["' + 'a'.repeat(80) + '"]}]';
+        const extra = '[{"type": "structured-content", "content": []}, {"tag": "span", "content": "untyped"}]';
+        for (const glossary of [missing, extra]) {
+            await expect(parse(glossary, false)).rejects.toThrow();
+            await expect(parse(glossary, true)).rejects.toThrow();
+        }
+        for (const glossary of [
+            '[{"type": "structured-content", "content": []}]',
+            '[{"type": "structured-content", "content": [{"tag": "a", "href": "?query=x", "content": "img"}]}]',
+            '[{"content":["' + 'a'.repeat(80) + '"],"type":"structured-content"}]',
+        ]) {
+            expect(await parse(glossary, true)).toEqual(await parse(glossary, false));
+        }
+    });
+
     maybeTest('single-pass fused validate+tokenize rejects malformed structured content and preserves tags, guards, and media hints', async () => {
         const parseSinglePass = async (/** @type {string} */ json) => {
             /** @type {Array<{bytes: Uint8Array, glossaryMayContainMedia: boolean}>} */

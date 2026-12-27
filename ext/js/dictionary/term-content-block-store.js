@@ -2505,18 +2505,12 @@ export class TermContentBlockStore {
                                     Promise.resolve(null);
                             }
                             usedPipelinedDecode = true;
-                            let localCi = -1;
-                            if (hasLocalEnvelopeDecode) {
-                                localCi = 0;
-                                let smallestUncompressed = groupList[coldGroupIndices[0]].reference.blockUncompressedLength;
-                                for (let ci = 1; ci < coldGroupIndices.length; ++ci) {
-                                    const size = groupList[coldGroupIndices[ci]].reference.blockUncompressedLength;
-                                    if (size < smallestUncompressed) {
-                                        smallestUncompressed = size;
-                                        localCi = ci;
-                                    }
-                                }
-                            }
+                            const localCi = hasLocalEnvelopeDecode ?
+                                zstdTermContent.selectLocalDecodeIndex(
+                                    coldGroupIndices.map((index) => groupList[index].reference.blockUncompressedLength),
+                                    zstdTermContent.getReadyTermContentDecodeWorkerCount(),
+                                ) :
+                                -1;
                             let remoteRemaining = localCi >= 0 ? coldGroupIndices.length - 1 : 0;
                             /** @type {() => void} */
                             let resolveRemoteDispatched = () => {};

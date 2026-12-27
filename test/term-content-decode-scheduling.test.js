@@ -1,0 +1,41 @@
+/*
+ * Copyright (C) 2026 Manabitan authors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+/* eslint @stylistic/semi: ["error", "never"] */
+
+import {afterEach, expect, test, vi} from 'vitest'
+import {encodeRawTermContentBlockReference} from '../ext/js/dictionary/raw-term-content.js'
+import {TermContentBlockStore} from '../ext/js/dictionary/term-content-block-store.js'
+import * as zstd from '../ext/js/dictionary/zstd-term-content.js'
+
+afterEach(() => { vi.restoreAllMocks() })
+
+test('balances one worker without expanding local two-frame or oversized jobs', () => {
+    const pick = zstd.selectLocalDecodeIndex
+    expect(pick([7, 15, 4, 19], 1)).toBe(3)
+    expect(pick([7, 15, 4, 19], 2)).toBe(2)
+    expect(pick([7, 4], 1)).toBe(1)
+    expect(pick([20, 1, 3], 1)).toBe(2)
+    expect(pick([5000000, 3000000, 4000000], 1)).toBe(1)
+    expect(pick([5000000, 3000000, 1, 2097152], 1)).toBe(3)
+})
+
+test.each([1, 2])('dispatches direct reads to %i workers and returns requests in input order', async (workers) => {
+    const sizes = [300000, 600000, 100000, 800000]
+    const refs = sizes.map((size, i) => encodeRawTermContentBlockReference(1000 + i * 100, 64, size, 0, 16))
+    const store = {
+        readSlicesDetailed: async (/** @type {{offset: number}[]} */ spans) => spans.map(({offset}) => ({status: 'ok', bytes: refs[offset / 100]})),
+        tryReadDirectColdSpanFromFile: async (/** @type {number} */ offset) => new Uint8Array(64).fill((offset - 1000) / 100),
+    }
+    const reader = new TermContentBlockStore(/** @type {import('../ext/js/dictionary/term-content-opfs-store.js').TermContentOpfsStore} */ (/** @type {unknown} */ (store)))
+    vi.spyOn(zstd, 'getReadyTermContentDecodeWorkerCount').mockReturnValue(workers)
+    const decode = (/** @type {Uint8Array} */ bytes) => new Uint8Array(sizes[bytes[0]]).fill(bytes[0])
+    const local = vi.spyOn(zstd, 'decompressEnvelopedTermContentZstd').mockImplementation(decode)
+    const remote = vi.spyOn(zstd, 'dispatchTermContentZstdDecodeWorker').mockImplementation(async ({content}) => ({status: 'fulfilled', value: decode(content)}))
+    const results = await reader.readDetailedBatch(sizes.map((_, i) => ({contentOffset: i * 100, contentLength: 16, contentDictName: 'raw-block-v1:jmdict'})))
+    expect(remote).toHaveBeenCalledTimes(3)
+    expect(local).toHaveBeenCalledOnce()
+    expect(local.mock.calls[0][0][0]).toBe(workers === 1 ? 3 : 2)
+    expect(results.map((r) => (r.status === 'ok' ? r.bytes[0] : r.status))).toEqual([0, 1, 2, 3])
+})

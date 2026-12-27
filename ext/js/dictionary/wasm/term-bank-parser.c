@@ -6206,7 +6206,7 @@ static int parse_format3_row(
                             pre_out + target_off, target_cap, &pre_len
                         )) {
                             *out_pre_gloss_off = target_off;
-                            *out_pre_gloss_len = pre_len;
+                            *out_pre_gloss_len = end - i >= 64u ? pre_len : 0u;
                             glossary_parsed = 1;
                         } else if (parse_and_encode_content_first_sc_glossary(
                             src, len, i, &end, media_hints,
@@ -6215,7 +6215,7 @@ static int parse_format3_row(
                             pre_out + target_off, target_cap, &pre_len
                         )) {
                             *out_pre_gloss_off = target_off;
-                            *out_pre_gloss_len = pre_len;
+                            *out_pre_gloss_len = end - i >= 64u ? pre_len : 0u;
                             glossary_parsed = 1;
                         }
                     } else if (src[i + 2u] == '"' && src[i + 3u] == 't' &&
@@ -6227,7 +6227,7 @@ static int parse_format3_row(
                         )) {
                             meta->glossary_requires_normalization = 1u;
                             *out_pre_gloss_off = target_off;
-                            *out_pre_gloss_len = pre_len;
+                            *out_pre_gloss_len = end - i >= 64u ? pre_len : 0u;
                             glossary_parsed = 1;
                         }
                     }
@@ -8738,7 +8738,10 @@ static int parse_and_encode_spaced_sc_glossary(
                     parents[depth + 1u] = ARRAY_AFTER_VALUE;
                     depth += 3u;
                     if (last_c1 == 0x1Fu && last_c2 == 0x43u) {
+                        const uint32_t s_open = p - 1u;
                         if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                        if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                            is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                         state = OBJECT_AFTER_VALUE;
                     } else if (last_c1 == 0x1Fu && last_c2 == 0x44u) {
                         parents[depth - 1u] = OBJECT_AFTER_VALUE;
@@ -8756,7 +8759,10 @@ static int parse_and_encode_spaced_sc_glossary(
                     continue;
                 }
                 if (last_c1 == 0x1Fu && (last_c2 == 0x43u || (last_c2 >= 0x46u && last_c2 <= 0x49u))) {
+                    const uint32_t s_open = p - 1u;
                     if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                     if (p < len && src[p] == '}' && dst < dst_end) {
                         *dst++ = '}';
                         ++p;
@@ -8792,7 +8798,10 @@ static int parse_and_encode_spaced_sc_glossary(
                     continue;
                 }
                 if (last_c1 == 0x1Fu && last_c2 == 0x45u) {
+                    const uint32_t s_open = p - 1u;
                     if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                     parents[depth - 1u] = next_state;
                     parents[depth] = OBJECT_AFTER_VALUE;
                     depth += 2u;
@@ -8985,6 +8994,8 @@ static int parse_and_encode_spaced_sc_glossary(
             continue;
         }
         if (c == ',') {
+            // The fast path only validates the type of the first object.
+            if (depth == 1u) { return 0; }
             if (state == ARRAY_AFTER_VALUE) { state = ARRAY_VALUE; }
             else if (state == OBJECT_AFTER_VALUE) { state = OBJECT_KEY; }
             else { return 0; }
@@ -9253,6 +9264,8 @@ static int parse_and_encode_content_first_sc_glossary(
             continue;
         }
         if (c == ']' || c == '}') {
+            // The typed terminal token above is the only validated outer close.
+            if (depth <= 2u) { return 0; }
             if (c == ']') {
                 if (state != ARRAY_FIRST && state != ARRAY_AFTER_VALUE) { return 0; }
             } else {
@@ -9260,13 +9273,7 @@ static int parse_and_encode_content_first_sc_glossary(
             }
             *dst++ = c;
             ++p;
-            if (--depth == 0u) {
-                if (media_hint != 0 && local_media != 0u) { *media_hint = 1u; }
-                if (norm_hint != 0 && local_norm != 0u) { *norm_hint = 1u; }
-                *out_end = p;
-                *out_gloss_len = (uint32_t)(dst - dst_start);
-                return 1;
-            }
+            --depth;
             state = parents[depth - 1u];
             continue;
         }
