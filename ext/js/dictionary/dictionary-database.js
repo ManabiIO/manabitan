@@ -16473,18 +16473,16 @@ null :
                                 if (!Array.isArray(glossary)) {
                                     throw new Error('Term glossary payload is not an array');
                                 }
-                                if (
+                                const imagesNormalized = (
                                     (glossaryJson.includes('"image"') || glossaryJson.includes('"img"') || glossaryJson.includes('\\u')) &&
                                     isRawTermContentTokenBinary(contentBytes) &&
                                     this._normalizeNativeTermGlossaryImages(glossary)
-                                ) {
-                                    glossaryJson = JSON.stringify(glossary);
-                                }
+                                );
                                 cached = {
                                     definitionTags,
                                     termTags,
                                     rules,
-                                    glossaryJson,
+                                    ...(imagesNormalized ? {} : {glossaryJson}),
                                     glossary: Array.isArray(glossary) ? glossary : [],
                                 };
                             } else {
