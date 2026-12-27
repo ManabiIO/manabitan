@@ -48,13 +48,13 @@ const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 4 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 5;
+const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 1;
 // Keep the balanced profile's first read small. Level 3 recovers the space
 // otherwise lost when each block has a shorter compression history.
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
-const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 3;
+const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 1;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
-const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
+const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 1;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
 const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
@@ -964,7 +964,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
             {
                 ...options,
                 ...experiments,
-                ...(zstdReady ? {compressLookupKeys: compressTermContentZstd} : {}),
+                ...(zstdReady ? {compressLookupKeys: (content, dictName) => compressTermContentZstd(content, dictName, 1)} : {}),
                 batchProjectFusedMedia: options.projectImagePaths === true && options.deduplicateProjectedMedia === true,
                 maxPendingChunks: 1,
                 singleChunk: true,
