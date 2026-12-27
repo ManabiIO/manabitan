@@ -2388,6 +2388,37 @@ static inline uint32_t read_u32_le(const uint8_t* src) {
 
 static int content_bytes_equal_between(const uint8_t*, uint32_t, const uint8_t*, uint32_t, uint32_t);
 
+// Variable-size memory.copy on shared WASM memory is expensive for
+// short fields. Read and write only the span, overlapping the ends when
+// needed. As with memcpy, the source and destination must be disjoint.
+static inline __attribute__((always_inline)) void copy_term_span(
+    uint8_t* dst, const uint8_t* src, uint32_t length
+) {
+    if (length <= 16u) {
+        if (length >= 8u) {
+            __builtin_memcpy(dst, src, 8u);
+            __builtin_memcpy(dst + (length - 8u), src + (length - 8u), 8u);
+        } else if (length >= 4u) {
+            __builtin_memcpy(dst, src, 4u);
+            __builtin_memcpy(dst + (length - 4u), src + (length - 4u), 4u);
+        } else if (length >= 2u) {
+            __builtin_memcpy(dst, src, 2u);
+            dst[length - 1u] = src[length - 1u];
+        } else if (length != 0u) {
+            dst[0] = src[0];
+        }
+    } else if (length <= 256u) {
+        uint32_t pos = 0u;
+        do {
+            __builtin_memcpy(dst + pos, src + pos, 16u);
+            pos += 16u;
+        } while (pos < length - 16u);
+        __builtin_memcpy(dst + (length - 16u), src + (length - 16u), 16u);
+    } else {
+        __builtin_memcpy(dst, src, length);
+    }
+}
+
 static __attribute__((always_inline)) inline int short_bytes_equal(
     const uint8_t* first,
     const uint8_t* second,
@@ -6918,7 +6949,7 @@ static inline void try_emit_compact_ext_followup(
         uint8_t* dst = *io_dst;
         const uint32_t title_len = p - start;
         if (title_len > 0u) {
-            __builtin_memcpy(dst, g + start, title_len);
+            copy_term_span(dst, g + start, title_len);
             dst += title_len;
         }
         p += plen;
@@ -6984,7 +7015,7 @@ static inline void try_emit_compact_ext_followup(
         uint8_t* dst = *io_dst;
         const uint32_t slug_len = p - start;
         if (slug_len > 0u) {
-            __builtin_memcpy(dst, g + start, slug_len);
+            copy_term_span(dst, g + start, slug_len);
             dst += slug_len;
         }
         *dst++ = 0x1Fu;
@@ -7004,7 +7035,7 @@ static inline void try_emit_compact_ext_followup(
                     if (glossary_len - suffix_pos >= elen && bytes_equal_lit(g + suffix_pos, k_kaikki_end, elen)) {
                         const uint32_t path_len = suffix_pos - p;
                         if (path_len > 0u) {
-                            __builtin_memcpy(dst, g + p, path_len);
+                            copy_term_span(dst, g + p, path_len);
                             dst += path_len;
                         }
                         *dst++ = 0x1Fu;
@@ -7331,7 +7362,7 @@ static inline void try_emit_spaced_ext_followup(
         uint8_t* dst = *io_dst;
         const uint32_t val_len = p - start;
         if (val_len > 0u) {
-            __builtin_memcpy(dst, g + start, val_len);
+            copy_term_span(dst, g + start, val_len);
             dst += val_len;
         }
         *dst++ = 0x1Fu;
@@ -7354,7 +7385,7 @@ static inline void try_emit_spaced_ext_followup(
         uint8_t* dst = *io_dst;
         const uint32_t path_len = p - start;
         if (path_len > 0u) {
-            __builtin_memcpy(dst, g + start, path_len);
+            copy_term_span(dst, g + start, path_len);
             dst += path_len;
         }
         *dst++ = 0x1Fu;
@@ -7373,7 +7404,7 @@ static inline void try_emit_spaced_ext_followup(
                     uint8_t* dst = *io_dst;
                     const uint32_t qlen = q - start;
                     if (qlen > 0u) {
-                        __builtin_memcpy(dst, g + start, qlen);
+                        copy_term_span(dst, g + start, qlen);
                         dst += qlen;
                     }
                     *dst++ = 0x1Fu;
@@ -7381,7 +7412,7 @@ static inline void try_emit_spaced_ext_followup(
                     const uint32_t rstart = q + wlen;
                     const uint32_t rlen = p - rstart;
                     if (rlen > 0u) {
-                        __builtin_memcpy(dst, g + rstart, rlen);
+                        copy_term_span(dst, g + rstart, rlen);
                         dst += rlen;
                     }
                     if (rem >= 15u && bytes_equal_lit(g + p, "\", \"content\": ", 14u) && (g[p + 14u] == '"' || g[p + 14u] == '[')) {
@@ -7404,7 +7435,7 @@ static inline void try_emit_spaced_ext_followup(
             uint8_t* dst = *io_dst;
             const uint32_t title_len = p - start;
             if (title_len > 0u) {
-                __builtin_memcpy(dst, g + start, title_len);
+                copy_term_span(dst, g + start, title_len);
                 dst += title_len;
             }
             *dst++ = 0x1Fu;
@@ -7443,7 +7474,7 @@ static inline void try_emit_spaced_ext_followup(
                     if (tail_code != 0u && rem2 >= tail_len && bytes_equal_lit(g + p2, tail, tail_len)) {
                         const uint32_t code_len = p2 - p;
                         if (code_len > 0u) {
-                            __builtin_memcpy(dst, g + p, code_len);
+                            copy_term_span(dst, g + p, code_len);
                             dst += code_len;
                         }
                         *dst++ = 0x1Fu;
@@ -7464,7 +7495,7 @@ static inline void try_emit_spaced_ext_followup(
             uint8_t* dst = *io_dst;
             const uint32_t val_len = p - start;
             if (val_len > 0u) {
-                __builtin_memcpy(dst, g + start, val_len);
+                copy_term_span(dst, g + start, val_len);
                 dst += val_len;
             }
             *dst++ = 0x1Fu;
@@ -7478,7 +7509,7 @@ static inline void try_emit_spaced_ext_followup(
         uint8_t* dst = *io_dst;
         const uint32_t val_len = p - start;
         if (val_len > 0u) {
-            __builtin_memcpy(dst, g + start, val_len);
+            copy_term_span(dst, g + start, val_len);
             dst += val_len;
         }
         *dst++ = 0x1Fu;
@@ -8119,17 +8150,33 @@ static int encode_term_content_token_binary_row(
             gloss_out_len > available - header_len - rules_len - def_len - term_len
         ) { return 0; }
         uint8_t* dst = out + row_start;
-        __builtin_memcpy(dst, MAGIC, 4u);
-        dst += 4u;
-        __builtin_memcpy(dst, rules_src, rules_len);
-        dst += rules_len;
-        *dst++ = 0u;
-        __builtin_memcpy(dst, def_src, def_len);
-        dst += def_len;
-        *dst++ = 0u;
-        __builtin_memcpy(dst, term_src, term_len);
-        dst += term_len;
-        *dst++ = 0u;
+        // Two empty quoted fields are common. Use constant-size stores
+        // instead of three runtime-sized memory.copy operations.
+        if (rules_len == 2u && term_len == 2u &&
+            rules_src[0] == '"' && rules_src[1] == '"' && term_src[0] == '"' && term_src[1] == '"') {
+            __builtin_memcpy(dst, "MBR6\"\"\0", 7u);
+            dst += 7u;
+            if (def_len == 2u) {
+                __builtin_memcpy(dst, def_src, 2u);
+            } else {
+                copy_term_span(dst, def_src, def_len);
+            }
+            dst += def_len;
+            __builtin_memcpy(dst, "\0\"\"\0", 4u);
+            dst += 4u;
+        } else {
+            __builtin_memcpy(dst, MAGIC, 4u);
+            dst += 4u;
+            copy_term_span(dst, rules_src, rules_len);
+            dst += rules_len;
+            *dst++ = 0u;
+            copy_term_span(dst, def_src, def_len);
+            dst += def_len;
+            *dst++ = 0u;
+            copy_term_span(dst, term_src, term_len);
+            dst += term_len;
+            *dst++ = 0u;
+        }
         if (reused_glossary_len > 0u) {
             __builtin_memcpy(dst, out + reused_glossary_offset, reused_glossary_len);
             *cursor = row_start + header_len + rules_len + def_len + term_len + reused_glossary_len;
@@ -8178,7 +8225,7 @@ static int encode_term_content_token_binary_row(
             if (encoded_glossary_len > 0u) {
                 *cursor = row_start + header_len + rules_len + def_len + term_len + encoded_glossary_len;
             } else {
-                __builtin_memcpy(dst, glossary_src, glossary_len);
+                copy_term_span(dst, glossary_src, glossary_len);
                 *cursor = row_start + header_len + rules_len + def_len + term_len + glossary_len;
             }
         }
@@ -10635,7 +10682,7 @@ int32_t prepare_sorted_fc_term_lookup_keys(
         }
         fc_out[fc_pos++] = (uint8_t)rem;
         if (suffix_len > 0u) {
-            __builtin_memcpy(fc_out + fc_pos, cur_ptr + shared, suffix_len);
+            copy_term_span(fc_out + fc_pos, cur_ptr + shared, suffix_len);
             fc_pos += suffix_len;
         }
         cur_bucket_fc_bytes += entry_bytes;
@@ -11120,7 +11167,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 // Fast-path proven ASCII literals directly; otherwise validate UTF-8
                 // in the same pass that copies into the arena.
                 if ((key_escape_mask & (4u << field)) == 0u) {
-                    __builtin_memcpy(strings + strings_cursor, value_source + value_start, value_length);
+                    copy_term_span(strings + strings_cursor, value_source + value_start, value_length);
                 } else if (!copy_valid_utf8(strings + strings_cursor, value_source + value_start, value_length)) {
                     *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
                 }
@@ -12995,7 +13042,7 @@ int32_t pack_columnar_content_blocks(
                         g_rel += 2u + mbc5_leb128_size(delta);
                     } else {
                         const uint32_t glen = entry_gloss_lens[e];
-                        __builtin_memcpy(dst, src + entry_gloss_offs[e], glen);
+                        copy_term_span(dst, src + entry_gloss_offs[e], glen);
                         dst += glen;
                         *dst++ = 0u;
                         g_rel += glen + 1u;
@@ -13155,7 +13202,7 @@ int32_t pack_columnar_content_blocks(
                     g_rel += 2u + mbc5_leb128_size(delta);
                 } else {
                     const uint32_t glen = entry_gloss_lens[e];
-                    __builtin_memcpy(dst, src + entry_gloss_offs[e], glen);
+                    copy_term_span(dst, src + entry_gloss_offs[e], glen);
                     dst += glen;
                     *dst++ = 0u;
                     g_rel += glen + 1u;
