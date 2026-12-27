@@ -276,7 +276,7 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
                 module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_USE_ROW_MATCH_FINDER, ZSTD_PS_DISABLE)) === 0 :
                 (
                     module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) === 0 &&
-                    (capLargeLevel1 || module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) === 0)
+                    module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) === 0
                 ))
         );
     }

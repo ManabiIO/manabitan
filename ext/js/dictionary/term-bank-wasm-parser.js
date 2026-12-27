@@ -1866,19 +1866,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 break;
             }
         }
-        if (
-            isUniformSequence ||
-            (
-                plan.stringsBuffer.byteLength >= 96 * 1024 &&
-                (
-                    !compactStorageTarget ||
-                    (
-                        plan.stringLengths.length > rowCount &&
-                        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 10
-                    )
-                )
-            )
-        ) {
+        if (isUniformSequence || plan.stringsBuffer.byteLength >= 96 * 1024) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
             const bucketTargetBytes = isUniformSequence ? 98304 : 65536;
@@ -1999,7 +1987,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const nonUniformKeyLevel = balancedStorageTarget ? 2 : ((compactStorageTarget && keyBytesLength >= 192 * 1024) ? 3 : 1);
+                    const nonUniformKeyLevel = (balancedStorageTarget || (compactStorageTarget && keyBytesLength >= 192 * 1024)) ? 2 : 1;
                     // Short, repetitive suffixes in uniform, prefix-heavy chunks
                     // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
@@ -2008,16 +1996,6 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3.
                     const sortedFcColsZstdLevel = isUniformSequence ? 3 : 1;
-                    if (
-                        !isUniformSequence &&
-                        compactStorageTarget &&
-                        (
-                            fcTotalBytes * 2 >= keyBytesLength ||
-                            (useCompactKanaSortedFc && fcTotalBytes * 20 >= prepStringsLen * 13)
-                        )
-                    ) {
-                        compBuckets = null;
-                    }
                     if (compBuckets !== null) {
                         if (typeof compressLookupKeyBatch === 'function' && bucketCount > 1) {
                             const rawLengths = new Uint32Array(bucketCount);
@@ -2269,7 +2247,7 @@ encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, 0);
                         useCompactKanaKeys = true;
                     }
                 }
-                const keyLevel = balancedStorageTarget ? 2 : ((compactStorageTarget && keyBytesLength >= 192 * 1024) ? 3 : 1);
+                const keyLevel = (balancedStorageTarget || (compactStorageTarget && keyBytesLength >= 192 * 1024)) ? 2 : 1;
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&

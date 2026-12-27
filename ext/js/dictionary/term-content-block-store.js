@@ -2505,13 +2505,21 @@ export class TermContentBlockStore {
                                     Promise.resolve(null);
                             }
                             usedPipelinedDecode = true;
-                            const localCi = hasLocalEnvelopeDecode ?
-                                zstdTermContent.selectLocalDecodeIndex(
-                                    coldGroupIndices.map((index) => groupList[index].reference.blockUncompressedLength),
-                                    zstdTermContent.getReadyTermContentDecodeWorkerCount(),
-                                ) :
-                                -1;
-                            let remoteRemaining = localCi >= 0 ? coldGroupIndices.length - 1 : 0;
+                            const coldSizes = coldGroupIndices.map((index) => groupList[index].reference.blockUncompressedLength);
+                            const readyWorkerCount = zstdTermContent.getReadyTermContentDecodeWorkerCount();
+                            /** @type {Set<number>} */
+                            let localIndices;
+                            if (!hasLocalEnvelopeDecode) {
+                                localIndices = new Set();
+                            } else if (
+                                Object.hasOwn(zstdTermContent, 'selectLocalDecodeIndices') &&
+                                typeof zstdTermContent.selectLocalDecodeIndices === 'function'
+                            ) {
+                                localIndices = zstdTermContent.selectLocalDecodeIndices(coldSizes, readyWorkerCount);
+                            } else {
+                                localIndices = new Set([zstdTermContent.selectLocalDecodeIndex(coldSizes, readyWorkerCount)]);
+                            }
+                            let remoteRemaining = coldGroupIndices.length - localIndices.size;
                             /** @type {() => void} */
                             let resolveRemoteDispatched = () => {};
                             /** @type {Promise<void>} */
@@ -2525,7 +2533,7 @@ export class TermContentBlockStore {
                             };
                             const pipelined = await Promise.all(directReads.map((readPromise, ci) => (
                                 /** @type {Promise<Uint8Array|null>} */ (readPromise).then(async (storedBlock) => {
-                                    const isRemote = ci !== localCi;
+                                    const isRemote = !localIndices.has(ci);
                                     if (!(storedBlock instanceof Uint8Array) || generation !== this._cacheGeneration) {
                                         if (isRemote) { markRemoteDispatched(); }
                                         return null;
@@ -2566,7 +2574,7 @@ export class TermContentBlockStore {
                                         return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
                                     }
                                 }, () => {
-                                    if (ci !== localCi) { markRemoteDispatched(); }
+                                    if (!localIndices.has(ci)) { markRemoteDispatched(); }
                                     return null;
                                 })
                             )));
