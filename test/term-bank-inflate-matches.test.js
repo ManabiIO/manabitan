@@ -34,9 +34,10 @@ beforeAll(async () => {
  * @param {number} distance
  * @param {number} length
  * @param {number} padding
+ * @param {number} [tail]
  * @returns {{compressed: Uint8Array, expected: Uint8Array}}
  */
-function fixedMatch(distance, length, padding) {
+function fixedMatch(distance, length, padding, tail = 0) {
     /** @type {number[]} */
     const output = []
     /** @type {number[]} */
@@ -96,6 +97,7 @@ function fixedMatch(distance, length, padding) {
     codeBits(code, 5)
     bits(distance - distanceBase(code), code < 4 ? 0 : (code >>> 1) - 1)
     for (let i = 0; i < length; ++i) { output.push(output[output.length - distance]) }
+    for (let i = 0; i < tail; ++i) { literal(65 + i % 26) }
     literal(34)
     literal(93)
     symbol(256)
@@ -148,6 +150,24 @@ describe('WASM DEFLATE history and bit buffers', () => {
                 const result = inflate(fixture.compressed, fixture.expected)
                 expect(result.status).toBe(fixture.expected.length)
                 expect(Buffer.from(result.output).equals(Buffer.from(fixture.expected))).toBe(true)
+            }
+        }
+    })
+
+    // Leave enough input and output after the match for the SIMD fast loop.
+    // A match at the very end of a block only exercises the scalar tail.
+    const fastDistances = [...Array.from({length: 15}, (_, i) => i + 1), 16, 17, 31, 32, 33, 63, 64, 65]
+    test.each(fastDistances)('repeats distance %i in the fast loop', (distance) => {
+        const stride = Math.floor(16 / distance) * distance
+        const fastLengths = distance < 16 ?
+            [3, 15, 16, 17, 15 + stride, 16 + stride, 17 + stride, 257, 258] :
+            [15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 257, 258]
+        for (const length of fastLengths) {
+            for (const padding of [0, 1, 2]) {
+                const fixture = fixedMatch(distance, length, padding, 384)
+                const result = inflate(fixture.compressed, fixture.expected)
+                expect(result.status).toBe(fixture.expected.length)
+                expect(Buffer.from(result.output).equals(inflateRawSync(fixture.compressed))).toBe(true)
             }
         }
     })
