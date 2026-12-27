@@ -1528,7 +1528,7 @@ const DECODE_WORKER_COUNT = Math.min(
             4) - 1,
     ),
 );
-/** @type {Array<{worker: Worker, ready: boolean, inFlightBytes: number, nextId: number, pending: Map<number, {resolve: (bytes: unknown) => void, reject: (error: Error) => void, workBytes: number, isBatch?: boolean}>}>} */
+/** @type {Array<{worker: Worker, ready: boolean, inFlightBytes: number, nextId: number, pending: Map<number, {resolve: (bytes: unknown) => void, reject: (error: Error) => void, workBytes: number, batchSize?: number}>}>} */
 const decodeWorkers = [];
 let decodeWorkersInitStarted = false;
 let decodeWorkerRoundRobin = 0;
@@ -1587,7 +1587,7 @@ export function prewarmTermContentDecodeWorkers() {
             ready: false,
             inFlightBytes: 0,
             nextId: 1,
-            /** @type {Map<number, {resolve: (bytes: unknown) => void, reject: (error: Error) => void, workBytes: number, isBatch?: boolean}>} */
+            /** @type {Map<number, {resolve: (bytes: unknown) => void, reject: (error: Error) => void, workBytes: number, batchSize?: number}>} */
             pending: new Map(),
         };
         let disposed = false;
@@ -1620,8 +1620,8 @@ export function prewarmTermContentDecodeWorkers() {
             if (typeof waiter === 'undefined') { return; }
             entry.pending.delete(id);
             entry.inFlightBytes = Math.max(0, entry.inFlightBytes - waiter.workBytes);
-            if (waiter.isBatch === true) {
-                if (Array.isArray(data.results)) {
+            if (typeof waiter.batchSize === 'number') {
+                if (Array.isArray(data.results) && data.results.length === waiter.batchSize) {
                     const rawItems = /** @type {unknown[]} */ (data.results);
                     /** @type {Array<PromiseSettledResult<Uint8Array>>} */
                     const batchResults = new Array(rawItems.length);
@@ -1901,6 +1901,14 @@ export async function decompressTermContentZstdBatchParallel(requests) {
     }
     /** @type {Array<{indices: number[], promise: Promise<Array<PromiseSettledResult<Uint8Array>>>}>} */
     const remoteBatches = [];
+    // A transfer detaches every view, including aliases on the caller and
+    // in other worker batches. Copy only the frames with shared ownership.
+    const seenBuffers = new Set();
+    const sharedBuffers = new Set();
+    for (const {content} of requests) {
+        if (seenBuffers.has(content.buffer)) { sharedBuffers.add(content.buffer); }
+        seenBuffers.add(content.buffer);
+    }
     for (let w = 0; w < workerBins.length; ++w) {
         const indices = workerBins[w];
         if (indices.length === 0) { continue; }
@@ -1916,6 +1924,7 @@ export async function decompressTermContentZstdBatchParallel(requests) {
             workBytes += sizes[indices[k]];
             const canTransferDirect = (
                 req.transfer === true &&
+                !sharedBuffers.has(req.content.buffer) &&
                 req.content.buffer instanceof ArrayBuffer &&
                 req.content.byteOffset === 0 &&
                 req.content.byteLength === req.content.buffer.byteLength
@@ -1935,7 +1944,7 @@ export async function decompressTermContentZstdBatchParallel(requests) {
         const promise = new Promise((resolve) => {
             workerEntry.pending.set(id, {
                 workBytes,
-                isBatch: true,
+                batchSize: indices.length,
                 resolve: (value) => resolve(/** @type {Array<PromiseSettledResult<Uint8Array>>} */ (value)),
                 reject: (reason) => resolve(indices.map(() => ({status: /** @type {const} */ ('rejected'), reason}))),
             });

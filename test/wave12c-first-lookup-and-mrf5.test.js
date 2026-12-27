@@ -56,6 +56,16 @@ describe('Wave 12C LPT decode lane balancing', () => {
 })
 
 describe('Wave 12C fused restoreAndValidatePackedRecordFields', () => {
+    test('rejects oversized delta frames before mutating the encoded runs', () => {
+        const n = 60000
+        const delta = new Uint8Array(36 + n * 9)
+        new Uint32Array(delta.buffer).set([0x3546524d, n, 2, 5, 2 | 8 | 32 | 64 | 128, 0, n, 0, 1])
+        const fused = createNativeRestoreAndValidatePackedRecordFields(validatorInstance)
+        expect(() => restorePackedRecordFieldDeltas(delta)).toThrow()
+        expect(fused?.(delta, n, n)).toBeNull()
+        expect(delta[16] & 128).toBe(128)
+    })
+
     test('matches separate restorePackedRuns + validatePackedRecordFields on valid MRF5 and delta-MRF5', () => {
         const restore = createNativePackedRunsRestorer(validatorInstance)
         const validate = createNativePackedRecordFieldsValidator(validatorInstance)

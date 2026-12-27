@@ -2022,6 +2022,8 @@ int32_t restoreAndValidatePackedRecordFields(
     if (hdr[0] != MRF5_MAGIC || hdr[1] != count || hdr[3] != MRF5_FORMAT) { return 0; }
     const uint32_t flags = hdr[4];
     if ((flags & 128u) != 0u) {
+        // Match MAX_PACKED_RECORD_FIELDS_BYTES in restorePackedRecordFieldDeltas.
+        if (byte_len > 512u * 1024u) { return 0; }
         const uint32_t delta_layout = MRF5_FLAG_OFFSET_RUNS_C | MRF5_FLAG_INLINE_BLOCK_RUNS_C | MRF5_FLAG_UNIT_LENGTHS_C;
         const uint32_t n = hdr[6];
         const uint64_t start64 = (uint64_t)(MRF5_HEADER_BYTES / 4u) + (uint64_t)hdr[2];

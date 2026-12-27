@@ -541,6 +541,8 @@ describe('bounded source-group content dedup', () => {
             await run(chunk);
             expect(persist).not.toHaveBeenCalled();
             expect(plan.resolvedOffsets).toEqual(precompressedOffsets);
+            // A failed append clears plan slots. They must not alias the source lengths needed to retry.
+            expect(plan.resolvedLengths).not.toBe(chunk.precompressedTermContent.uniqueLengths);
             const seed = vi.fn();
             getPolicy(database).fallback(seed);
             expect(seed.mock.calls).toEqual([

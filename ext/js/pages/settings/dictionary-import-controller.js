@@ -2717,7 +2717,7 @@ export class DictionaryImportController {
                     if (statusFooter !== null) {
                         if (typeof requestAnimationFrame === 'function') {
                             requestAnimationFrame(() => {
-                                statusFooter.setTaskActive(progressSelector, false);
+                                if (this._isImportRunCurrent(importRunGeneration)) { statusFooter.setTaskActive(progressSelector, false); }
                             });
                         } else {
                             statusFooter.setTaskActive(progressSelector, false);

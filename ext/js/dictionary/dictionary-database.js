@@ -12686,7 +12686,9 @@ this._readTermContentSignature(
                     );
                     if (adoptedPrecompressedOffsets) {
                         contentDedupPlan.resolvedOffsets = pendingOffsets;
-                        contentDedupPlan.resolvedLengths = pendingLengths;
+                        // Rollback clears plan slots. Leave the worker's source
+                        // length column intact for retries of the same chunk.
+                        contentDedupPlan.resolvedLengths.set(pendingLengths);
                         contentDedupPlan.resolvedUniformDictName = pendingResolvedDictNames;
                         contentDedupPlan.resolvedFlags.fill(1);
                     } else if (contentDedupPlan !== null) {
