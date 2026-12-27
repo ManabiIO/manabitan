@@ -2476,7 +2476,7 @@ export class TermContentBlockStore {
                         hasStreamingDecode &&
                         tryReadDirect !== null &&
                         coldGroupIndices.length >= 2 &&
-                        totalEstimatedUncompressed >= 64 * 1024
+                        totalEstimatedUncompressed >= 384 * 1024
                     ) {
                         /** @type {Array<Promise<Uint8Array|null>|null>} */
                         const directReads = new Array(coldGroupIndices.length).fill(null);
@@ -2506,21 +2506,7 @@ export class TermContentBlockStore {
                             }
                             usedPipelinedDecode = true;
                             let localCi = -1;
-                            const readyWorkerCount = typeof zstdTermContent.getReadyTermContentDecodeWorkerCount === 'function' ?
-                                zstdTermContent.getReadyTermContentDecodeWorkerCount() :
-                                0;
-                            const hasPostImportCacheCheck = typeof this._contentStore.hasPostImportReadCacheForSpan === 'function';
-                            let allDirectCached = hasPostImportCacheCheck && coldGroupIndices.length > 0;
-                            if (allDirectCached) {
-                                for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
-                                    const {reference} = groupList[coldGroupIndices[ci]];
-                                    if (!this._contentStore.hasPostImportReadCacheForSpan(reference.blockOffset, reference.blockCompressedLength)) {
-                                        allDirectCached = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (hasLocalEnvelopeDecode && (readyWorkerCount < coldGroupIndices.length || allDirectCached)) {
+                            if (hasLocalEnvelopeDecode) {
                                 localCi = 0;
                                 let smallestUncompressed = groupList[coldGroupIndices[0]].reference.blockUncompressedLength;
                                 for (let ci = 1; ci < coldGroupIndices.length; ++ci) {
@@ -2568,9 +2554,11 @@ export class TermContentBlockStore {
                                         await allRemoteDispatched;
                                         if (generation !== this._cacheGeneration) { return null; }
                                     } else {
-                                        // Wait until every remote block has been posted to its decode
-                                        // worker so synchronous local Zstd never stalls worker dispatch.
-                                        await allRemoteDispatched;
+                                        // Only hold large local blocks until remote workers are
+                                        // dispatched; tiny local blocks finish immediately.
+                                        if (reference.blockUncompressedLength >= 256 * 1024) {
+                                            await allRemoteDispatched;
+                                        }
                                         if (generation !== this._cacheGeneration) { return null; }
                                     }
                                     if (!hasLocalEnvelopeDecode) { return null; }
@@ -2655,7 +2643,7 @@ export class TermContentBlockStore {
                         if (
                             hasParallelDecode &&
                             decodeRequests.length >= 2 &&
-                            totalUncompressedBytes >= 64 * 1024
+                            totalUncompressedBytes >= 384 * 1024
                         ) {
                             decodeResults = await zstdTermContent.decompressTermContentZstdBatchParallel(decodeRequests);
                             if (generation !== this._cacheGeneration) {

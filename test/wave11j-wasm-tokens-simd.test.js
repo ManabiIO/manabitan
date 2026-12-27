@@ -226,7 +226,7 @@ describe('Wave 11J WASM tokenization, SIMD, bitpacking, and Zstd', () => {
             '{"tag": "span", "title": "esc\\\\q", "data": {"class": "tag", "code": "n", "content": "part-of-speech-info"}, "content": "e"}, ',
             '{"tag": "span", "title": "partial2", "data": {"class": "tag", "code": "a\\\\b", "content": "misc-info"}, "content": "p2"}, ',
             '{"tag": "span", "lang": "en", "content": "ok"}, ',
-            '{"tag": "span", "lang": "ja", "content": ["ok2"]}, ',
+            '{"tag": "span", "lang": "ja", "content": "ok2"}, ',
             '{"tag": "a", "lang": "ja", "href": "?query=nihon", "content": "日本"}, ',
             '{"tag": "a", "href": "?query=hon", "content": ["本"]}, ',
             '{"tag": "a", "href": "https://www.edrdg.org/jmwsgi/entr.py?svc=jmdict&q=100", "content": "jm"}, ',

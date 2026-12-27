@@ -47,14 +47,18 @@ const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 768 * 1024;
 const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 512 * 1024;
-// Use the fast matcher for compact imports. Higher levels here compete
-// with parsing and index construction on every group of the source ZIP.
+const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 2 * 1024 * 1024;
+// Use fast L1 for small compact groups (<1 MiB, e.g. JMnedict) and ZSTD_dfast L4
+// for >=1 MiB compact groups (e.g. JMdict) to stay under the 10 MB quota without
+// paying L5's 2.2x greedy-matcher CPU cliff.
 // 512 KiB blocks cut cold multi-block first-lookup decompression by ~8-12x.
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 1;
-// Keep the balanced profile's first read small and use fast Zstd matching.
+const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
+const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 4;
+// Keep the balanced profile's first read small and use fast Zstd L1 matching
+// (L-2 inflated Jitendex to 33.95 MB).
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
-const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = -2;
+const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 1;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
@@ -230,7 +234,9 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         const blockCount = localBlockUncompressedLengths.length;
         let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
         if (useMediumColumnarGroup) {
-            defaultColumnarLevel = COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
+            defaultColumnarLevel = sourceByteLength >= COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES ?
+                COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL :
+                COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
         } else if (useBalancedColumnarGroup) {
             defaultColumnarLevel = COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL;
         } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
@@ -292,9 +298,9 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
-            compactDedup: !useMediumColumnarGroup && !useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
+            compactDedup: useMediumColumnarGroup || useBalancedColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
             noNulGuaranteed: true,
-            compactKana: !useMediumColumnarGroup && !useBalancedColumnarGroup,
+            compactKana: true,
             deadScratchRegions: chunk.retiredScratchRegions,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
@@ -757,6 +763,25 @@ async function initialize(data) {
             compressTermContentZstd(warmupJson, null, 1);
             compressTermContentZstd(warmupJson, null, 3);
             compressTermContentZstd(warmupJson, null, 5);
+            const largeWarmup = new Uint8Array(72 * 1024);
+            for (let i = 0; i < largeWarmup.byteLength; ++i) {
+                largeWarmup[i] = warmupJson[i % warmupJson.byteLength];
+            }
+            const warmupSpanOff = new Uint32Array([0]);
+            const warmupSpanLen = new Uint32Array([largeWarmup.byteLength]);
+            const warmupBlockLen = new Uint32Array([largeWarmup.byteLength]);
+            for (const warmupLevel of [1, 4]) {
+                const preparedWarm = prepareWrappedTermContentZstdSpansBatch(
+                    largeWarmup,
+                    warmupSpanOff,
+                    warmupSpanLen,
+                    warmupBlockLen,
+                    null,
+                    {},
+                    warmupLevel,
+                );
+                finishWrappedTermContentZstdSpansBatch(preparedWarm);
+            }
         } catch (_) {
             // Best-effort warmup; real imports report errors normally.
         }

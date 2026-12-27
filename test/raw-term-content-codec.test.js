@@ -238,7 +238,7 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x1f]), 0, 3, decoder)).toBeNull();
-        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x4a]), 0, 3, decoder)).toBeNull();
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x56]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x7f]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x1f]), 0, 2, decoder)).toBeNull();
@@ -260,7 +260,7 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x1f]), 0, 3, decoder)).toBeNull();
-        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x2a]), 0, 3, decoder)).toBeNull();
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x2c]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x01]), 0, 2, decoder)).toBe('[{"content":{"content":[{"content":"');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x0c]), 0, 2, decoder)).toBe(',"tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x20]), 0, 3, decoder)).toBe(',"tag":"span"}');

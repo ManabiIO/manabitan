@@ -188,6 +188,8 @@ const CONTENT_FIRST_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
     /* 0x27 */ '\\u0026wildcards=off","lang":"ja","tag":"a"}',
     /* 0x28 */ '\\u0026wildcards=off"',
     /* 0x29 */ '{"content":["see: ",{"content":"',
+    /* 0x2a */ '{"content":{"content":["see: ",{"content":"',
+    /* 0x2b */ ',"style":{"textAlign":"left"}',
 ]);
 
 const SPACED_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([
@@ -278,6 +280,18 @@ const SPACED_EXT_GLOSSARY_TOKEN_TABLE_2 = buildGlossaryExtTokenTable([
     /* 0x47 */ '", "content": "misc-info"}, "content": "',
     /* 0x48 */ '", "content": "field-info"}, "content": "',
     /* 0x49 */ '", "content": "dialect-info"}, "content": "',
+    /* 0x4a */ '{"tag": "div", "content": {"tag": "div", "data": {"class": "extra-box", "content": "xref"}, "content": [',
+    /* 0x4b */ '{"tag": "div", "content": {"tag": "div", "data": {"class": "extra-box", "content": "',
+    /* 0x4c */ '{"tag": "div", "data": {"content": "example-sentence-a"}, "content": {"tag": "span", "lang": "ja", "content": [',
+    /* 0x4d */ '{"tag": "div", "lang": "ja", "data": {"content": "redirect-glossary"}, "content": ["⟶", {"tag": "a", "href": "?query=',
+    /* 0x4e */ '&wildcards=off&primary_reading=',
+    /* 0x4f */ '", "content": "JMdict"}}]}]',
+    /* 0x50 */ '{"tag": "span", "lang": "en", "data": {"content": "reference-label"}, "content": "',
+    /* 0x51 */ '{"tag": "ul", "lang": "ja", "data": {"content": "sense-groups"}, "content": [',
+    /* 0x52 */ '{"tag": "div", "data": {"class": "extra-label", "content": "',
+    /* 0x53 */ '{"tag": "div", "data": {"class": "extra-content", "content": "',
+    /* 0x54 */ '"}, "data": {"content": "sense-group"}, "content": [',
+    /* 0x55 */ '{"tag": "span", "lang": "ja", "content": [',
 ]);
 
 const COMPACT_EXT_GLOSSARY_TOKEN_TABLE = buildGlossaryTokenTable([

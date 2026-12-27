@@ -2708,6 +2708,7 @@ export class DictionaryImportController {
                     });
                 }
             }
+            let deferredOptimizationRelease = false;
             try {
                 if (this._activeImportOwnerId === importOwnerId) { this._activeImportOwnerId = void 0; }
                 if (this._isImportRunCurrent(importRunGeneration)) {
@@ -2715,7 +2716,16 @@ export class DictionaryImportController {
                     if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, false); }
                     this._setModifying(false);
                     this._showErrors(errors);
-                    setTimeout(() => { this._triggerStorageChanged(); }, 150);
+                    const releaseOptimizationHold = importModeEnabled && errors.length === 0;
+                    if (releaseOptimizationHold) { deferredOptimizationRelease = true; }
+                    setTimeout(() => {
+                        this._triggerStorageChanged();
+                        if (releaseOptimizationHold) {
+                            void this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId).catch((error) => {
+                                reportDiagnostics('dictionary-import-optimization-release-deferred', {message: toError(error).message});
+                            });
+                        }
+                    }, 150);
                     if (onImportDone) {
                         try {
                             await onImportDone({
@@ -2748,9 +2758,10 @@ export class DictionaryImportController {
                 });
             } finally {
                 // This notification follows backend refresh, progress dismissal,
-                // error presentation and the complete import callback. It is
-                // optional and cannot delay/fail the published import result.
-                if (importModeEnabled) {
+                // error presentation and the complete import callback. On clean
+                // completion it is deferred 150ms so it cannot race ahead of an
+                // immediate post-import lookup.
+                if (importModeEnabled && !deferredOptimizationRelease) {
                     void this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId).catch((error) => {
                         reportDiagnostics('dictionary-import-optimization-release-deferred', {message: toError(error).message});
                     });

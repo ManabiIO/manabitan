@@ -437,4 +437,67 @@ describe('Generation media v5 block template compaction', () => {
             expect(rawV3.finish(pos)?.index).toEqual(strV3.finish(pos)?.index);
         }
     });
+
+    test('v5 stageRanges accepts out-of-order direct range reports while rejecting overlaps and gaps', async () => {
+        const paths = ['img/cc1.webp', 'img/cc2.webp'];
+        const first = Uint8Array.from([1, 2, 3, 4]);
+        const second = Uint8Array.from([5, 6, 7, 8, 9]);
+        const writer = createGenerationMediaV5IndexWriter(paths.length, (i) => paths[i]);
+        expect(writer).not.toBeNull();
+        if (writer === null) { return; }
+        expect(writer.write(0, paths[0], 0, first.byteLength, first.byteLength, 0, computeGenerationMediaCrc(first), 0)).toBe(true);
+        expect(writer.write(1, paths[1], first.byteLength, second.byteLength, second.byteLength, 0, computeGenerationMediaCrc(second), 0)).toBe(true);
+        const plan = writer.finish(first.byteLength + second.byteLength);
+        expect(plan).not.toBeNull();
+        if (plan === null) { return; }
+        const geometry = {
+            version: /** @type {const} */ (5),
+            prefix: plan.descriptor.prefix,
+            suffix: plan.descriptor.suffix,
+            firstId: plan.descriptor.firstId,
+            slotCount: plan.descriptor.slotCount,
+            count: plan.descriptor.count,
+        };
+        const {dir} = createMemoryOpfsRoot();
+        const prevNav = globalThis.navigator;
+        Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {storage: {getDirectory: async () => dir}}});
+        try {
+            const store = new DictionaryGenerationMediaStore();
+            // Out-of-order direct range reports without expectedTotalBytes succeed and seal cleanly.
+            const staged = store.stageRanges('33333333-4444-4555-8666-777777777777', geometry);
+            const directPort = staged.acquireDirectWritePort();
+            expect(directPort).not.toBeNull();
+            if (directPort !== null) {
+                directPort.port.postMessage({type: 'writeAt', offset: directPort.payloadOffset + first.byteLength, chunk: second});
+                staged.recordDirectRange(first.byteLength, second.byteLength);
+                directPort.port.postMessage({type: 'writeAt', offset: directPort.payloadOffset, chunk: first});
+                staged.recordDirectRange(0, first.byteLength);
+                directPort.port.close();
+            }
+            staged.select(plan);
+            await staged.promise;
+            expect(new Uint8Array(/** @type {{content: ArrayBuffer}} */ (await store.read('33333333-4444-4555-8666-777777777777', plan.descriptor, paths[0])).content)).toEqual(first);
+            expect(new Uint8Array(/** @type {{content: ArrayBuffer}} */ (await store.read('33333333-4444-4555-8666-777777777777', plan.descriptor, paths[1])).content)).toEqual(second);
+
+            // Overlapping ranges are still rejected immediately.
+            const overlap = store.stageRanges('44444444-5555-4666-8777-888888888888', geometry);
+            overlap.recordDirectRange(first.byteLength, second.byteLength);
+            expect(() => overlap.recordDirectRange(first.byteLength - 1, 2)).toThrow('Invalid generation media source range');
+            overlap.cancel();
+            await overlap.promise.catch(() => {});
+
+            // Gapped ranges are still rejected at seal time.
+            const gapped = store.stageRanges('55555555-6666-4777-8888-999999999999', geometry);
+            const gappedPort = gapped.acquireDirectWritePort();
+            if (gappedPort !== null) {
+                gappedPort.port.postMessage({type: 'writeAt', offset: gappedPort.payloadOffset + first.byteLength, chunk: second});
+                gapped.recordDirectRange(first.byteLength, second.byteLength);
+                gappedPort.port.close();
+            }
+            gapped.select(plan);
+            await expect(gapped.promise).rejects.toThrow('Generation media source ranges do not match the validated span');
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', {configurable: true, value: prevNav});
+        }
+    });
 });
