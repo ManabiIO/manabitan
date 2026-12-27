@@ -7192,6 +7192,43 @@ static inline __attribute__((always_inline)) uint32_t match_spaced_ext_sc_token(
     return 0u;
 }
 
+/* Followups apply only to unescaped string bodies. Return the limit on a
+ * control byte, escape, or missing closing quote. Never load past the probe. */
+static inline __attribute__((always_inline)) uint32_t find_spaced_followup_quote(
+    const uint8_t* g, uint32_t pos, uint32_t limit
+) {
+#if defined(__wasm_simd128__)
+    const v128_t quote = wasm_i8x16_splat('"');
+    const v128_t backslash = wasm_i8x16_splat('\\');
+    const v128_t space = wasm_i8x16_splat(0x20);
+    while (limit - pos >= 16u) {
+        const v128_t bytes = wasm_v128_load(g + pos);
+        const v128_t stop = wasm_v128_or(
+            wasm_v128_or(wasm_i8x16_eq(bytes, quote), wasm_i8x16_eq(bytes, backslash)),
+            wasm_u8x16_lt(bytes, space)
+        );
+        const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(stop);
+        if (mask != 0u) {
+            pos += (uint32_t)__builtin_ctz(mask);
+            return g[pos] == '"' ? pos : limit;
+        }
+        pos += 16u;
+    }
+#endif
+    while (pos < limit) {
+        const uint8_t c = g[pos];
+        if (c == '"') { return pos; }
+        if (c < 0x20u || c == '\\') { return limit; }
+        ++pos;
+    }
+    return limit;
+}
+
+static inline int has_spaced_ext_followup(uint8_t code1, uint8_t code2) {
+    return code1 == 0x16u || code1 == 0x14u || code1 == 0x12u || code1 == 0x13u ||
+        (code1 == 0x1Fu && (code2 == 0x3Eu || code2 == 0x33u || code2 == 0x36u || code2 == 0x37u));
+}
+
 static inline void try_emit_spaced_ext_followup(
     const uint8_t* const g,
     const uint32_t glossary_len,
@@ -7200,20 +7237,17 @@ static inline void try_emit_spaced_ext_followup(
     const uint8_t code1,
     const uint8_t code2
 ) {
-    if (code1 == 0x1Fu && code2 == 0x3Eu) {
-        const uint32_t start = *io_i;
-        const uint32_t limit = glossary_len - start > 64u ? start + 64u : glossary_len;
-        uint32_t p = start;
-        while (p < limit) {
-            const uint8_t c = g[p];
-            if (c < 0x20u || c == '\\') { return; }
-            if (c == '"') { break; }
-            ++p;
-        }
-        if (p >= limit || g[p] != '"') { return; }
+    const int is_image = code1 == 0x1Fu && code2 == 0x3Eu;
+    const uint32_t start = *io_i;
+    const uint32_t probe = is_image ? 64u : 192u;
+    const uint32_t limit = glossary_len - start > probe ? start + probe : glossary_len;
+    uint32_t p = find_spaced_followup_quote(g, start, limit);
+    if (p == limit) { return; }
+    const uint32_t rem = glossary_len - p;
+    if (is_image) {
         static const char k_img_tail[] = "\", \"width\": 80, \"height\": 100, \"sizeUnits\": \"px\", \"collapsible\": false, \"collapsed\": false, \"background\": false}";
         const uint32_t tlen = (uint32_t)(sizeof(k_img_tail) - 1u);
-        if (glossary_len - p < tlen || !bytes_equal_lit(g + p, k_img_tail, tlen)) { return; }
+        if (rem < tlen || !bytes_equal_lit(g + p, k_img_tail, tlen)) { return; }
         uint8_t* dst = *io_dst;
         const uint32_t path_len = p - start;
         if (path_len > 0u) {
@@ -7226,23 +7260,6 @@ static inline void try_emit_spaced_ext_followup(
         *io_dst = dst;
         return;
     }
-    if (
-        code1 != 0x16u && code1 != 0x14u && code1 != 0x12u && code1 != 0x13u &&
-        !(code1 == 0x1Fu && (code2 == 0x33u || code2 == 0x36u || code2 == 0x37u))
-    ) {
-        return;
-    }
-    const uint32_t start = *io_i;
-    const uint32_t limit = glossary_len - start > 192u ? start + 192u : glossary_len;
-    uint32_t p = start;
-    while (p < limit) {
-        const uint8_t c = g[p];
-        if (c < 0x20u || c == '\\') { return; }
-        if (c == '"') { break; }
-        ++p;
-    }
-    if (p >= limit || g[p] != '"') { return; }
-    const uint32_t rem = glossary_len - p;
     if (code1 == 0x16u) {
         static const char k_tag_code[] = "\", \"data\": {\"class\": \"tag\", \"code\": \"";
         const uint32_t tlen = (uint32_t)(sizeof(k_tag_code) - 1u);
@@ -7257,18 +7274,8 @@ static inline void try_emit_spaced_ext_followup(
             *dst++ = 0x45u;
             p += tlen;
             const uint32_t limit2 = glossary_len - p > 32u ? p + 32u : glossary_len;
-            uint32_t p2 = p;
-            int chain_ok = 1;
-            while (p2 < limit2) {
-                const uint8_t c2 = g[p2];
-                if (c2 < 0x20u || c2 == '\\') {
-                    chain_ok = 0;
-                    break;
-                }
-                if (c2 == '"') { break; }
-                ++p2;
-            }
-            if (chain_ok && p2 < limit2 && g[p2] == '"') {
+            const uint32_t p2 = find_spaced_followup_quote(g, p, limit2);
+            if (p2 < limit2) {
                 const uint32_t rem2 = glossary_len - p2;
                 if (rem2 >= 40u) {
                     static const char k_pos_tail[] = "\", \"content\": \"part-of-speech-info\"}, \"content\": \"";
@@ -7649,10 +7656,7 @@ static uint32_t encode_structured_content_glossary_tokens(
                 *dst++ = code1;
                 if (code2 != 0u) { *dst++ = code2; }
                 i += consumed;
-                if (
-                    code1 == 0x16u || code1 == 0x14u || code1 == 0x12u || code1 == 0x13u ||
-                    (code1 == 0x1Fu && (code2 == 0x3Eu || code2 == 0x33u || code2 == 0x36u || code2 == 0x37u))
-                ) {
+                if (has_spaced_ext_followup(code1, code2)) {
                     try_emit_spaced_ext_followup(g, glossary_len, &i, &dst, code1, code2);
                 }
             }
@@ -7697,10 +7701,7 @@ static uint32_t encode_structured_content_glossary_tokens(
                         dst += bit + 1u;
                     }
                     i += bit + consumed;
-                    if (
-                        code1 == 0x16u || code1 == 0x14u || code1 == 0x12u || code1 == 0x13u ||
-                        (code1 == 0x1Fu && (code2 == 0x3Eu || code2 == 0x33u || code2 == 0x36u || code2 == 0x37u))
-                    ) {
+                    if (has_spaced_ext_followup(code1, code2)) {
                         try_emit_spaced_ext_followup(g, glossary_len, &i, &dst, code1, code2);
                     }
                     matched = 1;
@@ -7815,13 +7816,7 @@ static uint32_t encode_structured_content_glossary_tokens(
                     i += consumed;
                     if (mode == 0 && (code1 == 0x10u || code1 == 0x0Cu)) {
                         try_emit_compact_ext_followup(g, glossary_len, &i, &dst, code1);
-                    } else if (
-                        mode == 1 &&
-                        (
-                            code1 == 0x16u || code1 == 0x14u || code1 == 0x12u || code1 == 0x13u ||
-                            (code1 == 0x1Fu && (code2 == 0x3Eu || code2 == 0x33u || code2 == 0x36u || code2 == 0x37u))
-                        )
-                    ) {
+                    } else if (mode == 1 && has_spaced_ext_followup(code1, code2)) {
                         try_emit_spaced_ext_followup(g, glossary_len, &i, &dst, code1, code2);
                     }
                     continue;
@@ -10770,7 +10765,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     uint32_t glossary_reuse_probe_budget = 0u;
     uint32_t recent_content_match_streak = 0u;
 #if RECENT_CONTENT_DEDUP_WINDOW > 0
-    uint32_t recent_content_signatures[RECENT_CONTENT_DEDUP_WINDOW];
+    uint32_t recent_content_signatures[RECENT_CONTENT_DEDUP_WINDOW] = {0};
 #endif
     const uint32_t table_mask = hash_table_size - 1u;
     const uint32_t raw_content_table_mask = raw_content_hash_table_size > 0u ? raw_content_hash_table_size - 1u : 0u;
@@ -11030,14 +11025,26 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 const uint32_t recent_start = row_count > RECENT_CONTENT_DEDUP_WINDOW ?
                     row_count - RECENT_CONTENT_DEDUP_WINDOW :
                     0u;
-                for (uint32_t candidate = row_count; candidate > recent_start;) {
-                    --candidate;
-                    if (
-                        recent_content_signatures[candidate % RECENT_CONTENT_DEDUP_WINDOW] == raw_content_signature &&
-                        raw_term_content_tokens_equal(src, parsed_row, &rows[candidate], candidate == glossary_witness)
-                    ) {
-                        recent_match = candidate;
-                        break;
+                // Reject eight misses together. On any possible match the
+                // original newest-first walk still verifies every content byte.
+                int possible = 1;
+#if defined(__wasm_simd128__) && RECENT_CONTENT_DEDUP_WINDOW == 8
+                const v128_t target = wasm_i32x4_splat((int32_t)raw_content_signature);
+                possible = wasm_v128_any_true(wasm_v128_or(
+                    wasm_i32x4_eq(wasm_v128_load(recent_content_signatures), target),
+                    wasm_i32x4_eq(wasm_v128_load(recent_content_signatures + 4), target)
+                ));
+#endif
+                if (possible) {
+                    for (uint32_t candidate = row_count; candidate > recent_start;) {
+                        --candidate;
+                        if (
+                            recent_content_signatures[candidate % RECENT_CONTENT_DEDUP_WINDOW] == raw_content_signature &&
+                            raw_term_content_tokens_equal(src, parsed_row, &rows[candidate], candidate == glossary_witness)
+                        ) {
+                            recent_match = candidate;
+                            break;
+                        }
                     }
                 }
                 recent_content_signatures[row_count % RECENT_CONTENT_DEDUP_WINDOW] = raw_content_signature;

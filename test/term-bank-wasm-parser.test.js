@@ -56,7 +56,7 @@ import {
 } from '../ext/js/dictionary/term-lookup-index.js';
 import {loadNativeLookupChecks} from '../ext/js/dictionary/term-lookup-native-validation.js';
 import {compressTermContentZstd, decompressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
-import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js';
+import {decodeRawTermContentTokenBinary, decodeRawTermContentTokenHeader} from '../ext/js/dictionary/raw-term-content.js';
 import {encodePrecompressedPackedRecordFields} from '../ext/js/dictionary/term-record-packed-fields.js';
 import {
     consumeLastTermBankWasmParseProfile,
@@ -3746,6 +3746,26 @@ fallback ? i + 0.5 : i,
         );
     });
 
+    maybeTest('checks full content on recent signature collisions and ring wrap', async () => {
+        // The varying byte is outside the sampled first, middle and last words.
+        const ids = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+        const rows = ids.map((id, i) => [`term-${i}`, '', '', '', 0, [`prefix-${id}-abcdefghijklmnopqrstuv`], i, '']);
+        const sources = [rows.slice(0, 8), rows.slice(8)].map((bank) => textEncoder.encode(JSON.stringify(bank)));
+        /** @type {TermBankColumnChunk[]} */
+        const chunks = [];
+        await parseTermBankWithWasmColumnChunks(
+            sources,
+            3,
+            (chunk) => { chunks.push(chunk); },
+            rows.length,
+            {emitContentSlab: true, emitTokenBinaryContent: true, singleChunk: true, experimentalValidatedGlossaryReuse: false},
+        );
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0].contentUniqueIndexList).toStrictEqual(Uint32Array.from(ids));
+        // The last entry is nine rows away and must use the main dedup table.
+        expect(consumeLastTermBankWasmParseProfile()?.recentContentDedupHitCount).toBe(8);
+    });
+
     maybeTest('keeps recent exact matches on a normalized duplicate canonical', async () => {
         const objectGlossary = {type: 'text', text: 'same'};
         const sources = [
@@ -5864,5 +5884,98 @@ describe('term bank wide sequence parity', () => {
         const decoded = decodeRawTermContentTokenBinary(rowBytes, textDecoder);
         expect(decoded).not.toBeNull();
         expect(decoded?.glossaryJson).toBe(spacedJson);
+    });
+
+    maybeTest('preserves spaced-ext followup tokens at byte limits and on near misses', async () => {
+        /** @type {Array<{node: string, codes: number[]}>} */
+        const cases = [];
+        /**
+         * @param {string} suffix
+         * @param {string|string[]} content
+         * @param {number[]} codes
+         */
+        const link = (suffix, content, codes) => {
+            cases.push({node: `{"tag": "a", "href": ${JSON.stringify('?query=' + suffix)}, "content": ${JSON.stringify(content)}}`, codes});
+        };
+        for (const length of [0, 15, 16, 17, 191, 192, 193]) {
+            link('a'.repeat(length), '日本', length < 192 ? [0x43] : []);
+        }
+        link('a'.repeat(185) + '日本', ['日本'], [0x44]);
+        link('a'.repeat(186) + '日本', ['日本'], []);
+        link('a'.repeat(15) + '"quoted"', '日本', []);
+        link('a'.repeat(16) + '\\backslash', ['日本'], []);
+
+        /**
+         * @param {number} length
+         * @param {number} width
+         * @param {number[]} codes
+         */
+        const image = (length, width, codes) => {
+            const path = 'a'.repeat(length - 5) + '.webp';
+            cases.push({
+                node: `{"tag": "img", "path": ${JSON.stringify(path)}, "width": ${width}, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}`,
+                codes,
+            });
+        };
+        image(63, 80, [0x42]);
+        image(64, 80, []);
+        image(65, 80, []);
+        image(63, 81, []);
+
+        /**
+         * @param {string} code
+         * @param {string} type
+         * @param {number[]} codes
+         */
+        const span = (code, type, codes) => {
+            cases.push({
+                node: `{"tag": "span", "title": "日本語", "data": {"class": "tag", "code": ${JSON.stringify(code)}, "content": ${JSON.stringify(type)}}, "content": "日本"}`,
+                codes,
+            });
+        };
+        span('n'.repeat(31), 'part-of-speech-info', [0x45, 0x46]);
+        span('n'.repeat(32), 'part-of-speech-info', [0x45]);
+        span('n'.repeat(15) + '"n', 'part-of-speech-info', [0x45]);
+        span('n'.repeat(16) + '\\n', 'part-of-speech-info', [0x45]);
+        span('n', 'part-of-speech-notice', [0x45]);
+
+        const glossaries = cases.map(({node}, i) => {
+            const content = i % 2 === 0 ? node : `"prefix", ${node}`;
+            return `[{"type": "structured-content", "content": [${content}]}]`;
+        });
+        const rows = glossaries.map((glossary, i) => `["term-${i}","","","",0,${glossary},${i + 1},""]`);
+        /** @type {Uint8Array[]} */
+        const encoded = [];
+        await parseTermBankWithWasmColumnChunks(
+            textEncoder.encode(`[${rows.join(',')}]`),
+            3,
+            ({rowCount, contentMetaList, contentBytesBuffer, contentBytesBaseOffset}) => {
+                if (!(contentMetaList instanceof Uint32Array) || !(contentBytesBuffer instanceof Uint8Array)) {
+                    throw new Error('Expected token-binary content metadata');
+                }
+                for (let i = 0; i < rowCount; ++i) {
+                    const offset = (contentBytesBaseOffset ?? 0) + contentMetaList[i * 4];
+                    encoded.push(Uint8Array.from(contentBytesBuffer.subarray(offset, offset + contentMetaList[i * 4 + 1])));
+                }
+            },
+            cases.length,
+            {emitContentSlab: true, emitTokenBinaryContent: true, singleChunk: true},
+        );
+        expect(encoded).toHaveLength(cases.length);
+        for (const [i, bytes] of encoded.entries()) {
+            const header = decodeRawTermContentTokenHeader(bytes, textDecoder);
+            if (header === null) { throw new Error('Expected a raw-v6 record'); }
+            const payload = bytes.subarray(header.glossaryJsonOffset);
+            expect(payload[0]).toBe(0x04);
+            const codes = [];
+            for (let j = 1; j < payload.length; ++j) {
+                if (payload[j] === 0x1f) {
+                    const code = payload[++j];
+                    if (code >= 0x42 && code <= 0x49) { codes.push(code); }
+                }
+            }
+            expect(codes, cases[i].node).toEqual(cases[i].codes);
+            expect(decodeRawTermContentTokenBinary(bytes, textDecoder)?.glossaryJson).toBe(glossaries[i]);
+        }
     });
 });
