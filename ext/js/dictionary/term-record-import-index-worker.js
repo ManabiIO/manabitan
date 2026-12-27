@@ -90,7 +90,7 @@ function collectReturnableChunks(chunks) {
 
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, truncateSize?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, returnBuffers?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, truncateSize?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlush?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, returnBuffers?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     /** @type {(() => boolean)|null} */
     let releaseCheck = null;
@@ -134,9 +134,11 @@ async function handleRequest(value) {
             try {
                 const throwIfNonEmpty = data.throwIfNonEmpty !== false;
                 const maxWriteBytes = typeof data.maxWriteBytes === 'number' ? data.maxWriteBytes : void 0;
+                const periodicFlush = data.periodicFlush === true;
+                const periodicFlushBytes = typeof data.periodicFlushBytes === 'number' ? data.periodicFlushBytes : void 0;
                 const opened = await openStrictEmptySyncWriter(
                     /** @type {Parameters<typeof openStrictEmptySyncWriter>[0]} */ (data.fileHandle),
-                    {throwIfNonEmpty, maxWriteBytes},
+                    {throwIfNonEmpty, maxWriteBytes, periodicFlush, periodicFlushBytes},
                 );
                 if (opened.status === 'opened') {
                     writers.set(writerId, opened.writer);

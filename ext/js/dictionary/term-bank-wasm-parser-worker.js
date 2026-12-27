@@ -38,6 +38,7 @@ import {RAW_TERM_CONTENT_INLINE_BLOCK_MAX_BATCH_BLOCKS} from './raw-term-content
 import {encodePrecompressedPackedRecordFields} from './term-record-packed-fields.js';
 import {
     compressTermContentZstd,
+    compressTermContentZstdSpansBatch,
     finishWrappedTermContentZstdSpansBatch,
     initializeTermContentZstd,
     prepareWrappedTermContentZstdSpansBatch,
@@ -991,7 +992,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
             {
                 ...options,
                 ...experiments,
-                ...(zstdReady ? {compressLookupKeys: compressTermContentZstd} : {}),
+                ...(zstdReady ? {compressLookupKeys: compressTermContentZstd, compressLookupKeyBatch: compressTermContentZstdSpansBatch} : {}),
                 batchProjectFusedMedia: options.projectImagePaths === true && options.deduplicateProjectedMedia === true,
                 maxPendingChunks: 1,
                 singleChunk: true,

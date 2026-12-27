@@ -1207,7 +1207,9 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels.every((level) => level === 1)).toBe(true)
+        // Keys use level 3 on compactStorageTarget >= 192 KiB to meet JMdict's <10 MB quota; delta planes use level 1.
+        expect(seenLevels.slice(0, -1).every((level) => level === 3)).toBe(true)
+        expect(seenLevels[seenLevels.length - 1]).toBe(1)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const v9Flags = dv.getUint32(40, true)
