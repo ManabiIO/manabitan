@@ -471,11 +471,13 @@ export class WorkerImportIndexWriter {
      * @returns {Promise<Uint8Array[]>}
      */
     async finalizeWithOwnedChunksAndReturn(chunks, allowYield = false) {
-        const raw = await this._finalizeWithOwnedChunksInternal(chunks, allowYield, true);
         let expectedLength = 0;
-        for (const chunk of chunks) {
-            expectedLength += chunk.byteLength;
+        if (Array.isArray(chunks)) {
+            for (const chunk of chunks) {
+                expectedLength += chunk.byteLength;
+            }
         }
+        const raw = await this._finalizeWithOwnedChunksInternal(chunks, allowYield, true);
         return extractReturnedChunks(raw, expectedLength);
     }
 
