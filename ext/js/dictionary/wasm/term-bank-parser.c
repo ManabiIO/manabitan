@@ -5825,8 +5825,12 @@ static int parse_format3_row(
             const uint32_t start = prev->definition_tags_start;
             const uint32_t close = prev->term_tags_start + prev->term_tags_length;
             const uint32_t size = close - start + 1u;
-            if (src[close] == ']' && size <= len - i && src[i + size - 1u] == ']' &&
-                content_bytes_equal_between(src, i, src, start, size)) {
+            // Test the final fields before scanning a potentially long shared
+            // glossary. The two comparisons together cover every tail byte.
+            const uint32_t after = prev->glossary_start + prev->glossary_length - start;
+            if (src[close] == ']' && size <= len - i &&
+                content_bytes_equal_between(src, i + after, src, start + after, size - after) &&
+                content_bytes_equal_between(src, i, src, start, after)) {
                 const uint32_t delta = i - start;
                 meta->definition_tags_start = i;
                 meta->definition_tags_length = prev->definition_tags_length;

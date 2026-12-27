@@ -1022,6 +1022,9 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                     sourceCompressedBytes: preloadedSource.compressedBytes,
                     sourceUncompressedBytes: preloadedSource.uncompressedBytes,
                 });
+            } else {
+                // Projected-media admission also applies to decoded bank input.
+                profile.sourceUncompressedBytes = sourceBytes.reduce((total, bytes) => total + bytes.byteLength, 0);
             }
         }
         if (stableResultChunk !== null && options.prepareLookupIndexes === true && !(stableResultChunk.preparedLookupIndexes instanceof Map)) {

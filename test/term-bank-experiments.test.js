@@ -913,6 +913,7 @@ describe('actual parser worker flag propagation', () => {
                 previousOwnedContent = chunk.contentBytesBuffer
                 previousOwnedContentCopy = chunk.contentBytesBuffer?.slice()
                 expect(reply.profile?.experiments).toEqual(flags(mask))
+                expect(reply.profile?.sourceUncompressedBytes).toBe(payload.uncompressedSize)
                 expect(reply.profile?.bankSpanCount).toBe(mask === 15 ? 1 : 0)
                 expect(reply.profile?.fusedSingleBankGroups).toBe(mask === 15 ? 1 : 0)
                 expect(reply.profile?.fusedParseFallbacks).toBe(0)
