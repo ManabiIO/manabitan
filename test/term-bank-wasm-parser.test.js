@@ -3746,6 +3746,26 @@ fallback ? i + 0.5 : i,
         );
     });
 
+    maybeTest('checks full content on recent signature collisions and ring wrap', async () => {
+        // The varying byte is outside the sampled first, middle and last words.
+        const ids = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+        const rows = ids.map((id, i) => [`term-${i}`, '', '', '', 0, [`prefix-${id}-abcdefghijklmnopqrstuv`], i, '']);
+        const sources = [rows.slice(0, 8), rows.slice(8)].map((bank) => textEncoder.encode(JSON.stringify(bank)));
+        /** @type {TermBankColumnChunk[]} */
+        const chunks = [];
+        await parseTermBankWithWasmColumnChunks(
+            sources,
+            3,
+            (chunk) => { chunks.push(chunk); },
+            rows.length,
+            {emitContentSlab: true, emitTokenBinaryContent: true, singleChunk: true, experimentalValidatedGlossaryReuse: false},
+        );
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0].contentUniqueIndexList).toStrictEqual(Uint32Array.from(ids));
+        // The last entry is nine rows away and must use the main dedup table.
+        expect(consumeLastTermBankWasmParseProfile()?.recentContentDedupHitCount).toBe(8);
+    });
+
     maybeTest('keeps recent exact matches on a normalized duplicate canonical', async () => {
         const objectGlossary = {type: 'text', text: 'same'};
         const sources = [
@@ -5885,7 +5905,11 @@ describe('term bank wide sequence parity', () => {
         link('a'.repeat(15) + '"quoted"', '日本', []);
         link('a'.repeat(16) + '\\backslash', ['日本'], []);
 
-        /** @param {number} length @param {number} width @param {number[]} codes */
+        /**
+         * @param {number} length
+         * @param {number} width
+         * @param {number[]} codes
+         */
         const image = (length, width, codes) => {
             const path = 'a'.repeat(length - 5) + '.webp';
             cases.push({
@@ -5898,7 +5922,11 @@ describe('term bank wide sequence parity', () => {
         image(65, 80, []);
         image(63, 81, []);
 
-        /** @param {string} code @param {string} type @param {number[]} codes */
+        /**
+         * @param {string} code
+         * @param {string} type
+         * @param {number[]} codes
+         */
         const span = (code, type, codes) => {
             cases.push({
                 node: `{"tag": "span", "title": "日本語", "data": {"class": "tag", "code": ${JSON.stringify(code)}, "content": ${JSON.stringify(type)}}, "content": "日本"}`,

@@ -10765,7 +10765,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     uint32_t glossary_reuse_probe_budget = 0u;
     uint32_t recent_content_match_streak = 0u;
 #if RECENT_CONTENT_DEDUP_WINDOW > 0
-    uint32_t recent_content_signatures[RECENT_CONTENT_DEDUP_WINDOW];
+    uint32_t recent_content_signatures[RECENT_CONTENT_DEDUP_WINDOW] = {0};
 #endif
     const uint32_t table_mask = hash_table_size - 1u;
     const uint32_t raw_content_table_mask = raw_content_hash_table_size > 0u ? raw_content_hash_table_size - 1u : 0u;
@@ -11025,14 +11025,26 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 const uint32_t recent_start = row_count > RECENT_CONTENT_DEDUP_WINDOW ?
                     row_count - RECENT_CONTENT_DEDUP_WINDOW :
                     0u;
-                for (uint32_t candidate = row_count; candidate > recent_start;) {
-                    --candidate;
-                    if (
-                        recent_content_signatures[candidate % RECENT_CONTENT_DEDUP_WINDOW] == raw_content_signature &&
-                        raw_term_content_tokens_equal(src, parsed_row, &rows[candidate], candidate == glossary_witness)
-                    ) {
-                        recent_match = candidate;
-                        break;
+                // Reject eight misses together. On any possible match the
+                // original newest-first walk still verifies every content byte.
+                int possible = 1;
+#if defined(__wasm_simd128__) && RECENT_CONTENT_DEDUP_WINDOW == 8
+                const v128_t target = wasm_i32x4_splat((int32_t)raw_content_signature);
+                possible = wasm_v128_any_true(wasm_v128_or(
+                    wasm_i32x4_eq(wasm_v128_load(recent_content_signatures), target),
+                    wasm_i32x4_eq(wasm_v128_load(recent_content_signatures + 4), target)
+                ));
+#endif
+                if (possible) {
+                    for (uint32_t candidate = row_count; candidate > recent_start;) {
+                        --candidate;
+                        if (
+                            recent_content_signatures[candidate % RECENT_CONTENT_DEDUP_WINDOW] == raw_content_signature &&
+                            raw_term_content_tokens_equal(src, parsed_row, &rows[candidate], candidate == glossary_witness)
+                        ) {
+                            recent_match = candidate;
+                            break;
+                        }
                     }
                 }
                 recent_content_signatures[row_count % RECENT_CONTENT_DEDUP_WINDOW] = raw_content_signature;
