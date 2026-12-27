@@ -1993,6 +1993,8 @@ describe('compact v9 persisted term lookup index', () => {
                 'あいうえおかきくけこさしすせそ'.repeat(7),
                 'アイウエオカキクケコヴヵヶ',
                 '日本語漢字東京大阪京都北海道',
+                'あ日ア本い語ッ遠'.repeat(17),
+                '\u303f\u3040\u307f\u3080\u30bf\u30c0\u30ff\u3100',
                 'éñλЖ',
                 '🎉🚀𠀋',
                 'ascii_1234567890123456_ひらがな12345_カタカナ_漢字_é_🎉',
@@ -2007,6 +2009,15 @@ describe('compact v9 persisted term lookup index', () => {
                 if (jsEncoded !== null) {
                     expect(decodeCompactKanaLookupKeys(jsEncoded, utf8.byteLength)).toStrictEqual(utf8);
                     expect(anyExactQueryKeyBytesPresent(jsEncoded, [{bytes: jsEncoded, hash: 0}])).toBe(true);
+                }
+            }
+
+            // Reject malformed continuations even after the output has contracted.
+            for (const lead of [0xe1, 0xe3, 0xe4, 0xef]) {
+                for (const bad of [0x00, 0x7f, 0xc0, 0xff]) {
+                    const prefix = [0xe3, 0x81, 0x82, lead];
+                    expect(wasmEncode(Uint8Array.of(...prefix, bad, 0x80))).toBe(-1);
+                    expect(wasmEncode(Uint8Array.of(...prefix, 0x81, bad))).toBe(-1);
                 }
             }
 
