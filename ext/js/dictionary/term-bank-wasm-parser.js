@@ -34,6 +34,7 @@ import {
     V9_FLAG_LZ4_BASE_COLUMNS,
     V9_FLAG_LZ4_KEYS,
     V9_FLAG_OMIT_DERIVED,
+    V9_FLAG_UNIFORM_SEQUENCE,
     V9_FLAG_ZSTD_BASE_COLUMNS,
     V9_FLAG_ZSTD_KEYS,
     encodeV9DeltaPlanes,
@@ -1863,23 +1864,13 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
     if (
         useZstdKeys &&
         useZstdBaseColumns &&
-        typeof wasm.prepare_sorted_fc_term_lookup_keys === 'function' &&
-        plan.stringLengths.length >= 64 &&
-        plan.stringsBuffer.byteLength >= 96 * 1024 &&
-        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 6
+        typeof wasm.prepare_sorted_fc_term_lookup_keys === 'function'
     ) {
-        let isUniformSequence = true;
-        const firstSeq = sequenceList[0];
-        for (let r = 1; r < rowCount; ++r) {
-            if (sequenceList[r] !== firstSeq) {
-                isUniformSequence = false;
-                break;
-            }
-        }
-        if (isUniformSequence || plan.stringsBuffer.byteLength >= 96 * 1024) {
-            const keyCount = plan.stringLengths.length;
-            const keyBytesLength = plan.stringsBuffer.byteLength;
-            const bucketTargetBytes = isUniformSequence ? 98304 : 65536;
+        const keyCount = plan.stringLengths.length;
+        const keyBytesLength = plan.stringsBuffer.byteLength;
+        if (keyCount >= 64 && keyBytesLength >= 96 * 1024 && keyBytesLength >= keyCount * 6) {
+            // Give each independently decodable bucket one full Zstd block.
+            const bucketTargetBytes = 128 * 1024;
             let useCompactKanaSortedFc = false;
             let hasCanonicalKeyOver255 = false;
             let prepStringsPtr = plan.stringsBuffer.byteOffset;
@@ -1973,6 +1964,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 const mem = wasm.memory.buffer;
                 const info = new Uint32Array(mem, scratch.outputPtr, 16);
                 const v9Flags = info[0];
+                // The native writer already classified the sequences while building the columns.
+                const isUniformSequence = (v9Flags & V9_FLAG_UNIFORM_SEQUENCE) !== 0;
                 const sequenceKeyCount = info[1];
                 const readingPostingCount = info[2];
                 const bucketCount = info[3];

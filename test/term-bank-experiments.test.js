@@ -1290,6 +1290,7 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
     test('unsegmented high-key-ratio chunk succeeds natively with retired-scratch fallback', async () => {
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         // Match JMnedict groups 3-4 (~30k rows, ~60k unique keys, > 1 MiB key bytes)
         // where sortedFcCapacity exceeds the retired scratch region.
         const rowCount = 30000
@@ -1309,6 +1310,18 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
             3,
             (chunk) => {
                 preparedCount += chunk.preparedLookupIndexes?.size ?? 0
+                for (const {bytes} of chunk.preparedLookupIndexes?.values() ?? []) {
+                    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                    const buckets = view.getUint32(48, true)
+                    expect(buckets).toBe(2)
+                    const boundary = view.getUint16(58, true)
+                    const {keyOffsets, keyBytes} = parseChecksummedPersistedTermLookupIndex(bytes)
+                    const decoder = new TextDecoder()
+                    for (const id of [boundary - 1, boundary]) {
+                        const expected = id < rowCount ? rows[id][0] : rows[id - rowCount][1]
+                        expect(decoder.decode(keyBytes.subarray(keyOffsets[id], keyOffsets[id + 1]))).toBe(expected)
+                    }
+                }
             },
             rowCount,
             {
