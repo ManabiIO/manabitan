@@ -33,7 +33,6 @@ async function parseAndDecode(glossaryJson) {
     const bankBytes = encoder.encode(`[["expr","read","","",0,${glossaryJson},0,""]]`)
     /** @type {Uint8Array|null} */
     let encodedRow = null
-    let mediaHint = false
     await parseTermBankWithWasmColumnChunks(
         [bankBytes],
         3,
@@ -42,7 +41,6 @@ async function parseAndDecode(glossaryJson) {
                 const start = chunk.contentMetaList[0] + (chunk.contentBytesBaseOffset ?? 0)
                 const len = chunk.contentMetaList[1]
                 encodedRow = Uint8Array.from(chunk.contentBytesBuffer.subarray(start, start + len))
-                mediaHint = (chunk.contentMetaList[3] & 1) !== 0
             }
         },
         1,
@@ -74,7 +72,7 @@ async function parseAndDecode(glossaryJson) {
     const count = wasm.parse_term_bank_with_media_hints(jsonPtr, bankBytes.byteLength, metaPtr, 2, 0, 0, 1)
     if (count !== 1) { throw new Error(`Expected 1 parsed row, got ${count}`) }
     const meta = new Uint32Array(wasm.memory.buffer, metaPtr, 17)
-    mediaHint = meta[14] !== 0
+    const mediaHint = meta[14] !== 0
     return {mediaHint, decodedJson: decoded}
 }
 
@@ -125,6 +123,10 @@ describe('Wave 12B WASM encode_v9_delta_planes', () => {
         expect(fn(ptr, 32, ptr + 8, 0, 2, 0)).toBe(-1)
         expect(fn(ptr, 3, ptr + 32, 0, 2, 0)).toBe(-1)
         expect(fn(0, 16, ptr, 0, 2, 0)).toBe(-1)
+        const end = wasm.memory.buffer.byteLength
+        expect(fn(end - 4, 4, ptr, 0, 0, 0)).toBe(4)
+        expect(fn(end - 2, 4, ptr, 0, 0, 0)).toBe(-1)
+        expect(fn(ptr, 4, end - 2, 0, 0, 0)).toBe(-1)
     })
 })
 
@@ -149,6 +151,14 @@ describe('Wave 12B Jitendex redirect-glossary & attribution fast paths', () => {
         const mediaRes = await parseAndDecode(attrWithMedia)
         expect(JSON.parse(mediaRes.decodedJson)).toEqual(JSON.parse(attrWithMedia))
         expect(mediaRes.mediaHint).toBe(true)
+    })
+
+    test('counts the attribution footer and its nested objects toward the JSON depth limit', async () => {
+        const footer = '{"tag": "div", "data": {"content": "attribution"}, "content": {"tag": "a", "href": "https://example.com", "content": "text"}}'
+        const nested = (/** @type {number} */ depth) => '[{"type": "structured-content", "content": ' + '['.repeat(depth) + footer + ']'.repeat(depth) + '}]'
+        const valid = nested(252)
+        expect(JSON.parse((await parseAndDecode(valid)).decodedJson)).toEqual(JSON.parse(valid))
+        await expect(parseAndDecode(nested(253))).rejects.toThrow()
     })
 
     test('still rejects malformed redirect-glossary and attribution JSON', async () => {

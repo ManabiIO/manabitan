@@ -181,6 +181,25 @@ function createFakeDirectoryHandle(
 }
 
 describe('TermRecordOpfsStore', () => {
+    test.each([0, 1])('joins index worker startup only for owned files (count=%i)', async (files) => {
+        const store = new TermRecordOpfsStore();
+        const dispose = vi.fn();
+        const ready = {signal: () => {}};
+        const gate = new Promise((resolve) => { ready.signal = () => resolve(null); });
+        store._lookupIndexWriteMetrics.workerFileCount = files;
+        store._importIndexWorkerPromise = gate.then(() => /** @type {import('../ext/js/dictionary/term-record-import-index-worker-client.js').ImportIndexWorkerClient} */ (/** @type {unknown} */ ({dispose})));
+        let retired = false;
+        const retirement = store._retireImportIndexWorker().then(() => { retired = true; });
+        await Promise.resolve();
+        expect(retired).toBe(files === 0);
+        expect(dispose).not.toHaveBeenCalled();
+        expect(store._importIndexWorkerPromise).toBeNull();
+        ready.signal();
+        await gate;
+        await retirement;
+        expect(dispose).toHaveBeenCalledOnce();
+    });
+
     test.each([
         {initialBytes: new Uint8Array(), fileLength: 0, expectedSeekOffsets: []},
         {initialBytes: new Uint8Array([10, 20, 30, 40]), fileLength: 4, expectedSeekOffsets: [2]},
@@ -6737,10 +6756,10 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
     });
 
     test.each([
-        {sourceBytes: 32 * 1024 * 1024, proofExpected: false},
-        {sourceBytes: 256 * 1024 * 1024, proofExpected: false},
+        {sourceBytes: 32 * 1024 * 1024, proofExpected: true},
+        {sourceBytes: 256 * 1024 * 1024, proofExpected: true},
         {sourceBytes: 256 * 1024 * 1024, proofExpected: false, workerOwns: true},
-        {sourceBytes: 1024 * 1024 * 1024, proofExpected: false},
+        {sourceBytes: 1024 * 1024 * 1024, proofExpected: true},
     ])('rejects changed writer-owned bytes at source size $sourceBytes with proof=$proofExpected, worker=$workerOwns', async ({sourceBytes, proofExpected, workerOwns = false}) => {
         const create = TermRecordOpfsStore.prototype._createLookupIndexChunk;
         const hook = vi.spyOn(TermRecordOpfsStore.prototype, '_createLookupIndexChunk').mockImplementation(

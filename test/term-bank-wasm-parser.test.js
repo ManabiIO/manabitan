@@ -5886,6 +5886,44 @@ describe('term bank wide sequence parity', () => {
         expect(decoded?.glossaryJson).toBe(spacedJson);
     });
 
+    maybeTest('copies short token fields without changing adjacent bytes or deduplication', async () => {
+        const lengths = [0, 1, 2, 3, 4, 5, 7, 8, 9, 14, 15, 16, 17, 30, 31, 32, 33, 63, 64, 127, 128, 255, 256, 257];
+        const cases = lengths.flatMap((length) => {
+            const value = 'aB3'.repeat(Math.ceil(length / 3)).slice(0, length);
+            return [
+                {rules: '', definitionTags: value, termTags: '', glossary: [value]},
+                {rules: value, definitionTags: '日本', termTags: value, glossary: [value + '"']},
+            ];
+        });
+        const rows = cases.flatMap(({rules, definitionTags, termTags, glossary}, index) => {
+            const row = [`key-${index}`, '', definitionTags, rules, 0, glossary, index, termTags];
+            return [row, row];
+        });
+        let checked = 0;
+        await parseTermBankWithWasmColumnChunks(
+            textEncoder.encode(JSON.stringify(rows)),
+            3,
+            ({rowCount, contentMetaList, contentBytesBuffer, contentBytesBaseOffset}) => {
+                if (!(contentMetaList instanceof Uint32Array) || !(contentBytesBuffer instanceof Uint8Array)) {
+                    throw new Error('Expected token-binary content metadata');
+                }
+                for (let i = 0; i < rowCount; i += 2) {
+                    const {rules, definitionTags, termTags, glossary} = cases[i / 2];
+                    const fields = [rules, definitionTags, termTags, glossary].map((field) => JSON.stringify(field));
+                    const expected = textEncoder.encode('MBR6' + fields.join('\0'));
+                    const start = (contentBytesBaseOffset ?? 0) + contentMetaList[i * 4];
+                    expect(contentMetaList[i * 4 + 1]).toBe(expected.length);
+                    expect(Uint8Array.from(contentBytesBuffer.subarray(start, start + expected.length))).toEqual(expected);
+                    expect(contentMetaList.slice(i * 4, i * 4 + 4)).toEqual(contentMetaList.slice(i * 4 + 4, i * 4 + 8));
+                    ++checked;
+                }
+            },
+            rows.length,
+            {validateGlossaryTypes: true, computeContentHashes: true, emitContentSlab: true, emitTokenBinaryContent: true, singleChunk: true},
+        );
+        expect(checked).toBe(cases.length);
+    });
+
     maybeTest('preserves spaced-ext followup tokens at byte limits and on near misses', async () => {
         /** @type {Array<{node: string, codes: number[]}>} */
         const cases = [];
