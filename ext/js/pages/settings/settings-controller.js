@@ -47,6 +47,8 @@ export class SettingsController extends EventDispatcher {
         this._profileIndexChangeGeneration = 0;
         /** @type {number} */
         this._optionsRevision = 0;
+        /** @type {number} */
+        this._localModifyRevision = 0;
         /** @type {string} */
         this._source = generateId(16);
         /** @type {Set<import('settings-controller').PageExitPrevention>} */
@@ -96,6 +98,15 @@ export class SettingsController extends EventDispatcher {
      */
     get optionsRevision() {
         return this._optionsRevision ?? 0;
+    }
+
+    /**
+     * Increments whenever this controller dispatches a settings modification,
+     * allowing concurrent prefetches to invalidate without altering optionsRevision.
+     * @type {number}
+     */
+    get localModifyRevision() {
+        return this._localModifyRevision ?? 0;
     }
 
     /** */
@@ -525,6 +536,7 @@ export class SettingsController extends EventDispatcher {
             this._modifyOptionsScope(target2);
             return target2;
         });
+        this._localModifyRevision = this.localModifyRevision + 1;
         const results = await this._application.api.modifySettings(targets2, this._source);
         /** @type {Map<string, Record<string, unknown>>} */
         const publishedRows = new Map();

@@ -50,7 +50,7 @@ const ZSTD_STRATEGY_GREEDY = 3;
 const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
 const LARGE_LEVEL1_HASH_LOG = 16;
 const LARGE_LEVEL4_HASH_LOG = 18;
-const LARGE_LEVEL4_CHAIN_LOG = 16;
+const LARGE_LEVEL4_CHAIN_LOG = 17;
 const LARGE_LEVEL4_SEARCH_LOG = 2;
 const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
@@ -267,7 +267,8 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_STRATEGY, ZSTD_STRATEGY_GREEDY)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, LARGE_LEVEL4_HASH_LOG)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_CHAIN_LOG, LARGE_LEVEL4_CHAIN_LOG)) === 0 &&
-            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_SEARCH_LOG, LARGE_LEVEL4_SEARCH_LOG)) === 0
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_SEARCH_LOG, LARGE_LEVEL4_SEARCH_LOG)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_USE_ROW_MATCH_FINDER, ZSTD_PS_DISABLE)) === 0
         );
     } else if (ok) {
         ok = (

@@ -997,6 +997,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                 maxPendingChunks: 1,
                 singleChunk: true,
                 compactContentMetadata: true,
+                borrowWasmUniqueRowIndexes: true,
                 preloadedSource: source,
             },
         );
