@@ -2228,9 +2228,26 @@ describe('compact v9 persisted term lookup index', () => {
             expect(plan?.pairedBuckets[0].bucketIndex).toBe(1);
             const b1Job = /** @type {NonNullable<typeof plan>['pairedBuckets'][number]} */ (plan?.pairedBuckets[0]);
             const b1Raw = decompressTermContentZstd(b1Job.src, null, {maxOutputSize: b1Job.maxOutputSize});
-            predecodedBuckets.set(1, b1Raw);
-
             const expected = parseChecksummedPersistedTermLookupIndex(payload, null, null, exactQueryKeys);
+            // A single routed key can read its paired bucket directly. Reuse
+            // the decoded bytes on a repeat query without a separate planning pass.
+            const onDemand = new Map(predecodedBuckets);
+            for (let i = 0; i < 2; ++i) {
+                const previous = onDemand.get(1);
+                const direct = parseChecksummedPersistedTermLookupIndex(payload, null, null, exactQueryKeys, {
+                    predecodedZstdBaseColumns: rawCols,
+                    predecodedSortedFcBuckets: onDemand,
+                });
+                expect(direct.exactOnlyMatches).toEqual(expected.exactOnlyMatches);
+                expect(direct.exactMatchedRows).toEqual(expected.exactMatchedRows);
+                if (i === 0) {
+                    expect(onDemand.get(1)).toEqual(b1Raw);
+                } else {
+                    expect(onDemand.get(1)).toBe(previous);
+                }
+                expect(onDemand.get(0)).toBe(b0Raw);
+            }
+            predecodedBuckets.set(1, b1Raw);
             const actual = parseChecksummedPersistedTermLookupIndex(payload, null, null, exactQueryKeys, {
                 predecodedZstdBaseColumns: rawCols,
                 predecodedSortedFcBuckets: predecodedBuckets,

@@ -6910,7 +6910,11 @@ EMPTY_BYTES;
                     // Phase 3: Plan and parallelize paired reading/expression bucket Zstd
                     // decodes across all matching SORTED_FC chunks so querySortedFcBaseExact
                     // avoids serial main-thread Zstd decompression.
-                    if (sortedFcChunks.length > 0 && predecodedZstdState.map !== null) {
+                    // For one routed key in one chunk, let the exact reader fetch
+                    // its paired keys on demand. Planning a second wave would
+                    // parse the directory again even when only one bucket is missing.
+                    const singleKey = sortedFcChunks.length === 1 && sortedFcChunks[0].queryKeys.length === 1;
+                    if (!singleKey && sortedFcChunks.length > 0 && predecodedZstdState.map !== null) {
                         /** @type {PredecodeZstdJob[]} */
                         const pairedBucketJobs = [];
                         /** @type {Set<string>} */

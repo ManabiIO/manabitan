@@ -5829,9 +5829,10 @@ function querySortedFcBaseExact({
                                 }
                                 extractedKeyBytesById.set(firstKeyId + sortedLocalIds[t], expanded);
                             }
-                        } else {
-                            predecodedBuckets?.set(b, fc);
                         }
+                        // Keep the paired bucket for fallback and subsequent lookups,
+                        // including when native key extraction succeeded.
+                        if (predecoded !== fc) { predecodedBuckets?.set(b, fc); }
                     }
                 }
                 exactMatchedRows = new Map();
