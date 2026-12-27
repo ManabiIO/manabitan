@@ -176,3 +176,24 @@ test('preserves ordinary uncompressed source grouping', async () => {
     expect(groups).toHaveLength(16);
     expect(groups.map((group) => group.length)).toEqual(new Array(16).fill(3));
 });
+
+test.each([
+    {label: 'JMnedict', sourceCount: 56, totalMiB: 45, expectedGroups: 8},
+    {label: 'JMdict', sourceCount: 36, totalMiB: 155, expectedGroups: 10},
+    {label: 'Jitendex', sourceCount: 216, totalMiB: 349, expectedGroups: 18},
+])('aligns 2-core precompressed waves evenly with tail splitting: $label', async ({sourceCount, totalMiB, expectedGroups}) => {
+    vi.stubGlobal('navigator', {hardwareConcurrency: 2, deviceMemory: 8});
+    const perBankBytes = Math.floor((totalMiB * 1024 * 1024) / sourceCount);
+    /** @type {string[][]} */
+    const groups = [];
+    await expect(parseTermBankWithWasmColumnChunksParallelCompressedLazy(
+        Array.from({length: sourceCount}, (_, index) => async () => source(index)),
+        new Array(sourceCount).fill(perBankBytes),
+        3,
+        (chunk) => { groups.push(/** @type {PlannedChunk} */ (/** @type {unknown} */ (chunk)).filenames); },
+        {emitContentSlab: true, precompressTermContentBlocks: true},
+    )).resolves.toBe(true);
+    expect(groups).toHaveLength(expectedGroups);
+    expect(groups.every((group) => group.length > 0)).toBe(true);
+    expect(groups.flat()).toEqual(Array.from({length: sourceCount}, (_, index) => source(index).filename));
+});

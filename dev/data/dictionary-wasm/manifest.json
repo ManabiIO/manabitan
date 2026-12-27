@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "3e4701403d9053593ca2a2290903b7dc35c454383b29e66215d275adb2d2eda1",
+    "sourceDigest": "00ba67a5d640dfdc086df9635848a67681872218f14d909ea07faf9d2aac1f1a",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -75,6 +75,7 @@
                 "-Wl,--export=build_term_string_plan",
                 "-Wl,--export=encode_term_lookup_index",
                 "-Wl,--export=prepare_sorted_fc_term_lookup_keys",
+                "-Wl,--export=encode_v9_delta_planes",
                 "-Wl,--export=hash_term_lookup_index_section",
                 "-Wl,--export=compact_term_lookup_keys",
                 "-Wl,--export=build_term_lookup_filter",
@@ -91,7 +92,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "b7fb55e7e0173ba181d3f70f8c63772c0af75adc95772ce8edaccc9661ae45c9"
+            "sha256": "3535db0dac67899bc011a5b13a5a0e967ca982e60d3b7d6cb57bb499c38d6d5a"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
