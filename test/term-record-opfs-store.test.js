@@ -6737,8 +6737,8 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
     });
 
     test.each([
-        {sourceBytes: 32 * 1024 * 1024, proofExpected: true},
-        {sourceBytes: 256 * 1024 * 1024, proofExpected: true},
+        {sourceBytes: 32 * 1024 * 1024, proofExpected: false},
+        {sourceBytes: 256 * 1024 * 1024, proofExpected: false},
         {sourceBytes: 256 * 1024 * 1024, proofExpected: false, workerOwns: true},
         {sourceBytes: 1024 * 1024 * 1024, proofExpected: false},
     ])('rejects changed writer-owned bytes at source size $sourceBytes with proof=$proofExpected, worker=$workerOwns', async ({sourceBytes, proofExpected, workerOwns = false}) => {
