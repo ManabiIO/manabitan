@@ -2509,7 +2509,18 @@ export class TermContentBlockStore {
                             const readyWorkerCount = typeof zstdTermContent.getReadyTermContentDecodeWorkerCount === 'function' ?
                                 zstdTermContent.getReadyTermContentDecodeWorkerCount() :
                                 0;
-                            if (hasLocalEnvelopeDecode && readyWorkerCount < coldGroupIndices.length) {
+                            const hasPostImportCacheCheck = typeof this._contentStore.hasPostImportReadCacheForSpan === 'function';
+                            let allDirectCached = hasPostImportCacheCheck && coldGroupIndices.length > 0;
+                            if (allDirectCached) {
+                                for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
+                                    const {reference} = groupList[coldGroupIndices[ci]];
+                                    if (!this._contentStore.hasPostImportReadCacheForSpan(reference.blockOffset, reference.blockCompressedLength)) {
+                                        allDirectCached = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (hasLocalEnvelopeDecode && (readyWorkerCount < coldGroupIndices.length || allDirectCached)) {
                                 localCi = 0;
                                 let smallestUncompressed = groupList[coldGroupIndices[0]].reference.blockUncompressedLength;
                                 for (let ci = 1; ci < coldGroupIndices.length; ++ci) {

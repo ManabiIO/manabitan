@@ -53,6 +53,7 @@ const LARGE_IMPORT_EXPECTED_BYTES_THRESHOLD = 128 * 1024 * 1024;
 const DEFAULT_QUEUED_WRITE_BUDGET_BYTES = 64 * 1024 * 1024;
 const LOW_MEMORY_QUEUED_WRITE_BUDGET_BYTES = 24 * 1024 * 1024;
 const HIGH_MEMORY_QUEUED_WRITE_BUDGET_BYTES = 512 * 1024 * 1024;
+const MAX_POST_IMPORT_CONTENT_CACHE_BYTES = 32 * 1024 * 1024;
 
 /**
  * @param {number} offset
@@ -139,6 +140,22 @@ export class TermContentOpfsStore {
         this._importReadOverlayOffsets = [];
         /** @type {number} */
         this._importReadOverlayBytes = 0;
+        /** @type {Uint8Array[]} */
+        this._stagedPostImportChunks = [];
+        /** @type {number[]} */
+        this._stagedPostImportOffsets = [];
+        /** @type {number} */
+        this._stagedPostImportBytes = 0;
+        /** @type {boolean} */
+        this._stagedPostImportOverflowed = false;
+        /** @type {Uint8Array[]} */
+        this._postImportReadChunks = [];
+        /** @type {number[]} */
+        this._postImportReadOffsets = [];
+        /** @type {number} */
+        this._postImportReadBytes = 0;
+        /** @type {number} */
+        this._postImportReadLimit = 0;
         /** @type {WeakSet<Uint8Array>} */
         this._transferOwnedWriteChunks = new WeakSet();
         /** @type {boolean} */
@@ -978,14 +995,36 @@ export class TermContentOpfsStore {
             return false;
         }
         if (writer instanceof WorkerImportIndexWriter) {
+            const writeStartOffset = segment.startOffset + segment.fileLength;
+            const shouldRetainForPostImport = (
+                this._committedRoot === null &&
+                segment.index === 0 &&
+                !this._stagedPostImportOverflowed &&
+                (this._stagedPostImportBytes + size <= MAX_POST_IMPORT_CONTENT_CACHE_BYTES)
+            );
             const writeChunks = this._prepareFirstLegacyOwnedWriteChunks(chunks, size, transferOwnedSingleChunk);
-            await writer.writeOwnedChunks(writeChunks, false);
+            /** @type {Uint8Array[]} */
+            let returned = [];
+            if (shouldRetainForPostImport) {
+                returned = await writer.writeOwnedChunksAndReturn(writeChunks, false);
+            } else {
+                await writer.writeOwnedChunks(writeChunks, false);
+                this._markStagedPostImportOverflowed();
+            }
+            if (this._firstLegacySyncWriter !== reservation || this._getActiveSegmentState() !== segment ||
+            writer.position !== segment.fileLength + size) {
+                throw new Error('First content sync writer did not append the expected span');
+            }
+            if (shouldRetainForPostImport) {
+                this._recordStagedPostImportChunks(writeStartOffset, size, returned);
+            }
         } else {
             await writer.writeChunks(chunks);
-        }
-        if (this._firstLegacySyncWriter !== reservation || this._getActiveSegmentState() !== segment ||
-        writer.position !== segment.fileLength + size) {
-            throw new Error('First content sync writer did not append the expected span');
+            this._markStagedPostImportOverflowed();
+            if (this._firstLegacySyncWriter !== reservation || this._getActiveSegmentState() !== segment ||
+            writer.position !== segment.fileLength + size) {
+                throw new Error('First content sync writer did not append the expected span');
+            }
         }
         this._advancePersistedContent(segment, size);
         return true;
@@ -1035,6 +1074,8 @@ export class TermContentOpfsStore {
             this._importSessionActive = true;
             this._importWriteStarted = false;
             this._clearImportReadOverlay();
+            this._clearStagedPostImportCache();
+            this._clearPostImportReadCache();
             this._writeCoalesceTargetBytes = this._computeWriteCoalesceTargetBytes();
             this._writeCoalesceMaxChunks = this._computeWriteCoalesceMaxChunks();
             this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
@@ -1277,6 +1318,7 @@ export class TermContentOpfsStore {
         this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
         this._writeDrainMetrics.writeFlushThresholdBytes = this._flushThresholdBytes;
         this._clearImportReadOverlay();
+        this._clearStagedPostImportCache();
         this._pendingWriteBytes = 0;
         this._pendingWriteChunks = [];
         this._queuedWriteChunks = [];
@@ -1358,9 +1400,24 @@ export class TermContentOpfsStore {
                         this._pendingWriteBytes = 0;
                         const tCloseWritableStart = safePerformance.now();
                         try {
+                            const writeStartOffset = segment.startOffset + segment.fileLength;
+                            const shouldRetainForPostImport = (
+                                this._committedRoot === null &&
+                                segment.index === 0 &&
+                                !this._stagedPostImportOverflowed &&
+                                (this._stagedPostImportBytes + size <= MAX_POST_IMPORT_CONTENT_CACHE_BYTES)
+                            );
                             const writeChunks = this._prepareFirstLegacyOwnedWriteChunks(chunks, size);
                             const writer = reservation.writer;
-                            await writer.finalizeWithOwnedChunks(writeChunks, false);
+                            /** @type {Uint8Array[]} */
+                            let returned = [];
+                            if (shouldRetainForPostImport) {
+                                returned = await writer.finalizeWithOwnedChunksAndReturn(writeChunks, false);
+                                this._recordStagedPostImportChunks(writeStartOffset, size, returned);
+                            } else {
+                                await writer.finalizeWithOwnedChunks(writeChunks, false);
+                                this._markStagedPostImportOverflowed();
+                            }
                             reservation.released = true;
                             if (this._firstLegacySyncWriter === reservation) {
                                 this._firstLegacySyncWriter = null;
@@ -1453,6 +1510,20 @@ export class TermContentOpfsStore {
                     }
                     expectedOffset += seg.fileLength;
                 }
+                if (
+                    segmentsContiguous &&
+                    expectedOffset === logicalLengthAfterClose &&
+                    persistedLengthAfterClose === logicalLengthAfterClose &&
+                    !this._stagedPostImportOverflowed &&
+                    this._stagedPostImportChunks.length > 0 &&
+                    this._stagedPostImportBytes <= MAX_POST_IMPORT_CONTENT_CACHE_BYTES
+                ) {
+                    this._postImportReadChunks = this._stagedPostImportChunks;
+                    this._postImportReadOffsets = this._stagedPostImportOffsets;
+                    this._postImportReadBytes = this._stagedPostImportBytes;
+                    this._postImportReadLimit = logicalLengthAfterClose;
+                }
+                this._clearStagedPostImportCache();
                 if (segmentsContiguous && expectedOffset === logicalLengthAfterClose) {
                     if (
                         states.length === 1 &&
@@ -1501,6 +1572,7 @@ export class TermContentOpfsStore {
                     }
                 }
             } finally {
+                this._clearStagedPostImportCache();
                 this._flushThresholdBytes = this._computeWriteFlushThresholdBytes();
             }
         });
@@ -2539,6 +2611,9 @@ export class TermContentOpfsStore {
         }
         /** @type {Uint8Array|null} */
         let result = this._readSliceFromImportOverlay(offset, length);
+        if (result === null) {
+            result = this._readSliceFromPostImportCache(offset, length, false);
+        }
         if (result !== null) {
             this._lastReadErrorDetails = null;
         } else if (this._fileHandle === null) {
@@ -2633,10 +2708,16 @@ export class TermContentOpfsStore {
             this._importSessionActive ||
             this._committedRoot !== null ||
             this._importReadOverlayChunks.length > 0 ||
-            typeof File === 'undefined' ||
             length <= 0 ||
             length > 8 * 1024 * 1024
         ) {
+            return null;
+        }
+        const postImportCached = this._readSliceFromPostImportCache(offset, length, true);
+        if (postImportCached !== null) {
+            return Promise.resolve(postImportCached);
+        }
+        if (typeof File === 'undefined') {
             return null;
         }
         const state = this._findSegmentStateForOffset(offset);
@@ -2680,6 +2761,11 @@ export class TermContentOpfsStore {
             const overlay = this._readSliceFromImportOverlay(offset, length);
             if (overlay !== null) {
                 results[index] = {status: 'ok', bytes: overlay};
+                continue;
+            }
+            const postImportCached = this._readSliceFromPostImportCache(offset, length, false);
+            if (postImportCached !== null) {
+                results[index] = {status: 'ok', bytes: postImportCached};
                 continue;
             }
             if (this._fileHandle === null && this._chunks.length > 0) {
@@ -2775,6 +2861,183 @@ export class TermContentOpfsStore {
         this._importReadOverlayChunks = [];
         this._importReadOverlayOffsets = [];
         this._importReadOverlayBytes = 0;
+    }
+
+    /** */
+    _clearStagedPostImportCache() {
+        this._stagedPostImportChunks = [];
+        this._stagedPostImportOffsets = [];
+        this._stagedPostImportBytes = 0;
+        this._stagedPostImportOverflowed = false;
+    }
+
+    /** */
+    _markStagedPostImportOverflowed() {
+        this._stagedPostImportChunks = [];
+        this._stagedPostImportOffsets = [];
+        this._stagedPostImportBytes = 0;
+        this._stagedPostImportOverflowed = true;
+    }
+
+    /** */
+    _clearPostImportReadCache() {
+        this._postImportReadChunks = [];
+        this._postImportReadOffsets = [];
+        this._postImportReadBytes = 0;
+        this._postImportReadLimit = 0;
+    }
+
+    /**
+     * Records returned owned buffers in strict increasing offset order.
+     * Any gap, overlap, size mismatch, or overflow disables retention for the session.
+     * @param {number} writeStartOffset
+     * @param {number} expectedSize
+     * @param {Uint8Array[]} returnedChunks
+     */
+    _recordStagedPostImportChunks(writeStartOffset, expectedSize, returnedChunks) {
+        if (this._stagedPostImportOverflowed) { return; }
+        if (
+            !Number.isSafeInteger(writeStartOffset) ||
+            writeStartOffset < 0 ||
+            !Number.isSafeInteger(expectedSize) ||
+            expectedSize <= 0 ||
+            this._stagedPostImportBytes + expectedSize > MAX_POST_IMPORT_CONTENT_CACHE_BYTES ||
+            !Array.isArray(returnedChunks) ||
+            returnedChunks.length === 0
+        ) {
+            this._markStagedPostImportOverflowed();
+            return;
+        }
+        const existingCount = this._stagedPostImportChunks.length;
+        if (existingCount > 0) {
+            const lastEnd = this._stagedPostImportOffsets[existingCount - 1] + this._stagedPostImportChunks[existingCount - 1].byteLength;
+            if (writeStartOffset !== lastEnd) {
+                this._markStagedPostImportOverflowed();
+                return;
+            }
+        }
+        let summed = 0;
+        for (const chunk of returnedChunks) {
+            if (!(chunk instanceof Uint8Array)) {
+                this._markStagedPostImportOverflowed();
+                return;
+            }
+            summed += chunk.byteLength;
+        }
+        if (summed !== expectedSize) {
+            this._markStagedPostImportOverflowed();
+            return;
+        }
+        let relOffset = 0;
+        for (const chunk of returnedChunks) {
+            if (chunk.byteLength <= 0) { continue; }
+            this._stagedPostImportOffsets.push(writeStartOffset + relOffset);
+            this._stagedPostImportChunks.push(chunk);
+            relOffset += chunk.byteLength;
+        }
+        this._stagedPostImportBytes += expectedSize;
+    }
+
+    /**
+     * @param {number} offset
+     * @param {number} length
+     * @param {boolean} [copyOwned=false]
+     * @returns {Uint8Array|null}
+     */
+    _readSliceFromPostImportCache(offset, length, copyOwned = false) {
+        if (
+            this._importSessionActive ||
+            this._committedRoot !== null ||
+            this._postImportReadChunks.length === 0 ||
+            !Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(length) || length <= 0 ||
+            !Number.isSafeInteger(offset + length) ||
+            offset + length > this._postImportReadLimit ||
+            offset + length > this._length
+        ) {
+            return null;
+        }
+        const chunks = this._postImportReadChunks;
+        const offsets = this._postImportReadOffsets;
+        const firstStart = offsets[0];
+        const lastIndex = chunks.length - 1;
+        const lastEnd = offsets[lastIndex] + chunks[lastIndex].byteLength;
+        if (offset < firstStart || offset + length > lastEnd) {
+            return null;
+        }
+        let low = 0;
+        let high = lastIndex;
+        while (low <= high) {
+            const mid = (low + high) >>> 1;
+            const start = offsets[mid];
+            const end = start + chunks[mid].byteLength;
+            if (offset < start) {
+                high = mid - 1;
+            } else if (offset >= end) {
+                low = mid + 1;
+            } else {
+                low = mid;
+                break;
+            }
+        }
+        let chunkIndex = low;
+        if (
+            chunkIndex >= chunks.length ||
+            offset < offsets[chunkIndex] ||
+            offset >= offsets[chunkIndex] + chunks[chunkIndex].byteLength
+        ) {
+            return null;
+        }
+        const firstChunk = chunks[chunkIndex];
+        const firstOffset = offset - offsets[chunkIndex];
+        if (firstOffset + length <= firstChunk.byteLength) {
+            return copyOwned ?
+                firstChunk.slice(firstOffset, firstOffset + length) :
+                firstChunk.subarray(firstOffset, firstOffset + length);
+        }
+        const output = new Uint8Array(length);
+        let outputOffset = 0;
+        let cursor = offset;
+        while (outputOffset < length && chunkIndex < chunks.length) {
+            const chunk = chunks[chunkIndex];
+            const chunkOffset = offsets[chunkIndex];
+            if (cursor < chunkOffset) { return null; }
+            const startInChunk = cursor - chunkOffset;
+            const copyLength = Math.min(length - outputOffset, chunk.byteLength - startInChunk);
+            if (copyLength <= 0) { return null; }
+            output.set(chunk.subarray(startInChunk, startInChunk + copyLength), outputOffset);
+            outputOffset += copyLength;
+            cursor += copyLength;
+            ++chunkIndex;
+        }
+        return outputOffset === length ? output : null;
+    }
+
+    /**
+     * Reports whether `[offset, offset + length)` is already buffered in the
+     * bounded post-import span cache.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {boolean}
+     */
+    hasPostImportReadCacheForSpan(offset, length) {
+        if (
+            this._importSessionActive ||
+            this._committedRoot !== null ||
+            this._importReadOverlayChunks.length > 0 ||
+            this._postImportReadChunks.length === 0 ||
+            !Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(length) || length <= 0 ||
+            !Number.isSafeInteger(offset + length) ||
+            offset + length > this._postImportReadLimit ||
+            offset + length > this._length
+        ) {
+            return false;
+        }
+        const firstStart = this._postImportReadOffsets[0];
+        const lastIndex = this._postImportReadChunks.length - 1;
+        const lastEnd = this._postImportReadOffsets[lastIndex] + this._postImportReadChunks[lastIndex].byteLength;
+        return offset >= firstStart && offset + length <= lastEnd;
     }
 
     /**
@@ -3431,6 +3694,7 @@ export class TermContentOpfsStore {
         this._closeDirectReadHandles();
         this._loadedForRead = false;
         this._prewarmFilesPromise = null;
+        this._clearPostImportReadCache();
         for (const state of this._segmentStates) {
             state.readFile = null;
         }

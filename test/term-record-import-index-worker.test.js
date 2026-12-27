@@ -929,4 +929,24 @@ describe('production import index worker', () => {
             vi.resetModules();
         }
     });
+
+    test('writeOwnedChunksAndReturn and finalizeWithOwnedChunksAndReturn return exact written bytes', async () => {
+        const file = fixture();
+        const {client, writer} = await openWorker(file);
+        try {
+            const first = new Uint8Array([1, 2, 3, 4]);
+            const second = new Uint8Array([5, 6, 7, 8, 9]);
+            const tail = new Uint8Array([10, 11, 12]);
+            const returned1 = await writer.writeOwnedChunksAndReturn([first, second], false);
+            expect(first.byteLength).toBe(0);
+            expect(second.byteLength).toBe(0);
+            expect(returned1.map((c) => [...c])).toEqual([[1, 2, 3, 4], [5, 6, 7, 8, 9]]);
+            const returned2 = await writer.finalizeWithOwnedChunksAndReturn([tail], false);
+            expect(tail.byteLength).toBe(0);
+            expect(returned2.map((c) => [...c])).toEqual([[10, 11, 12]]);
+            expect([...readFileSync(file.filePath)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        } finally {
+            client.dispose();
+        }
+    });
 });

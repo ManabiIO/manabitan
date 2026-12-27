@@ -57,12 +57,45 @@ function closeDirectPort(writerId, abortError = null) {
 self.addEventListener('message', (event) => { void handleRequest(event.data); });
 self.postMessage({type: 'ready'});
 
+/**
+ * Collects transferable complete buffers so written chunks can be returned
+ * zero-copy after `SyncAccessHandle.write()` without cloning.
+ * @param {Uint8Array[]} chunks
+ * @returns {{returnedChunks: Uint8Array[], transfer: ArrayBuffer[]}|null}
+ */
+function collectReturnableChunks(chunks) {
+    /** @type {Uint8Array[]} */
+    const returnedChunks = [];
+    /** @type {Set<ArrayBuffer>} */
+    const seen = new Set();
+    for (const chunk of chunks) {
+        if (!(chunk instanceof Uint8Array) || !(chunk.buffer instanceof ArrayBuffer)) {
+            return null;
+        }
+        const buffer = /** @type {ArrayBuffer & {resizable?: boolean, detached?: boolean}} */ (chunk.buffer);
+        if (
+            buffer.resizable === true ||
+            buffer.detached === true ||
+            chunk.byteOffset !== 0 ||
+            chunk.byteLength !== buffer.byteLength ||
+            seen.has(buffer)
+        ) {
+            return null;
+        }
+        seen.add(buffer);
+        returnedChunks.push(chunk);
+    }
+    return {returnedChunks, transfer: [...seen]};
+}
+
 /** @param {unknown} value */
 async function handleRequest(value) {
-    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, truncateSize?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
+    const data = /** @type {{id?: unknown, writerId?: unknown, action?: unknown, fileHandle?: unknown, chunks?: unknown, header?: unknown, offset?: unknown, minSize?: unknown, size?: unknown, truncateSize?: unknown, port?: unknown, minOffset?: unknown, maxEnd?: unknown, expectedCount?: unknown, periodicFlushBytes?: unknown, allowYield?: unknown, returnBuffers?: unknown, throwIfNonEmpty?: unknown, maxWriteBytes?: unknown}} */ (value);
     const id = typeof data?.id === 'number' ? data.id : -1;
     /** @type {(() => boolean)|null} */
     let releaseCheck = null;
+    /** @type {Transferable[]} */
+    let resultTransfer = [];
     try {
         const writerId = data.writerId;
         if (
@@ -119,9 +152,18 @@ async function handleRequest(value) {
             const writer = writers.get(writerId);
             if (typeof writer === 'undefined') { throw new Error('Import index writer is unavailable'); }
             switch (data.action) {
-                case 'writeChunks':
-                    await writer.writeChunks(/** @type {Uint8Array[]} */ (data.chunks), data.allowYield !== false);
+                case 'writeChunks': {
+                    const chunks = /** @type {Uint8Array[]} */ (data.chunks);
+                    await writer.writeChunks(chunks, data.allowYield !== false);
+                    if (data.returnBuffers === true) {
+                        const returnable = collectReturnableChunks(chunks);
+                        if (returnable !== null) {
+                            result = {returnedChunks: returnable.returnedChunks};
+                            resultTransfer = returnable.transfer;
+                        }
+                    }
                     break;
+                }
                 case 'writeAt':
                     await writer.writeChunksAt(
                         /** @type {number} */ (data.offset),
@@ -402,6 +444,13 @@ async function handleRequest(value) {
                     try {
                         closeDirectPort(writerId, new Error('Import index writer closed'));
                         await writer.finalizeWithChunks(chunks, data.allowYield === true);
+                        if (data.returnBuffers === true) {
+                            const returnable = collectReturnableChunks(chunks);
+                            if (returnable !== null) {
+                                result = {returnedChunks: returnable.returnedChunks};
+                                resultTransfer = returnable.transfer;
+                            }
+                        }
                     } finally {
                         closeDirectPort(writerId, new Error('Import index writer closed'));
                         writers.delete(writerId);
@@ -462,7 +511,7 @@ async function handleRequest(value) {
                     throw new TypeError('Unknown import index worker operation');
             }
         }
-        self.postMessage({id, result});
+        self.postMessage({id, result}, resultTransfer);
     } catch (error) {
         const released = typeof releaseCheck === 'function' ? releaseCheck() === true : false;
         self.postMessage({
