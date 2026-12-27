@@ -40,11 +40,18 @@ const TERM_CONTENT_BLOCK_ENVELOPE_BYTES = 12;
 const ZSTD_RESET_SESSION_AND_PARAMETERS = 3;
 const ZSTD_C_COMPRESSION_LEVEL = 100;
 const ZSTD_C_HASH_LOG = 102;
+const ZSTD_C_CHAIN_LOG = 103;
+const ZSTD_C_SEARCH_LOG = 104;
 const ZSTD_C_MIN_MATCH = 105;
+const ZSTD_C_STRATEGY = 107;
 const ZSTD_C_USE_ROW_MATCH_FINDER = 1011;
 const ZSTD_PS_DISABLE = 2;
+const ZSTD_STRATEGY_DFAST = 2;
 const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
-const LARGE_LEVEL1_HASH_LOG = 16;
+const LARGE_LEVEL1_HASH_LOG = 15;
+const LARGE_LEVEL4_HASH_LOG = 18;
+const LARGE_LEVEL4_CHAIN_LOG = 16;
+const LARGE_LEVEL4_SEARCH_LOG = 1;
 const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
 
@@ -231,9 +238,10 @@ function getOrCreateDDict(module, dictionary) {
  */
 function configureFastDictlessContext(module, context, buffers, level, sourceBytes = 0) {
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
+    const fastLargeLevel4 = level === 4 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const disableRowMatchFinder = level === 6;
     if (
-        (level > -1 && !capLargeLevel1 && !disableRowMatchFinder) ||
+        (level > -1 && !capLargeLevel1 && !fastLargeLevel4 && !disableRowMatchFinder) ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
         typeof module._ZSTD_CCtx_setParameter !== 'function' ||
         typeof module._ZSTD_compress2 !== 'function'
@@ -241,20 +249,38 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
         buffers.configuredFastLevel = 0;
         return false;
     }
-    const configKey = disableRowMatchFinder ? 2000 + level : (capLargeLevel1 ? 1001 : level);
+    let configKey = level;
+    if (disableRowMatchFinder) {
+        configKey = 2000 + level;
+    } else if (fastLargeLevel4) {
+        configKey = 1004;
+    } else if (capLargeLevel1) {
+        configKey = 1001;
+    }
     if (buffers.configuredFastLevel === configKey) {
         return true;
     }
-    if (
-        module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) !== 0 ||
-        module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) !== 0 ||
-        (disableRowMatchFinder ?
-            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_USE_ROW_MATCH_FINDER, ZSTD_PS_DISABLE)) !== 0 :
-            (
-                module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) !== 0 ||
-                (!capLargeLevel1 && module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) !== 0)
-            ))
-    ) {
+    let ok = module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) === 0;
+    if (ok && fastLargeLevel4) {
+        ok = (
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, 2)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_STRATEGY, ZSTD_STRATEGY_DFAST)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, LARGE_LEVEL4_HASH_LOG)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_CHAIN_LOG, LARGE_LEVEL4_CHAIN_LOG)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_SEARCH_LOG, LARGE_LEVEL4_SEARCH_LOG)) === 0
+        );
+    } else if (ok) {
+        ok = (
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) === 0 &&
+            (disableRowMatchFinder ?
+                module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_USE_ROW_MATCH_FINDER, ZSTD_PS_DISABLE)) === 0 :
+                (
+                    module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) === 0 &&
+                    (capLargeLevel1 || module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, FAST_BLOCK_MIN_MATCH)) === 0)
+                ))
+        );
+    }
+    if (!ok) {
         buffers.configuredFastLevel = 0;
         return false;
     }
@@ -272,10 +298,13 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
  */
 function resolveDictlessCompressTarget(module, primaryContext, buffers, level, sourceBytes) {
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
+    const fastLargeLevel4 = level === 4 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const disableRowMatchFinder = level === 6;
     let fastKey = 0;
     if (disableRowMatchFinder) {
         fastKey = 2000 + level;
+    } else if (fastLargeLevel4) {
+        fastKey = 1004;
     } else if (capLargeLevel1) {
         fastKey = 1001;
     } else if (level <= -1) {

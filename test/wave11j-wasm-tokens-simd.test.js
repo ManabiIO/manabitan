@@ -665,8 +665,10 @@ describe('Wave 11J WASM tokenization, SIMD, bitpacking, and Zstd', () => {
                 {level: 5, data: small},
                 {level: 3, data: small},
                 {level: 1, data: large},
+                {level: 4, data: large},
                 {level: 6, data: small},
                 {level: -1, data: small},
+                {level: -2, data: small},
                 {level: 4, data: small},
                 {level: 5, data: small},
             ];
