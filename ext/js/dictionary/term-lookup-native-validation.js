@@ -37,7 +37,8 @@ const MAX_BLOOM_BATCH_ENTRIES = 65536;
 /** @typedef {(params: {uniqueIndexList: Uint32Array, resolvedOffsets: Float64Array, resolvedLengths: Uint32Array, count: number, contentOffsetBase: number, scoreList: Int32Array|null, uniformScore: number, hasUniformScore: boolean, maxPackedCap: number, borrowOutput?: boolean}) => Uint8Array|null} NativeEncodePackedOffsetRecordFields */
 /** @typedef {(bytes: Uint8Array, count: number, runCount: number) => Uint32Array|null} NativeValidatePackedRecordFields */
 /** @typedef {(bytes: Uint8Array, count: number, expectedHash?: number|null) => {checksumMismatch: true}|{mrf5Bytes: Uint8Array, runEnds: Uint32Array}|null} NativeValidatePackedLz4RecordFields */
-/** @typedef {{validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null, validatePackedLz4RecordFields?: NativeValidatePackedLz4RecordFields|null}} NativeLookupChecks */
+/** @typedef {{restorePackedRuns?: NativeRestorePackedRuns|null, validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null, validatePackedLz4RecordFields?: NativeValidatePackedLz4RecordFields|null}} NativeLookupChecks */
+/** @typedef {(planes: Uint8Array) => boolean} NativeRestorePackedRuns */
 
 /** @type {Promise<NativeLookupChecks|null>|null} */
 let validatorPromise = null;
@@ -364,7 +365,7 @@ export function loadNativeLookupChecks() {
         } catch (_) {
             // Ignore warmup errors; real lookups validate all inputs independently.
         }
-        return {validate, checksum, encodePackedOffsetRecordFields, validatePackedRecordFields, validatePackedLz4RecordFields};
+        return {validate, checksum, restorePackedRuns: createNativePackedRunsRestorer(instance), encodePackedOffsetRecordFields, validatePackedRecordFields, validatePackedLz4RecordFields};
     })().catch(() => null);
     return validatorPromise;
 }
@@ -1373,6 +1374,35 @@ export function createNativePackedOffsetRecordFieldsEncoder(instance) {
         return borrowOutput ?
             new Uint8Array(memory.buffer, outPtr, result) :
             new Uint8Array(memory.buffer.slice(outPtr, outPtr + result));
+    };
+}
+
+/**
+ * Restore only the run payload. A failed allocation or trap leaves the input
+ * untouched for the JS fallback. Header and run validation stay in the reader.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NativeRestorePackedRuns|null}
+ */
+export function createNativePackedRunsRestorer(instance) {
+    const {memory, __heap_base: heapBase, restorePackedRuns} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) || !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' || typeof restorePackedRuns !== 'function'
+    ) { return null; }
+    const base = Math.ceil(heapBase.value / 8) * 8;
+    return (planes) => {
+        const size = planes.byteLength;
+        if (size === 0 || size > 512 * 1024 || size % 8 !== 0 || planes.buffer === memory.buffer) { return false; }
+        try {
+            const missing = base + 2 * size - memory.buffer.byteLength;
+            if (missing > 0) { memory.grow(Math.ceil(missing / 65536)); }
+            new Uint8Array(memory.buffer, base, size).set(planes);
+            restorePackedRuns(base, base + size, size / 8);
+            planes.set(new Uint8Array(memory.buffer, base + size, size));
+            return true;
+        } catch (_) {
+            return false;
+        }
     };
 }
 

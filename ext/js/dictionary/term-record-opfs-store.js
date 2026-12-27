@@ -553,7 +553,7 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         if (decoded.byteLength !== rawByteLength) {
             throw new Error('Compressed packed term-record fields decoded length mismatch');
         }
-        restorePackedRecordFieldDeltas(decoded);
+        restorePackedRecordFieldDeltas(decoded, resolvedNativeLookupChecks?.restorePackedRuns);
         return parseCompactRecordFields(decoded, count, LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED);
     }
     if (format === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED) {
@@ -7272,7 +7272,7 @@ EMPTY_BYTES;
                                 mrf5Hdr[3] === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED
                             ) {
                                 try {
-                                    restorePackedRecordFieldDeltas(predecodedMrf5);
+                                    restorePackedRecordFieldDeltas(predecodedMrf5, resolvedNativeLookupChecks?.restorePackedRuns);
                                     compactRecordFields = validateRecordFields(
                                         predecodedMrf5,
                                         count,
