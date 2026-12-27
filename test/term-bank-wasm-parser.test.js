@@ -6016,4 +6016,106 @@ describe('term bank wide sequence parity', () => {
             expect(decodeRawTermContentTokenBinary(bytes, textDecoder)?.glossaryJson).toBe(glossaries[i]);
         }
     });
+
+    maybeTest('single-pass fused validate+tokenize rejects malformed structured content and preserves tags, guards, and media hints', async () => {
+        const parseSinglePass = async (/** @type {string} */ json) => {
+            /** @type {Array<{bytes: Uint8Array, glossaryMayContainMedia: boolean}>} */
+            const out = [];
+            await parseTermBankWithWasmColumnChunks(
+                [textEncoder.encode(json)],
+                3,
+                ({rowCount, contentMetaList, contentBytesBuffer, contentBytesBaseOffset, mediaRows}) => {
+                    if (!(contentMetaList instanceof Uint32Array) || !(contentBytesBuffer instanceof Uint8Array)) {
+                        throw new Error('Expected token-binary content metadata');
+                    }
+                    const mediaIndexes = new Set((mediaRows ?? []).map((entry) => entry.index));
+                    for (let i = 0; i < rowCount; ++i) {
+                        const offset = (contentBytesBaseOffset ?? 0) + contentMetaList[i * 4];
+                        out.push({
+                            bytes: Uint8Array.from(contentBytesBuffer.subarray(offset, offset + contentMetaList[i * 4 + 1])),
+                            glossaryMayContainMedia: mediaIndexes.has(i),
+                        });
+                    }
+                },
+                1024,
+                {emitContentSlab: true, emitTokenBinaryContent: true, mediaHintFastScan: true, singleChunk: true},
+            );
+            return out;
+        };
+
+        // 1. Malformed JSON inside both single-pass structured-content prefixes must reject.
+        const malformedCases = [
+            '[["日本","にほん","n","n",10,[{"type": "structured-content", "content": [{"tag": "div", "content": "unterminated}]}],1,""]]',
+            '[["日本","にほん","n","n",10,[{"type": "structured-content", "content": [{"tag": "div", "content": "ok"}]]}],1,""]]',
+            '[["日本","にほん","n","n",10,[{"content":{"type":"structured-content","content":[{"tag":"span","content":"ok"}]],1,""]]',
+            '[["日本","にほん","n","n",10,[{"content":[{"tag":"ul","content":[{"tag":"li","content":"x",}]}]}],1,""]]',
+        ];
+        for (const badJson of malformedCases) {
+            await expect(parseSinglePass(badJson)).rejects.toThrow();
+        }
+
+        // 2. Non-empty termTags (fitting and forcing overlap-safe memmove + buffer growth) with pre-encoded glossaries.
+        const shortTagGlossary = '[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "sense"}, "content": "mean-a"}]}]';
+        const longTag = 'uk P spec '.repeat(12000).trim();
+        const growthGlossary = `[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "sense"}, "content": "${'g'.repeat(4000)}"}]}]`;
+        const tagRows = [
+            `["語1","ご1","n","n",1,${shortTagGlossary},1,"P"]`,
+            `["語2","ご2","n","n",1,${growthGlossary},2,${JSON.stringify(longTag)}]`,
+            '["語3","ご3","n","n",1,[{"content":[{"tag":"ul","content":[{"tag":"li","content":"circle-item"}]}]}],3,"uk"]',
+        ];
+        const tagParsed = await parseSinglePass(`[${tagRows.join(',')}]`);
+        expect(tagParsed).toHaveLength(3);
+        expect(decodeRawTermContentTokenBinary(tagParsed[0].bytes, textDecoder)?.glossaryJson).toBe(shortTagGlossary);
+        expect(decodeRawTermContentTokenHeader(tagParsed[0].bytes, textDecoder)?.termTags).toBe('P');
+        expect(decodeRawTermContentTokenBinary(tagParsed[1].bytes, textDecoder)?.glossaryJson).toBe(growthGlossary);
+        expect(decodeRawTermContentTokenHeader(tagParsed[1].bytes, textDecoder)?.termTags).toBe(longTag);
+        expect(decodeRawTermContentTokenBinary(tagParsed[2].bytes, textDecoder)?.glossaryJson)
+            .toBe('[{"content":[{"tag":"ul","content":[{"tag":"li","content":"circle-item"}]}]}]');
+        expect(decodeRawTermContentTokenHeader(tagParsed[2].bytes, textDecoder)?.termTags).toBe('uk');
+
+        // 3. Embedded bailout markers inside string literals and {"type":"text","text":"..."} normalization.
+        const embeddedGuardGlossaries = [
+            '[{"type": "structured-content", "content": [{"tag": "div", "content": "literal {\\"tag\\": \\"x\\"} braces"}]}]',
+            '[{"content":[{"type":"structured-content","content":[{"tag":"a","href":"?query=foo\\u0026wildcards=off","content":"link"}]}]}]',
+            '[{"content":{"type":"structured-content","content":[{"tag":"span","content":"{\\"a\\":1}"}]}}]',
+            '[{"type": "structured-content", "content": [{"tag": "div", "content": [{"type": "text", "text": "normalized"}]}]}]',
+            '[{"content":[{"type":"text","text":"legacy-text"}]}]',
+        ];
+        const guardRows = embeddedGuardGlossaries.map((g, i) => `["g${i}","","","",0,${g},${i + 1},""]`);
+        const guardParsed = await parseSinglePass(`[${guardRows.join(',')}]`);
+        expect(guardParsed).toHaveLength(embeddedGuardGlossaries.length);
+        for (let i = 0; i < embeddedGuardGlossaries.length; ++i) {
+            expect(decodeRawTermContentTokenBinary(guardParsed[i].bytes, textDecoder)?.glossaryJson)
+                .toBe(embeddedGuardGlossaries[i]);
+        }
+
+        // 4. Media hints inside single-pass Mode 1 (0x3E img token, 0x1E style/img, plain "image" string).
+        const mediaGlossaries = [
+            {
+                glossary: '[{"type": "structured-content", "content": [{"tag": "img", "path": "assets/pic.webp", "width": 100, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}]}]',
+                expectedMedia: true,
+            },
+            {
+                glossary: '[{"type": "structured-content", "content": [{"tag": "span", "style": {"fontSize": "80%"}, "content": {"tag": "img", "path": "a.png"}}]}]',
+                expectedMedia: true,
+            },
+            {
+                glossary: '[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "sense"}, "content": "image"}]}]',
+                expectedMedia: true,
+            },
+            {
+                glossary: '[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "sense"}, "content": "plain definition without media"}]}]',
+                expectedMedia: false,
+            },
+        ];
+        const mediaRows = mediaGlossaries.map(({glossary}, i) => `["m${i}","","","",0,${glossary},${i + 1},""]`);
+        const mediaParsed = await parseSinglePass(`[${mediaRows.join(',')}]`);
+        expect(mediaParsed).toHaveLength(mediaGlossaries.length);
+        for (let i = 0; i < mediaGlossaries.length; ++i) {
+            expect(decodeRawTermContentTokenBinary(mediaParsed[i].bytes, textDecoder)?.glossaryJson)
+                .toBe(mediaGlossaries[i].glossary);
+            expect(mediaParsed[i].glossaryMayContainMedia, mediaGlossaries[i].glossary)
+                .toBe(mediaGlossaries[i].expectedMedia);
+        }
+    });
 });

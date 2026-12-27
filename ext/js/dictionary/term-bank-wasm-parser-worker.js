@@ -235,7 +235,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         const blockCount = localBlockUncompressedLengths.length;
         let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
         if (useMediumColumnarGroup) {
-            defaultColumnarLevel = sourceByteLength >= COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES ?
+            defaultColumnarLevel = compressSource.byteLength >= COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES ?
                 COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL :
                 COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
         } else if (useBalancedColumnarGroup) {
@@ -299,7 +299,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
-            compactDedup: useMediumColumnarGroup || useBalancedColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
+            compactDedup: useMediumColumnarGroup || (!useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES),
             noNulGuaranteed: true,
             compactKana: true,
             deadScratchRegions: chunk.retiredScratchRegions,

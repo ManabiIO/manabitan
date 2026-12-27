@@ -6030,6 +6030,24 @@ static inline int scan_fast_int32_token(
 // A distinct success code lets the fused caller reuse already decoded numbers.
 #define FORMAT3_REUSED_TAIL 2
 
+static int parse_and_copy_compact_plain_string_array(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+static int parse_and_encode_compact_glossary_list(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+static int parse_and_encode_spaced_sc_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+static int parse_and_encode_content_first_sc_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint, uint32_t* norm_hint,
+    uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+
 static int parse_format3_row(
     const uint8_t* src,
     uint32_t len,
@@ -6047,8 +6065,15 @@ static int parse_format3_row(
     int32_t* score_fast_value,
     int* score_fast_valid,
     int32_t* sequence_fast_value,
-    int* sequence_fast_valid
+    int* sequence_fast_valid,
+    uint8_t* pre_out,
+    uint32_t pre_out_cursor,
+    uint32_t pre_out_capacity,
+    uint32_t* out_pre_gloss_off,
+    uint32_t* out_pre_gloss_len
 ) {
+    if (out_pre_gloss_off != 0) { *out_pre_gloss_off = 0u; }
+    if (out_pre_gloss_len != 0) { *out_pre_gloss_len = 0u; }
     if (row_start >= len || src[row_start] != '[') { return 0; }
     uint32_t i = skip_ws(src, len, row_start + 1u);
     uint32_t end = 0u;
@@ -6146,10 +6171,71 @@ static int parse_format3_row(
     meta->glossary_requires_normalization = 0u;
     meta->glossary_requires_text_normalization = 0u;
     const uint8_t glossary_second = i + 1u < len ? src[i + 1u] : 0u;
-    if (
-        !(glossary_witness != 0 && reuse_validated_glossary(
-            src, len, i, prior_rows, prior_count, meta, &end, glossary_witness, glossary_lookback
-        )) &&
+    int glossary_parsed = 0;
+    if (glossary_witness != 0 && reuse_validated_glossary(
+        src, len, i, prior_rows, prior_count, meta, &end, glossary_witness, glossary_lookback
+    )) {
+        glossary_parsed = 1;
+    }
+    if (!glossary_parsed && pre_out != 0 && out_pre_gloss_off != 0 && out_pre_gloss_len != 0) {
+        const uint32_t rules_out_len = (meta->rules_length > 0u && !is_null_token(src, meta->rules_start, meta->rules_length)) ? meta->rules_length : 2u;
+        const uint32_t def_out_len = (meta->definition_tags_length > 0u && !is_null_token(src, meta->definition_tags_start, meta->definition_tags_length)) ? meta->definition_tags_length : 2u;
+        const uint32_t assumed_hdr = 4u + rules_out_len + 1u + def_out_len + 1u + 2u + 1u;
+        if (assumed_hdr < pre_out_capacity && pre_out_cursor < pre_out_capacity - assumed_hdr) {
+            const uint32_t target_off = pre_out_cursor + assumed_hdr;
+            const uint32_t target_cap = pre_out_capacity - target_off;
+            if (target_cap >= 64u) {
+                uint32_t pre_len = 0u;
+                if (glossary_second == '"') {
+                    if (parse_and_copy_compact_plain_string_array(
+                        src, len, i, &end, media_hints ? &meta->glossary_may_contain_media : 0,
+                        pre_out + target_off, target_cap, &pre_len
+                    )) {
+                        *out_pre_gloss_off = target_off;
+                        *out_pre_gloss_len = pre_len;
+                        glossary_parsed = 1;
+                    }
+                } else if (glossary_second == '{' && len - i >= 64u) {
+                    uint32_t lp = i;
+                    if (src[i + 2u] == '"' && src[i + 3u] == 'c' &&
+                        consume_glossary_literal(src, len, &lp, "[{\"content\":", 12u) &&
+                        (src[i + 12u] == '{' || src[i + 12u] == '[')) {
+                        if (parse_and_encode_compact_glossary_list(
+                            src, len, i, &end, media_hints,
+                            media_hints ? &meta->glossary_may_contain_media : 0,
+                            pre_out + target_off, target_cap, &pre_len
+                        )) {
+                            *out_pre_gloss_off = target_off;
+                            *out_pre_gloss_len = pre_len;
+                            glossary_parsed = 1;
+                        } else if (parse_and_encode_content_first_sc_glossary(
+                            src, len, i, &end, media_hints,
+                            media_hints ? &meta->glossary_may_contain_media : 0,
+                            &meta->glossary_requires_normalization,
+                            pre_out + target_off, target_cap, &pre_len
+                        )) {
+                            *out_pre_gloss_off = target_off;
+                            *out_pre_gloss_len = pre_len;
+                            glossary_parsed = 1;
+                        }
+                    } else if (src[i + 2u] == '"' && src[i + 3u] == 't' &&
+                        consume_glossary_literal(src, len, &lp, "[{\"type\": \"structured-content\", \"content\": ", 43u)) {
+                        if (parse_and_encode_spaced_sc_glossary(
+                            src, len, i, &end, media_hints,
+                            media_hints ? &meta->glossary_may_contain_media : 0,
+                            pre_out + target_off, target_cap, &pre_len
+                        )) {
+                            meta->glossary_requires_normalization = 1u;
+                            *out_pre_gloss_off = target_off;
+                            *out_pre_gloss_len = pre_len;
+                            glossary_parsed = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!glossary_parsed &&
         !(glossary_second == '{' && parse_compact_glossary_list(src, len, i, &end, media_hints)) &&
         !(glossary_second == '"' && parse_compact_plain_string_array(
             src, len, i, &end, media_hints ? &meta->glossary_may_contain_media : 0
@@ -6209,16 +6295,24 @@ static int parse_row_single_pass(
     int32_t* score_fast_value,
     int* score_fast_valid,
     int32_t* sequence_fast_value,
-    int* sequence_fast_valid
+    int* sequence_fast_valid,
+    uint8_t* pre_out,
+    uint32_t pre_out_cursor,
+    uint32_t pre_out_capacity,
+    uint32_t* out_pre_gloss_off,
+    uint32_t* out_pre_gloss_len
 ) {
     if (score_fast_valid != 0) { *score_fast_valid = 0; }
     if (sequence_fast_valid != 0) { *sequence_fast_valid = 0; }
+    if (out_pre_gloss_off != 0) { *out_pre_gloss_off = 0u; }
+    if (out_pre_gloss_len != 0) { *out_pre_gloss_len = 0u; }
     if (validate_glossary_types) {
         return parse_format3_row(
             src, len, row_start, out_meta, media_hints, out_next,
             prior_rows, prior_count, glossary_witness, glossary_lookback, key_escape_mask,
             score_token_end, sequence_token_end,
-            score_fast_value, score_fast_valid, sequence_fast_value, sequence_fast_valid
+            score_fast_value, score_fast_valid, sequence_fast_value, sequence_fast_valid,
+            pre_out, pre_out_cursor, pre_out_capacity, out_pre_gloss_off, out_pre_gloss_len
         );
     }
     if (row_start >= len || src[row_start] != '[') { return 0; }
@@ -8291,6 +8385,932 @@ static uint32_t minify_pretty_glossary_json(
     return (uint32_t)(dst - out_start);
 }
 
+static int parse_and_copy_json_string_body_slow(
+    const uint8_t* src, uint32_t len, uint32_t* io_p,
+    uint8_t** io_dst, uint8_t* const dst_end,
+    int token_mode
+) {
+    uint32_t i = *io_p;
+    uint8_t* dst = *io_dst;
+    while (i < len && dst < dst_end) {
+        const uint8_t c = src[i];
+        if (c == '"') {
+            *dst++ = '"';
+            *io_p = i + 1u;
+            *io_dst = dst;
+            return 1;
+        }
+        if (c == '\\') {
+            if (i + 1u >= len) { return 0; }
+            if (token_mode == 2 && len - i >= 20u && bytes_equal_lit(src + i, "\\u0026wildcards=off\"", 20u)) {
+                return 0;
+            }
+            const uint8_t escape = src[i + 1u];
+            if (escape == 'u') {
+                if (i + 6u > len || (uint32_t)(dst_end - dst) < 6u) { return 0; }
+                for (uint32_t j = i + 2u; j < i + 6u; ++j) {
+                    if (!is_hex_digit(src[j])) { return 0; }
+                }
+                __builtin_memcpy(dst, src + i, 6u);
+                dst += 6u;
+                i += 6u;
+                continue;
+            }
+            if (
+                escape != '"' && escape != '\\' && escape != '/' &&
+                escape != 'b' && escape != 'f' && escape != 'n' &&
+                escape != 'r' && escape != 't'
+            ) { return 0; }
+            if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+            dst[0] = '\\';
+            dst[1] = escape;
+            dst += 2u;
+            i += 2u;
+            continue;
+        }
+        if (c < 0x20u) { return 0; }
+        if (token_mode == 1) {
+            if (c == '{' && len - i >= 9u &&
+                load_u64_unaligned(src + i) == 0x203a22676174227bULL && src[i + 8u] == '"') {
+                return 0;
+            }
+            if (c == '}' && len - i >= 14u &&
+                load_u64_unaligned(src + i) == 0x746e6f6322202c7dULL &&
+                load_u32_unaligned(src + i + 8u) == 0x22746e65U &&
+                src[i + 12u] == ':' && src[i + 13u] == ' ') {
+                return 0;
+            }
+        } else if (token_mode == 2) {
+            if (c == '{') {
+                uint8_t c1 = 0u, c2 = 0u;
+                if (match_content_first_ext_sc_token('{', src + i, len - i, &c1, &c2) != 0u) { return 0; }
+            } else if (c == ',' && i + 1u < len && src[i + 1u] == '"') {
+                uint8_t c1 = 0u, c2 = 0u;
+                if (match_content_first_ext_sc_token(',', src + i, len - i, &c1, &c2) != 0u) { return 0; }
+            }
+        }
+        *dst++ = c;
+        ++i;
+    }
+    return 0;
+}
+
+static inline __attribute__((always_inline)) int parse_and_copy_json_string_body(
+    const uint8_t* src, uint32_t len, uint32_t* io_p,
+    uint8_t** io_dst, uint8_t* const dst_end,
+    int token_mode
+) {
+    uint32_t i = *io_p;
+    uint8_t* dst = *io_dst;
+#if defined(__wasm_simd128__)
+    const v128_t v_quote = wasm_i8x16_splat('"');
+    const v128_t v_bslash = wasm_i8x16_splat('\\');
+    const v128_t v_space = wasm_i8x16_splat(0x20);
+    const v128_t v_lbrace = wasm_i8x16_splat('{');
+    const v128_t v_rbrace = wasm_i8x16_splat('}');
+    const v128_t v_comma = wasm_i8x16_splat(',');
+    while (i + 17u <= len && (uint32_t)(dst_end - dst) >= 16u) {
+        const v128_t v = wasm_v128_load(src + i);
+        v128_t special = wasm_v128_or(
+            wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
+            wasm_u8x16_lt(v, v_space)
+        );
+        if (token_mode == 1) {
+            special = wasm_v128_or(special, wasm_v128_or(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v, v_rbrace)));
+        } else if (token_mode == 2) {
+            const v128_t v_next1 = wasm_v128_load(src + i + 1u);
+            special = wasm_v128_or(
+                special,
+                wasm_v128_or(wasm_i8x16_eq(v, v_lbrace), wasm_v128_and(wasm_i8x16_eq(v, v_comma), wasm_i8x16_eq(v_next1, v_quote)))
+            );
+        }
+        const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(special);
+        if (mask != 0u) {
+            const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+            wasm_v128_store(dst, v);
+            i += bit;
+            dst += bit;
+            if (src[i] == '"') {
+                dst[0] = '"';
+                *io_p = i + 1u;
+                *io_dst = dst + 1u;
+                return 1;
+            }
+            *io_p = i;
+            *io_dst = dst;
+            return parse_and_copy_json_string_body_slow(src, len, io_p, io_dst, dst_end, token_mode);
+        }
+        wasm_v128_store(dst, v);
+        i += 16u;
+        dst += 16u;
+    }
+#endif
+    *io_p = i;
+    *io_dst = dst;
+    return parse_and_copy_json_string_body_slow(src, len, io_p, io_dst, dst_end, token_mode);
+}
+
+static inline __attribute__((always_inline)) int parse_and_copy_json_string_full(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    uint8_t** io_dst, uint8_t* const dst_end,
+    int token_mode
+) {
+    if (start >= len || src[start] != '"' || *io_dst >= dst_end) { return 0; }
+    *(*io_dst)++ = '"';
+    uint32_t p = start + 1u;
+    if (!parse_and_copy_json_string_body(src, len, &p, io_dst, dst_end, token_mode)) { return 0; }
+    *out_end = p;
+    return 1;
+}
+
+static int parse_and_copy_compact_plain_string_array(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+) {
+    if (dst_cap < 4u) { return 0; }
+    uint8_t* dst = dst_start;
+    uint8_t* const dst_end = dst_start + dst_cap;
+    *dst++ = '[';
+    uint32_t p = start + 1u;
+    uint32_t local_media = 0u;
+    for (;;) {
+        uint32_t s_end = 0u;
+        if (!parse_and_copy_json_string_full(src, len, p, &s_end, &dst, dst_end, 0)) { return 0; }
+        const uint8_t first = src[p + 1u];
+        if ((first == 'i' || first == '\\') && media_hint != 0 && *media_hint == 0u &&
+            is_media_marker_at(src, s_end, p)) {
+            local_media = 1u;
+        }
+        if (s_end < len && src[s_end] == ',') {
+            if (s_end + 1u < len && src[s_end + 1u] == '"' && dst < dst_end) {
+                *dst++ = ',';
+                p = s_end + 1u;
+                continue;
+            }
+            return 0;
+        }
+        if (s_end < len && src[s_end] == ']' && dst < dst_end) {
+            *dst++ = ']';
+            if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+            *out_end = s_end + 1u;
+            *out_gloss_len = (uint32_t)(dst - dst_start);
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int parse_and_encode_compact_glossary_list(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+) {
+    static const char arr_open[] = "[{\"content\":{\"content\":[{\"content\":\"";
+    static const char obj_open[] = "[{\"content\":{\"content\":{\"content\":\"";
+    static const char leaf_next[] = ",\"tag\":\"li\"},{\"content\":\"";
+    static const char arr_close[] =
+        ",\"tag\":\"li\"}],\"data\":{\"content\":\"glossary\"},\"lang\":\"en\",\"style\":{\"listStyleType\":\"circle\"},\"tag\":\"ul\"},\"type\":\"structured-content\"}]";
+    static const char obj_close[] =
+        ",\"tag\":\"li\"},\"data\":{\"content\":\"glossary\"},\"lang\":\"en\",\"style\":{\"listStyleType\":\"circle\"},\"tag\":\"ul\"},\"type\":\"structured-content\"}]";
+    if (dst_cap < 16u || len - start < 64u) { return 0; }
+    uint8_t* dst = dst_start;
+    uint8_t* const dst_end = dst_start + dst_cap;
+    uint32_t p = start;
+    int multiple = 0;
+    if (bytes_equal_lit(src + p, arr_open, sizeof(arr_open) - 1u)) {
+        *dst++ = 0x06u;
+        *dst++ = 0x01u;
+        p += sizeof(arr_open) - 1u;
+        multiple = 1;
+    } else if (bytes_equal_lit(src + p, obj_open, sizeof(obj_open) - 1u)) {
+        *dst++ = 0x06u;
+        *dst++ = 0x02u;
+        p += sizeof(obj_open) - 1u;
+    } else {
+        return 0;
+    }
+    for (;;) {
+        const uint32_t str_open = p - 1u;
+        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+        const uint8_t leaf_first = src[str_open + 1u];
+        if (media_hints && (leaf_first == 'i' || leaf_first == '\\') && is_media_marker_at(src, p, str_open)) {
+            if (media_hint != 0) { *media_hint = 1u; }
+            return 0;
+        }
+        if (multiple) {
+            if (len - p >= (sizeof(leaf_next) - 1u) && bytes_equal_lit(src + p, leaf_next, sizeof(leaf_next) - 1u)) {
+                if (dst >= dst_end) { return 0; }
+                *dst++ = 0x0Bu;
+                p += sizeof(leaf_next) - 1u;
+                continue;
+            }
+            if (len - p >= (sizeof(arr_close) - 1u) && bytes_equal_lit(src + p, arr_close, sizeof(arr_close) - 1u)) {
+                if (dst >= dst_end) { return 0; }
+                *dst++ = 0x0Cu;
+                p += sizeof(arr_close) - 1u;
+                *out_end = p;
+                *out_gloss_len = (uint32_t)(dst - dst_start);
+                return 1;
+            }
+            return 0;
+        }
+        if (len - p >= (sizeof(obj_close) - 1u) && bytes_equal_lit(src + p, obj_close, sizeof(obj_close) - 1u)) {
+            if (dst >= dst_end) { return 0; }
+            *dst++ = 0x0Eu;
+            p += sizeof(obj_close) - 1u;
+            *out_end = p;
+            *out_gloss_len = (uint32_t)(dst - dst_start);
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int parse_and_encode_spaced_sc_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+) {
+    enum {
+        ARRAY_FIRST, ARRAY_AFTER_VALUE, ARRAY_VALUE,
+        OBJECT_FIRST, OBJECT_COLON, OBJECT_VALUE, OBJECT_AFTER_VALUE, OBJECT_KEY
+    };
+    if (dst_cap < 16u || len - start < 64u) { return 0; }
+    uint8_t* dst = dst_start;
+    uint8_t* const dst_end = dst_start + dst_cap;
+    uint8_t parents[MAX_JSON_NESTING];
+    parents[0] = ARRAY_AFTER_VALUE;
+    parents[1] = OBJECT_AFTER_VALUE;
+    uint32_t p = start;
+    uint32_t depth;
+    uint8_t state;
+    *dst++ = 0x04u;
+    if (src[start + 43u] == '[') {
+        *dst++ = 0x01u;
+        p = start + 44u;
+        depth = 3u;
+        state = ARRAY_FIRST;
+    } else if (src[start + 43u] == '{') {
+        *dst++ = 0x02u;
+        p = start + 43u;
+        depth = 2u;
+        state = OBJECT_VALUE;
+    } else {
+        return 0;
+    }
+    uint32_t local_media = 0u;
+
+    while (p < len && (uint32_t)(dst_end - dst) >= 4u) {
+        const uint8_t c = src[p];
+        if (is_ws(c)) {
+            *dst++ = c;
+            ++p;
+            continue;
+        }
+        if (c == '{' && (state == ARRAY_FIRST || state == ARRAY_VALUE || state == OBJECT_VALUE)) {
+            const uint8_t next_state = state == OBJECT_VALUE ? OBJECT_AFTER_VALUE : ARRAY_AFTER_VALUE;
+            uint8_t code1 = 0u, code2 = 0u;
+            const uint32_t consumed = match_spaced_ext_sc_token('{', src + p, len - p, &code1, &code2);
+            if (consumed != 0u) {
+                if (depth + 4u >= MAX_JSON_NESTING) { return 0; }
+                uint8_t* const tok_dst = dst;
+                *dst++ = code1;
+                if (code2 != 0u) { *dst++ = code2; }
+                p += consumed;
+                uint8_t last_c1 = code1;
+                uint8_t last_c2 = code2;
+                int followup_ran = 0;
+                if (has_spaced_ext_followup(code1, code2) && (uint32_t)(dst_end - dst) >= 256u) {
+                    const uint32_t f_start = p;
+                    uint8_t* const f_dst = dst;
+                    try_emit_spaced_ext_followup(src, len, &p, &dst, code1, code2);
+                    if (p != f_start) {
+                        followup_ran = 1;
+                        if (media_hints && src[f_start] == 'i' && !(code1 == 0x1Fu && code2 == 0x3Eu)) {
+                            const uint32_t flen = (uint32_t)(p - f_start);
+                            if ((flen >= 3u && src[f_start + 1u] == 'm' && src[f_start + 2u] == 'g' && (flen == 3u || src[f_start + 3u] == '"')) ||
+                                (flen >= 5u && src[f_start + 1u] == 'm' && src[f_start + 2u] == 'a' && src[f_start + 3u] == 'g' && src[f_start + 4u] == 'e' && (flen == 5u || src[f_start + 5u] == '"'))) {
+                                local_media = 1u;
+                            }
+                        }
+                        if ((uint32_t)(dst - f_dst) >= 2u && dst[-2] == 0x1Fu) {
+                            last_c1 = 0x1Fu;
+                            last_c2 = dst[-1];
+                        }
+                    }
+                }
+                if (code1 == 0x1Fu && code2 == 0x3Eu) {
+                    local_media = 1u;
+                    if (last_c1 == 0x1Fu && last_c2 == 0x42u) {
+                        state = next_state;
+                        continue;
+                    }
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    parents[depth - 1u] = next_state;
+                    ++depth;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                if (code1 == 0x1Fu && code2 >= 0x20u && code2 <= 0x23u) {
+                    state = next_state;
+                    continue;
+                }
+                if (last_c1 == 0x1Fu && last_c2 == 0x4Fu) {
+                    /* ", "content": "JMdict"}}]}] closes a(obj) -> parent -> ] -> top obj -> outer [] */
+                    if (depth < 4u) { return 0; }
+                    if (next_state != OBJECT_AFTER_VALUE && next_state != ARRAY_AFTER_VALUE) { return 0; }
+                    /* Pop parent of <a>, then expect ARRAY_AFTER_VALUE, OBJECT_AFTER_VALUE, ARRAY_AFTER_VALUE to depth 0 */
+                    uint8_t cur_s = next_state;
+                    uint32_t cur_d = depth;
+                    if (cur_s != OBJECT_AFTER_VALUE) { return 0; }
+                    --cur_d; cur_s = parents[cur_d - 1u];
+                    if (cur_s != ARRAY_AFTER_VALUE) { return 0; }
+                    --cur_d; cur_s = parents[cur_d - 1u];
+                    if (cur_s != OBJECT_AFTER_VALUE) { return 0; }
+                    --cur_d;
+                    if (cur_d != 1u || parents[0] != ARRAY_AFTER_VALUE) { return 0; }
+                    if (media_hint != 0 && local_media != 0u) { *media_hint = 1u; }
+                    *out_end = p;
+                    *out_gloss_len = (uint32_t)(dst - dst_start);
+                    return 1;
+                }
+                if (code1 == 0x1Fu && code2 == 0x4Du) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    parents[depth + 1u] = ARRAY_AFTER_VALUE;
+                    depth += 3u;
+                    if (last_c1 == 0x1Fu && last_c2 == 0x43u) {
+                        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                        state = OBJECT_AFTER_VALUE;
+                    } else if (last_c1 == 0x1Fu && last_c2 == 0x44u) {
+                        parents[depth - 1u] = OBJECT_AFTER_VALUE;
+                        ++depth;
+                        state = ARRAY_FIRST;
+                    } else if (last_c1 == 0x1Fu && last_c2 == 0x4Eu) {
+                        if (p >= len || src[p] != '"' || dst >= dst_end) { return 0; }
+                        *dst++ = '"';
+                        ++p;
+                        state = OBJECT_AFTER_VALUE;
+                    } else {
+                        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                        state = OBJECT_AFTER_VALUE;
+                    }
+                    continue;
+                }
+                if (last_c1 == 0x1Fu && (last_c2 == 0x43u || (last_c2 >= 0x46u && last_c2 <= 0x49u))) {
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (p < len && src[p] == '}' && dst < dst_end) {
+                        *dst++ = '}';
+                        ++p;
+                        state = next_state;
+                    } else {
+                        parents[depth - 1u] = next_state;
+                        ++depth;
+                        state = OBJECT_AFTER_VALUE;
+                    }
+                    continue;
+                }
+                if (last_c1 == 0x1Fu && last_c2 == 0x44u) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = ARRAY_FIRST;
+                    continue;
+                }
+                if (last_c1 == 0x1Fu && last_c2 == 0x54u) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = ARRAY_FIRST;
+                    continue;
+                }
+                if (last_c1 == 0x1Fu && last_c2 == 0x4Eu) {
+                    if (p >= len || src[p] != '"' || dst >= dst_end) { return 0; }
+                    *dst++ = '"';
+                    ++p;
+                    parents[depth - 1u] = next_state;
+                    ++depth;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                if (last_c1 == 0x1Fu && last_c2 == 0x45u) {
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                (void)followup_ran;
+                (void)tok_dst;
+                /* Dispatch remaining tokens by opening shape */
+                if (code1 == 0x04u || code1 == 0x05u || code1 == 0x15u ||
+                    (code1 == 0x1Fu && (code2 == 0x24u || code2 == 0x31u || code2 == 0x3Cu ||
+                        code2 == 0x3Du || code2 == 0x3Fu || code2 == 0x40u || code2 == 0x41u || code2 == 0x50u))) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    if (p < len && src[p] == '}' && dst < dst_end) {
+                        *dst++ = '}';
+                        ++p;
+                        state = next_state;
+                    } else {
+                        parents[depth - 1u] = next_state;
+                        ++depth;
+                        state = OBJECT_AFTER_VALUE;
+                    }
+                    continue;
+                }
+                if (code1 == 0x03u || code1 == 0x06u || code1 == 0x0Eu || code1 == 0x1Cu || code1 == 0x1Du ||
+                    (code1 == 0x1Fu && (code2 == 0x25u || code2 == 0x26u || code2 == 0x29u ||
+                        code2 == 0x2Du || code2 == 0x2Eu || code2 == 0x2Fu || code2 == 0x3Au ||
+                        code2 == 0x3Bu || code2 == 0x51u || code2 == 0x55u))) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = ARRAY_FIRST;
+                    continue;
+                }
+                if (code1 == 0x07u || code1 == 0x08u || code1 == 0x0Bu || code1 == 0x0Cu ||
+                    code1 == 0x10u || code1 == 0x11u || (code1 == 0x1Fu && code2 == 0x34u)) {
+                    parents[depth - 1u] = next_state;
+                    ++depth;
+                    state = OBJECT_VALUE;
+                    continue;
+                }
+                if (code1 == 0x0Fu || (code1 == 0x1Fu && (code2 == 0x2Au || code2 == 0x2Bu || code2 == 0x35u))) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = OBJECT_FIRST;
+                    continue;
+                }
+                if (code1 == 0x1Fu && code2 == 0x32u) {
+                    parents[depth - 1u] = next_state;
+                    ++depth;
+                    state = OBJECT_KEY;
+                    continue;
+                }
+                if (code1 == 0x17u || code1 == 0x18u ||
+                    (code1 == 0x1Fu && (code2 == 0x27u || code2 == 0x28u || code2 == 0x30u ||
+                        code2 == 0x38u || code2 == 0x52u || code2 == 0x53u))) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                if (code1 == 0x1Fu && (code2 == 0x4Au || code2 == 0x4Cu)) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    parents[depth + 1u] = OBJECT_AFTER_VALUE;
+                    depth += 3u;
+                    state = ARRAY_FIRST;
+                    continue;
+                }
+                if (code1 == 0x1Fu && code2 == 0x4Bu) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    parents[depth + 1u] = OBJECT_AFTER_VALUE;
+                    depth += 3u;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                if (code1 == 0x1Fu && code2 == 0x39u) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = ARRAY_VALUE;
+                    continue;
+                }
+                if (code1 == 0x12u || code1 == 0x13u || code1 == 0x14u || code1 == 0x16u || code1 == 0x1Eu ||
+                    (code1 == 0x1Fu && (code2 == 0x2Cu || code2 == 0x33u || code2 == 0x36u || code2 == 0x37u))) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    parents[depth - 1u] = next_state;
+                    ++depth;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                return 0;
+            }
+            if (depth >= MAX_JSON_NESTING) { return 0; }
+            parents[depth - 1u] = next_state;
+            ++depth;
+            state = OBJECT_FIRST;
+            *dst++ = '{';
+            ++p;
+            continue;
+        }
+        if (c == '}' && state == OBJECT_AFTER_VALUE && depth > 2u &&
+            len - p >= 14u && load_u64_unaligned(src + p) == 0x746e6f6322202c7dULL &&
+            load_u32_unaligned(src + p + 8u) == 0x22746e65U && src[p + 12u] == ':' && src[p + 13u] == ' ') {
+            --depth;
+            state = parents[depth - 1u];
+            if (state != OBJECT_AFTER_VALUE) { return 0; }
+            if (p + 14u < len && src[p + 14u] == '"') {
+                *dst++ = 0x19u;
+                p += 15u;
+                const uint32_t s_open = p - 1u;
+                if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 1)) { return 0; }
+                if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                    is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                state = OBJECT_AFTER_VALUE;
+                continue;
+            }
+            if (p + 14u < len && src[p + 14u] == '[') {
+                if (depth >= MAX_JSON_NESTING) { return 0; }
+                *dst++ = 0x1Au;
+                p += 15u;
+                parents[depth - 1u] = OBJECT_AFTER_VALUE;
+                ++depth;
+                state = ARRAY_FIRST;
+                continue;
+            }
+            *dst++ = 0x1Bu;
+            p += 14u;
+            state = OBJECT_VALUE;
+            continue;
+        }
+        if (c == '"') {
+            uint32_t s_end = 0u;
+            if (!parse_and_copy_json_string_full(src, len, p, &s_end, &dst, dst_end, 1)) { return 0; }
+            if (state == OBJECT_FIRST || state == OBJECT_KEY) {
+                if (depth == 2u) { return 0; }
+                const uint8_t kf = src[p + 1u];
+                if ((kf == 't' || kf == '\\') && type_text_pair_at(src, len, p, s_end)) { return 0; }
+                if (media_hints && local_media == 0u && (kf == 'i' || kf == '\\') &&
+                    is_media_marker_at(src, s_end, p)) { local_media = 1u; }
+                state = OBJECT_COLON;
+            } else if (state == OBJECT_VALUE) {
+                const uint8_t vf = src[p + 1u];
+                if (media_hints && local_media == 0u && (vf == 'i' || vf == '\\') &&
+                    is_media_marker_at(src, s_end, p)) { local_media = 1u; }
+                state = OBJECT_AFTER_VALUE;
+            } else if (state == ARRAY_FIRST || state == ARRAY_VALUE) {
+                const uint8_t af = src[p + 1u];
+                if (media_hints && local_media == 0u && (af == 'i' || af == '\\') &&
+                    is_media_marker_at(src, s_end, p)) { local_media = 1u; }
+                state = ARRAY_AFTER_VALUE;
+            } else {
+                return 0;
+            }
+            p = s_end;
+            continue;
+        }
+        if (c == ']' || c == '}') {
+            if (c == ']') {
+                if (state != ARRAY_FIRST && state != ARRAY_AFTER_VALUE) { return 0; }
+            } else {
+                if (state != OBJECT_FIRST && state != OBJECT_AFTER_VALUE) { return 0; }
+            }
+            *dst++ = c;
+            ++p;
+            if (--depth == 0u) {
+                if (media_hint != 0 && local_media != 0u) { *media_hint = 1u; }
+                *out_end = p;
+                *out_gloss_len = (uint32_t)(dst - dst_start);
+                return 1;
+            }
+            state = parents[depth - 1u];
+            continue;
+        }
+        if (c == ',') {
+            if (state == ARRAY_AFTER_VALUE) { state = ARRAY_VALUE; }
+            else if (state == OBJECT_AFTER_VALUE) { state = OBJECT_KEY; }
+            else { return 0; }
+            *dst++ = ',';
+            ++p;
+            continue;
+        }
+        if (c == ':') {
+            if (state != OBJECT_COLON) { return 0; }
+            state = OBJECT_VALUE;
+            *dst++ = ':';
+            ++p;
+            continue;
+        }
+        if (c == '[') {
+            if (depth >= MAX_JSON_NESTING) { return 0; }
+            uint8_t next_state;
+            if (state == ARRAY_FIRST || state == ARRAY_VALUE) { next_state = ARRAY_AFTER_VALUE; }
+            else if (state == OBJECT_VALUE) { next_state = OBJECT_AFTER_VALUE; }
+            else { return 0; }
+            parents[depth - 1u] = next_state;
+            ++depth;
+            state = ARRAY_FIRST;
+            *dst++ = '[';
+            ++p;
+            continue;
+        }
+        uint32_t s_end = 0u;
+        if (state == ARRAY_FIRST || state == ARRAY_VALUE) { state = ARRAY_AFTER_VALUE; }
+        else if (state == OBJECT_VALUE) { state = OBJECT_AFTER_VALUE; }
+        else { return 0; }
+        if (!parse_scalar_span(src, len, p, &s_end)) { return 0; }
+        const uint32_t slen = s_end - p;
+        if ((uint32_t)(dst_end - dst) < slen) { return 0; }
+        __builtin_memcpy(dst, src + p, slen);
+        dst += slen;
+        p = s_end;
+    }
+    return 0;
+}
+
+static int parse_and_encode_content_first_sc_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint, uint32_t* norm_hint,
+    uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+) {
+    enum {
+        ARRAY_FIRST, ARRAY_AFTER_VALUE, ARRAY_VALUE,
+        OBJECT_FIRST, OBJECT_COLON, OBJECT_VALUE, OBJECT_AFTER_VALUE, OBJECT_KEY
+    };
+    if (dst_cap < 16u || len - start < 64u) { return 0; }
+    uint8_t* dst = dst_start;
+    uint8_t* const dst_end = dst_start + dst_cap;
+    uint8_t parents[MAX_JSON_NESTING];
+    parents[0] = ARRAY_AFTER_VALUE;
+    parents[1] = OBJECT_AFTER_VALUE;
+    uint32_t p = start;
+    uint32_t depth;
+    uint8_t state;
+    *dst++ = 0x06u;
+    if (src[start + 12u] == '{' && bytes_equal_lit(src + start + 12u, "{\"content\":[{\"content\":\"", 24u)) {
+        *dst++ = 0x01u;
+        p = start + 36u;
+        parents[2] = OBJECT_AFTER_VALUE;
+        parents[3] = ARRAY_AFTER_VALUE;
+        depth = 5u;
+        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+        state = OBJECT_AFTER_VALUE;
+    } else if (src[start + 12u] == '{' && bytes_equal_lit(src + start + 12u, "{\"content\":{\"content\":\"", 23u)) {
+        *dst++ = 0x02u;
+        p = start + 35u;
+        parents[2] = OBJECT_AFTER_VALUE;
+        depth = 4u;
+        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+        state = OBJECT_AFTER_VALUE;
+    } else if (src[start + 12u] == '{') {
+        *dst++ = 0x0Fu;
+        p = start + 13u;
+        depth = 3u;
+        state = OBJECT_FIRST;
+    } else if (src[start + 12u] == '[') {
+        *dst++ = 0x10u;
+        p = start + 13u;
+        depth = 3u;
+        state = ARRAY_FIRST;
+    } else {
+        return 0;
+    }
+    uint32_t local_media = 0u;
+    uint32_t local_norm = 0u;
+
+    while (p < len && (uint32_t)(dst_end - dst) >= 4u) {
+        const uint8_t c = src[p];
+        if (is_ws(c)) {
+            local_norm = 1u;
+            *dst++ = c;
+            ++p;
+            continue;
+        }
+        if (c == '{' && (state == ARRAY_FIRST || state == ARRAY_VALUE || state == OBJECT_VALUE)) {
+            const uint8_t next_state = state == OBJECT_VALUE ? OBJECT_AFTER_VALUE : ARRAY_AFTER_VALUE;
+            uint8_t c1 = 0u, c2 = 0u;
+            const uint32_t consumed = match_content_first_ext_sc_token('{', src + p, len - p, &c1, &c2);
+            if (consumed != 0u) {
+                if (depth + 4u >= MAX_JSON_NESTING) { return 0; }
+                *dst++ = c1;
+                if (c2 != 0u) { *dst++ = c2; }
+                p += consumed;
+                if (c1 == 0x03u) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    parents[depth - 1u] = next_state;
+                    ++depth;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                if (c1 == 0x04u) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = OBJECT_FIRST;
+                    continue;
+                }
+                if (c1 == 0x05u) {
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    state = ARRAY_FIRST;
+                    continue;
+                }
+                if (c1 == 0x1Fu && c2 == 0x29u) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    parents[depth + 1u] = ARRAY_AFTER_VALUE;
+                    depth += 3u;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                if (c1 == 0x1Fu && c2 == 0x2Au) {
+                    const uint32_t s_open = p - 1u;
+                    if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+                    if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                        is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                    parents[depth - 1u] = next_state;
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    parents[depth + 1u] = OBJECT_AFTER_VALUE;
+                    parents[depth + 2u] = ARRAY_AFTER_VALUE;
+                    depth += 4u;
+                    state = OBJECT_AFTER_VALUE;
+                    continue;
+                }
+                return 0;
+            }
+            if (depth >= MAX_JSON_NESTING) { return 0; }
+            parents[depth - 1u] = next_state;
+            ++depth;
+            state = OBJECT_FIRST;
+            *dst++ = '{';
+            ++p;
+            continue;
+        }
+        if (c == ',' && state == OBJECT_AFTER_VALUE) {
+            if (p + 1u < len && src[p + 1u] == '"') {
+                uint8_t c1 = 0u, c2 = 0u;
+                const uint32_t consumed = match_content_first_ext_sc_token(',', src + p, len - p, &c1, &c2);
+                if (consumed != 0u) {
+                    *dst++ = c1;
+                    if (c2 != 0u) { *dst++ = c2; }
+                    p += consumed;
+                    if (c1 == 0x07u || c1 == 0x0Cu || c1 == 0x0Eu) {
+                        /* Expect depth == 2 (top-level obj) closing both obj and outer array */
+                        if (depth != 2u || parents[0] != ARRAY_AFTER_VALUE) { return 0; }
+                        if (media_hint != 0 && local_media != 0u) { *media_hint = 1u; }
+                        if (norm_hint != 0 && local_norm != 0u) { *norm_hint = 1u; }
+                        *out_end = p;
+                        *out_gloss_len = (uint32_t)(dst - dst_start);
+                        return 1;
+                    }
+                    if (c1 == 0x0Bu) {
+                        /* ,"tag":"li"},{"content":" */
+                        if (depth <= 2u) { return 0; }
+                        const uint8_t ps = parents[depth - 2u];
+                        if (ps != ARRAY_AFTER_VALUE) { return 0; }
+                        const uint32_t s_open = p - 1u;
+                        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+                        if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                            is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                        state = OBJECT_AFTER_VALUE;
+                        continue;
+                    }
+                    if (c1 == 0x1Fu && (c2 == 0x25u || c2 == 0x2Bu)) {
+                        state = OBJECT_AFTER_VALUE;
+                        continue;
+                    }
+                    if (c1 == 0x08u || c1 == 0x11u || c1 == 0x13u || c1 == 0x14u || c1 == 0x15u ||
+                        c1 == 0x16u || c1 == 0x17u || c1 == 0x18u || c1 == 0x19u || c1 == 0x1Au ||
+                        c1 == 0x1Du || c1 == 0x06u ||
+                        (c1 == 0x1Fu && c2 >= 0x20u && c2 <= 0x24u)) {
+                        if (depth <= 2u) { return 0; }
+                        --depth;
+                        state = parents[depth - 1u];
+                        continue;
+                    }
+                    if (c1 == 0x12u || c1 == 0x1Bu || c1 == 0x1Cu) {
+                        const uint32_t s_open = p - 1u;
+                        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+                        if (media_hints && local_media == 0u && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') &&
+                            is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+                        if (c1 == 0x1Bu || c1 == 0x1Cu) {
+                            if (depth >= MAX_JSON_NESTING) { return 0; }
+                            parents[depth - 1u] = OBJECT_AFTER_VALUE;
+                            ++depth;
+                        }
+                        state = OBJECT_AFTER_VALUE;
+                        continue;
+                    }
+                    if (c1 == 0x1Eu) {
+                        if (depth >= MAX_JSON_NESTING) { return 0; }
+                        parents[depth - 1u] = OBJECT_AFTER_VALUE;
+                        ++depth;
+                        const uint32_t s_open = p - 1u;
+                        if (!parse_and_copy_json_string_body(src, len, &p, &dst, dst_end, 2)) { return 0; }
+                        const uint8_t kf = src[s_open + 1u];
+                        if ((kf == 't' || kf == '\\') && type_text_pair_at(src, len, s_open, p)) { return 0; }
+                        state = OBJECT_COLON;
+                        continue;
+                    }
+                    return 0;
+                }
+            }
+            state = OBJECT_KEY;
+            *dst++ = ',';
+            ++p;
+            continue;
+        }
+        if (c == '"') {
+            uint32_t s_end = 0u;
+            if (!parse_and_copy_json_string_full(src, len, p, &s_end, &dst, dst_end, 2)) { return 0; }
+            if (state == OBJECT_FIRST || state == OBJECT_KEY) {
+                if (depth == 2u) { return 0; }
+                const uint8_t kf = src[p + 1u];
+                if ((kf == 't' || kf == '\\') && type_text_pair_at(src, len, p, s_end)) { return 0; }
+                if (media_hints && local_media == 0u && (kf == 'i' || kf == '\\') &&
+                    is_media_marker_at(src, s_end, p)) { local_media = 1u; }
+                state = OBJECT_COLON;
+            } else if (state == OBJECT_VALUE) {
+                const uint8_t vf = src[p + 1u];
+                if (media_hints && local_media == 0u && (vf == 'i' || vf == '\\') &&
+                    is_media_marker_at(src, s_end, p)) { local_media = 1u; }
+                state = OBJECT_AFTER_VALUE;
+            } else if (state == ARRAY_FIRST || state == ARRAY_VALUE) {
+                const uint8_t af = src[p + 1u];
+                if (media_hints && local_media == 0u && (af == 'i' || af == '\\') &&
+                    is_media_marker_at(src, s_end, p)) { local_media = 1u; }
+                state = ARRAY_AFTER_VALUE;
+            } else {
+                return 0;
+            }
+            p = s_end;
+            continue;
+        }
+        if (c == ']' || c == '}') {
+            if (c == ']') {
+                if (state != ARRAY_FIRST && state != ARRAY_AFTER_VALUE) { return 0; }
+            } else {
+                if (state != OBJECT_FIRST && state != OBJECT_AFTER_VALUE) { return 0; }
+            }
+            *dst++ = c;
+            ++p;
+            if (--depth == 0u) {
+                if (media_hint != 0 && local_media != 0u) { *media_hint = 1u; }
+                if (norm_hint != 0 && local_norm != 0u) { *norm_hint = 1u; }
+                *out_end = p;
+                *out_gloss_len = (uint32_t)(dst - dst_start);
+                return 1;
+            }
+            state = parents[depth - 1u];
+            continue;
+        }
+        if (c == ',') {
+            if (state == ARRAY_AFTER_VALUE) { state = ARRAY_VALUE; }
+            else { return 0; }
+            *dst++ = ',';
+            ++p;
+            continue;
+        }
+        if (c == ':') {
+            if (state != OBJECT_COLON) { return 0; }
+            state = OBJECT_VALUE;
+            *dst++ = ':';
+            ++p;
+            continue;
+        }
+        if (c == '[') {
+            if (depth >= MAX_JSON_NESTING) { return 0; }
+            uint8_t next_state;
+            if (state == ARRAY_FIRST || state == ARRAY_VALUE) { next_state = ARRAY_AFTER_VALUE; }
+            else if (state == OBJECT_VALUE) { next_state = OBJECT_AFTER_VALUE; }
+            else { return 0; }
+            parents[depth - 1u] = next_state;
+            ++depth;
+            state = ARRAY_FIRST;
+            *dst++ = '[';
+            ++p;
+            continue;
+        }
+        uint32_t s_end = 0u;
+        if (state == ARRAY_FIRST || state == ARRAY_VALUE) { state = ARRAY_AFTER_VALUE; }
+        else if (state == OBJECT_VALUE) { state = OBJECT_AFTER_VALUE; }
+        else { return 0; }
+        if (!parse_scalar_span(src, len, p, &s_end)) { return 0; }
+        const uint32_t slen = s_end - p;
+        if ((uint32_t)(dst_end - dst) < slen) { return 0; }
+        __builtin_memcpy(dst, src + p, slen);
+        dst += slen;
+        p = s_end;
+    }
+    return 0;
+}
+
 static int encode_term_content_token_binary_row(
     const uint8_t* src,
     const TermRowMeta* row,
@@ -8333,6 +9353,10 @@ static int encode_term_content_token_binary_row(
             term_len > available - header_len - rules_len - def_len ||
             gloss_out_len > available - header_len - rules_len - def_len - term_len
         ) { return 0; }
+        const uint32_t gloss_dst_off = row_start + header_len + rules_len + def_len + term_len;
+        if (reused_glossary_len > 0u && reused_glossary_offset != gloss_dst_off) {
+            __builtin_memmove(out + gloss_dst_off, out + reused_glossary_offset, reused_glossary_len);
+        }
         uint8_t* dst = out + row_start;
         // Two empty quoted fields are common. Use constant-size stores
         // instead of three runtime-sized memory.copy operations.
@@ -8362,8 +9386,7 @@ static int encode_term_content_token_binary_row(
             *dst++ = 0u;
         }
         if (reused_glossary_len > 0u) {
-            __builtin_memcpy(dst, out + reused_glossary_offset, reused_glossary_len);
-            *cursor = row_start + header_len + rules_len + def_len + term_len + reused_glossary_len;
+            *cursor = gloss_dst_off + reused_glossary_len;
         } else {
             const uint8_t* const glossary_src = src + row->glossary_start;
             uint32_t encoded_glossary_len = 0u;
@@ -8517,7 +9540,7 @@ static int32_t parse_contiguous_term_bank(uint32_t json_ptr, uint32_t json_len, 
             }
         }
         uint32_t row_end = 0u;
-        if (!parse_row_single_pass(src, json_len, i, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0)) {
+        if (!parse_row_single_pass(src, json_len, i, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u, 0, 0)) {
             return -1;
         }
         ++row_count;
@@ -8555,7 +9578,7 @@ static int32_t parse_term_bank_impl(
     while (status > 0) {
         if (row_count >= out_capacity && !grow_term_row_buffer(out_ptr, out_capacity, &out_capacity)) { return -2; }
         uint32_t row_end = 0u;
-        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0)) {
+        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u, 0, 0)) {
             return -1;
         }
         ++row_count;
@@ -11224,10 +12247,13 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         int score_fast_valid = 0;
         int32_t sequence_fast_value = -1;
         int sequence_fast_valid = 0;
+        uint32_t pre_gloss_off = 0u;
+        uint32_t pre_gloss_len = 0u;
         const int parsed = parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints != 0u, &row_end,
                 rows, row_count, glossary_lookback > 0u ? &glossary_witness : 0, glossary_lookback,
                 validate_glossary_types != 0u, &key_escape_mask, &score_token_end, &sequence_token_end,
-                &score_fast_value, &score_fast_valid, &sequence_fast_value, &sequence_fast_valid);
+                &score_fast_value, &score_fast_valid, &sequence_fast_value, &sequence_fast_valid,
+                validate_glossary_types != 0u ? out : 0, cursor, out_capacity, &pre_gloss_off, &pre_gloss_len);
         if (!parsed) { return -1; }
         if (parsed == FORMAT3_REUSED_TAIL) {
             score_fast_value = scores[row_count - 1u];
@@ -11501,6 +12527,10 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                         reused_gloss_len = w_end - p;
                     }
                 }
+            }
+            if (reused_gloss_len == 0u && pre_gloss_len > 0u) {
+                reused_gloss_off = pre_gloss_off;
+                reused_gloss_len = pre_gloss_len;
             }
             uint32_t hash1 = 0u;
             uint32_t hash2 = 0u;
