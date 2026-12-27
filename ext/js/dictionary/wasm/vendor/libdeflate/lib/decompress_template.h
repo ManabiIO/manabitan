@@ -589,20 +589,25 @@ have_decode_tables:
 		 */
 #if defined(__wasm_simd128__)
 		if (offset >= 16) {
+			/* Copy the first 64 bytes without a length branch. Each load
+			 * follows the previous store so distances 16..63 can repeat
+			 * freshly written bytes. After up to two literals, the first
+			 * four stores and the last 32-byte step both fit the fastloop
+			 * reservation, even for a three-byte match. */
+			STATIC_ASSERT(FASTLOOP_MAX_BYTES_WRITTEN >= 2 + 64);
+			STATIC_ASSERT(FASTLOOP_MAX_BYTES_WRITTEN >=
+				      2 + DEFLATE_MAX_MATCH_LEN + 31);
 			wasm_v128_store(dst, wasm_v128_load(src));
-			if (unlikely(dst + 16 < out_next)) {
+			wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
+			wasm_v128_store(dst + 32, wasm_v128_load(src + 32));
+			wasm_v128_store(dst + 48, wasm_v128_load(src + 48));
+			src += 64;
+			dst += 64;
+			while (dst < out_next) {
+				wasm_v128_store(dst, wasm_v128_load(src));
 				wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
 				src += 32;
 				dst += 32;
-				while (dst < out_next) {
-					wasm_v128_store(dst, wasm_v128_load(src));
-					wasm_v128_store(dst + 16, wasm_v128_load(src + 16));
-					src += 32;
-					dst += 32;
-				}
-			} else {
-				src += 16;
-				dst += 16;
 			}
 		} else if (offset == 1) {
 			const v128_t v = wasm_i8x16_splat((int8_t)src[0]);
