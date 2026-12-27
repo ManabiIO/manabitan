@@ -1863,19 +1863,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 break;
             }
         }
-        if (
-            isUniformSequence ||
-            (
-                plan.stringsBuffer.byteLength >= 96 * 1024 &&
-                (
-                    !compactStorageTarget ||
-                    (
-                        plan.stringLengths.length > rowCount &&
-                        plan.stringsBuffer.byteLength >= plan.stringLengths.length * 10
-                    )
-                )
-            )
-        ) {
+        if (isUniformSequence || plan.stringsBuffer.byteLength >= 96 * 1024) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
             const bucketTargetBytes = isUniformSequence ? 98304 : 65536;
@@ -2001,16 +1989,6 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3.
                     const sortedFcColsZstdLevel = isUniformSequence ? 3 : 1;
-                    if (
-                        !isUniformSequence &&
-                        compactStorageTarget &&
-                        (
-                            fcTotalBytes * 2 >= keyBytesLength ||
-                            (useCompactKanaSortedFc && fcTotalBytes * 20 >= prepStringsLen * 13)
-                        )
-                    ) {
-                        compBuckets = null;
-                    }
                     if (compBuckets !== null) {
                         for (let b = 0; b < bucketCount; ++b) {
                             const rStart = rawOffsets[b];

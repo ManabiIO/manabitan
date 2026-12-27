@@ -153,4 +153,61 @@ describe('content cache invalidation during asynchronous reads', () => {
         expect(await store.readSlice(offset, length)).toBeNull();
         expect(reload).not.toHaveBeenCalled();
     });
+
+    test('a batch transferred to a decoder does not detach the retained post-import chunk', async () => {
+        const store = new TermContentOpfsStore();
+        const chunk = Uint8Array.of(10, 11, 12, 13);
+        Reflect.set(store, '_length', chunk.length);
+        Reflect.set(store, '_postImportReadChunks', [chunk]);
+        Reflect.set(store, '_postImportReadOffsets', [0]);
+        Reflect.set(store, '_postImportReadBytes', chunk.length);
+        Reflect.set(store, '_postImportReadLimit', chunk.length);
+        const spans = [{offset: 0, length: chunk.length}];
+        const [result] = await store.readSlicesDetailed(spans, {bypassPageCache: true, preferExactFrame: true});
+        if (result.status !== 'ok') { throw new Error('Expected a cache hit'); }
+        if (!(result.bytes.buffer instanceof ArrayBuffer)) { throw new Error('Expected a transferable frame'); }
+        const transferred = structuredClone(result.bytes, {transfer: [result.bytes.buffer]});
+        expect(transferred).toEqual(Uint8Array.of(10, 11, 12, 13));
+        expect(chunk.byteLength).toBe(4);
+        expect(await store.readSlicesDetailed(spans)).toEqual([{status: 'ok', bytes: transferred}]);
+    });
+
+    test('serves bounded post-import span cache with copy isolation, overflow drop, and invalidation clear', async () => {
+        const store = new TermContentOpfsStore();
+        const chunkA = Uint8Array.of(10, 11, 12, 13);
+        const chunkB = Uint8Array.of(20, 21, 22, 23);
+        store._recordStagedPostImportChunks(0, 4, [chunkA]);
+        store._recordStagedPostImportChunks(4, 4, [chunkB]);
+        Reflect.set(store, '_length', 8);
+        Reflect.set(store, '_postImportReadChunks', Reflect.get(store, '_stagedPostImportChunks'));
+        Reflect.set(store, '_postImportReadOffsets', Reflect.get(store, '_stagedPostImportOffsets'));
+        Reflect.set(store, '_postImportReadBytes', Reflect.get(store, '_stagedPostImportBytes'));
+        Reflect.set(store, '_postImportReadLimit', 8);
+        store._clearStagedPostImportCache();
+
+        expect(store.hasPostImportReadCacheForSpan(0, 8)).toBe(true);
+        expect(store.hasPostImportReadCacheForSpan(0, 9)).toBe(false);
+        expect(store._readSliceFromPostImportCache(2, 4, false)).toEqual(Uint8Array.of(12, 13, 20, 21));
+        const directCopy = await store._tryReadDirectColdSpanFromFile(0, 4);
+        expect(directCopy).toEqual(Uint8Array.of(10, 11, 12, 13));
+        if (directCopy !== null) {
+            directCopy[0] = 99;
+        }
+        expect(store._readSliceFromPostImportCache(0, 4, false)).toEqual(Uint8Array.of(10, 11, 12, 13));
+
+        // Gap or overflow clears the staged cache permanently for that session.
+        store._recordStagedPostImportChunks(0, 4, [chunkA]);
+        store._recordStagedPostImportChunks(6, 4, [chunkB]);
+        expect(Reflect.get(store, '_stagedPostImportOverflowed')).toBe(true);
+        expect(Reflect.get(store, '_stagedPostImportChunks')).toHaveLength(0);
+
+        store._clearStagedPostImportCache();
+        store._recordStagedPostImportChunks(0, 32 * 1024 * 1024 + 1, [new Uint8Array(1)]);
+        expect(Reflect.get(store, '_stagedPostImportOverflowed')).toBe(true);
+
+        // Read-state invalidation clears the post-import cache.
+        store._invalidateReadState();
+        expect(store.hasPostImportReadCacheForSpan(0, 4)).toBe(false);
+        expect(store._readSliceFromPostImportCache(0, 4, false)).toBeNull();
+    });
 });

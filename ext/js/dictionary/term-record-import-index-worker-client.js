@@ -382,6 +382,31 @@ export class WorkerImportIndexWriter {
     }
 
     /**
+     * Transfers ownership of complete chunk buffers to the writer and receives
+     * the same buffers back zero-copy after `write()` completes.
+     * @param {Uint8Array[]} chunks
+     * @param {boolean} [allowYield=true]
+     * @returns {Promise<Uint8Array[]>}
+     */
+    async writeOwnedChunksAndReturn(chunks, allowYield = true) {
+        if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
+        const owned = [...chunks];
+        /** @type {Set<ArrayBuffer>} */
+        const buffers = new Set();
+        let length = 0;
+        for (const chunk of owned) {
+            if (!isTransferableOwnedBuffer(chunk) || buffers.has(chunk.buffer)) {
+                throw new TypeError('Import index transfer requires independently owned complete buffers');
+            }
+            buffers.add(chunk.buffer);
+            length += chunk.byteLength;
+            if (!Number.isSafeInteger(length)) { throw new RangeError('Import index chunk length overflow'); }
+        }
+        const raw = await this._enqueueWithResult('writeChunks', {chunks: owned, allowYield, returnBuffers: true}, [...buffers], () => { this._position += length; });
+        return extractReturnedChunks(raw, length);
+    }
+
+    /**
      * Atomically ensures file size >= `minSize` (when > 0), seeks to `offset`,
      * and transfers ownership of `chunks` inside a single worker RPC round-trip.
      * @param {number} offset
@@ -439,6 +464,24 @@ export class WorkerImportIndexWriter {
     }
 
     /**
+     * Transfers ownership of trailing chunks, writes them, flushes, closes the
+     * remote worker handle, and receives the same buffers back zero-copy.
+     * @param {Uint8Array[]} chunks
+     * @param {boolean} [allowYield=false]
+     * @returns {Promise<Uint8Array[]>}
+     */
+    async finalizeWithOwnedChunksAndReturn(chunks, allowYield = false) {
+        let expectedLength = 0;
+        if (Array.isArray(chunks)) {
+            for (const chunk of chunks) {
+                expectedLength += chunk.byteLength;
+            }
+        }
+        const raw = await this._finalizeWithOwnedChunksInternal(chunks, allowYield, true);
+        return extractReturnedChunks(raw, expectedLength);
+    }
+
+    /**
      * Transfers ownership of trailing chunks, writes them, flushes, and closes
      * the remote worker handle in a single RPC round-trip.
      * @param {Uint8Array[]} chunks
@@ -449,6 +492,16 @@ export class WorkerImportIndexWriter {
      * @throws {Error} If the writer is already closed or aborted.
      */
     async finalizeWithOwnedChunks(chunks, allowYield = false) {
+        await this._finalizeWithOwnedChunksInternal(chunks, allowYield, false);
+    }
+
+    /**
+     * @param {Uint8Array[]} chunks
+     * @param {boolean} allowYield
+     * @param {boolean} returnBuffers
+     * @returns {Promise<unknown>}
+     */
+    async _finalizeWithOwnedChunksInternal(chunks, allowYield, returnBuffers) {
         if (!Array.isArray(chunks)) { throw new TypeError('Import index chunks must be an array'); }
         const owned = [...chunks];
         /** @type {Set<ArrayBuffer>} */
@@ -473,10 +526,13 @@ export class WorkerImportIndexWriter {
         }
         this._closing = true;
         this._aborted = false;
+        /** @type {unknown} */
+        let finalResult = void 0;
+        const params = returnBuffers ? {chunks: owned, allowYield, returnBuffers: true} : {chunks: owned, allowYield};
         const finalizing = this._client.request(
             this._writerId,
             'finalizeWithChunks',
-            {chunks: owned, allowYield},
+            params,
             [...buffers],
             () => { this._handleReleased = true; },
         );
@@ -484,7 +540,7 @@ export class WorkerImportIndexWriter {
         this._closePromise = (async () => {
             await this._queue;
             try {
-                await finalizing;
+                finalResult = await finalizing;
                 this._position += length;
                 if (this._failure !== null) { throw this._failure; }
             } catch (error) {
@@ -498,6 +554,7 @@ export class WorkerImportIndexWriter {
             }
         })();
         await this._closePromise;
+        return finalResult;
     }
 
     /**
@@ -717,11 +774,25 @@ export class WorkerImportIndexWriter {
      * @param {() => void} [onSuccess]
      * @returns {Promise<void>}
      */
-    _enqueue(action, params, transfer = [], onSuccess = void 0) {
+    async _enqueue(action, params, transfer = [], onSuccess = void 0) {
+        await this._enqueueWithResult(action, params, transfer, onSuccess);
+    }
+
+    /**
+     * @param {string} action
+     * @param {Record<string, unknown>} params
+     * @param {Transferable[]} [transfer]
+     * @param {() => void} [onSuccess]
+     * @returns {Promise<unknown>}
+     */
+    _enqueueWithResult(action, params, transfer = [], onSuccess = void 0) {
         if (this._failure !== null) { return Promise.reject(this._failure); }
         if (this._closing) { return Promise.reject(new Error('Import index writer is closed')); }
         const promise = this._client.request(this._writerId, action, params, transfer)
-            .then(() => { onSuccess?.(); }, (error) => {
+            .then((result) => {
+                onSuccess?.();
+                return result;
+            }, (error) => {
                 this._failure = toError(error);
                 throw this._failure;
             });
@@ -729,7 +800,28 @@ export class WorkerImportIndexWriter {
         // local close/abort without retaining transferred bytes until a later
         // local turn, or delaying abort behind the operation it must join.
         void promise.catch(() => {});
-        this._queue = this._queue.then(() => promise).catch(() => {});
+        this._queue = this._queue.then(() => promise).then(() => {}, () => {});
         return promise;
     }
+}
+
+/**
+ * Validates chunk buffers returned from the writer worker after a write.
+ * @param {unknown} raw
+ * @param {number} expectedLength
+ * @returns {Uint8Array[]}
+ */
+function extractReturnedChunks(raw, expectedLength) {
+    if (raw === null || typeof raw !== 'object') { return []; }
+    const returned = /** @type {unknown} */ (Reflect.get(raw, 'returnedChunks'));
+    if (!Array.isArray(returned) || returned.length === 0) { return []; }
+    /** @type {Uint8Array[]} */
+    const result = [];
+    let total = 0;
+    for (const item of returned) {
+        if (!(item instanceof Uint8Array)) { return []; }
+        total += item.byteLength;
+        result.push(item);
+    }
+    return total === expectedLength ? result : [];
 }
