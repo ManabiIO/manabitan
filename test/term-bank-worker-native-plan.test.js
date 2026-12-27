@@ -286,7 +286,7 @@ function expectWholeOwnedPlan(chunk) {
     return prepared.bytes
 }
 
-test('splits balanced worker content into independently readable columnar blocks', async () => {
+test('splits compact and balanced worker content into independently readable columnar blocks', async () => {
     const [zstdBytes, dictionary] = await Promise.all([
         readFile(new URL('../ext/lib/zstd.wasm', import.meta.url)),
         readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)),
@@ -312,7 +312,7 @@ test('splits balanced worker content into independently readable columnar blocks
             const {blockBatches, blockBatchCounts, blockCompressedLengths, blockUncompressedLengths, blockStartIndexes, uniqueLengths} = precompressed
             expect(precompressed.columnarBlocks).toBe(true)
             expect(uniqueLengths).toHaveLength(rows.length)
-            expect(blockUncompressedLengths).toHaveLength(compactStorageTarget ? 1 : 2)
+            expect(blockUncompressedLengths).toHaveLength(compactStorageTarget ? 3 : 2)
 
             const blocks = []
             for (const [batchIndex, batch] of blockBatches.entries()) {

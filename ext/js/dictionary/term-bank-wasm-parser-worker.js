@@ -48,11 +48,10 @@ const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 768 * 1024;
 const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 2 * 1024 * 1024;
-// Use fast L-3 for small compact groups (<1 MiB) and ZSTD_dfast L2
-// (h18 c17 s1 m5) for >=1 MiB compact groups (e.g. JMdict) to stay under the
-// 10 MiB quota without paying greedy-matcher CPU overhead.
-// 512 KiB blocks cut cold multi-block first-lookup decompression by ~8-12x.
+// Bound the bytes needed to decode one cold definition. Choose the Zstd
+// profile from the whole packed group so splitting it keeps the large-group
+// matcher and does not send its smaller blocks through level -3.
+const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 768 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
 const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
 const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 4;
