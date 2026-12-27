@@ -48,7 +48,9 @@ const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 4 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 5;
+// Use the fast matcher for compact imports. Higher levels here compete
+// with parsing and index construction on every group of the source ZIP.
+const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 1;
 // Keep the balanced profile's first read small. Level 3 recovers the space
 // otherwise lost when each block has a shorter compression history.
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
@@ -1020,6 +1022,9 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                     sourceCompressedBytes: preloadedSource.compressedBytes,
                     sourceUncompressedBytes: preloadedSource.uncompressedBytes,
                 });
+            } else {
+                // Projected-media admission also applies to decoded bank input.
+                profile.sourceUncompressedBytes = sourceBytes.reduce((total, bytes) => total + bytes.byteLength, 0);
             }
         }
         if (stableResultChunk !== null && options.prepareLookupIndexes === true && !(stableResultChunk.preparedLookupIndexes instanceof Map)) {

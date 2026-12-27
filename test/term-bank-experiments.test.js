@@ -115,9 +115,10 @@ function snapshotChunk(chunk) {
  * @param {boolean} [preload]
  * @param {boolean} [singleChunk]
  * @param {number} [version]
+ * @param {boolean} [validateGlossaryTypes]
  * @returns {Promise<{rows: SnapshotRow[], profile: NonNullable<ReturnType<typeof consumeLastTermBankWasmParseProfile>>}>}
  */
-async function parse(banks, experiments = {}, preload = false, singleChunk = true, version = 3) {
+async function parse(banks, experiments = {}, preload = false, singleChunk = true, version = 3, validateGlossaryTypes = false) {
     const preloadedSource = preload ?
 await inflateCompressedTermBankSourcesWasm(banks.map((bank, i) => compressed(bank, i % 2 === 0 ? 8 : 0)), experiments) :
 undefined
@@ -134,6 +135,7 @@ undefined
             emitContentSlab: true,
             emitTokenBinaryContent: true,
             mediaHintFastScan: true,
+            validateGlossaryTypes,
             singleChunk,
             prepareLookupIndexes: false},
     )
@@ -443,6 +445,28 @@ describe('span boundaries and validated glossary witnesses', () => {
         expect(result.rows[0].content).not.toEqual(result.rows.at(-1)?.content)
         expect(result.profile.validatedGlossaryReuseCount).toBeGreaterThan(0)
         expect(result.profile.validatedGlossaryReuseCount).toBeLessThan(6)
+    })
+
+    test.each([null, 42])('preserves validated variant tails across banks with sequence %s', async (sequence) => {
+        const glossary = [{type: 'structured-content', content: 'shared'.repeat(90)}, {type: 'image', path: 'a.png'}]
+        const tail = ['n', 'v1', -37, glossary, sequence, 'tag']
+        const banks = [
+            JSON.stringify([['甲', '', ...tail]]),
+            JSON.stringify([
+                ['長い表記', 'ながい', ...tail],
+                ['短', 'みじかい', ...tail],
+                ['別', '', 'n', 'v1', -38, glossary, sequence, 'tag'],
+                ['異', '', 'n', 'v1', -38, glossary, 43, 'tag'],
+                ['末', '', 'n', 'v1', -38, glossary, 43, 'end'],
+            ]),
+        ]
+        const plain = await parse(banks, {experimentalValidatedGlossaryReuse: false}, true, true, 3, true)
+        const fused = await parse(banks, {}, true, true, 3, true)
+        expect(fused.profile.fusedParseFallbacks).toBe(0)
+        expect(fused.profile.validatedGlossaryReuseCount).toBeGreaterThanOrEqual(2)
+        expect(fused.rows).toEqual(plain.rows)
+        const broken = banks[1].slice(0, -3)
+        await expect(parse([banks[0], broken], {}, true, true, 3, true)).rejects.toThrow()
     })
 
     test('active glossary reuse does not collapse rule or tag differences', async () => {
@@ -889,6 +913,7 @@ describe('actual parser worker flag propagation', () => {
                 previousOwnedContent = chunk.contentBytesBuffer
                 previousOwnedContentCopy = chunk.contentBytesBuffer?.slice()
                 expect(reply.profile?.experiments).toEqual(flags(mask))
+                expect(reply.profile?.sourceUncompressedBytes).toBe(payload.uncompressedSize)
                 expect(reply.profile?.bankSpanCount).toBe(mask === 15 ? 1 : 0)
                 expect(reply.profile?.fusedSingleBankGroups).toBe(mask === 15 ? 1 : 0)
                 expect(reply.profile?.fusedParseFallbacks).toBe(0)
@@ -1129,7 +1154,7 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
 })
 
 describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
-    test('compact SORTED_FC uses level 5 keys and level 3 delta planes and handles tail keys', async () => {
+    test('compact SORTED_FC uses fast compression for keys and delta planes and handles tail keys', async () => {
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
@@ -1182,8 +1207,7 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels[0]).toBe(5)
-        expect(seenLevels.at(-1)).toBe(3)
+        expect(seenLevels.every((level) => level === 1)).toBe(true)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const v9Flags = dv.getUint32(40, true)

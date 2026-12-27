@@ -282,21 +282,30 @@ function validateExperimentReceipts(debug, importFlags) {
             const prefix = key === 'parserExperiments' ? 'parser' : 'fastPathParser';
             const sourceBytes = details[`${prefix}SourceUncompressedBytes`];
             const workerCount = details[`${prefix}ParallelWorkerCount`];
-            // The importer admits native image projection at >=1 GiB, which
-            // also satisfies ParallelTermBankPipelineRun's >=512 MiB gate.
-            // Establish that production path from independent
-            // media/source/native receipts, never from the flag being checked.
-            const largeProjectedNativeImport = (
+            const compressedBytes = details[`${prefix}SourceCompressedBytes`];
+            const parallel = (
                 effective &&
+                Number.isSafeInteger(workerCount) && Number(workerCount) > 0 &&
+                details[`${prefix}ParallelSkipReason`] === null
+            );
+            // The importer allows image projection from 64 MiB for image
+            // archives. The parallel parser promotes escaped keys at 512 MiB.
+            const largeProjectedNativeImport = (
+                parallel &&
                 bankDetails?.useMediaPipeline === true &&
                 bankDetails.hasArchiveImageMediaFiles === true &&
                 flags.skipImageMetadata !== false &&
                 flags.skipMediaImport !== true &&
-                Number.isSafeInteger(workerCount) && Number(workerCount) > 0 &&
-                details[`${prefix}ParallelSkipReason`] === null &&
-                Number.isSafeInteger(sourceBytes) && Number(sourceBytes) >= 1024 * 1024 * 1024
+                Number.isSafeInteger(sourceBytes) && Number(sourceBytes) >= 512 * 1024 * 1024
             );
-            const roleExpected = largeProjectedNativeImport ? {...expected, experimentalNativeEscapedKeys: true} : expected;
+            // Only the compressed lazy pipeline overlaps its first group.
+            // Derive its single-bank policy independently of the flag receipt.
+            const compressedParallel = parallel && Number.isSafeInteger(compressedBytes) && Number(compressedBytes) > 0;
+            const roleExpected = {
+                ...expected,
+                experimentalNativeEscapedKeys: expected.experimentalNativeEscapedKeys || largeProjectedNativeImport,
+                experimentalFusedSingleBank: expected.experimentalFusedSingleBank || (compressedParallel && !expected.experimentalSkipFusedParse),
+            };
             if (!isDeepStrictEqual(details[key], roleExpected)) {
                 throw new Error(`Import experiment receipt mismatch: ${key}`);
             }

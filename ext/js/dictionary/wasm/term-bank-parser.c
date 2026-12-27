@@ -5771,6 +5771,9 @@ static inline int scan_fast_int32_token(
     return 1;
 }
 
+// A distinct success code lets the fused caller reuse already decoded numbers.
+#define FORMAT3_REUSED_TAIL 2
+
 static int parse_format3_row(
     const uint8_t* src,
     uint32_t len,
@@ -5815,6 +5818,38 @@ static int parse_format3_row(
 
     if (prior_count > 0u) {
         const TermRowMeta* prev = &prior_rows[prior_count - 1u];
+        // Variant runs can differ only in their first two strings. Require
+        // an exact match through the closing bracket of a validated row,
+        // bounded by this bank even if the previous row was in another bank.
+        if (glossary_witness != 0 && prev->glossary_length >= VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES) {
+            const uint32_t start = prev->definition_tags_start;
+            const uint32_t close = prev->term_tags_start + prev->term_tags_length;
+            const uint32_t size = close - start + 1u;
+            // Test the final fields before scanning a potentially long shared
+            // glossary. The two comparisons together cover every tail byte.
+            const uint32_t after = prev->glossary_start + prev->glossary_length - start;
+            if (src[close] == ']' && size <= len - i &&
+                content_bytes_equal_between(src, i + after, src, start + after, size - after) &&
+                content_bytes_equal_between(src, i, src, start, after)) {
+                const uint32_t delta = i - start;
+                meta->definition_tags_start = i;
+                meta->definition_tags_length = prev->definition_tags_length;
+                meta->rules_start = prev->rules_start + delta;
+                meta->rules_length = prev->rules_length;
+                meta->score_start = prev->score_start + delta;
+                meta->glossary_start = prev->glossary_start + delta;
+                meta->glossary_length = prev->glossary_length;
+                meta->sequence_start = prev->sequence_start == 0xffffffffu ? 0xffffffffu : prev->sequence_start + delta;
+                meta->term_tags_start = prev->term_tags_start + delta;
+                meta->term_tags_length = prev->term_tags_length;
+                meta->glossary_may_contain_media = prev->glossary_may_contain_media;
+                meta->glossary_requires_normalization = prev->glossary_requires_normalization;
+                meta->glossary_requires_text_normalization = prev->glossary_requires_text_normalization;
+                *glossary_witness = prior_count - 1u;
+                *out_next = i + size;
+                return FORMAT3_REUSED_TAIL;
+            }
+        }
         const uint32_t prev_len = prev->definition_tags_length;
         if (prev_len <= 16u && prev_len <= len - i &&
             short_bytes_equal(src + i, src + prev->definition_tags_start, prev_len)) {
@@ -10786,11 +10821,15 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         int score_fast_valid = 0;
         int32_t sequence_fast_value = -1;
         int sequence_fast_valid = 0;
-        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints != 0u, &row_end,
+        const int parsed = parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints != 0u, &row_end,
                 rows, row_count, glossary_lookback > 0u ? &glossary_witness : 0, glossary_lookback,
                 validate_glossary_types != 0u, &key_escape_mask, &score_token_end, &sequence_token_end,
-                &score_fast_value, &score_fast_valid, &sequence_fast_value, &sequence_fast_valid)) {
-            return -1;
+                &score_fast_value, &score_fast_valid, &sequence_fast_value, &sequence_fast_valid);
+        if (!parsed) { return -1; }
+        if (parsed == FORMAT3_REUSED_TAIL) {
+            score_fast_value = scores[row_count - 1u];
+            sequence_fast_value = sequences[row_count - 1u];
+            score_fast_valid = sequence_fast_valid = 1;
         }
         if (glossary_witnesses != 0) { glossary_witnesses[row_count] = glossary_witness; }
         if (glossary_witness != 0xffffffffu) {
@@ -10981,7 +11020,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             // remaining fields match too, it is the newest full-content match.
             if (
                 glossary_witness != 0xffffffffu &&
-                raw_term_content_tokens_equal(src, parsed_row, &rows[glossary_witness], 1)
+                (parsed == FORMAT3_REUSED_TAIL || raw_term_content_tokens_equal(src, parsed_row, &rows[glossary_witness], 1))
             ) {
                 recent_match = glossary_witness;
                 recent_content_signatures[row_count % RECENT_CONTENT_DEDUP_WINDOW] =
