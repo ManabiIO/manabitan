@@ -1409,6 +1409,43 @@ export function prepareWrappedTermContentZstdSpansBatch(source, sourceOffsets, s
 }
 
 /**
+ * Compresses multiple raw (unwrapped, dictless) spans in a single WASM batch
+ * call, avoiding per-bucket JS-to-WASM round trips and slice allocations.
+ * @param {Uint8Array} source
+ * @param {Uint32Array} sourceOffsets
+ * @param {Uint32Array} sourceLengths
+ * @param {Uint32Array} blockLengths
+ * @param {number} compressionLevel
+ * @returns {{bytes: Uint8Array, blockCompressedLengths: Uint32Array}}
+ * @throws {Error} If Zstd is uninitialized or compression fails.
+ */
+export function compressTermContentZstdSpansBatch(source, sourceOffsets, sourceLengths, blockLengths, compressionLevel) {
+    if (!isInitialized || cctx === null) {
+        throw new Error('Term content zstd not initialized');
+    }
+    const prepared = prepareBatchSpanCompression(
+        cctx,
+        source,
+        sourceOffsets,
+        sourceLengths,
+        blockLengths,
+        EMPTY_COMPRESSION_DICTIONARY,
+        0,
+        compressionLevel,
+        false,
+    );
+    const rawResult = /** @type {{bytes: Uint8Array, blockCompressedLengths: Uint32Array}} */ (
+        finishPreparedBatchSpanCompression(prepared)
+    );
+    const bytes = requireCompressedBytes(rawResult.bytes);
+    const blockCompressedLengths = rawResult.blockCompressedLengths;
+    if (!(blockCompressedLengths instanceof Uint32Array)) {
+        throw new TypeError('Invalid Zstd batch block lengths output');
+    }
+    return {bytes, blockCompressedLengths};
+}
+
+/**
  * @param {ReturnType<typeof prepareSpanCompression>} prepared
  * @returns {{bytes: Uint8Array, envelopeMs: number}}
  */

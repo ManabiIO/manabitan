@@ -723,6 +723,8 @@ export class TermContentOpfsStore {
                 const workerWriter = await workerClient.openStrictEmpty(state.fileHandle, {
                     throwIfNonEmpty: true,
                     maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
+                    periodicFlush: true,
+                    periodicFlushBytes: 8 * 1024 * 1024,
                 });
                 if (workerWriter === null) { return false; }
                 this._firstLegacySyncWriter = {

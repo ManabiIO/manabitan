@@ -3896,6 +3896,149 @@ static int try_consume_spaced_div_or_ul_prefix(
     return 0;
 }
 
+/* Whole-glossary fast path for Jitendex redirect-glossary entries.
+ * Only commits (and updates hints) on exact structural + RFC-8259 string match;
+ * otherwise returns 0 so the generic state machine validates everything. */
+static inline int try_consume_spaced_redirect_glossary(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_end,
+    uint32_t* media_hint
+) {
+    static const char prefix[] =
+        "[{\"type\": \"structured-content\", \"content\": {\"tag\": \"div\", \"lang\": \"ja\", "
+        "\"data\": {\"content\": \"redirect-glossary\"}, \"content\": [\"\xE2\x9F\xB6\", "
+        "{\"tag\": \"a\", \"href\": ";
+    static const char mid_content[] = ", \"content\": ";
+    static const char ruby_prefix[] = "{\"tag\": \"ruby\", \"content\": [";
+    static const char rt_prefix[] = ", {\"tag\": \"rt\", \"content\": ";
+    static const char tail_str[] = "}]}}]";
+    static const char tail_arr[] = "]}]}}]";
+    uint32_t p = start;
+    if (!consume_glossary_literal(src, len, &p, prefix, (uint32_t)(sizeof(prefix) - 1u))) {
+        return 0;
+    }
+    uint32_t local_media = 0u;
+    uint32_t href_end = 0u;
+    if (p >= len || src[p] != '"' || !parse_string_span(src, len, p, &href_end)) {
+        return 0;
+    }
+    if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+        is_media_marker_at(src, href_end, p)) {
+        local_media = 1u;
+    }
+    p = href_end;
+    if (!consume_glossary_literal(src, len, &p, mid_content, (uint32_t)(sizeof(mid_content) - 1u))) {
+        return 0;
+    }
+    if (p >= len) { return 0; }
+    if (src[p] == '"') {
+        uint32_t text_end = 0u;
+        if (!parse_string_span(src, len, p, &text_end)) { return 0; }
+        if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+            is_media_marker_at(src, text_end, p)) {
+            local_media = 1u;
+        }
+        p = text_end;
+        if (!consume_glossary_literal(src, len, &p, tail_str, (uint32_t)(sizeof(tail_str) - 1u))) {
+            return 0;
+        }
+        if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+        *out_end = p;
+        return 1;
+    }
+    if (src[p] != '[') { return 0; }
+    ++p;
+    if (p >= len || src[p] == ']') { return 0; }
+    for (;;) {
+        if (p >= len) { return 0; }
+        if (src[p] == '"') {
+            uint32_t item_end = 0u;
+            if (!parse_string_span(src, len, p, &item_end)) { return 0; }
+            if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, item_end, p)) {
+                local_media = 1u;
+            }
+            p = item_end;
+        } else if (consume_glossary_literal(src, len, &p, ruby_prefix, (uint32_t)(sizeof(ruby_prefix) - 1u))) {
+            uint32_t base_end = 0u;
+            if (p >= len || src[p] != '"' || !parse_string_span(src, len, p, &base_end)) { return 0; }
+            if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, base_end, p)) {
+                local_media = 1u;
+            }
+            p = base_end;
+            if (!consume_glossary_literal(src, len, &p, rt_prefix, (uint32_t)(sizeof(rt_prefix) - 1u))) { return 0; }
+            uint32_t rt_end = 0u;
+            if (p >= len || src[p] != '"' || !parse_string_span(src, len, p, &rt_end)) { return 0; }
+            if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+                is_media_marker_at(src, rt_end, p)) {
+                local_media = 1u;
+            }
+            p = rt_end;
+            if (len - p < 3u || src[p] != '}' || src[p + 1u] != ']' || src[p + 2u] != '}') { return 0; }
+            p += 3u;
+        } else {
+            return 0;
+        }
+        if (p + 1u < len && src[p] == ',' && src[p + 1u] == ' ') {
+            p += 2u;
+            continue;
+        }
+        if (consume_glossary_literal(src, len, &p, tail_arr, (uint32_t)(sizeof(tail_arr) - 1u))) {
+            if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+            *out_end = p;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+/* Fast path for Jitendex attribution link footer objects.
+ * Falls back cleanly on any mismatch so JSON validity stays exact. */
+static inline int try_consume_spaced_attribution_footer(
+    const uint8_t* src,
+    uint32_t len,
+    uint32_t start,
+    uint32_t* out_end,
+    uint32_t* media_hint
+) {
+    static const char prefix[] =
+        "{\"tag\": \"div\", \"data\": {\"content\": \"attribution\"}, \"content\": {\"tag\": \"a\", \"href\": ";
+    static const char mid_content[] = ", \"content\": ";
+    uint32_t p = start;
+    if (!consume_glossary_literal(src, len, &p, prefix, (uint32_t)(sizeof(prefix) - 1u))) {
+        return 0;
+    }
+    uint32_t local_media = 0u;
+    uint32_t href_end = 0u;
+    if (p >= len || src[p] != '"' || !parse_string_span(src, len, p, &href_end)) {
+        return 0;
+    }
+    if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+        is_media_marker_at(src, href_end, p)) {
+        local_media = 1u;
+    }
+    p = href_end;
+    if (!consume_glossary_literal(src, len, &p, mid_content, (uint32_t)(sizeof(mid_content) - 1u))) {
+        return 0;
+    }
+    uint32_t text_end = 0u;
+    if (p >= len || src[p] != '"' || !parse_string_span(src, len, p, &text_end)) {
+        return 0;
+    }
+    if ((src[p + 1u] == 'i' || src[p + 1u] == '\\') && media_hint != 0 && *media_hint == 0u &&
+        is_media_marker_at(src, text_end, p)) {
+        local_media = 1u;
+    }
+    p = text_end;
+    if (len - p < 2u || src[p] != '}' || src[p + 1u] != '}') { return 0; }
+    if (local_media != 0u && media_hint != 0) { *media_hint = 1u; }
+    *out_end = p + 2u;
+    return 1;
+}
+
 static int parse_composite_span_impl(
     const uint8_t* src,
     uint32_t len,
@@ -3937,6 +4080,22 @@ static int parse_composite_span_impl(
                 return 1;
             }
             break;
+        }
+    }
+
+    // Fast path for Jitendex spaced redirect-glossary entries (~25% of rows).
+    if (
+        src[start] == '[' &&
+        len - start >= 165u &&
+        src[start + 1u] == '{' &&
+        src[start + 9u] == ' ' &&
+        src[start + 52u] == 'd'
+    ) {
+        uint32_t redir_end = 0u;
+        if (try_consume_spaced_redirect_glossary(src, len, start, &redir_end, media_hint)) {
+            if (normalization_hint != 0) { *normalization_hint = 1u; }
+            *out_end = redir_end;
+            return 1;
         }
     }
 
@@ -4463,6 +4622,24 @@ static int parse_composite_span_impl(
                                 i = advance_glossary_delimiter(src, len, i, normalization_hint);
                             } else if (state == OBJECT_AFTER_VALUE && i < len && src[i] == ',') {
                                 state = OBJECT_KEY;
+                                i = advance_glossary_delimiter(src, len, i, normalization_hint);
+                            }
+                            continue;
+                        }
+                    } else if (
+                        tag_ch == 'd' &&
+                        (state == ARRAY_FIRST || state == ARRAY_VALUE) &&
+                        depth + 2u <= MAX_JSON_NESTING &&
+                        len - i >= 88u &&
+                        src[i + 36u] == 'a'
+                    ) {
+                        uint32_t attr_end = 0u;
+                        if (try_consume_spaced_attribution_footer(src, len, i, &attr_end, media_hint)) {
+                            if (normalization_hint != 0) { *normalization_hint = 1u; }
+                            i = attr_end;
+                            state = next_state;
+                            if (i < len && src[i] == ',') {
+                                state = ARRAY_VALUE;
                                 i = advance_glossary_delimiter(src, len, i, normalization_hint);
                             }
                             continue;
@@ -7839,7 +8016,9 @@ static uint32_t encode_structured_content_glossary_tokens(
             }
         }
     } else if (mode == 1) {
-        while (i + 17u <= glossary_len) {
+        const v128_t v_t = wasm_i8x16_splat('t');
+        const v128_t v_sp = wasm_i8x16_splat(' ');
+        while (i + 18u <= glossary_len) {
             while (i < glossary_len) {
                 const uint8_t c0 = g[i];
                 if (c0 != '{' && c0 != '}') { break; }
@@ -7854,15 +8033,16 @@ static uint32_t encode_structured_content_glossary_tokens(
                     try_emit_spaced_ext_followup(g, glossary_len, &i, &dst, code1, code2);
                 }
             }
-            if (i + 17u > glossary_len) { break; }
+            if (i + 18u > glossary_len) { break; }
             const v128_t v = wasm_v128_load(g + i);
             const v128_t v_next1 = wasm_v128_load(g + i + 1u);
+            const v128_t v_next2 = wasm_v128_load(g + i + 2u);
             wasm_v128_store(dst, v);
             const v128_t is_hit = wasm_v128_or(
                 wasm_u8x16_lt(v, v_0x20),
                 wasm_v128_or(
-                    wasm_v128_and(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v_next1, v_quote)),
-                    wasm_v128_and(wasm_i8x16_eq(v, v_rbrace), wasm_i8x16_eq(v_next1, v_comma))
+                    wasm_v128_and(wasm_v128_and(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v_next1, v_quote)), wasm_i8x16_eq(v_next2, v_t)),
+                    wasm_v128_and(wasm_v128_and(wasm_i8x16_eq(v, v_rbrace), wasm_i8x16_eq(v_next1, v_comma)), wasm_i8x16_eq(v_next2, v_sp))
                 )
             );
             uint32_t mask = (uint32_t)wasm_i8x16_bitmask(is_hit);
@@ -7912,7 +8092,7 @@ static uint32_t encode_structured_content_glossary_tokens(
             }
         }
     } else {
-        while (i + 16u <= glossary_len) {
+        while (i + 17u <= glossary_len) {
             while (i < glossary_len) {
                 const uint8_t c0 = g[i];
                 if (c0 != '{' && c0 != '}') { break; }
@@ -7927,12 +8107,16 @@ static uint32_t encode_structured_content_glossary_tokens(
                     try_emit_compact_ext_followup(g, glossary_len, &i, &dst, code1);
                 }
             }
-            if (i + 16u > glossary_len) { break; }
+            if (i + 17u > glossary_len) { break; }
             const v128_t v = wasm_v128_load(g + i);
+            const v128_t v_next1 = wasm_v128_load(g + i + 1u);
             wasm_v128_store(dst, v);
             const v128_t is_hit = wasm_v128_or(
                 wasm_u8x16_lt(v, v_0x20),
-                wasm_v128_or(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v, v_rbrace))
+                wasm_v128_or(
+                    wasm_v128_and(wasm_i8x16_eq(v, v_lbrace), wasm_i8x16_eq(v_next1, v_quote)),
+                    wasm_v128_and(wasm_i8x16_eq(v, v_rbrace), wasm_i8x16_eq(v_next1, v_comma))
+                )
             );
             uint32_t mask = (uint32_t)wasm_i8x16_bitmask(is_hit);
             if (mask == 0u) {
@@ -13226,4 +13410,88 @@ int32_t pack_columnar_content_blocks(
     summary[2] = (uint32_t)(raw_uncompressed_total & 0xffffffffu);
     summary[3] = (uint32_t)(raw_uncompressed_total >> 32u);
     return 1;
+}
+
+/* SIMD128 zigzag + byte-plane transposition for v9 lookup delta columns.
+ * Matches JS encodeV9DeltaPlanes() in term-lookup-index.js bit-for-bit. */
+__attribute__((visibility("default")))
+int32_t encode_v9_delta_planes(
+    uint32_t src_ptr,
+    uint32_t src_len,
+    uint32_t dst_ptr,
+    uint32_t flags,
+    uint32_t row_count,
+    uint32_t key_count
+) {
+    if (src_ptr == 0u || dst_ptr == 0u) { return -1; }
+    if (src_len > 0x7fffffffu) { return -1; }
+    const uint64_t memory_bytes = (uint64_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+    if ((uint64_t)src_ptr + src_len > memory_bytes || (uint64_t)dst_ptr + src_len > memory_bytes) { return -1; }
+    if ((uint64_t)src_ptr < (uint64_t)dst_ptr + (uint64_t)src_len && (uint64_t)dst_ptr < (uint64_t)src_ptr + (uint64_t)src_len) { return -1; }
+    const uint64_t start64 = (flags & 8u) != 0u ? (((uint64_t)key_count + 3ull) & ~3ull) : ((uint64_t)key_count * 2ull);
+    const uint64_t n64 = (uint64_t)row_count * ((flags & 4u) != 0u ? 2ull : 3ull);
+    const uint64_t row_end64 = start64 + n64 * 2ull;
+    const uint64_t seq_start64 = (row_end64 + 3ull) & ~3ull;
+    if (seq_start64 > (uint64_t)src_len || (((uint64_t)src_len - seq_start64) & 3ull) != 0ull) {
+        return -1;
+    }
+    const uint32_t start = (uint32_t)start64;
+    const uint32_t n = (uint32_t)n64;
+    const uint32_t row_end = (uint32_t)row_end64;
+    const uint32_t seq_start = (uint32_t)seq_start64;
+    const uint32_t m = (src_len - seq_start) >> 2u;
+
+    const uint8_t* const src = (const uint8_t*)(uintptr_t)src_ptr;
+    uint8_t* const dst = (uint8_t*)(uintptr_t)dst_ptr;
+
+    if (start > 0u) {
+        __builtin_memcpy(dst, src, start);
+    }
+    if (seq_start > row_end) {
+        memset(dst + row_end, 0, seq_start - row_end);
+    }
+
+    uint32_t i = 0u;
+#if defined(__wasm_simd128__)
+    while (i + 8u <= n) {
+        const v128_t v = wasm_v128_load(src + start + i * 2u);
+        const v128_t z = wasm_v128_xor(wasm_i16x8_shl(v, 1), wasm_i16x8_shr(v, 15));
+        const v128_t p = wasm_i8x16_shuffle(z, z, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        wasm_v128_store64_lane(dst + start + i, p, 0);
+        wasm_v128_store64_lane(dst + start + n + i, p, 1);
+        i += 8u;
+    }
+#endif
+    for (; i < n; ++i) {
+        int16_t raw = 0;
+        __builtin_memcpy(&raw, src + start + i * 2u, 2u);
+        const uint16_t z = (uint16_t)(((uint32_t)(int32_t)raw << 1u) ^ (uint32_t)((int32_t)raw >> 15));
+        dst[start + i] = (uint8_t)(z & 0xffu);
+        dst[start + n + i] = (uint8_t)(z >> 8u);
+    }
+
+    uint32_t j = 0u;
+#if defined(__wasm_simd128__)
+    while (j + 4u <= m) {
+        const v128_t v = wasm_v128_load(src + seq_start + j * 4u);
+        const v128_t z = wasm_v128_xor(wasm_i32x4_shl(v, 1), wasm_i32x4_shr(v, 31));
+        const v128_t p = wasm_i8x16_shuffle(z, z, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        wasm_v128_store32_lane(dst + seq_start + j, p, 0);
+        wasm_v128_store32_lane(dst + seq_start + m + j, p, 1);
+        wasm_v128_store32_lane(dst + seq_start + m * 2u + j, p, 2);
+        wasm_v128_store32_lane(dst + seq_start + m * 3u + j, p, 3);
+        j += 4u;
+    }
+#endif
+    for (; j < m; ++j) {
+        int32_t raw = 0;
+        __builtin_memcpy(&raw, src + seq_start + j * 4u, 4u);
+        const uint32_t z = ((uint32_t)raw << 1u) ^ (uint32_t)(raw >> 31);
+        dst[seq_start + j] = (uint8_t)(z & 0xffu);
+        dst[seq_start + m + j] = (uint8_t)((z >> 8u) & 0xffu);
+        dst[seq_start + m * 2u + j] = (uint8_t)((z >> 16u) & 0xffu);
+        dst[seq_start + m * 3u + j] = (uint8_t)(z >> 24u);
+    }
+
+    return (int32_t)src_len;
 }

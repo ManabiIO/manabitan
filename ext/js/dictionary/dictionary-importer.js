@@ -57,6 +57,7 @@ import {
     consumeLastParallelParserSkipReason,
     consumeLastTermBankWasmParseProfile,
     disposeParallelTermBankParser,
+    flushPrestartedParallelTermBankDispatch,
     getCompiledTermBankWasmModule,
     inflateCompressedZipMediaBatchWasm,
     parseTermBankWithWasmChunks,
@@ -66,6 +67,7 @@ import {
     parseTermBankWithWasmColumnChunksParallelCompressedLazy,
     parseTermBankWithWasmColumnChunksParallelDeferred,
     parseTermBankWithWasmColumnChunksParallelLazy,
+    prestartParallelTermBankCompressedLazy,
     prewarmParallelTermBankParser,
     registerFinalParallelTermBankSourceRun,
     TermBankWasmResourceError,
@@ -1780,6 +1782,9 @@ export class DictionaryImporter {
         const earlyHasArchiveImageMediaFiles = earlyPrunesArchive ? false : earlyArchiveHasImageMediaFiles;
         const earlyUseMediaPipeline = !this._skipMediaImport && (earlyHasArchiveImageMediaFiles || termArtifactManifest?.includesMediaFiles === true);
         let admittedOrderedWindows = false;
+        /** @type {(() => void)|null} */
+        let startParallelTermBankPrestart = null;
+        let parallelTermBankPrestarted = false;
         if (!earlyPrunesArchive) {
             // Start parser worker prewarm, small-ZIP read, and speculative dense
             // media validation before the placeholder SQLite write commits.
@@ -1817,10 +1822,59 @@ export class DictionaryImporter {
                         }
                     }
                 }
-                // Defer launching CPU-saturated parser workers until after
-                // addSummary and startBulkImport complete so their OPFS/SQLite
-                // setup IPCs and media sub-port attachment run uncontended,
-                // overlapped with non-CPU ZIP and media prewarms.
+                const earlyUseMediaDirectArtifact = (
+                    earlyUseMediaPipeline &&
+                    this._skipImageMetadata &&
+                    this._wasmPassThroughTermContent &&
+                    this._usePrecomputedContentForMediaRows
+                );
+                if (
+                    compressedImportRunPlan !== null &&
+                    rawTermBankSourceBytes !== null &&
+                    rawTermBankSourceBytes >= 32 * 1024 * 1024 &&
+                    !isStagedDictionaryUpdate &&
+                    termArtifactManifest === null &&
+                    effectiveTermContentStorageMode === 'raw-bytes' &&
+                    termContentStorageMode === 'raw-bytes' &&
+                    (!earlyUseMediaPipeline || (earlyUseMediaDirectArtifact && fileMap.size < MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT)) &&
+                    dictionaryDatabase.canPrestartGroupLocalPrecompressedContent?.() === true
+                ) {
+                    const prestartPlan = compressedImportRunPlan;
+                    startParallelTermBankPrestart = () => {
+                        if (parallelTermBankPrestarted) { return; }
+                        parallelTermBankPrestarted = true;
+                        prestartParallelTermBankCompressedLazy(
+                            prestartPlan.loaders,
+                            prestartPlan.estimatedByteLengths,
+                            version,
+                            {
+                                ...this._termBankExperiments,
+                                initialContentBytesPerRow: this._termBankWasmInitialContentBytesPerRow,
+                                mediaHintFastScan: earlyUseMediaPipeline,
+                                projectImagePaths: earlyUseMediaDirectArtifact && allowNativeImageProjection,
+                                deduplicateProjectedMedia: earlyUseMediaDirectArtifact && this._skipImageMetadata && allowNativeImageProjection,
+                                validateGlossaryTypes: true,
+                                computeContentHashes: enableTermEntryContentDedup,
+                                emitContentSlab: enableTermEntryContentDedup,
+                                emitTokenBinaryContent: true,
+                                emitTermByteLists: false,
+                                prepareLookupIndexes: true,
+                                prepareLookupRoute: this._prepareExactLookupRoute,
+                                omitPreparedPlanStrings: this._prepareExactLookupRoute,
+                                precompressTermContentBlocks: true,
+                                onWorkersDraining: () => { sourceMediaPreparation?.boost?.(); },
+                                ...(prestartPlan.directBlobSource ? {directBlobSource: prestartPlan.directBlobSource} : {}),
+                                maxPendingChunks: 2,
+                            },
+                            () => this._isCancelled(),
+                            prestartPlan.files.length === activeTermFiles.length,
+                        );
+                    };
+                }
+                // Prestart non-dense-media compressed archives (>= 32 MiB raw)
+                // right before placeholder SQLite write and startBulkImport so
+                // ZIP read, inflate, and WASM parsing hide setup fsync stalls
+                // without contending with dense-media sub-port workers.
             }
             const canWriteGenerationMediaEarly = (
                 typeof dictionaryDatabase.canPrepareGenerationMedia === 'function' ?
@@ -1952,6 +2006,10 @@ export class DictionaryImporter {
         /** @type {ReturnType<DictionaryImporter['_selectSourceZipWorkerPolicy']>} */
         let zipWorkerPolicy;
         try {
+            if (startParallelTermBankPrestart !== null) {
+                startParallelTermBankPrestart();
+                await flushPrestartedParallelTermBankDispatch(compressedImportRunPlan?.loaders ?? null);
+            }
             dictionarySummaryPrimaryKey = await dictionaryDatabase.addWithResult('dictionaries', summary);
             importSession = new DictionaryImportSession({
                 dictionaryDatabase,

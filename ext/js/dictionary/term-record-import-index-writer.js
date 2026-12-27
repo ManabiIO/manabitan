@@ -68,10 +68,10 @@ export async function openSyncImportIndexWriter(fileHandle, periodicFlush = fals
  * without truncating existing bytes. Used by term-content storage so non-empty
  * unexpected state always fails safely without overwriting data.
  * @param {{createSyncAccessHandle?: () => Promise<SyncAccessHandle & {getSize: () => number}>}} fileHandle
- * @param {{throwIfNonEmpty?: boolean, maxWriteBytes?: number}} [options]
+ * @param {{throwIfNonEmpty?: boolean, maxWriteBytes?: number, periodicFlush?: boolean, periodicFlushBytes?: number}} [options]
  * @returns {Promise<{status: 'unsupported'|'non-empty'}|{status: 'opened', writer: SyncImportIndexWriter, isReleased: () => boolean}>}
  */
-export async function openStrictEmptySyncWriter(fileHandle, {throwIfNonEmpty = true, maxWriteBytes = 16 * 1024 * 1024} = {}) {
+export async function openStrictEmptySyncWriter(fileHandle, {throwIfNonEmpty = true, maxWriteBytes = 16 * 1024 * 1024, periodicFlush = false, periodicFlushBytes = MAX_UNFLUSHED_BYTES} = {}) {
     if (typeof fileHandle.createSyncAccessHandle !== 'function') {
         return {status: 'unsupported'};
     }
@@ -125,7 +125,7 @@ export async function openStrictEmptySyncWriter(fileHandle, {throwIfNonEmpty = t
             access.flush();
         },
         close: () => closeAccess(),
-    }, false, MAX_UNFLUSHED_BYTES, maxWriteBytes);
+    }, periodicFlush, periodicFlushBytes, maxWriteBytes);
     return {status: 'opened', writer, isReleased: () => released};
 }
 

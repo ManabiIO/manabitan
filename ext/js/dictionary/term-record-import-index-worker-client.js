@@ -177,13 +177,19 @@ export class ImportIndexWorkerClient {
      * Opens a strictly empty fresh file handle inside the worker without
      * truncating any existing bytes.
      * @param {FileSystemFileHandle} fileHandle
-     * @param {{throwIfNonEmpty?: boolean, maxWriteBytes?: number}} [options]
+     * @param {{throwIfNonEmpty?: boolean, maxWriteBytes?: number, periodicFlush?: boolean, periodicFlushBytes?: number}} [options]
      * @returns {Promise<WorkerImportIndexWriter|null>}
      */
-    async openStrictEmpty(fileHandle, {throwIfNonEmpty = true, maxWriteBytes = 16 * 1024 * 1024} = {}) {
+    async openStrictEmpty(fileHandle, {throwIfNonEmpty = true, maxWriteBytes = 16 * 1024 * 1024, periodicFlush = false, periodicFlushBytes = void 0} = {}) {
         await this.ready;
         const writerId = this._nextWriterId++;
-        const status = await this.request(writerId, 'openStrictEmpty', {fileHandle, throwIfNonEmpty, maxWriteBytes});
+        const status = await this.request(writerId, 'openStrictEmpty', {
+            fileHandle,
+            throwIfNonEmpty,
+            maxWriteBytes,
+            ...(periodicFlush ? {periodicFlush: true} : {}),
+            ...(typeof periodicFlushBytes === 'number' ? {periodicFlushBytes} : {}),
+        });
         if (status === 'unsupported' || status === 'non-empty') { return null; }
         if (status !== 'opened') {
             const error = new Error('Import index worker returned invalid acquisition status');

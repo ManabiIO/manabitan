@@ -179,8 +179,8 @@ const COMPACT_SCORE_HASH_MASK = COMPACT_SCORE_HASH_CAPACITY - 1;
 const COMPACT_SCORE_HASH_MAX_LOAD = 2048;
 const LOOKUP_INDEX_FLUSH_THRESHOLD_BYTES = 2 * 1024 * 1024;
 const EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES = 512 * 1024;
-const MIN_INDEX_WORKER_QUEUED_BYTES = 2 * 1024 * 1024;
-const MIN_INDEX_WORKER_SOURCE_BYTES = 1024 * 1024 * 1024;
+const MIN_INDEX_WORKER_QUEUED_BYTES = 512 * 1024;
+const MIN_INDEX_WORKER_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_COMPACT_LOOKUP_INDEX_ROWS = MAX_PREPARED_TERM_LOOKUP_INDEX_ROWS;
 const PERSISTED_ONLY_IMPORT_ROW_THRESHOLD = 250000;
 const STORAGE_READ_RETRY_COUNT = 2;
@@ -2581,6 +2581,14 @@ export class TermRecordOpfsStore {
             }
             this._importSessionActive = true;
             void getNativeLookupChecks();
+            if (
+                typeof Worker === 'function' &&
+                (this._rawTermBankSourceBytes ?? 0) >= MIN_INDEX_WORKER_SOURCE_BYTES &&
+                this._importIndexWorkerPromise === null
+            ) {
+                this._importIndexWorkerPromise = createImportIndexWorkerClient();
+                void this._importIndexWorkerPromise.catch(() => {});
+            }
             this._referenceTableFieldChunkCount = 0;
             this._compactLookupIndexChunkCount = 0;
             this._lastEndImportSessionMetrics = null;
@@ -9817,7 +9825,7 @@ null;
             const totalChunkBytes = recordFields instanceof Uint8Array ?
                 LOOKUP_INDEX_CHUNK_HEADER_BYTES + lookupIndexBytes.byteLength + recordFields.byteLength :
                 0;
-            const workerMayOwnChunk = sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null;
+            const workerMayOwnChunk = (typeof Worker === 'function' && sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES) || this._importIndexWorkerPromise !== null;
             const splitChunkBuffers = (
                 allowSplitChunkBuffers &&
                 this._importSessionActive &&
@@ -9943,7 +9951,7 @@ null;
         };
         const sourceBytes = this._rawTermBankSourceBytes ?? 0;
         const retainedOnly = sourceBytes < MIN_EXACT_LOOKUP_SOURCE_BYTES;
-        const workerMayOwnChunk = sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES || this._importIndexWorkerPromise !== null;
+        const workerMayOwnChunk = (typeof Worker === 'function' && sourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES) || this._importIndexWorkerPromise !== null;
         const isSplitInput = (
             splitRecordFields instanceof Uint8Array &&
             chunk.byteLength === LOOKUP_INDEX_CHUNK_HEADER_BYTES &&
@@ -9956,7 +9964,7 @@ null;
         const validLeadMask = leadByteMask instanceof Uint32Array && leadByteMask.length === 8 ? leadByteMask : null;
         const filterBytes = (filter?.byteLength ?? 0) + (validLeadMask?.byteLength ?? 0);
         if (
-            (retainedOnly ? (!canRetainChunk || workerMayOwnChunk || (omitDerived && filter === null)) : filter === null) ||
+            (retainedOnly ? (!canRetainChunk || (omitDerived && filter === null)) : filter === null) ||
             route.dictionaryName !== dictionaryName ||
             route.chunkCount >= MAX_EXACT_LOOKUP_ROUTE_CHUNKS ||
             route.bytes + filterBytes > MAX_EXACT_LOOKUP_ROUTE_BYTES
@@ -10438,7 +10446,7 @@ null,
             if (
                 this._rawTermBankSourceBytes !== null &&
                 this._rawTermBankSourceBytes >= MIN_INDEX_WORKER_SOURCE_BYTES &&
-                (this._importIndexWorkerPromise !== null || state.lookupIndexQueuedBytes >= MIN_INDEX_WORKER_QUEUED_BYTES)
+                (this._lookupIndexWriteMetrics.workerFileCount > 0 || state.lookupIndexQueuedBytes >= MIN_INDEX_WORKER_QUEUED_BYTES)
             ) {
                 this._importIndexWorkerPromise ??= createImportIndexWorkerClient();
                 const worker = await this._importIndexWorkerPromise;
