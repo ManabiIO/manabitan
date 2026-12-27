@@ -1703,9 +1703,32 @@ export function getReadyTermContentDecodeWorkerCount() {
 }
 
 /**
- * Decompresses 2+ independent blocks in parallel across ready decode workers
- * while decoding index 0 on the calling thread. Falls back seamlessly to local
- * decode if no decode workers are ready yet.
+ * With one worker, leaving every large frame on that worker serializes most
+ * of the decode. Take up to half the work locally, bounded to avoid blocking
+ * the caller on unusually large frames. Keep the smallest for wider pools.
+ * @param {number[]} sizes
+ * @param {number} readyWorkerCount
+ * @returns {number}
+ */
+export function selectLocalDecodeIndex(sizes, readyWorkerCount) {
+    let smallest = 0;
+    let total = 0;
+    for (let i = 0; i < sizes.length; ++i) {
+        total += sizes[i];
+        if (sizes[i] < sizes[smallest]) { smallest = i; }
+    }
+    if (readyWorkerCount !== 1 || sizes.length < 3) { return smallest; }
+    const limit = Math.min(total / 2, 2 * 1024 * 1024);
+    let local = smallest;
+    for (let i = 0; i < sizes.length; ++i) {
+        if (sizes[i] <= limit && sizes[i] > sizes[local]) { local = i; }
+    }
+    return local;
+}
+
+/**
+ * Decode one block on the calling thread alongside independent worker jobs.
+ * Fall back to local decode when no workers are ready.
  * @param {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout', transfer?: boolean}>} requests
  * @returns {Promise<Array<PromiseSettledResult<Uint8Array>>>}
  */
@@ -1734,28 +1757,14 @@ export async function decompressTermContentZstdBatchParallel(requests) {
         }
         return localResults;
     }
-    // Dispatch largest uncompressed blocks to workers first and decode the
-    // smallest locally to minimize straggler wall time on the calling thread.
-    /**
-     * @param {{content: Uint8Array, defaultHeapSize?: number, maxOutputSize?: number}} req
-     * @returns {number}
-     */
-    const getWorkSize = (req) => req.defaultHeapSize ?? req.maxOutputSize ?? req.content.byteLength;
-    let localIndex = 0;
-    let smallestSize = getWorkSize(requests[0]);
-    for (let i = 1; i < count; ++i) {
-        const size = getWorkSize(requests[i]);
-        if (size < smallestSize) {
-            smallestSize = size;
-            localIndex = i;
-        }
-    }
+    const sizes = requests.map((req) => req.defaultHeapSize ?? req.maxOutputSize ?? req.content.byteLength);
+    const localIndex = selectLocalDecodeIndex(sizes, readyWorkers.length);
     /** @type {number[]} */
     const remoteIndices = [];
     for (let i = 0; i < count; ++i) {
         if (i !== localIndex) { remoteIndices.push(i); }
     }
-    remoteIndices.sort((a, b) => getWorkSize(requests[b]) - getWorkSize(requests[a]));
+    remoteIndices.sort((a, b) => sizes[b] - sizes[a]);
     /** @type {Array<Promise<Uint8Array>|null>} */
     const remotePromises = new Array(count).fill(null);
     for (const i of remoteIndices) {
