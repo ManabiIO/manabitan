@@ -53,7 +53,7 @@ const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 2 * 1024 * 1024;
 // for >=1 MiB compact groups (e.g. JMdict) to stay under the 10 MB quota without
 // paying L5's 2.2x greedy-matcher CPU cliff.
 // 512 KiB blocks cut cold multi-block first-lookup decompression by ~8-12x.
-const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 1;
+const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -2;
 const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
 const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 4;
 // Keep the balanced profile's first read small and use fast Zstd L1 matching
