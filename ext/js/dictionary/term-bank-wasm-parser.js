@@ -1992,8 +1992,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const compactKeyLevel = keyBytesLength <= 1280 * 1024 ? 5 : 3;
-                    const nonUniformKeyLevel = compactStorageTarget ? compactKeyLevel : (balancedStorageTarget ? 3 : 1);
+                    const nonUniformKeyLevel = balancedStorageTarget ? 3 : 1;
                     // Short, repetitive suffixes in uniform, prefix-heavy chunks
                     // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
@@ -2001,7 +2000,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         nonUniformKeyLevel;
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3.
-                    const sortedFcColsZstdLevel = isUniformSequence || compactStorageTarget || (!deltaPlanes && balancedStorageTarget) ? 3 : 1;
+                    const sortedFcColsZstdLevel = isUniformSequence || (!deltaPlanes && balancedStorageTarget) ? 3 : 1;
                     if (
                         !isUniformSequence &&
                         compactStorageTarget &&
@@ -2208,10 +2207,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         useCompactKanaKeys = true;
                     }
                 }
-                let keyLevel = balancedStorageTarget ? 3 : 1;
-                if (compactStorageTarget) {
-                    keyLevel = (!useCompactKanaKeys && keyBytesLength <= 1280 * 1024) ? 5 : 3;
-                }
+                const keyLevel = balancedStorageTarget ? 3 : 1;
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -2222,7 +2218,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 }
                 const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
                 const columns = deltaPlanes ? encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, plan.stringLengths.length) : deltaColsView;
-                const colsLevel = compactStorageTarget || (!deltaPlanes && balancedStorageTarget) ? 3 : 1;
+                const colsLevel = !deltaPlanes && balancedStorageTarget ? 3 : 1;
                 const compressedCols = compressFn(columns, null, colsLevel);
                 if (
                     compressedCols.byteLength > 0 &&

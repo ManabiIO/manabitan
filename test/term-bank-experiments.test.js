@@ -1153,7 +1153,7 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
 })
 
 describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
-    test('compact SORTED_FC uses level 5 keys and level 3 delta planes and handles tail keys', async () => {
+    test('compact SORTED_FC uses fast compression for keys and delta planes and handles tail keys', async () => {
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
@@ -1206,8 +1206,7 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels[0]).toBe(5)
-        expect(seenLevels.at(-1)).toBe(3)
+        expect(seenLevels.every((level) => level === 1)).toBe(true)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const v9Flags = dv.getUint32(40, true)
