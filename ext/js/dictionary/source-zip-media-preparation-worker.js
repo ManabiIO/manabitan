@@ -826,7 +826,7 @@ async function prepare(payload) {
             imageCount >= PARALLEL_SOURCE_ZIP_MEDIA_MIN_COUNT &&
             typeof Worker === 'function'
         )
-        const parallelSliceCount = hardwareConcurrency >= 12 ? 6 : (hardwareConcurrency >= 8 ? 4 : 2)
+        const parallelSliceCount = hardwareConcurrency >= 12 ? 6 : (hardwareConcurrency >= 8 ? 4 : 1)
         let boostedWorkerCount = 2
         if (!lowMemory && hardwareConcurrency >= 10) {
             boostedWorkerCount = 8

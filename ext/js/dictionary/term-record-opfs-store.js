@@ -6772,7 +6772,7 @@ EMPTY_BYTES;
                             earlyJobs = [...sortedFcBucketJobs, ...phase2Candidates];
                             for (const job of earlyJobs) { earlyBytes += job.content.byteLength; }
                         }
-                        if (earlyJobs.length >= 2 && earlyBytes >= 16 * 1024) {
+                        if (earlyJobs.length >= 2 && earlyBytes >= 128 * 1024) {
                             sortedFcBucketJobs.length = 0;
                             phase2Candidates.length = 0;
                             const [earlySettled] = await Promise.all([
@@ -6806,7 +6806,7 @@ EMPTY_BYTES;
                         const allJobs = [...sortedFcBucketJobs, ...phase2Candidates];
                         let totalBytes = 0;
                         for (const job of allJobs) { totalBytes += job.content.byteLength; }
-                        if (allJobs.length >= 2 && totalBytes >= 16 * 1024) {
+                        if (allJobs.length >= 2 && totalBytes >= 128 * 1024) {
                             const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(allJobs);
                             if (!isCurrent()) { return null; }
                             for (let j = 0; j < allJobs.length; ++j) {
@@ -6815,13 +6815,14 @@ EMPTY_BYTES;
                                     recordPredecoded(allJobs[j], res.value);
                                 }
                             }
-                        } else if (allJobs.length === 1) {
-                            const singleJob = allJobs[0];
-                            try {
-                                const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
-                                recordPredecoded(singleJob, decoded);
-                            } catch {
-                                // Fall back to standard path for this job.
+                        } else if (allJobs.length > 0) {
+                            for (const singleJob of allJobs) {
+                                try {
+                                    const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
+                                    recordPredecoded(singleJob, decoded);
+                                } catch {
+                                    // Fall back to standard path for this job.
+                                }
                             }
                         }
                     } else {
@@ -6871,7 +6872,7 @@ EMPTY_BYTES;
                             phase2Jobs.push(job);
                             phase2CompressedBytes += job.content.byteLength;
                         }
-                        if (phase2Jobs.length >= 2 && phase2CompressedBytes >= 16 * 1024) {
+                        if (phase2Jobs.length >= 2 && phase2CompressedBytes >= 128 * 1024) {
                             const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(phase2Jobs);
                             if (!isCurrent()) { return null; }
                             for (let j = 0; j < phase2Jobs.length; ++j) {
@@ -6930,12 +6931,25 @@ EMPTY_BYTES;
                             }
                         }
                         if (pairedBucketJobs.length >= 2) {
-                            const pairedSettled = await zstdTermContent.decompressTermContentZstdBatchParallel(pairedBucketJobs);
-                            if (!isCurrent()) { return null; }
-                            for (let j = 0; j < pairedBucketJobs.length; ++j) {
-                                const res = pairedSettled[j];
-                                if (res.status === 'fulfilled') {
-                                    recordPredecoded(pairedBucketJobs[j], res.value);
+                            let pairedCompressedBytes = 0;
+                            for (const job of pairedBucketJobs) { pairedCompressedBytes += job.content.byteLength; }
+                            if (pairedCompressedBytes >= 128 * 1024) {
+                                const pairedSettled = await zstdTermContent.decompressTermContentZstdBatchParallel(pairedBucketJobs);
+                                if (!isCurrent()) { return null; }
+                                for (let j = 0; j < pairedBucketJobs.length; ++j) {
+                                    const res = pairedSettled[j];
+                                    if (res.status === 'fulfilled') {
+                                        recordPredecoded(pairedBucketJobs[j], res.value);
+                                    }
+                                }
+                            } else {
+                                for (const job of pairedBucketJobs) {
+                                    try {
+                                        const decoded = decompressTermContentZstd(job.content, null, {maxOutputSize: job.maxOutputSize});
+                                        recordPredecoded(job, decoded);
+                                    } catch {
+                                        // Fall back to standard path for this bucket.
+                                    }
                                 }
                             }
                         }

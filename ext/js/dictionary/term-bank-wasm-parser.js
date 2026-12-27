@@ -92,7 +92,7 @@ const HIGH_CAPABILITY_MIN_HARDWARE_CONCURRENCY = 8;
 const VERY_HIGH_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 8;
 const VERY_HIGH_CAPABILITY_MIN_HARDWARE_CONCURRENCY = 10;
 const MID_CAPABILITY_MIN_HARDWARE_CONCURRENCY = 4;
-const MID_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 3;
+const MID_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 4;
 const LOW_MEMORY_DEVICE_GIB = 4;
 const PLAIN_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 4;
 const MEDIA_PARALLEL_SOURCE_PIPELINE_GROUPS_PER_WORKER = 3;
@@ -1237,7 +1237,7 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
             contentHashTableSize,
             contentUniqueIndexesPtr,
             contentUniqueCountPtr,
-            contentUniqueSignaturesPtr,
+            skipUniqueSignatures ? 0 : contentUniqueSignaturesPtr,
             rowCountPtr,
             stringsPtr,
             stringsCapacity,
@@ -1810,10 +1810,10 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @param {boolean} [compactStorageTarget=false]
- * @param {boolean} [_balancedStorageTarget=false]
+ * @param {boolean} [balancedStorageTarget=false]
  * @returns {Uint8Array|null}
  */
-function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, _balancedStorageTarget = false) {
+function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, balancedStorageTarget = false) {
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
@@ -1992,7 +1992,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const nonUniformKeyLevel = 1;
+                    const nonUniformKeyLevel = balancedStorageTarget ? 2 : 1;
                     // Short, repetitive suffixes in uniform, prefix-heavy chunks
                     // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
@@ -2207,7 +2207,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         useCompactKanaKeys = true;
                     }
                 }
-                const keyLevel = 1;
+                const keyLevel = balancedStorageTarget ? 2 : ((compactStorageTarget && keyBytesLength >= 192 * 1024) ? 3 : 1);
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -5186,7 +5186,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     const useCompactPrecompressedWaves = (
         lazy && overlapFirstCompressedGroup &&
         options.precompressTermContentBlocks === true &&
-        workerCount >= 4 &&
+        workerCount >= 3 &&
         totalBytes < 256 * 1024 * 1024 &&
         sources.length >= workerCount * 2
     );
@@ -5194,7 +5194,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     if (
         lazy && overlapFirstCompressedGroup &&
         options.precompressTermContentBlocks === true &&
-        workerCount >= 4
+        workerCount >= 3
     ) {
         if (totalBytes >= HUGE_PRECOMPRESSED_MIN_SOURCE_BYTES) {
             precompressedTargetGroups = Math.ceil(totalBytes / HUGE_PRECOMPRESSED_TARGET_GROUP_BYTES);
@@ -5203,15 +5203,18 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         } else if (totalBytes >= 256 * 1024 * 1024) {
             precompressedTargetGroups = workerCount * 5;
         } else if (useCompactPrecompressedWaves) {
-            precompressedTargetGroups = (
+            if (totalBytes >= 96 * 1024 * 1024 && workerCount <= 4) {
+                precompressedTargetGroups = workerCount * 3;
+            } else if (
                 options.mediaHintFastScan === true ||
                 (totalBytes < 96 * 1024 * 1024 && sources.length >= workerCount * 6)
-            ) ?
-                workerCount * 2 :
-                Math.max(
-                    workerCount,
-                    Math.min(workerCount * 2, Math.ceil(totalBytes / (24 * 1024 * 1024))),
-                );
+            ) {
+                precompressedTargetGroups = workerCount * 2;
+            } else {
+                const rawGroups = Math.ceil(totalBytes / (24 * 1024 * 1024));
+                const alignedGroups = Math.ceil(rawGroups / workerCount) * workerCount;
+                precompressedTargetGroups = Math.max(workerCount, Math.min(workerCount * 2, alignedGroups));
+            }
         }
     }
     let targetGroupCount = Math.max(requestedGroupCount, precompressedTargetGroups);
@@ -5223,7 +5226,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     const splitTailGroups = (
         lazy && overlapFirstCompressedGroup &&
         options.precompressTermContentBlocks === true &&
-        workerCount >= 4 &&
+        workerCount >= 3 &&
         totalBytes >= 256 * 1024 * 1024
     ) ?
         Math.min(4, Math.floor(workerCount / 2)) :
@@ -6820,6 +6823,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         blockUncompressedLengths,
         scoreList,
         inlineBlockOffsets = false,
+        compactStorageTarget = true,
     } = params;
     const uniqueCount = uniqueLengths.length;
     const blockCount = blockUncompressedLengths.length;
@@ -6922,7 +6926,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
             return null;
         }
         const mrf5View = new Uint8Array(wasm.memory.buffer, outPtr, mrf5ByteLength);
-        let output = compressPackedRecordFields(mrf5View, rowCount, 1);
+        let output = compressPackedRecordFields(mrf5View, rowCount, compactStorageTarget ? 2 : 1);
         const format = output === null ? NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
         /** @type {number} */
         let hash;

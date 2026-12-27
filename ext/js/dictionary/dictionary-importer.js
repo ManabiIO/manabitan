@@ -3768,6 +3768,9 @@ export class DictionaryImporter {
                 deferredNoMetadataMediaRequirements.length = 0;
                 deferredProjectedMediaChunks.length = 0;
                 deferredProjectedMediaPathCount = 0;
+                if (termMetaFiles.length === 0 && kanjiFiles.length === 0 && kanjiMetaFiles.length === 0) {
+                    dictionaryDatabase.beginEarlyTermContentImportSessionEnd?.();
+                }
             }
             this._progressData.index = mediaProgressStartIndex + deferredMediaProgressAllowance;
             this._progress();

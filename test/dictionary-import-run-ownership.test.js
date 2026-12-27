@@ -332,11 +332,14 @@ test('healthy imports complete all files and publish once', async () => {
     await controller._importDictionaries(files(2), null, done, new ImportProgressTracker([{label: 'Import'}], 2));
 
     expect(importZip).toHaveBeenCalledTimes(2);
-    expect(mode.mock.calls.map(([active, , frontendPending]) => [active, frontendPending === true])).toEqual([
-        [true, false],
-        [false, true],
-        [false, false],
-    ]);
+    // Clean completion defers setDictionaryImportMode(false, ownerId) by 150ms.
+    await vi.waitFor(() => {
+        expect(mode.mock.calls.map(([active, , frontendPending]) => [active, frontendPending === true])).toEqual([
+            [true, false],
+            [false, true],
+            [false, false],
+        ]);
+    });
     expect(mode.mock.calls.map(([, ownerId]) => ownerId)).toEqual([
         mode.mock.calls[0][1], mode.mock.calls[0][1], mode.mock.calls[0][1],
     ]);

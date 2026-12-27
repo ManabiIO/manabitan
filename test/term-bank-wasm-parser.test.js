@@ -860,7 +860,7 @@ describe('term-bank WASM parser', () => {
     test.each([
         [{hardwareConcurrency: 12, deviceMemory: 8}, 8],
         [{hardwareConcurrency: 12, deviceMemory: 4}, 2],
-        [{hardwareConcurrency: 4, deviceMemory: 8}, 3],
+        [{hardwareConcurrency: 4, deviceMemory: 8}, 4],
         [{}, 2],
     ])('selects parser worker count from browser capability: %j', (navigatorValue, expected) => {
         const originalNavigator = globalThis.navigator;

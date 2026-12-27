@@ -42,9 +42,9 @@ describe('bounded parser worker policy', () => {
         for (const cpu of [4, 5, 6, 7]) {
             for (const memory of [8, undefined]) {
                 setNavigator(cpu, memory)
-                expect(getParallelTermBankParserWorkerCount()).toBe(3)
-                expect(getParallelTermBankParserWorkerCount(snapshotTermBankExperiments())).toBe(3)
-                expect(getParallelTermBankParserWorkerCount({experimentalParserWorkers3: true})).toBe(3)
+                expect(getParallelTermBankParserWorkerCount()).toBe(4)
+                expect(getParallelTermBankParserWorkerCount(snapshotTermBankExperiments())).toBe(4)
+                expect(getParallelTermBankParserWorkerCount({experimentalParserWorkers3: true})).toBe(4)
                 expect(getParallelTermBankParserWorkerCount({experimentalParserWorkers3: false})).toBe(2)
             }
         }

@@ -98,20 +98,17 @@ test.each([48, 60])('starts the ordered sink early and preserves later group bou
     );
     try {
         await Promise.race([firstSink, run]);
-        expect(groups).toEqual([['term_bank_1.json', 'term_bank_2.json']]);
+        const expectedFirstCount = sourceCount === 60 ? 2 : 1;
+        expect(groups).toEqual([Array.from({length: expectedFirstCount}, (_, i) => `term_bank_${i + 1}.json`)]);
     } finally {
         releaseLaterSource();
     }
     await expect(run).resolves.toBe(true);
-    const originalGroupSize = sourceCount / 12;
     const filenames = Array.from({length: sourceCount}, (_, index) => source(index).filename);
-    expect(groups).toEqual([
-        filenames.slice(0, 2),
-        filenames.slice(2, originalGroupSize),
-        ...Array.from({length: 11}, (_, index) => filenames.slice((index + 1) * originalGroupSize, (index + 2) * originalGroupSize)),
-    ]);
-    expect(groups).toHaveLength(13);
-    expect(groups.every((group) => group.length >= 2)).toBe(true);
+    const originalGroupSize = Math.ceil(sourceCount / 16);
+    expect(groups).toHaveLength(17);
+    expect(groups[0]).toHaveLength(sourceCount === 60 ? 2 : 1);
+    expect(groups.every((group) => group.length > 0)).toBe(true);
     expect(Math.max(...groups.map((group) => group.length))).toBe(originalGroupSize);
     expect(groups.flat()).toEqual(filenames);
 });
@@ -144,12 +141,12 @@ test('cancels after the first split chunk without publishing the remainder', asy
         {emitContentSlab: true},
         () => cancelled,
     )).rejects.toThrow(/cancelled/i);
-    expect(groups).toEqual([['term_bank_1.json', 'term_bank_2.json']]);
+    expect(groups).toEqual([['term_bank_1.json']]);
 });
 
 test.each([
-    {sourceCount: 48, mediaHintFastScan: true, firstCount: 2, groupCount: 10},
-    {sourceCount: 24, mediaHintFastScan: false, firstCount: 1, groupCount: 13},
+    {sourceCount: 48, mediaHintFastScan: true, firstCount: 2, groupCount: 13},
+    {sourceCount: 24, mediaHintFastScan: false, firstCount: 1, groupCount: 17},
     {sourceCount: 12, mediaHintFastScan: false, firstCount: 1, groupCount: 12},
 ])('splits multi-bank first groups and retains single-bank grouping: $sourceCount banks, media=$mediaHintFastScan', async ({sourceCount, mediaHintFastScan, firstCount, groupCount}) => {
     /** @type {string[][]} */
@@ -176,6 +173,6 @@ test('preserves ordinary uncompressed source grouping', async () => {
         (chunk) => { groups.push(/** @type {PlannedChunk} */ (/** @type {unknown} */ (chunk)).filenames); },
         {emitContentSlab: true},
     )).resolves.toBe(true);
-    expect(groups).toHaveLength(12);
-    expect(groups.map((group) => group.length)).toEqual(new Array(12).fill(4));
+    expect(groups).toHaveLength(16);
+    expect(groups.map((group) => group.length)).toEqual(new Array(16).fill(3));
 });

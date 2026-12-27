@@ -1999,16 +1999,18 @@ export class DictionaryGenerationMediaStore {
          * @param {number} offset
          * @param {number} size
          * @param {number} [expectedTotalBytes]
+         * @param {boolean} [allowOutOfOrderDirect=false]
          * @returns {{end: number, allowDisjoint: boolean, payloadComplete: boolean}}
          * @throws {Error} If the source range is invalid or overlaps an existing range.
          */
-        const registerWrittenRange = (offset, size, expectedTotalBytes) => {
-            const allowDisjoint = typeof expectedTotalBytes === 'number' && Number.isSafeInteger(expectedTotalBytes) && expectedTotalBytes > 0 && expectedTotalBytes <= maxDataBytes;
+        const registerWrittenRange = (offset, size, expectedTotalBytes, allowOutOfOrderDirect = false) => {
+            const hasExpectedTotal = typeof expectedTotalBytes === 'number' && Number.isSafeInteger(expectedTotalBytes) && expectedTotalBytes > 0 && expectedTotalBytes <= maxDataBytes;
+            const allowDisjoint = hasExpectedTotal || allowOutOfOrderDirect;
             if (
                 cancelled || selected || !Number.isSafeInteger(offset) || offset < 0 ||
                 size <= 0 || offset + size > maxDataBytes ||
                 (!allowDisjoint && offset !== expectedOffset) ||
-                (allowDisjoint && offset + size > expectedTotalBytes)
+                (hasExpectedTotal && offset + size > expectedTotalBytes)
             ) {
                 throw new Error('Invalid generation media source range');
             }
@@ -2037,11 +2039,11 @@ export class DictionaryGenerationMediaStore {
             }
             if (!allowDisjoint) {
                 expectedOffset = end;
-            } else if (expectedTotalBytes > preallocatedTotalBytes) {
+            } else if (hasExpectedTotal && expectedTotalBytes > preallocatedTotalBytes) {
                 preallocatedTotalBytes = expectedTotalBytes;
             }
             const payloadComplete = (
-                allowDisjoint &&
+                hasExpectedTotal &&
                 writtenRanges.length === 1 &&
                 writtenRanges[0].start === 0 &&
                 writtenRanges[0].end === preallocatedTotalBytes
@@ -2390,7 +2392,7 @@ export class DictionaryGenerationMediaStore {
          * @param {number} [expectedTotalBytes]
          */
         const recordDirectRange = (offset, size, expectedTotalBytes) => {
-            registerWrittenRange(offset, size, expectedTotalBytes);
+            registerWrittenRange(offset, size, expectedTotalBytes, geometry.version === 5);
             ++directWriteCount;
         };
         return {
