@@ -1799,6 +1799,24 @@ int32_t encodePackedOffsetRecordFields(const EncodePackedOffsetRequest* req) {
     return (int32_t)byte_length;
 }
 
+/* The caller stages exactly 8*n source bytes and a disjoint 2*n word
+ * destination. Rebuild the canonical run words before ordinary validation. */
+void restorePackedRuns(const uint8_t* planes, uint32_t* runs, uint32_t n) {
+    uint64_t next = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t distance = planes[i] | (planes[i + n] << 8u) |
+            (planes[i + 2u * n] << 16u) | ((uint32_t)planes[i + 3u * n] << 24u);
+        const uint32_t mode = planes[i + 4u * n] | (planes[i + 5u * n] << 8u) |
+            (planes[i + 6u * n] << 16u) | ((uint32_t)planes[i + 7u * n] << 24u);
+        const uint32_t offset = (uint32_t)next - distance;
+        runs[2u * i] = offset;
+        runs[2u * i + 1u] = (mode >> 1u) | (mode << 31u);
+        /* Like the JS decoder, wrap the offset only, never its high-water mark. */
+        const uint64_t end = (uint64_t)offset + ((mode & 1u) ? (mode >> 1u) : 0u) + 1u;
+        if (end > next) { next = end; }
+    }
+}
+
 /* Validates an MRF5 packed record-fields buffer and populates run_ends_out[0..run_count-1].
  * Returns 1 on success, 0 on any structural or bounds error. */
 int32_t validatePackedRecordFields(

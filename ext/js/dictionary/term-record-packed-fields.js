@@ -612,9 +612,10 @@ function preparePackedRecordFieldDeltas(packed) {
  * Older frames already contain canonical runs. Bound the scratch copy before
  * trusting any decoded dimensions.
  * @param {Uint8Array} bytes
+ * @param {import('./term-lookup-native-validation.js').NativeRestorePackedRuns|null} [restoreRuns]
  * @throws {Error} If the encoded runs exceed the decoded frame.
  */
-export function restorePackedRecordFieldDeltas(bytes) {
+export function restorePackedRecordFieldDeltas(bytes, restoreRuns = null) {
     if (bytes.byteLength < PACKED_RECORD_FIELDS_HEADER_BYTES || (bytes[16] & MRF5_FLAG_DELTA_RUNS) === 0) { return; }
     const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
     const n = words[6];
@@ -626,7 +627,12 @@ export function restorePackedRecordFieldDeltas(bytes) {
     ) {
         throw new Error('Invalid packed term-record delta runs');
     }
-    const planes = new Uint8Array(bytes.subarray(start * 4, start * 4 + n * 8));
+    const payload = bytes.subarray(start * 4, start * 4 + n * 8);
+    if (n >= MIN_DELTA_RUNS && restoreRuns?.(payload)) {
+        words[4] &= ~MRF5_FLAG_DELTA_RUNS;
+        return;
+    }
+    const planes = new Uint8Array(payload);
     let next = 0;
     for (let i = 0; i < n; ++i) {
         const distance = planes[i] | (planes[i + n] << 8) | (planes[i + 2 * n] << 16) | (planes[i + 3 * n] << 24);

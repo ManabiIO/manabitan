@@ -19,7 +19,7 @@ import {readFile} from 'node:fs/promises';
 import {beforeAll, expect, test, vi} from 'vitest';
 import {buildTermLookupFilter, termLookupFilterMayContain} from '../ext/js/dictionary/term-lookup-route.js';
 import {decodeLz4LookupKeys} from '../ext/js/dictionary/term-lookup-index.js';
-import {createNativePackedLz4RecordFieldsValidator} from '../ext/js/dictionary/term-lookup-native-validation.js';
+import {createNativePackedLz4RecordFieldsValidator, createNativePackedRunsRestorer} from '../ext/js/dictionary/term-lookup-native-validation.js';
 import {encodePrecompressedPackedRecordFieldsNative, packPrecompressedContentSpansNative} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {compressPackedRecordFields, encodePrecompressedPackedRecordFields, restorePackedRecordFieldDeltas} from '../ext/js/dictionary/term-record-packed-fields.js';
 import * as zstd from '../ext/js/dictionary/zstd-term-content.js';
@@ -33,6 +33,8 @@ const zstdWasmAsset = new URL('../ext/lib/zstd.wasm', import.meta.url);
 let wasm;
 /** @type {import('../ext/js/dictionary/term-lookup-native-validation.js').NativeValidatePackedLz4RecordFields} */
 let validatePackedLz4;
+/** @type {import('../ext/js/dictionary/term-lookup-native-validation.js').NativeRestorePackedRuns} */
+let restoreRuns;
 
 beforeAll(async () => {
     const [parserBytes, validatorBytes, zstdBytes] = await Promise.all([
@@ -55,6 +57,9 @@ beforeAll(async () => {
         throw new Error('Missing validatePackedLz4RecordFields WASM export');
     }
     validatePackedLz4 = nativeValidator;
+    const restorer = createNativePackedRunsRestorer(validatorInstance);
+    if (restorer === null) { throw new Error('Missing restorePackedRuns WASM export'); }
+    restoreRuns = restorer;
     await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(0)}, {prewarmWorkers: false});
 });
 
@@ -374,7 +379,16 @@ test('MRF6 delta runs preserve backward references, block transitions and score 
     expect([...raw.subarray(runs * 4, runs * 4 + 4)]).toEqual([0, 3, 0, 4]);
     expect(raw[runs * 4 + words[6] * 4]).toBe(5); // Three sequential entries.
     expect(() => restorePackedRecordFieldDeltas(raw.subarray(0, (runs + 2) * 4))).toThrow(/delta runs/u);
+    const accelerated = new Uint8Array(raw);
+    const restore = vi.fn(restoreRuns);
+    expect(() => restorePackedRecordFieldDeltas(accelerated.subarray(0, (runs + 2) * 4), restore)).toThrow(/delta runs/u);
+    expect(restore).not.toHaveBeenCalled();
+    restorePackedRecordFieldDeltas(accelerated, restore);
+    expect(restore).toHaveReturnedWith(true);
     restorePackedRecordFieldDeltas(raw);
+    expect(accelerated).toEqual(raw);
+    restorePackedRecordFieldDeltas(accelerated, restore);
+    expect(restore).toHaveBeenCalledTimes(1);
     expect(words[4] & 128).toBe(0);
     const canonical = new Uint8Array(raw);
     restorePackedRecordFieldDeltas(raw);
@@ -399,4 +413,34 @@ test('MRF6 delta runs preserve backward references, block transitions and score 
     } finally {
         compressor.mockRestore();
     }
+});
+
+test('native run restoration matches JS across 32-bit wraps and falls back safely on traps', () => {
+    const count = 257;
+    const input = new Uint8Array(32 + 8 * count);
+    new Uint32Array(input.buffer).set([0x3546524d, count, 1, 5, 0xe9, 0, count, 0]);
+    // Exercise arbitrary decoded bytes before the normal structural validation.
+    let seed = 13;
+    for (let i = 32; i < input.length; ++i) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        input[i] = seed >>> 24;
+    }
+    const expected = new Uint8Array(input);
+    restorePackedRecordFieldDeltas(expected);
+    const actual = new Uint8Array(input);
+    restorePackedRecordFieldDeltas(actual, restoreRuns);
+    expect(actual).toEqual(expected);
+
+    const memory = new WebAssembly.Memory({initial: 1});
+    const trap = vi.fn(() => { throw new WebAssembly.RuntimeError('trap'); });
+    const instance = /** @type {WebAssembly.Instance} */ ({
+        exports: {memory, __heap_base: new WebAssembly.Global({value: 'i32'}, 64), restorePackedRuns: trap},
+    });
+    const fallback = createNativePackedRunsRestorer(instance);
+    expect(fallback?.(input.subarray(33))).toBe(false);
+    expect(fallback?.(new Uint8Array(memory.buffer))).toBe(false);
+    expect(trap).not.toHaveBeenCalled();
+    restorePackedRecordFieldDeltas(input, fallback);
+    expect(trap).toHaveBeenCalledOnce();
+    expect(input).toEqual(expected);
 });
