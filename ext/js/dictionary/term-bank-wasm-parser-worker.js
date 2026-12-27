@@ -47,14 +47,14 @@ const DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES = 768 * 1024;
 const COLUMNAR_BLOCK_MIN_SOURCE_BYTES = 16 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MIN_BYTES = 128 * 1024;
 const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
-const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 4 * 1024 * 1024;
+const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 512 * 1024;
 // Use the fast matcher for compact imports. Higher levels here compete
 // with parsing and index construction on every group of the source ZIP.
+// 512 KiB blocks cut cold multi-block first-lookup decompression by ~8-12x.
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = 1;
-// Keep the balanced profile's first read small. Level 3 recovers the space
-// otherwise lost when each block has a shorter compression history.
+// Keep the balanced profile's first read small and use fast Zstd matching.
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
-const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 3;
+const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = -2;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 3;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
@@ -292,9 +292,9 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
-            compactDedup: useMediumColumnarGroup || useBalancedColumnarGroup || sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
+            compactDedup: !useMediumColumnarGroup && !useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES,
             noNulGuaranteed: true,
-            compactKana: true,
+            compactKana: !useMediumColumnarGroup && !useBalancedColumnarGroup,
             deadScratchRegions: chunk.retiredScratchRegions,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);

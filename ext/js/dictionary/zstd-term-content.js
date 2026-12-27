@@ -1485,7 +1485,7 @@ export function decompressEnvelopedTermContentZstd(storedBlock, dictName, option
 const DECODE_WORKER_COUNT = Math.min(
     7,
     Math.max(
-        3,
+        1,
         (typeof globalThis.navigator?.hardwareConcurrency === 'number' && globalThis.navigator.hardwareConcurrency > 0 ?
             Math.trunc(globalThis.navigator.hardwareConcurrency) :
             4) - 1,

@@ -1810,10 +1810,10 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @param {boolean} [compactStorageTarget=false]
- * @param {boolean} [balancedStorageTarget=false]
+ * @param {boolean} [_balancedStorageTarget=false]
  * @returns {Uint8Array|null}
  */
-function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, balancedStorageTarget = false) {
+function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, _balancedStorageTarget = false) {
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
@@ -1992,7 +1992,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const nonUniformKeyLevel = balancedStorageTarget ? 3 : 1;
+                    const nonUniformKeyLevel = 1;
                     // Short, repetitive suffixes in uniform, prefix-heavy chunks
                     // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
@@ -2000,7 +2000,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         nonUniformKeyLevel;
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3.
-                    const sortedFcColsZstdLevel = isUniformSequence || (!deltaPlanes && balancedStorageTarget) ? 3 : 1;
+                    const sortedFcColsZstdLevel = isUniformSequence ? 3 : 1;
                     if (
                         !isUniformSequence &&
                         compactStorageTarget &&
@@ -2207,7 +2207,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         useCompactKanaKeys = true;
                     }
                 }
-                const keyLevel = balancedStorageTarget ? 3 : 1;
+                const keyLevel = 1;
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -2218,7 +2218,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 }
                 const deltaColsView = new Uint8Array(wasm.memory.buffer, scratch.outputPtr + 48, expectedCompactColsLen);
                 const columns = deltaPlanes ? encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, plan.stringLengths.length) : deltaColsView;
-                const colsLevel = !deltaPlanes && balancedStorageTarget ? 3 : 1;
+                const colsLevel = 1;
                 const compressedCols = compressFn(columns, null, colsLevel);
                 if (
                     compressedCols.byteLength > 0 &&
@@ -6820,8 +6820,6 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         blockUncompressedLengths,
         scoreList,
         inlineBlockOffsets = false,
-        compactStorageTarget = true,
-        balancedStorageTarget = false,
     } = params;
     const uniqueCount = uniqueLengths.length;
     const blockCount = blockUncompressedLengths.length;
@@ -6924,7 +6922,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
             return null;
         }
         const mrf5View = new Uint8Array(wasm.memory.buffer, outPtr, mrf5ByteLength);
-        let output = compressPackedRecordFields(mrf5View, rowCount, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
+        let output = compressPackedRecordFields(mrf5View, rowCount, 1);
         const format = output === null ? NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
         /** @type {number} */
         let hash;
