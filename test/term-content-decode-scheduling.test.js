@@ -21,6 +21,15 @@ test('balances one worker without expanding local two-frame or oversized jobs', 
     expect(pick([5000000, 3000000, 1, 2097152], 1)).toBe(3)
 })
 
+test('balances one worker across multiple frames using LPT without oversized local jobs', () => {
+    const pickMany = zstd.selectLocalDecodeIndices
+    expect([...pickMany([1048578, 1048602, 931277, 855796], 1)].sort((a, b) => a - b)).toEqual([0, 2])
+    expect([...pickMany([300000, 600000, 100000, 800000], 1)].sort((a, b) => a - b)).toEqual([0, 1])
+    expect([...pickMany([300000, 600000, 100000, 800000], 2)]).toEqual([2])
+    expect([...pickMany([5000000, 3000000, 4000000], 1)]).toEqual([1])
+    expect([...pickMany([], 1)]).toEqual([])
+})
+
 test.each([1, 2])('dispatches direct reads to %i workers and returns requests in input order', async (workers) => {
     const sizes = [300000, 600000, 100000, 800000]
     const refs = sizes.map((size, i) => encodeRawTermContentBlockReference(1000 + i * 100, 64, size, 0, 16))
@@ -34,8 +43,14 @@ test.each([1, 2])('dispatches direct reads to %i workers and returns requests in
     const local = vi.spyOn(zstd, 'decompressEnvelopedTermContentZstd').mockImplementation(decode)
     const remote = vi.spyOn(zstd, 'dispatchTermContentZstdDecodeWorker').mockImplementation(async ({content}) => ({status: 'fulfilled', value: decode(content)}))
     const results = await reader.readDetailedBatch(sizes.map((_, i) => ({contentOffset: i * 100, contentLength: 16, contentDictName: 'raw-block-v1:jmdict'})))
-    expect(remote).toHaveBeenCalledTimes(3)
-    expect(local).toHaveBeenCalledOnce()
-    expect(local.mock.calls[0][0][0]).toBe(workers === 1 ? 3 : 2)
+    if (workers === 1) {
+        expect(remote).toHaveBeenCalledTimes(2)
+        expect(local).toHaveBeenCalledTimes(2)
+        expect(local.mock.calls.map((call) => call[0][0]).sort((a, b) => a - b)).toEqual([0, 1])
+    } else {
+        expect(remote).toHaveBeenCalledTimes(3)
+        expect(local).toHaveBeenCalledOnce()
+        expect(local.mock.calls[0][0][0]).toBe(2)
+    }
     expect(results.map((r) => (r.status === 'ok' ? r.bytes[0] : r.status))).toEqual([0, 1, 2, 3])
 })

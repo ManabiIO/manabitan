@@ -1207,8 +1207,8 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        // Keys use level 3 on compactStorageTarget >= 192 KiB to meet JMdict's <10 MB quota; delta planes use level 1.
-        expect(seenLevels.slice(0, -1).every((level) => level === 3)).toBe(true)
+        // Keys use level 2 on compactStorageTarget >= 192 KiB for faster SORTED_FC builds under JMdict's 10 MiB quota; delta planes use level 1.
+        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
         expect(seenLevels[seenLevels.length - 1]).toBe(1)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
@@ -1228,6 +1228,62 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
             expect(decodeKey(parsed.expressionKeys[rowCount - 1])).toBe('zz')
             expect(decodeKey(parsed.readingKeys[rowCount - 1])).toBe('z')
             expect(parsed.sequenceKeys[parsed.sequenceRowKeys[rowCount - 1]]).toBe(9999)
+        }
+    })
+
+    test('compactStorageTarget enables SORTED_FC at level 2 even when keyCount <= rowCount', async () => {
+        const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
+        const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
+        await initializeTermContentZstd(void 0, {prewarmWorkers: false})
+        const rowCount = 18000
+        const rows = Array.from({length: rowCount}, (_, i) => {
+            const key = `k-${String(i % 15000).padStart(5, '0')}-entry-x`
+            return [key, key, '', '', 0, ['g'], i % 500, '']
+        })
+        /** @type {number[]} */
+        const seenLevels = []
+        /** @type {Uint8Array|null} */
+        let preparedBytes = null
+        await parseTermBankWithWasmColumnChunks(
+            [encoder.encode(JSON.stringify(rows))],
+            3,
+            (chunk) => {
+                if (chunk.preparedLookupIndexes && chunk.preparedLookupIndexes.size > 0) {
+                    preparedBytes = [...chunk.preparedLookupIndexes.values()][0].bytes
+                }
+            },
+            rowCount,
+            {
+                singleChunk: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                prepareLookupIndexes: true,
+                compactStorageTarget: true,
+                compressLookupKeys: (content, dictName, level) => {
+                    seenLevels.push(level ?? 1)
+                    return compressTermContentZstd(content, dictName, level)
+                },
+            },
+        )
+        const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
+        expect(resolvedBytes).not.toBeNull()
+        expect(seenLevels.length).toBeGreaterThanOrEqual(2)
+        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
+        if (resolvedBytes !== null) {
+            const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
+            const keyCount = dv.getUint32(20, true)
+            const v9Flags = dv.getUint32(40, true)
+            expect(keyCount).toBeLessThanOrEqual(rowCount)
+            expect(v9Flags & (128 | 256 | 512)).toBe(128 | 256 | 512)
+            const parsed = parseChecksummedPersistedTermLookupIndex(resolvedBytes)
+            const decoder = new TextDecoder()
+            /**
+             * @param {number} keyId
+             * @returns {string}
+             */
+            const decodeKey = (keyId) => decoder.decode(parsed.keyBytes.subarray(parsed.keyOffsets[keyId], parsed.keyOffsets[keyId + 1]))
+            expect(decodeKey(parsed.expressionKeys[0])).toBe(rows[0][0])
+            expect(decodeKey(parsed.expressionKeys[rowCount - 1])).toBe(rows[rowCount - 1][0])
         }
     })
 

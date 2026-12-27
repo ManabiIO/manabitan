@@ -1727,6 +1727,40 @@ export function selectLocalDecodeIndex(sizes, readyWorkerCount) {
 }
 
 /**
+ * Balances multi-block cold decodes across the calling thread and a single
+ * decode worker using Longest Processing Time (LPT) partitioning, capped at
+ * 2 MiB per local frame so unusually large blocks stay off the caller.
+ * Wider pools keep only the smallest block locally.
+ * @param {number[]} sizes
+ * @param {number} readyWorkerCount
+ * @returns {Set<number>}
+ */
+export function selectLocalDecodeIndices(sizes, readyWorkerCount) {
+    if (sizes.length === 0) { return new Set(); }
+    if (readyWorkerCount !== 1 || sizes.length < 3) {
+        return new Set([selectLocalDecodeIndex(sizes, readyWorkerCount)]);
+    }
+    const order = sizes.map((_, i) => i).sort((a, b) => sizes[b] - sizes[a]);
+    let workerLoad = 0;
+    let localLoad = 0;
+    /** @type {Set<number>} */
+    const local = new Set();
+    const maxLocalSingleFrame = 2 * 1024 * 1024;
+    for (const i of order) {
+        if (localLoad < workerLoad && sizes[i] <= maxLocalSingleFrame) {
+            local.add(i);
+            localLoad += sizes[i];
+        } else {
+            workerLoad += sizes[i];
+        }
+    }
+    if (local.size === 0) {
+        local.add(selectLocalDecodeIndex(sizes, 1));
+    }
+    return local;
+}
+
+/**
  * Decode one block on the calling thread alongside independent worker jobs.
  * Fall back to local decode when no workers are ready.
  * @param {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout', transfer?: boolean}>} requests
@@ -1758,13 +1792,20 @@ export async function decompressTermContentZstdBatchParallel(requests) {
         return localResults;
     }
     const sizes = requests.map((req) => req.defaultHeapSize ?? req.maxOutputSize ?? req.content.byteLength);
-    const localIndex = selectLocalDecodeIndex(sizes, readyWorkers.length);
+    const localIndices = selectLocalDecodeIndices(sizes, readyWorkers.length);
     /** @type {number[]} */
     const remoteIndices = [];
+    /** @type {number[]} */
+    const localOrder = [];
     for (let i = 0; i < count; ++i) {
-        if (i !== localIndex) { remoteIndices.push(i); }
+        if (localIndices.has(i)) {
+            localOrder.push(i);
+        } else {
+            remoteIndices.push(i);
+        }
     }
     remoteIndices.sort((a, b) => sizes[b] - sizes[a]);
+    localOrder.sort((a, b) => sizes[b] - sizes[a]);
     /** @type {Array<Promise<Uint8Array>|null>} */
     const remotePromises = new Array(count).fill(null);
     for (const i of remoteIndices) {
@@ -1800,26 +1841,25 @@ export async function decompressTermContentZstdBatchParallel(requests) {
             }
         });
     }
-    const reqLocal = requests[localIndex];
-    /** @type {PromiseSettledResult<Uint8Array>} */
-    let localResult;
-    try {
-        const optsLocal = {
-            ...(typeof reqLocal.defaultHeapSize === 'number' ? {defaultHeapSize: reqLocal.defaultHeapSize} : {}),
-            ...(typeof reqLocal.maxOutputSize === 'number' ? {maxOutputSize: reqLocal.maxOutputSize} : {}),
-            ...(reqLocal.codecSource === 'immutable-layout' ? {codecSource: /** @type {'immutable-layout'} */ ('immutable-layout')} : {}),
-        };
-        const value = reqLocal.verifyEnvelope ?
-            decompressEnvelopedTermContentZstd(reqLocal.content, reqLocal.dictName, optsLocal) :
-            decompressTermContentZstd(reqLocal.content, reqLocal.dictName, optsLocal);
-        localResult = {status: 'fulfilled', value};
-    } catch (error) {
-        localResult = {status: 'rejected', reason: error};
-    }
-    const settledRemote = await Promise.allSettled(remoteIndices.map((idx) => /** @type {Promise<Uint8Array>} */ (remotePromises[idx])));
     /** @type {Array<PromiseSettledResult<Uint8Array>>} */
     const results = new Array(count);
-    results[localIndex] = localResult;
+    for (const localIndex of localOrder) {
+        const reqLocal = requests[localIndex];
+        try {
+            const optsLocal = {
+                ...(typeof reqLocal.defaultHeapSize === 'number' ? {defaultHeapSize: reqLocal.defaultHeapSize} : {}),
+                ...(typeof reqLocal.maxOutputSize === 'number' ? {maxOutputSize: reqLocal.maxOutputSize} : {}),
+                ...(reqLocal.codecSource === 'immutable-layout' ? {codecSource: /** @type {'immutable-layout'} */ ('immutable-layout')} : {}),
+            };
+            const value = reqLocal.verifyEnvelope ?
+                decompressEnvelopedTermContentZstd(reqLocal.content, reqLocal.dictName, optsLocal) :
+                decompressTermContentZstd(reqLocal.content, reqLocal.dictName, optsLocal);
+            results[localIndex] = {status: 'fulfilled', value};
+        } catch (error) {
+            results[localIndex] = {status: 'rejected', reason: error};
+        }
+    }
+    const settledRemote = await Promise.allSettled(remoteIndices.map((idx) => /** @type {Promise<Uint8Array>} */ (remotePromises[idx])));
     for (let r = 0; r < remoteIndices.length; ++r) {
         results[remoteIndices[r]] = settledRemote[r];
     }
