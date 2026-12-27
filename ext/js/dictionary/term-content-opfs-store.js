@@ -2763,7 +2763,9 @@ export class TermContentOpfsStore {
                 results[index] = {status: 'ok', bytes: overlay};
                 continue;
             }
-            const postImportCached = this._readSliceFromPostImportCache(offset, length, false);
+            // Bypass callers may transfer complete frames to a decode worker.
+            // Give them the same ownership as a direct File read.
+            const postImportCached = this._readSliceFromPostImportCache(offset, length, bypassPageCache);
             if (postImportCached !== null) {
                 results[index] = {status: 'ok', bytes: postImportCached};
                 continue;

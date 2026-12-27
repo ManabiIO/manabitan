@@ -154,6 +154,24 @@ describe('content cache invalidation during asynchronous reads', () => {
         expect(reload).not.toHaveBeenCalled();
     });
 
+    test('a batch transferred to a decoder does not detach the retained post-import chunk', async () => {
+        const store = new TermContentOpfsStore();
+        const chunk = Uint8Array.of(10, 11, 12, 13);
+        Reflect.set(store, '_length', chunk.length);
+        Reflect.set(store, '_postImportReadChunks', [chunk]);
+        Reflect.set(store, '_postImportReadOffsets', [0]);
+        Reflect.set(store, '_postImportReadBytes', chunk.length);
+        Reflect.set(store, '_postImportReadLimit', chunk.length);
+        const spans = [{offset: 0, length: chunk.length}];
+        const [result] = await store.readSlicesDetailed(spans, {bypassPageCache: true, preferExactFrame: true});
+        if (result.status !== 'ok') { throw new Error('Expected a cache hit'); }
+        if (!(result.bytes.buffer instanceof ArrayBuffer)) { throw new Error('Expected a transferable frame'); }
+        const transferred = structuredClone(result.bytes, {transfer: [result.bytes.buffer]});
+        expect(transferred).toEqual(Uint8Array.of(10, 11, 12, 13));
+        expect(chunk.byteLength).toBe(4);
+        expect(await store.readSlicesDetailed(spans)).toEqual([{status: 'ok', bytes: transferred}]);
+    });
+
     test('serves bounded post-import span cache with copy isolation, overflow drop, and invalidation clear', async () => {
         const store = new TermContentOpfsStore();
         const chunkA = Uint8Array.of(10, 11, 12, 13);
