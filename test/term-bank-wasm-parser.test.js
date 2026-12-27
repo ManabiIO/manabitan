@@ -6058,7 +6058,9 @@ describe('term bank wide sequence parity', () => {
             '[{"type": "structured-content", "content": {"tag": "div", "lang": "ja", "data": {"content": "redirect-glossary"}, "content": ["⟶", {"tag": "a", "href": "?query=x&wildcards=off&primary_reading=y", "content": [{"tag": "ruby", "content": ["労", {"tag": "rt", "content": "ろう"}]}]}]}}, ["労働相", ["redirected from 勞働相"]]]',
             '[{"content":["' + 'a'.repeat(80) + '"],"type":"structured-content"}]',
             '[{"content":{"content":[{"content":"sense-a","tag":"li"},{"content":{"content":[{"content":"x","href":"?query=foo\\u0026wildcards=off","lang":"ja","tag":"a"}],"tag":"span"},"tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]',
+            '[{"content":{"content":[{"content":"sense-a","tag":"li"},{"content":{"content":[{"content":"x","href":"?query=foo\\\\u0026wildcards=off","lang":"ja","tag":"a"}],"tag":"span"},"tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]',
             '[{"content":{"content":{"content":{"content":"sense-b","href":"?query=foo\\u0026wildcards=off","tag":"a"},"tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]',
+            '[{"content":{"content":{"content":{"content":"sense-b","href":"?query=foo\\\\u0026wildcards=off","tag":"a"},"tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]',
             '[{"content":{"content":[{"content":"img","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]',
         ]) {
             expect(await parse(glossary, true)).toEqual(await parse(glossary, false));

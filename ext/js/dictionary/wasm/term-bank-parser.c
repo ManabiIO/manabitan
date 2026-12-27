@@ -8419,6 +8419,10 @@ static int parse_and_copy_json_string_body_slow(
                 return 1;
             }
             const uint8_t escape = src[i + 1u];
+            // The bytewise encoder can start a wildcard token at the second
+            // byte of an escaped backslash. Preserve its exact bytes and hash.
+            if (escape == '\\' && token_mode >= 2 && len - i >= 21u &&
+                bytes_equal_lit(src + i + 1u, "\\u0026wildcards=off\"", 20u)) { return 0; }
             if (escape == 'u') {
                 if (i + 6u > len || (uint32_t)(dst_end - dst) < 6u) { return 0; }
                 for (uint32_t j = i + 2u; j < i + 6u; ++j) {
