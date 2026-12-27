@@ -13449,89 +13449,20 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
             }
             continue;
         }
-        if (b0 == 0xe3u) {
-            while (src_len - i >= 3u && src[i] == 0xe3u) {
-                while (
-                    src_len - i >= 6u &&
-                    src[i] == 0xe3u && src[i + 1u] == 0x81u &&
-                    src[i + 3u] == 0xe3u && src[i + 4u] == 0x81u
-                ) {
-                    const uint8_t h0 = src[i + 2u];
-                    const uint8_t h1 = src[i + 5u];
-                    if ((((h0 & 0xc0u) ^ 0x80u) | ((h1 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
-                    dst[out] = h0;
-                    dst[out + 1u] = h1;
-                    out += 2u;
-                    i += 6u;
-                }
-                while (
-                    src_len - i >= 6u &&
-                    src[i] == 0xe3u && (src[i + 1u] & 0xfeu) == 0x82u &&
-                    src[i + 3u] == 0xe3u && (src[i + 4u] & 0xfeu) == 0x82u
-                ) {
-                    const uint8_t k0 = src[i + 1u];
-                    const uint8_t k1 = src[i + 2u];
-                    const uint8_t k2 = src[i + 4u];
-                    const uint8_t k3 = src[i + 5u];
-                    if ((((k1 & 0xc0u) ^ 0x80u) | ((k3 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
-                    dst[out] = (uint8_t)(k0 + 0x3eu);
-                    dst[out + 1u] = k1;
-                    dst[out + 2u] = (uint8_t)(k2 + 0x3eu);
-                    dst[out + 3u] = k3;
-                    out += 4u;
-                    i += 6u;
-                }
-                if (src_len - i < 3u || src[i] != 0xe3u) { break; }
-                const uint8_t b1 = src[i + 1u];
-                const uint8_t b2 = src[i + 2u];
-                if ((b2 & 0xc0u) != 0x80u) { return -1; }
-                if (b1 == 0x81u) {
-                    dst[out++] = b2;
-                } else if (b1 == 0x82u || b1 == 0x83u) {
-                    dst[out++] = b1 == 0x82u ? 0xc0u : 0xc1u;
-                    dst[out++] = b2;
-                } else if ((b1 & 0xc0u) == 0x80u) {
-                    dst[out++] = 0xe3u;
-                    dst[out++] = b1;
-                    dst[out++] = b2;
-                } else {
-                    return -1;
-                }
-                i += 3u;
-            }
-            if (i < src_len && src[i] == 0xe3u) { return -1; }
-            continue;
-        }
         if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
-            while (src_len - i >= 6u) {
-                uint32_t w0;
-                uint16_t w1;
-                __builtin_memcpy(&w0, src + i, 4u);
-                __builtin_memcpy(&w1, src + i + 4u, 2u);
-                const uint32_t c0 = w0 & 0xffu;
-                const uint32_t c3 = w0 >> 24u;
-                if (
-                    (uint32_t)(c0 - 0xe1u) > 0x0eu || c0 == 0xedu || c0 == 0xe3u ||
-                    (uint32_t)(c3 - 0xe1u) > 0x0eu || c3 == 0xedu || c3 == 0xe3u
-                ) { break; }
-                if ((w0 & 0x00c0c000u) != 0x00808000u || (w1 & 0xc0c0u) != 0x8080u) { return -1; }
-                __builtin_memcpy(dst + out, &w0, 4u);
-                __builtin_memcpy(dst + out + 4u, &w1, 2u);
-                i += 6u;
-                out += 6u;
-            }
-            while (i < src_len) {
-                const uint8_t c0 = src[i];
-                if (c0 < 0xe1u || c0 > 0xefu || c0 == 0xedu || c0 == 0xe3u) { break; }
-                if (src_len - i < 3u) { return -1; }
-                const uint8_t c1 = src[i + 1u];
-                const uint8_t c2 = src[i + 2u];
-                if ((((c1 & 0xc0u) ^ 0x80u) | ((c2 & 0xc0u) ^ 0x80u)) != 0u) { return -1; }
-                dst[out++] = c0;
-                dst[out++] = c1;
-                dst[out++] = c2;
-                i += 3u;
-            }
+            if (src_len - i < 3u) { return -1; }
+            const uint8_t b1 = src[i + 1u];
+            const uint8_t b2 = src[i + 2u];
+            if ((((b1 ^ 0x80u) | (b2 ^ 0x80u)) & 0xc0u) != 0u) { return -1; }
+            // Mixed keys change scripts frequently. Advance by zero for each
+            // omitted byte so the next store replaces it within this triplet.
+            const int compact = (b0 == 0xe3u) & ((uint32_t)(b1 - 0x81u) < 3u);
+            dst[out] = b0;
+            out += !compact;
+            dst[out] = (uint8_t)(b1 + (compact ? 0x3eu : 0u));
+            out += !(compact & (b1 == 0x81u));
+            dst[out++] = b2;
+            i += 3u;
             continue;
         }
         if (b0 == 0xe0u || b0 == 0xedu) {
