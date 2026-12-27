@@ -238,7 +238,7 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x1f]), 0, 3, decoder)).toBeNull();
-        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x56]), 0, 3, decoder)).toBeNull();
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x5c]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x7f]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x1f]), 0, 2, decoder)).toBeNull();
@@ -249,6 +249,7 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x03, 0x16]), 0, 2, decoder)).toBe(',"data":{"content":"references"},"lang":"en","style":{"listStyleType":"\'➡️ \'"},"tag":"ul"}');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x21]), 0, 3, decoder)).toBe('{"tag": "td", "data": {"class": "form-valid"}, "content": {"tag": "span", "title": "valid form/reading combination"}}');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x42]), 0, 3, decoder)).toBe('", "width": 80, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}');
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x04, 0x1f, 0x56]), 0, 3, decoder)).toBe('"}, "data": {"content": "sense"}, "content": [');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x06]), 0, 2, decoder)).toBe('{"tag":"details","data":{"content":"details-entry-examples"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"1 example"},{"tag":"div","data":{"content":"extra-info"},"content":{"tag":"div","data":{"content":"example-sentence"},"content":[{"tag":"div","data":{"content":"example-sentence-a"},"lang":"en","content":[');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x1f, 0x3a]), 0, 3, decoder)).toBe('{"tag":"img","path":"');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x05, 0x1f, 0x3f]), 0, 3, decoder)).toBe('","data":{"content":"tag","category":"topic"},"content":"');
@@ -260,7 +261,7 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x00]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f]), 0, 2, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x1f]), 0, 3, decoder)).toBeNull();
-        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x2c]), 0, 3, decoder)).toBeNull();
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x30]), 0, 3, decoder)).toBeNull();
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x01]), 0, 2, decoder)).toBe('[{"content":{"content":[{"content":"');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x0c]), 0, 2, decoder)).toBe(',"tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}]');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x20]), 0, 3, decoder)).toBe(',"tag":"span"}');
@@ -268,5 +269,6 @@ describe('raw term content structural validation', () => {
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x27]), 0, 3, decoder)).toBe('\\u0026wildcards=off","lang":"ja","tag":"a"}');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x28]), 0, 3, decoder)).toBe('\\u0026wildcards=off"');
         expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x29]), 0, 3, decoder)).toBe('{"content":["see: ",{"content":"');
+        expect(decodeRawTermContentTokenGlossaryJson(new Uint8Array([0x06, 0x1f, 0x2c]), 0, 3, decoder)).toBe(',"lang":"ja"');
     });
 });
