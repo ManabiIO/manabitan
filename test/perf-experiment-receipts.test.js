@@ -8,7 +8,7 @@ import {loadDictionaryFixtures} from '../dev/perf/dictionary-fixtures.js'
 import {snapshotTermBankExperiments} from '../ext/js/dictionary/term-bank-experiments.js'
 
 const fixture = (await loadDictionaryFixtures()).jmdict
-const threshold = 1024 * 1024 * 1024
+const threshold = 512 * 1024 * 1024
 const probeTerms = Array.from({length: 12}, (_, index) => `term-${index}`)
 
 /**
@@ -110,9 +110,10 @@ const invalidContexts = [
 
 describe('requested versus effective parser receipt policy', () => {
     test.each([
-        {bytes: 536870912, escaped: false},
-        {bytes: 538927310, escaped: false},
-        {bytes: 1073741823, escaped: false},
+        {bytes: 536870911, escaped: false},
+        {bytes: 536870912, escaped: true},
+        {bytes: 538927310, escaped: true},
+        {bytes: 1073741823, escaped: true},
         {bytes: 1073741824, escaped: true},
         {bytes: 1073741825, escaped: true},
     ])('requires the production escaped-key receipt $escaped at $bytes source bytes', ({bytes, escaped}) => {
@@ -128,6 +129,21 @@ describe('requested versus effective parser receipt policy', () => {
             receipt.experimentalNativeEscapedKeys = !escaped
             expect(() => extract(value)).toThrow(`receipt mismatch: ${key}`)
         }
+    })
+    test.each([false, true])('checks compressed parallel single-bank policy with skip=%s', (skip) => {
+        const flags = {experimentalSkipFusedParse: skip}
+        const value = report(threshold, true, flags)
+        const [term, banks] = details(value)
+        term.parserSourceCompressedBytes = 12345
+        banks.fastPathParserSourceCompressedBytes = 12345
+        term.parserExperiments.experimentalFusedSingleBank = !skip
+        banks.fastPathParserEffectiveExperiments.experimentalFusedSingleBank = !skip
+        expect(extract(value, flags).totalImportMs).toBe(200)
+        banks.fastPathParserEffectiveExperiments.experimentalFusedSingleBank = skip
+        expect(() => extract(value, flags)).toThrow('receipt mismatch: fastPathParserEffectiveExperiments')
+        banks.fastPathParserEffectiveExperiments.experimentalFusedSingleBank = !skip
+        term.parserExperiments.experimentalFusedSingleBank = skip
+        expect(() => extract(value, flags)).toThrow('receipt mismatch: parserExperiments')
     })
     test('rejects an unexpected escaped-key switch on the small JMdict source', () => {
         const value = report(171092992)
