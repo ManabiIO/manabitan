@@ -36,7 +36,6 @@ export const GROUP_LOCAL_CONTENT_DEDUP_LIMITS = Object.freeze({
  * @property {Uint32Array} bloomLengths
  * @property {number} rawBytes
  * @property {number} possibleDuplicateBytes
- * @property {boolean} [insertedInPrepare]
  */
 /**
  * @typedef {object} JournalGroup
@@ -86,10 +85,9 @@ function releaseBloomWords(words) {
 export class GroupLocalContentDedupPolicy {
     /**
      * @param {Partial<Record<keyof typeof GROUP_LOCAL_CONTENT_DEDUP_LIMITS, number>>} [limits]
-     * @param {{fuseInsertOnPrepare?: boolean}} [options]
      * @throws {RangeError} If the supplied internal test limits are invalid.
      */
-    constructor(limits = {}, options = {}) {
+    constructor(limits = {}) {
         /** @type {Record<keyof typeof GROUP_LOCAL_CONTENT_DEDUP_LIMITS, number>} */
         this._limits = {...GROUP_LOCAL_CONTENT_DEDUP_LIMITS, ...limits};
         for (const value of Object.values(this._limits)) {
@@ -105,8 +103,6 @@ export class GroupLocalContentDedupPolicy {
         this._bloomAccelerator = null;
         /** @type {boolean} */
         this._bloomActive = false;
-        /** @type {boolean} */
-        this._fuseInsertOnPrepare = options.fuseInsertOnPrepare === true;
         /** @type {JournalGroup[]} */
         this._groups = [];
         /** @type {number} */
@@ -323,7 +319,6 @@ export class GroupLocalContentDedupPolicy {
         const bloomLengths = rawLengths ?? lengths;
         let rawBytes = 0;
         let possibleDuplicateBytes = 0;
-        let insertedInPrepare = false;
         const wordCount = this._limits.bloomBits >>> 5;
         if (!this._bloomActive) {
             for (let index = 0; index < count; ++index) {
@@ -331,27 +326,6 @@ export class GroupLocalContentDedupPolicy {
             }
         } else if (this._bloomAccelerator !== null) {
             ({rawBytes, possibleDuplicateBytes} = this._bloomAccelerator.probe(hash1s, hash2s, bloomLengths));
-        } else if (this._words !== null && wordCount >= 2 && this._fuseInsertOnPrepare) {
-            const words = this._words;
-            const pairMask = (wordCount - 1) & ~1;
-            for (let index = 0; index < count; ++index) {
-                const length = bloomLengths[index];
-                rawBytes += length;
-                const first = hash1s[index] ^ Math.imul(length, 0x9e3779b1);
-                const second = hash2s[index] ^ Math.imul(length, 0x85ebca6b);
-                const wordIndex = (first >>> 5) & pairMask;
-                const mask0 = (1 << (first & 31)) | (1 << (second & 31));
-                const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
-                const w0 = words[wordIndex];
-                const w1 = words[wordIndex + 1];
-                if ((w0 & mask0) === mask0 && (w1 & mask1) === mask1) {
-                    possibleDuplicateBytes += length;
-                } else {
-                    words[wordIndex] = w0 | mask0;
-                    words[wordIndex + 1] = w1 | mask1;
-                }
-            }
-            insertedInPrepare = true;
         } else if (this._words !== null && wordCount >= 2) {
             const words = this._words;
             const pairMask = (wordCount - 1) & ~1;
@@ -395,7 +369,7 @@ export class GroupLocalContentDedupPolicy {
             return null;
         }
         const token = Object.freeze({});
-        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths, bloomLengths, rawBytes, possibleDuplicateBytes, insertedInPrepare});
+        preparedGroups.set(token, {owner: this, version: this._version, hash1s, hash2s, lengths, bloomLengths, rawBytes, possibleDuplicateBytes});
         return token;
     }
 
@@ -517,9 +491,7 @@ export class GroupLocalContentDedupPolicy {
         const pHash2s = prepared.hash2s;
         const pBloomLengths = prepared.bloomLengths;
         // All allocations and external reads finish before membership changes.
-        if (prepared.insertedInPrepare === true) {
-            // Bits were already fused into the Bloom filter during preparePrepacked.
-        } else if (wordCount >= 2) {
+        if (wordCount >= 2) {
             if (!this._bloomActive && this._words === null && this._bloomAccelerator === null) {
                 this._bloomAccelerator = acquireNativeBloomAccelerator(wordCount);
             }

@@ -12381,7 +12381,7 @@ this._readTermContentSignature(
                     } else {
                         policyLimits = {bloomBits};
                     }
-                    policy = new GroupLocalContentDedupPolicy(policyLimits, {fuseInsertOnPrepare: true});
+                    policy = new GroupLocalContentDedupPolicy(policyLimits);
                     this._groupLocalContentDedupPolicy = policy;
                     this._groupLocalContentDedupDictionary = chunk.dictionary;
                 }

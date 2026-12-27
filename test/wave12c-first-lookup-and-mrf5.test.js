@@ -113,15 +113,16 @@ describe('Wave 12C fused restoreAndValidatePackedRecordFields', () => {
     })
 })
 
-describe('Wave 12C GroupLocalContentDedupPolicy fused insert-on-prepare', () => {
-    test('detects duplicates identically in single-pass fused mode', () => {
-        const policy = new GroupLocalContentDedupPolicy({bloomBits: 1 << 23, duplicateRatioDenominator: 1}, {fuseInsertOnPrepare: true})
+describe('Wave 12C GroupLocalContentDedupPolicy L2-resident bloomBits', () => {
+    test('detects duplicates cleanly with bloomBits 1 << 23 without mutating on prepare', () => {
+        const policy = new GroupLocalContentDedupPolicy({bloomBits: 1 << 23, duplicateRatioDenominator: 1})
         const h1a = new Uint32Array([0x12345678, 0x9abcdef0])
         const h2a = new Uint32Array([0x87654321, 0x0fedcba9])
         const lens = new Uint32Array([100, 200])
         const t1 = policy.preparePrepacked(h1a, h2a, lens)
         expect(t1).not.toBeNull()
         if (t1 === null) { return }
+        expect(policy.getPreparedMetrics(t1).possibleDuplicateBytes).toBe(0)
         policy.commit(t1, new Float64Array([0, 100]), lens, 'raw')
         const t2 = policy.preparePrepacked(h1a, h2a, lens)
         expect(t2).not.toBeNull()
