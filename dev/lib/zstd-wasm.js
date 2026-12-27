@@ -49,9 +49,8 @@ const ZSTD_C_USE_ROW_MATCH_FINDER = 1011;
 const ZSTD_PS_DISABLE = 2;
 const ZSTD_STRATEGY_DFAST = 2;
 const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
-// Cover the full 1 MiB balanced and 2 MiB compact columnar block targets.
+// Cover the full 2 MiB compact columnar block target.
 // Zstd bounds the effective window by the input size for smaller frames.
-const LARGE_LEVEL1_WINDOW_LOG = 20;
 const LARGE_LEVEL4_WINDOW_LOG = 21;
 const LARGE_LEVEL1_HASH_LOG = 15;
 const LARGE_LEVEL1_MIN_MATCH = 6;
@@ -285,7 +284,6 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
             (disableRowMatchFinder ?
                 module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_USE_ROW_MATCH_FINDER, ZSTD_PS_DISABLE)) === 0 :
                 (
-                    (!capLargeLevel1 || module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_WINDOW_LOG, LARGE_LEVEL1_WINDOW_LOG)) === 0) &&
                     module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, capLargeLevel1 ? LARGE_LEVEL1_HASH_LOG : FAST_BLOCK_HASH_LOG)) === 0 &&
                     module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, capLargeLevel1 ? LARGE_LEVEL1_MIN_MATCH : FAST_BLOCK_MIN_MATCH)) === 0
                 ))

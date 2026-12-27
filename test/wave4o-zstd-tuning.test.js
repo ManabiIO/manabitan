@@ -60,21 +60,21 @@ describe('Wave 4O Zstd Pareto tuning and CCtx cache', () => {
         }
     });
 
-    test.each([1, 4])('retains matches across the second half of a level %i block', (level) => {
-        // Repeat a hard-to-compress prefix beyond the default 512 KiB / 1 MiB window.
+    test('retains matches beyond 1 MiB within a compact level 4 block', () => {
+        // Repeat a hard-to-compress prefix beyond the default 1 MiB window.
         const prefix = new Uint8Array(64 * 1024);
         let seed = 12345;
         for (let i = 0; i < prefix.length; ++i) {
             seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
             prefix[i] = seed >>> 24;
         }
-        const payload = new Uint8Array((level === 1 ? 768 : 1536) * 1024);
+        const payload = new Uint8Array(1536 * 1024);
         payload.set(prefix);
         payload.set(prefix, payload.length - prefix.length);
         const cctx = createCCtx();
         const dctx = createDCtx();
         try {
-            const compressed = compressUsingDict(cctx, payload, new Uint8Array(0), level);
+            const compressed = compressUsingDict(cctx, payload, new Uint8Array(0), 4);
             expect(compressed.byteLength).toBeLessThan(prefix.length * 1.1);
             const restored = decompressUsingDict(dctx, compressed, null, {maxOutputSize: payload.byteLength});
             expect(Buffer.from(restored).equals(payload)).toBe(true);
