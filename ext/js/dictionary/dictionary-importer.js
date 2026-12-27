@@ -1658,6 +1658,8 @@ export class DictionaryImporter {
         let sourceMediaPreparation = null;
         /** @type {ReturnType<typeof startSmallSourceZipMediaWorker>} */
         let smallSourceMediaPreparation = null;
+        /** @type {import('./source-zip-media-preparation.js').SmallSourceZipMediaEntry[]|null} */
+        let deferredSmallSourceMediaEntries = null;
         const stagedSourceMedia = {
             preparation: /** @type {Promise<import('./source-zip-media-preparation.js').SpeculativeSourceMedia|null>|null} */ (null),
             write: /** @type {ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayload']>|ReturnType<import('./dictionary-database.js').DictionaryDatabase['stageGenerationMediaPayloadRanges']>|null} */ (null),
@@ -1785,6 +1787,7 @@ export class DictionaryImporter {
         /** @type {(() => void)|null} */
         let startParallelTermBankPrestart = null;
         let parallelTermBankPrestarted = false;
+        let prewarmDirectBlobReader = false;
         if (!earlyPrunesArchive) {
             // Start parser worker prewarm, small-ZIP read, and speculative dense
             // media validation before the placeholder SQLite write commits.
@@ -1805,9 +1808,11 @@ export class DictionaryImporter {
                     canUseParallelTermBankParser()
                 );
                 if (usesWorkerDirectBlobSource) {
-                    if (earlyUseMediaPipeline && archiveContent instanceof Blob && archiveContent.size <= 128 * 1024 * 1024) {
-                        rawZipPayloadReader?.prewarmWholeArchiveBytes();
-                    }
+                    prewarmDirectBlobReader = (
+                        earlyUseMediaPipeline &&
+                        archiveContent instanceof Blob &&
+                        archiveContent.size <= 128 * 1024 * 1024
+                    );
                 } else {
                     admittedOrderedWindows = (
                         compressedImportRunPlan !== null &&
@@ -1976,17 +1981,14 @@ export class DictionaryImporter {
                         }
                     }
                     if (smallEligible && smallImageEntries.length >= 16) {
-                        smallSourceMediaPreparation = startSmallSourceZipMediaWorker(
-                            archiveContent,
-                            smallImageEntries,
-                            getCompiledTermBankWasmModule(),
-                            () => this._isCancelled(),
-                        );
+                        deferredSmallSourceMediaEntries = smallImageEntries;
                     }
+                }
+                if (prewarmDirectBlobReader && sourceMediaPreparation === null && deferredSmallSourceMediaEntries === null) {
+                    rawZipPayloadReader?.prewarmWholeArchiveBytes();
                 }
             } catch (error) {
                 sourceMediaPreparation?.cancel();
-                smallSourceMediaPreparation?.cancel();
                 const disposePipeline = termBankSourcePipeline.dispose();
                 await Promise.allSettled([
                     cancelPrestartedParallelTermBankRun(compressedImportRunPlan?.loaders ?? null),
@@ -2034,7 +2036,6 @@ export class DictionaryImporter {
             archiveOwnership.transfer(archiveReader);
         } catch (error) {
             sourceMediaPreparation?.cancel();
-            smallSourceMediaPreparation?.cancel();
             const disposePipeline = termBankSourcePipeline.dispose();
             await Promise.allSettled([
                 cancelPrestartedParallelTermBankRun(compressedImportRunPlan?.loaders ?? null),
@@ -2185,6 +2186,15 @@ export class DictionaryImporter {
                 }
             }
             await importSession.startBulkImport(sampleSparseTermContent, useFreshLegacyContentWriter);
+            if (deferredSmallSourceMediaEntries !== null && archiveContent instanceof Blob && !this._isCancelled()) {
+                smallSourceMediaPreparation = startSmallSourceZipMediaWorker(
+                    archiveContent,
+                    deferredSmallSourceMediaEntries,
+                    getCompiledTermBankWasmModule(),
+                    () => this._isCancelled(),
+                );
+                deferredSmallSourceMediaEntries = null;
+            }
             const canWriteGenerationMedia = (
                 typeof dictionaryDatabase.canWriteGenerationMedia === 'function' &&
                 dictionaryDatabase.canWriteGenerationMedia()
