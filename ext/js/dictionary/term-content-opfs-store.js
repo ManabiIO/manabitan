@@ -724,7 +724,7 @@ export class TermContentOpfsStore {
                     throwIfNonEmpty: true,
                     maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
                     periodicFlush: true,
-                    periodicFlushBytes: 8 * 1024 * 1024,
+                    periodicFlushBytes: 4 * 1024 * 1024,
                 });
                 if (workerWriter === null) { return false; }
                 this._firstLegacySyncWriter = {
@@ -2697,6 +2697,26 @@ export class TermContentOpfsStore {
      * @param {Array<{offset: number, length: number}>} spans
      * @returns {Promise<Array<{status: 'ok', bytes: Uint8Array}|{status: 'unavailable'}|{status: 'error', error: unknown}>>}
      */
+    /**
+     * Zero-copy read of a span already held in the bounded post-import cache.
+     * Callers must not transfer or mutate the returned view.
+     * @param {number} offset
+     * @param {number} length
+     * @returns {Uint8Array|null}
+     */
+    tryReadDirectColdSpanNoCopy(offset, length) {
+        if (
+            this._importSessionActive ||
+            this._committedRoot !== null ||
+            this._importReadOverlayChunks.length > 0 ||
+            length <= 0 ||
+            length > 8 * 1024 * 1024
+        ) {
+            return null;
+        }
+        return this._readSliceFromPostImportCache(offset, length, false);
+    }
+
     /**
      * Reads one cold legacy span straight from its File snapshot without
      * copying through the 64 KiB page cache. Returns null when unavailable,

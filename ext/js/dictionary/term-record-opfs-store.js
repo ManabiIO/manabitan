@@ -553,6 +553,16 @@ function parseCompactRecordFields(bytes, count, format = LOOKUP_INDEX_RECORD_FIE
         if (decoded.byteLength !== rawByteLength) {
             throw new Error('Compressed packed term-record fields decoded length mismatch');
         }
+        const nativeRestoreValidate = resolvedNativeLookupChecks?.restoreAndValidatePackedRecordFields ?? null;
+        if (nativeRestoreValidate !== null && decoded.byteLength >= PACKED_RECORD_FIELDS_HEADER_BYTES && (decoded.byteOffset & 3) === 0) {
+            const mrf5Hdr = new Uint32Array(decoded.buffer, decoded.byteOffset, PACKED_RECORD_FIELDS_HEADER_BYTES / 4);
+            if (mrf5Hdr[0] === PACKED_RECORD_FIELDS_MAGIC && mrf5Hdr[1] === count && mrf5Hdr[3] === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED) {
+                const nativeRunEnds = nativeRestoreValidate(decoded, count, mrf5Hdr[6]);
+                if (nativeRunEnds !== null) {
+                    return buildCompactRecordFieldsFromValidatedMrf5(decoded, count, nativeRunEnds);
+                }
+            }
+        }
         restorePackedRecordFieldDeltas(decoded, resolvedNativeLookupChecks?.restorePackedRuns);
         return parseCompactRecordFields(decoded, count, LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED);
     }
@@ -6941,7 +6951,7 @@ EMPTY_BYTES;
                         if (pairedBucketJobs.length >= 2) {
                             let pairedCompressedBytes = 0;
                             for (const job of pairedBucketJobs) { pairedCompressedBytes += job.content.byteLength; }
-                            if (pairedCompressedBytes >= 128 * 1024) {
+                            if (pairedCompressedBytes >= 16 * 1024) {
                                 const pairedSettled = await zstdTermContent.decompressTermContentZstdBatchParallel(pairedBucketJobs);
                                 if (!isCurrent()) { return null; }
                                 for (let j = 0; j < pairedBucketJobs.length; ++j) {
@@ -7294,13 +7304,24 @@ EMPTY_BYTES;
                                 mrf5Hdr[3] === LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED
                             ) {
                                 try {
-                                    restorePackedRecordFieldDeltas(predecodedMrf5, resolvedNativeLookupChecks?.restorePackedRuns);
-                                    compactRecordFields = validateRecordFields(
-                                        predecodedMrf5,
-                                        count,
-                                        LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED,
-                                        contentOffsetBase,
-                                    );
+                                    const nativeRestoreValidate = resolvedNativeLookupChecks?.restoreAndValidatePackedRecordFields ?? null;
+                                    const fusedRunEnds = (
+                                        nativeRestoreValidate !== null &&
+                                        contentOffsetBase <= Number.MAX_SAFE_INTEGER - MAX_CONTENT_OFFSET_DELTA
+                                    ) ?
+                                        nativeRestoreValidate(predecodedMrf5, count, mrf5Hdr[6]) :
+                                        null;
+                                    if (fusedRunEnds !== null) {
+                                        compactRecordFields = buildCompactRecordFieldsFromValidatedMrf5(predecodedMrf5, count, fusedRunEnds);
+                                    } else {
+                                        restorePackedRecordFieldDeltas(predecodedMrf5, resolvedNativeLookupChecks?.restorePackedRuns);
+                                        compactRecordFields = validateRecordFields(
+                                            predecodedMrf5,
+                                            count,
+                                            LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED,
+                                            contentOffsetBase,
+                                        );
+                                    }
                                     usedPredecodedMrf5 = true;
                                 } catch (_) {
                                     usedPredecodedMrf5 = false;
@@ -7482,10 +7503,14 @@ EMPTY_BYTES;
      * hit handle-lock contention). All header, generation, dimension, and
      * integrity checks still run on lookup.
      */
-    prewarmExactLookupRoute() {
+    /**
+     * @param {{allowUnpublished?: boolean}} [options]
+     */
+    prewarmExactLookupRoute(options = {}) {
+        const allowUnpublished = options.allowUnpublished === true;
         const route = this._exactLookupRoute;
         if (
-            route === null || !route.published || this._importSessionActive || this._storageMutationActive ||
+            route === null || (!route.published && !allowUnpublished) || this._importSessionActive || this._storageMutationActive ||
             this._prewarmedExactLookupRoute?.route === route
         ) {
             return;
@@ -10450,7 +10475,7 @@ null,
                 this._importIndexWorkerPromise ??= createImportIndexWorkerClient();
                 const worker = await this._importIndexWorkerPromise;
                 if (worker !== null) {
-                    const writer = await worker.open(fileHandle, void 0, 16 * 1024 * 1024);
+                    const writer = await worker.open(fileHandle, 3 * 1024 * 1024, 16 * 1024 * 1024);
                     if (writer !== null) {
                         ++this._lookupIndexWriteMetrics.workerFileCount;
                         return writer;

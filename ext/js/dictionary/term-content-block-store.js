@@ -2478,6 +2478,26 @@ export class TermContentBlockStore {
                         coldGroupIndices.length >= 2 &&
                         totalEstimatedUncompressed >= 384 * 1024
                     ) {
+                        const coldSizes = coldGroupIndices.map((index) => groupList[index].reference.blockUncompressedLength);
+                        const readyWorkerCount = zstdTermContent.getReadyTermContentDecodeWorkerCount();
+                        /** @type {Set<number>} */
+                        let localIndices;
+                        if (!hasLocalEnvelopeDecode) {
+                            localIndices = new Set();
+                        } else if (
+                            Object.hasOwn(zstdTermContent, 'selectLocalDecodeIndices') &&
+                            typeof zstdTermContent.selectLocalDecodeIndices === 'function'
+                        ) {
+                            localIndices = zstdTermContent.selectLocalDecodeIndices(coldSizes, readyWorkerCount);
+                        } else {
+                            localIndices = new Set([zstdTermContent.selectLocalDecodeIndex(coldSizes, readyWorkerCount)]);
+                        }
+                        const tryReadNoCopy = typeof this._contentStore.tryReadDirectColdSpanNoCopy === 'function' ?
+                            this._contentStore.tryReadDirectColdSpanNoCopy.bind(this._contentStore) :
+                            null;
+                        /** @type {Array<Uint8Array|null>} */
+                        const noCopyBuffers = new Array(coldGroupIndices.length).fill(null);
+                        let noCopyCount = 0;
                         /** @type {Array<Promise<Uint8Array|null>|null>} */
                         const directReads = new Array(coldGroupIndices.length).fill(null);
                         /** @type {boolean[]} */
@@ -2485,6 +2505,14 @@ export class TermContentBlockStore {
                         let directCount = 0;
                         for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
                             const {reference} = groupList[coldGroupIndices[ci]];
+                            if (localIndices.has(ci) && tryReadNoCopy !== null) {
+                                const noCopy = tryReadNoCopy(reference.blockOffset, reference.blockCompressedLength);
+                                if (noCopy !== null) {
+                                    noCopyBuffers[ci] = noCopy;
+                                    ++noCopyCount;
+                                    continue;
+                                }
+                            }
                             const promise = tryReadDirect(reference.blockOffset, reference.blockCompressedLength);
                             if (promise !== null) {
                                 directReads[ci] = promise;
@@ -2492,10 +2520,10 @@ export class TermContentBlockStore {
                                 ++directCount;
                             }
                         }
-                        if (directCount > 0) {
+                        if (directCount > 0 || noCopyCount > 0) {
                             const canFallbackSlice = typeof this._contentStore.readSlicesDetailed === 'function';
                             for (let ci = 0; ci < coldGroupIndices.length; ++ci) {
-                                if (directReads[ci] !== null) { continue; }
+                                if (directReads[ci] !== null || noCopyBuffers[ci] !== null) { continue; }
                                 const {reference} = groupList[coldGroupIndices[ci]];
                                 directReads[ci] = canFallbackSlice ?
                                     this._contentStore.readSlicesDetailed(
@@ -2505,20 +2533,6 @@ export class TermContentBlockStore {
                                     Promise.resolve(null);
                             }
                             usedPipelinedDecode = true;
-                            const coldSizes = coldGroupIndices.map((index) => groupList[index].reference.blockUncompressedLength);
-                            const readyWorkerCount = zstdTermContent.getReadyTermContentDecodeWorkerCount();
-                            /** @type {Set<number>} */
-                            let localIndices;
-                            if (!hasLocalEnvelopeDecode) {
-                                localIndices = new Set();
-                            } else if (
-                                Object.hasOwn(zstdTermContent, 'selectLocalDecodeIndices') &&
-                                typeof zstdTermContent.selectLocalDecodeIndices === 'function'
-                            ) {
-                                localIndices = zstdTermContent.selectLocalDecodeIndices(coldSizes, readyWorkerCount);
-                            } else {
-                                localIndices = new Set([zstdTermContent.selectLocalDecodeIndex(coldSizes, readyWorkerCount)]);
-                            }
                             let remoteRemaining = coldGroupIndices.length - localIndices.size;
                             /** @type {() => void} */
                             let resolveRemoteDispatched = () => {};
@@ -2531,9 +2545,25 @@ export class TermContentBlockStore {
                                 --remoteRemaining;
                                 if (remoteRemaining === 0) { resolveRemoteDispatched(); }
                             };
-                            const pipelined = await Promise.all(directReads.map((readPromise, ci) => (
-                                /** @type {Promise<Uint8Array|null>} */ (readPromise).then(async (storedBlock) => {
-                                    const isRemote = !localIndices.has(ci);
+                            const pipelined = await Promise.all(directReads.map((readPromise, ci) => {
+                                const isRemote = !localIndices.has(ci);
+                                const noCopy = noCopyBuffers[ci];
+                                if (!isRemote && noCopy !== null) {
+                                    const {reference, compressionDictName} = groupList[coldGroupIndices[ci]];
+                                    return (reference.blockUncompressedLength >= 256 * 1024 ? allRemoteDispatched : Promise.resolve()).then(() => {
+                                        if (generation !== this._cacheGeneration) { return null; }
+                                        try {
+                                            const value = zstdTermContent.decompressEnvelopedTermContentZstd(noCopy, compressionDictName, {
+                                                defaultHeapSize: reference.blockUncompressedLength,
+                                                maxOutputSize: reference.blockUncompressedLength,
+                                            });
+                                            return /** @type {PromiseFulfilledResult<Uint8Array>} */ ({status: 'fulfilled', value});
+                                        } catch (error) {
+                                            return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
+                                        }
+                                    });
+                                }
+                                return /** @type {Promise<Uint8Array|null>} */ (readPromise).then(async (storedBlock) => {
                                     if (!(storedBlock instanceof Uint8Array) || generation !== this._cacheGeneration) {
                                         if (isRemote) { markRemoteDispatched(); }
                                         return null;
@@ -2574,10 +2604,10 @@ export class TermContentBlockStore {
                                         return /** @type {PromiseRejectedResult} */ ({status: 'rejected', reason: error});
                                     }
                                 }, () => {
-                                    if (!localIndices.has(ci)) { markRemoteDispatched(); }
+                                    if (isRemote) { markRemoteDispatched(); }
                                     return null;
-                                })
-                            )));
+                                });
+                            }));
                             if (generation !== this._cacheGeneration) {
                                 return requests.map(() => this._createInvalidatedReadFailure());
                             }

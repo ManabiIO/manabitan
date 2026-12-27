@@ -54,9 +54,76 @@ self.addEventListener('message', (event) => {
         void decompressContent(event)
         return
     }
+    if (data?.type === 'decompressBatch') {
+        void decompressContentBatch(event)
+        return
+    }
     void compressContent(event)
 })
 /* eslint-enable @stylistic/semi */
+
+/** @param {MessageEvent} event */
+async function decompressContentBatch(event) {
+    const rawData = /** @type {unknown} */ (event.data);
+    const data = /** @type {{id?: unknown, items?: unknown}} */ (rawData);
+    const id = typeof data?.id === 'number' ? data.id : -1;
+    try {
+        // eslint-disable-next-line @stylistic/semi
+        if (initialization === null) { throw new Error('Compression worker is not initialized') }
+        const {decompressEnvelopedTermContentZstd, decompressTermContentZstd} = await modulePromise;
+        await initialization;
+        if (!Array.isArray(data.items)) {
+            throw new TypeError('Decompression batch worker input is not an array');
+        }
+        /** @type {Array<Record<string, unknown>>} */
+        const results = new Array(data.items.length);
+        /** @type {Transferable[]} */
+        const transfer = [];
+        for (let i = 0; i < data.items.length; ++i) {
+            const item = /** @type {{content?: unknown, dictName?: unknown, verifyEnvelope?: unknown, defaultHeapSize?: unknown, maxOutputSize?: unknown, codecSource?: unknown}} */ (/** @type {unknown[]} */ (data.items)[i]);
+            try {
+                if (!(item?.content instanceof Uint8Array)) {
+                    throw new TypeError('Decompression worker input is not a Uint8Array');
+                }
+                const dictName = typeof item.dictName === 'string' ? item.dictName : null;
+                /** @type {{defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout'}} */
+                const options = {};
+                if (typeof item.defaultHeapSize === 'number') { options.defaultHeapSize = item.defaultHeapSize; }
+                if (typeof item.maxOutputSize === 'number') { options.maxOutputSize = item.maxOutputSize; }
+                if (item.codecSource === 'immutable-layout') { options.codecSource = 'immutable-layout'; }
+                const decodedBytes = item.verifyEnvelope === true ?
+                    decompressEnvelopedTermContentZstd(item.content, dictName, options) :
+                    decompressTermContentZstd(item.content, dictName, options);
+                const decoded = (
+                    decodedBytes.buffer instanceof ArrayBuffer &&
+                    decodedBytes.byteOffset === 0 &&
+                    decodedBytes.byteLength === decodedBytes.buffer.byteLength
+                ) ?
+                    decodedBytes.buffer :
+                    Uint8Array.from(decodedBytes).buffer;
+                transfer.push(decoded);
+                results[i] = {decoded};
+            } catch (error) {
+                const envelopeError = error instanceof Error ? /** @type {unknown} */ (Reflect.get(error, 'envelopeError')) : void 0;
+                /** @type {Record<string, unknown>} */
+                const payload = {error: `${error}`, errorName: error instanceof Error ? error.name : ''};
+                if (typeof envelopeError === 'string') {
+                    payload.envelopeError = envelopeError;
+                    if (envelopeError === 'checksum-mismatch' && error instanceof Error) {
+                        payload.expectedHash1 = Reflect.get(error, 'expectedHash1');
+                        payload.expectedHash2 = Reflect.get(error, 'expectedHash2');
+                        payload.actualHash1 = Reflect.get(error, 'actualHash1');
+                        payload.actualHash2 = Reflect.get(error, 'actualHash2');
+                    }
+                }
+                results[i] = payload;
+            }
+        }
+        self.postMessage({id, results}, transfer);
+    } catch (error) {
+        self.postMessage({id, error: `${error}`, errorName: error instanceof Error ? error.name : ''});
+    }
+}
 
 /** @param {MessageEvent} event */
 async function decompressContent(event) {

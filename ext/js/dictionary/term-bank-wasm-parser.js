@@ -2041,9 +2041,13 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         const deltaColsView = new Uint8Array(mem, scratch.outputPtr + deltaColsOff, deltaColsLen);
                         let columns = deltaColsView;
                         if (deltaPlanes) {
-                            const planeDstOff = (deltaColsOff + deltaColsLen + 3) & ~3;
-                            columns = typeof wasm.encode_v9_delta_planes === 'function' &&
-                            planeDstOff + deltaColsLen <= scratch.outputCapacity &&
+                            const fcPlaneDstOff = (fcBytesOff + 3) & ~3;
+                            const tailPlaneDstOff = (deltaColsOff + deltaColsLen + 3) & ~3;
+                            const planeDstOff = (fcPlaneDstOff + deltaColsLen <= firstKeysBytesOff && fcPlaneDstOff + deltaColsLen <= deltaColsOff) ?
+                                fcPlaneDstOff :
+                                (tailPlaneDstOff + deltaColsLen <= scratch.outputCapacity ? tailPlaneDstOff : -1);
+                            columns = planeDstOff >= 0 &&
+                            typeof wasm.encode_v9_delta_planes === 'function' &&
                             wasm.encode_v9_delta_planes(
                                 scratch.outputPtr + deltaColsOff,
                                 deltaColsLen,
@@ -5271,6 +5275,14 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         } else if (useCompactPrecompressedWaves) {
             if (totalBytes >= 96 * 1024 * 1024 && workerCount <= 4) {
                 precompressedTargetGroups = workerCount === 2 ? 10 : workerCount * 3;
+            } else if (
+                workerCount === 2 &&
+                totalBytes < 96 * 1024 * 1024 &&
+                options.mediaHintFastScan !== true &&
+                sources.length >= 24 &&
+                (totalBytes / sources.length) < 1.5 * 1024 * 1024
+            ) {
+                precompressedTargetGroups = Math.max(8, Math.floor(sources.length / 3) & ~1);
             } else if (
                 workerCount === 2 &&
                 totalBytes < 96 * 1024 * 1024 &&
