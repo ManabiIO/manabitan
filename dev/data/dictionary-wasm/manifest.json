@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "a6c127cb6f48bad87569f122247b5d46507d4a20d75e7a87e06b4cc53d32521d",
+    "sourceDigest": "35c89fc63ca69cd497ee1a552a7b8c2c068fdf3cb11e89bb2187ca8c2185c40c",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -123,6 +123,7 @@
                 "-Wl,--export=encodePackedOffsetRecordFields",
                 "-Wl,--export=restorePackedRuns",
                 "-Wl,--export=validatePackedRecordFields",
+                "-Wl,--export=restoreAndValidatePackedRecordFields",
                 "-Wl,--export=validatePackedLz4RecordFields",
                 "-Wl,--export=decodeSortedFcBucket",
                 "-Wl,--export=querySortedFcColumns",
@@ -133,7 +134,7 @@
                 "-Wl,--export-memory",
                 "-Wl,--strip-all"
             ],
-            "sha256": "7a414cc006b90d650748818f8510a6245866830777edd7d20ec9b03f5e2d66db"
+            "sha256": "e6e1179909c49132a69911d24c24b6e7ca10dd6f3d7514b4081bc0ae3883397b"
         }
     ]
 }

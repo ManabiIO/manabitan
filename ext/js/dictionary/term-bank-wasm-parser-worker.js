@@ -299,7 +299,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uniqueCount,
             useUniqueMeta,
             targetBytes: columnarTargetBytes,
-            compactDedup: (useMediumColumnarGroup && sourceByteLength < COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES) || (!useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES),
+            compactDedup: useMediumColumnarGroup || (!useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES),
             noNulGuaranteed: true,
             compactKana: true,
             deadScratchRegions: chunk.retiredScratchRegions,

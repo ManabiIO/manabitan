@@ -2005,6 +2005,45 @@ int32_t validatePackedLz4RecordFields(
     return (int32_t)((const uint32_t*)out_mrf5)[6];
 }
 
+/* Fuses delta-run restoration (MRF5 flag 128) and full MRF5 structural
+ * validation inside a single WASM copy. On success, `bytes` contains the
+ * restored canonical MRF5 payload (flag 128 cleared) and `run_ends_out` holds
+ * run_count ending row indexes. Returns 1 on success, 0 on any error. */
+int32_t restoreAndValidatePackedRecordFields(
+    uint8_t* bytes,
+    uint32_t byte_len,
+    uint32_t count,
+    uint32_t* run_ends_out,
+    uint32_t run_ends_cap,
+    uint32_t* scratch_runs
+) {
+    if (byte_len < MRF5_HEADER_BYTES || count == 0u || (byte_len & 3u) != 0u) { return 0; }
+    uint32_t* const hdr = (uint32_t*)bytes;
+    if (hdr[0] != MRF5_MAGIC || hdr[1] != count || hdr[3] != MRF5_FORMAT) { return 0; }
+    const uint32_t flags = hdr[4];
+    if ((flags & 128u) != 0u) {
+        // Match MAX_PACKED_RECORD_FIELDS_BYTES in restorePackedRecordFieldDeltas.
+        if (byte_len > 512u * 1024u) { return 0; }
+        const uint32_t delta_layout = MRF5_FLAG_OFFSET_RUNS_C | MRF5_FLAG_INLINE_BLOCK_RUNS_C | MRF5_FLAG_UNIT_LENGTHS_C;
+        const uint32_t n = hdr[6];
+        const uint64_t start64 = (uint64_t)(MRF5_HEADER_BYTES / 4u) + (uint64_t)hdr[2];
+        if (
+            (flags & delta_layout) != delta_layout ||
+            n == 0u || n > count || n > run_ends_cap ||
+            start64 + (uint64_t)n * 2ull > (uint64_t)(byte_len >> 2u)
+        ) {
+            return 0;
+        }
+        const uint32_t start = (uint32_t)start64;
+        restorePackedRuns(bytes + start * 4u, scratch_runs, n);
+        for (uint32_t i = 0u; i < n * 2u; ++i) {
+            hdr[start + i] = scratch_runs[i];
+        }
+        hdr[4] = flags & ~128u;
+    }
+    return validatePackedRecordFields(bytes, byte_len, count, run_ends_out, run_ends_cap);
+}
+
 static inline void fc_copy_bytes(uint8_t* dst, const uint8_t* src, uint32_t len) {
     uint32_t i = 0u;
     while (i + 8u <= len) {

@@ -467,3 +467,17 @@ test('returning to a cached page cannot resume a batch after its owner departed'
     expect(Reflect.get(controller, '_modifying')).toBe(false);
     expect(Reflect.get(controller, '_activeImportOwnerId')).toBeUndefined();
 });
+
+test('a queued footer cleanup cannot hide the next active import', async () => {
+    const {controller} = setup();
+    const setTaskActive = vi.fn();
+    Reflect.set(controller, '_statusFooter', {setTaskActive});
+    const schedule = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', schedule);
+    await controller._importDictionaries(files(), null, null, new ImportProgressTracker([{label: 'Import'}], 1));
+    expect(schedule).toHaveBeenCalled();
+    setTaskActive.mockClear();
+    Reflect.set(controller, '_activeImportRunGeneration', 2);
+    for (const [callback] of schedule.mock.calls) { callback(); }
+    expect(setTaskActive).not.toHaveBeenCalled();
+});

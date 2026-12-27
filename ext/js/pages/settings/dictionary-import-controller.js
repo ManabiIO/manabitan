@@ -2714,7 +2714,15 @@ export class DictionaryImportController {
                 if (this._activeImportOwnerId === importOwnerId) { this._activeImportOwnerId = void 0; }
                 if (this._isImportRunCurrent(importRunGeneration)) {
                     for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = true; }
-                    if (statusFooter !== null) { statusFooter.setTaskActive(progressSelector, false); }
+                    if (statusFooter !== null) {
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                if (this._isImportRunCurrent(importRunGeneration)) { statusFooter.setTaskActive(progressSelector, false); }
+                            });
+                        } else {
+                            statusFooter.setTaskActive(progressSelector, false);
+                        }
+                    }
                     this._setModifying(false);
                     this._showErrors(errors);
                     setTimeout(() => { this._triggerStorageChanged(); }, 150);

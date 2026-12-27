@@ -178,7 +178,8 @@ test('preserves ordinary uncompressed source grouping', async () => {
 });
 
 test.each([
-    {label: 'JMnedict', sourceCount: 56, totalMiB: 45, expectedGroups: 8},
+    {label: 'JMnedict-56', sourceCount: 56, totalMiB: 45, expectedGroups: 18},
+    {label: 'JMnedict-67', sourceCount: 67, totalMiB: 45, expectedGroups: 22},
     {label: 'JMdict', sourceCount: 36, totalMiB: 155, expectedGroups: 10},
     {label: 'Jitendex', sourceCount: 216, totalMiB: 349, expectedGroups: 18},
 ])('aligns 2-core precompressed waves evenly with tail splitting: $label', async ({sourceCount, totalMiB, expectedGroups}) => {

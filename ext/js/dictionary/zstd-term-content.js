@@ -1528,7 +1528,7 @@ const DECODE_WORKER_COUNT = Math.min(
             4) - 1,
     ),
 );
-/** @type {Array<{worker: Worker, ready: boolean, inFlightBytes: number, nextId: number, pending: Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void, workBytes: number}>}>} */
+/** @type {Array<{worker: Worker, ready: boolean, inFlightBytes: number, nextId: number, pending: Map<number, {resolve: (bytes: unknown) => void, reject: (error: Error) => void, workBytes: number, batchSize?: number}>}>} */
 const decodeWorkers = [];
 let decodeWorkersInitStarted = false;
 let decodeWorkerRoundRobin = 0;
@@ -1587,7 +1587,7 @@ export function prewarmTermContentDecodeWorkers() {
             ready: false,
             inFlightBytes: 0,
             nextId: 1,
-            /** @type {Map<number, {resolve: (bytes: Uint8Array) => void, reject: (error: Error) => void, workBytes: number}>} */
+            /** @type {Map<number, {resolve: (bytes: unknown) => void, reject: (error: Error) => void, workBytes: number, batchSize?: number}>} */
             pending: new Map(),
         };
         let disposed = false;
@@ -1620,7 +1620,22 @@ export function prewarmTermContentDecodeWorkers() {
             if (typeof waiter === 'undefined') { return; }
             entry.pending.delete(id);
             entry.inFlightBytes = Math.max(0, entry.inFlightBytes - waiter.workBytes);
-            if (data.decoded instanceof ArrayBuffer) {
+            if (typeof waiter.batchSize === 'number') {
+                if (Array.isArray(data.results) && data.results.length === waiter.batchSize) {
+                    const rawItems = /** @type {unknown[]} */ (data.results);
+                    /** @type {Array<PromiseSettledResult<Uint8Array>>} */
+                    const batchResults = new Array(rawItems.length);
+                    for (let r = 0; r < rawItems.length; ++r) {
+                        const item = /** @type {Record<string, unknown>|null} */ (rawItems[r]);
+                        batchResults[r] = item !== null && typeof item === 'object' && item.decoded instanceof ArrayBuffer ?
+                            {status: 'fulfilled', value: new Uint8Array(item.decoded)} :
+                            {status: 'rejected', reason: createDecodeWorkerError(item ?? {})};
+                    }
+                    waiter.resolve(batchResults);
+                } else {
+                    waiter.reject(createDecodeWorkerError(data));
+                }
+            } else if (data.decoded instanceof ArrayBuffer) {
                 waiter.resolve(new Uint8Array(data.decoded));
             } else {
                 waiter.reject(createDecodeWorkerError(data));
@@ -1761,8 +1776,74 @@ export function selectLocalDecodeIndices(sizes, readyWorkerCount) {
 }
 
 /**
- * Decode one block on the calling thread alongside independent worker jobs.
- * Fall back to local decode when no workers are ready.
+ * Assigns decode jobs to `1 + readyWorkerCount` lanes (lane 0 = local thread,
+ * lanes 1..readyWorkerCount = ready workers) via Longest-Processing-Time greedy
+ * load balancing so 2-core runners split 4 blocks 2-vs-2 instead of 1-vs-3.
+ * @param {number[]} sizes
+ * @param {number} readyWorkerCount
+ * @returns {number[][]}
+ */
+export function assignLptDecodeLanes(sizes, readyWorkerCount) {
+    const laneCount = 1 + Math.max(0, readyWorkerCount);
+    /** @type {number[][]} */
+    const lanes = Array.from({length: laneCount}, () => []);
+    if (sizes.length === 0) { return lanes; }
+    if (laneCount === 1) {
+        for (let i = 0; i < sizes.length; ++i) { lanes[0].push(i); }
+        return lanes;
+    }
+    const order = sizes.map((_, i) => i).sort((a, b) => sizes[b] - sizes[a]);
+    /** @type {number[]} */
+    const load = Array.from({length: laneCount}, () => 0);
+    for (const idx of order) {
+        let bestLane = 0;
+        let bestLoad = load[0];
+        for (let l = 1; l < laneCount; ++l) {
+            if (load[l] < bestLoad) {
+                bestLane = l;
+                bestLoad = load[l];
+            }
+        }
+        lanes[bestLane].push(idx);
+        load[bestLane] += Math.max(1, sizes[idx]);
+    }
+    // Place the lightest non-empty lane on lane 0 (calling thread) and break
+    // load ties by smaller max-item size, then lower index.
+    let bestLocal = -1;
+    let bestLocalLoad = Infinity;
+    let bestLocalMax = Infinity;
+    for (let l = 0; l < laneCount; ++l) {
+        if (lanes[l].length === 0) { continue; }
+        let laneMax = 0;
+        for (let k = 0; k < lanes[l].length; ++k) {
+            const sz = Math.max(1, sizes[lanes[l][k]]);
+            if (sz > laneMax) { laneMax = sz; }
+        }
+        if (
+            bestLocal < 0 ||
+            load[l] < bestLocalLoad ||
+            (load[l] === bestLocalLoad && laneMax < bestLocalMax)
+        ) {
+            bestLocal = l;
+            bestLocalLoad = load[l];
+            bestLocalMax = laneMax;
+        }
+    }
+    if (bestLocal > 0) {
+        const tmpLane = lanes[0];
+        lanes[0] = lanes[bestLocal];
+        lanes[bestLocal] = tmpLane;
+        const tmpLoad = load[0];
+        load[0] = load[bestLocal];
+        load[bestLocal] = tmpLoad;
+    }
+    return lanes;
+}
+
+/**
+ * Decode jobs in parallel across the calling thread and ready decode workers
+ * using `selectLocalDecodeIndices` for local selection and a single LPT-balanced
+ * `decompressBatch` postMessage per worker.
  * @param {Array<{content: Uint8Array, dictName: string|null, verifyEnvelope: boolean, defaultHeapSize?: number, maxOutputSize?: number, codecSource?: 'immutable-layout', transfer?: boolean}>} requests
  * @returns {Promise<Array<PromiseSettledResult<Uint8Array>>>}
  */
@@ -1791,7 +1872,7 @@ export async function decompressTermContentZstdBatchParallel(requests) {
         }
         return localResults;
     }
-    const sizes = requests.map((req) => req.defaultHeapSize ?? req.maxOutputSize ?? req.content.byteLength);
+    const sizes = requests.map((req) => req.defaultHeapSize ?? req.maxOutputSize ?? (req.content.byteLength * 3));
     const localIndices = selectLocalDecodeIndices(sizes, readyWorkers.length);
     /** @type {number[]} */
     const remoteIndices = [];
@@ -1806,40 +1887,78 @@ export async function decompressTermContentZstdBatchParallel(requests) {
     }
     remoteIndices.sort((a, b) => sizes[b] - sizes[a]);
     localOrder.sort((a, b) => sizes[b] - sizes[a]);
-    /** @type {Array<Promise<Uint8Array>|null>} */
-    const remotePromises = new Array(count).fill(null);
-    for (const i of remoteIndices) {
-        const req = requests[i];
-        const workBytes = req.defaultHeapSize ?? req.maxOutputSize ?? (req.content.byteLength * 3);
-        const workerEntry = pickLeastLoadedDecodeWorker(readyWorkers);
+    /** @type {number[][]} */
+    const workerBins = Array.from({length: readyWorkers.length}, () => []);
+    /** @type {number[]} */
+    const workerLoads = readyWorkers.map((w) => w.inFlightBytes);
+    for (const idx of remoteIndices) {
+        let best = 0;
+        for (let w = 1; w < workerLoads.length; ++w) {
+            if (workerLoads[w] < workerLoads[best]) { best = w; }
+        }
+        workerBins[best].push(idx);
+        workerLoads[best] += Math.max(1, sizes[idx]);
+    }
+    /** @type {Array<{indices: number[], promise: Promise<Array<PromiseSettledResult<Uint8Array>>>}>} */
+    const remoteBatches = [];
+    // A transfer detaches every view, including aliases on the caller and
+    // in other worker batches. Copy only the frames with shared ownership.
+    const seenBuffers = new Set();
+    const sharedBuffers = new Set();
+    for (const {content} of requests) {
+        if (seenBuffers.has(content.buffer)) { sharedBuffers.add(content.buffer); }
+        seenBuffers.add(content.buffer);
+    }
+    for (let w = 0; w < workerBins.length; ++w) {
+        const indices = workerBins[w];
+        if (indices.length === 0) { continue; }
+        const workerEntry = readyWorkers[w];
         const id = workerEntry.nextId++;
-        const canTransferDirect = (
-            req.transfer === true &&
-            req.content.buffer instanceof ArrayBuffer &&
-            req.content.byteOffset === 0 &&
-            req.content.byteLength === req.content.buffer.byteLength
-        );
-        const owned = canTransferDirect ? req.content : new Uint8Array(req.content);
-        remotePromises[i] = new Promise((resolve, reject) => {
-            workerEntry.pending.set(id, {resolve, reject, workBytes});
+        let workBytes = 0;
+        /** @type {Array<Record<string, unknown>>} */
+        const items = new Array(indices.length);
+        /** @type {Transferable[]} */
+        const transfer = [];
+        for (let k = 0; k < indices.length; ++k) {
+            const req = requests[indices[k]];
+            workBytes += sizes[indices[k]];
+            const canTransferDirect = (
+                req.transfer === true &&
+                !sharedBuffers.has(req.content.buffer) &&
+                req.content.buffer instanceof ArrayBuffer &&
+                req.content.byteOffset === 0 &&
+                req.content.byteLength === req.content.buffer.byteLength
+            );
+            const owned = canTransferDirect ? req.content : new Uint8Array(req.content);
+            transfer.push(owned.buffer);
+            items[k] = {
+                content: owned,
+                dictName: req.dictName,
+                verifyEnvelope: req.verifyEnvelope,
+                defaultHeapSize: req.defaultHeapSize,
+                maxOutputSize: req.maxOutputSize,
+                codecSource: req.codecSource,
+            };
+        }
+        /** @type {Promise<Array<PromiseSettledResult<Uint8Array>>>} */
+        const promise = new Promise((resolve) => {
+            workerEntry.pending.set(id, {
+                workBytes,
+                batchSize: indices.length,
+                resolve: (value) => resolve(/** @type {Array<PromiseSettledResult<Uint8Array>>} */ (value)),
+                reject: (reason) => resolve(indices.map(() => ({status: /** @type {const} */ ('rejected'), reason}))),
+            });
             workerEntry.inFlightBytes += workBytes;
             try {
-                workerEntry.worker.postMessage({
-                    id,
-                    type: 'decompress',
-                    content: owned,
-                    dictName: req.dictName,
-                    verifyEnvelope: req.verifyEnvelope,
-                    defaultHeapSize: req.defaultHeapSize,
-                    maxOutputSize: req.maxOutputSize,
-                    codecSource: req.codecSource,
-                }, [owned.buffer]);
+                workerEntry.worker.postMessage({id, type: 'decompressBatch', items}, transfer);
             } catch (error) {
                 workerEntry.pending.delete(id);
                 workerEntry.inFlightBytes = Math.max(0, workerEntry.inFlightBytes - workBytes);
-                reject(error instanceof Error ? error : new Error(`${error}`));
+                const reason = error instanceof Error ? error : new Error(`${error}`);
+                resolve(indices.map(() => ({status: /** @type {const} */ ('rejected'), reason})));
             }
         });
+        remoteBatches.push({indices, promise});
     }
     /** @type {Array<PromiseSettledResult<Uint8Array>>} */
     const results = new Array(count);
@@ -1859,9 +1978,13 @@ export async function decompressTermContentZstdBatchParallel(requests) {
             results[localIndex] = {status: 'rejected', reason: error};
         }
     }
-    const settledRemote = await Promise.allSettled(remoteIndices.map((idx) => /** @type {Promise<Uint8Array>} */ (remotePromises[idx])));
-    for (let r = 0; r < remoteIndices.length; ++r) {
-        results[remoteIndices[r]] = settledRemote[r];
+    const settledBatches = await Promise.all(remoteBatches.map((b) => b.promise));
+    for (let b = 0; b < remoteBatches.length; ++b) {
+        const {indices} = remoteBatches[b];
+        const batchRes = settledBatches[b];
+        for (let k = 0; k < indices.length; ++k) {
+            results[indices[k]] = batchRes[k];
+        }
     }
     return results;
 }
@@ -1889,7 +2012,7 @@ export function dispatchTermContentZstdDecodeWorker(req) {
     return new Promise((resolve) => {
         workerEntry.pending.set(id, {
             workBytes,
-            resolve: (value) => resolve({status: 'fulfilled', value}),
+            resolve: (value) => resolve({status: 'fulfilled', value: /** @type {Uint8Array} */ (value)}),
             reject: (reason) => resolve({status: 'rejected', reason}),
         });
         workerEntry.inFlightBytes += workBytes;

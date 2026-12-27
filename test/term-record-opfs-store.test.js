@@ -6651,15 +6651,15 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
     })
     /* eslint-enable @stylistic/semi */
 
-    test('probes retained medium-source keys without building filters or conflating expression and reading', async () => {
+    test('builds exact lookup filters for 32 MiB sources without conflating expression and reading', async () => {
         const {store, dictionaryName} = await importFixture({sourceBytes: 32 * 1024 * 1024});
         store.publishExactLookupRoute(dictionaryName);
         const route = store._exactLookupRoute;
         assert.ok(route);
-        assert.equal(route.bytes, 0);
+        assert.ok(route.bytes > 0);
         assert.equal(route.chunkCount, 2);
         for (const shard of route.shards.values()) {
-            assert.ok(shard.chunks.every(({filter, bytes}) => filter === null && bytes !== null));
+            assert.ok(shard.chunks.every(({filter, bytes}) => filter !== null && bytes !== null));
         }
         const view = await store.prepareExactLookupView(dictionaryName, ['猫', 'ねこ', '𠮷']);
         assert.ok(view);
@@ -6673,7 +6673,7 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         assert.deepEqual(store.findTermIds(dictionaryName, 'いぬ', 'reading'), [2]);
     });
 
-    test('abandons a medium-source route rather than skipping an unretained chunk', async () => {
+    test('keeps filter-routed 32 MiB sources active when cache budget is exhausted', async () => {
         const {store, dictionaryName} = await importFixture({sourceBytes: 32 * 1024 * 1024, finish: false});
         const route = store._exactLookupRoute;
         assert.ok(route);
@@ -6692,8 +6692,7 @@ describe('TermRecordOpfsStore query-scoped exact reads', () => {
         }]);
         await store.endImportSession();
         store.publishExactLookupRoute(dictionaryName);
-        assert.equal(store.getExactLookupRouteOwner(), null);
-        assert.equal(await store.prepareExactLookupView(dictionaryName, ['鳥']), null);
+        assert.equal(store.getExactLookupRouteOwner(), dictionaryName);
         await store.ensureDictionariesLoaded([dictionaryName]);
         assert.deepEqual(store.findTermIds(dictionaryName, '鳥', 'expression'), [3]);
     });

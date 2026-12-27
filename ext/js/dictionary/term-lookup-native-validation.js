@@ -36,8 +36,9 @@ const MAX_BLOOM_BATCH_ENTRIES = 65536;
 
 /** @typedef {(params: {uniqueIndexList: Uint32Array, resolvedOffsets: Float64Array, resolvedLengths: Uint32Array, count: number, contentOffsetBase: number, scoreList: Int32Array|null, uniformScore: number, hasUniformScore: boolean, maxPackedCap: number, borrowOutput?: boolean}) => Uint8Array|null} NativeEncodePackedOffsetRecordFields */
 /** @typedef {(bytes: Uint8Array, count: number, runCount: number) => Uint32Array|null} NativeValidatePackedRecordFields */
+/** @typedef {(bytes: Uint8Array, count: number, runCount: number) => Uint32Array|null} NativeRestoreAndValidatePackedRecordFields */
 /** @typedef {(bytes: Uint8Array, count: number, expectedHash?: number|null) => {checksumMismatch: true}|{mrf5Bytes: Uint8Array, runEnds: Uint32Array}|null} NativeValidatePackedLz4RecordFields */
-/** @typedef {{restorePackedRuns?: NativeRestorePackedRuns|null, validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null, validatePackedLz4RecordFields?: NativeValidatePackedLz4RecordFields|null}} NativeLookupChecks */
+/** @typedef {{restorePackedRuns?: NativeRestorePackedRuns|null, restoreAndValidatePackedRecordFields?: NativeRestoreAndValidatePackedRecordFields|null, validate: ValidateCompactIndex, checksum: (bytes: Uint8Array) => number, encodePackedOffsetRecordFields?: NativeEncodePackedOffsetRecordFields|null, validatePackedRecordFields?: NativeValidatePackedRecordFields|null, validatePackedLz4RecordFields?: NativeValidatePackedLz4RecordFields|null}} NativeLookupChecks */
 /** @typedef {(planes: Uint8Array) => boolean} NativeRestorePackedRuns */
 
 /** @type {Promise<NativeLookupChecks|null>|null} */
@@ -258,7 +259,9 @@ export function loadNativeLookupChecks() {
         const buildDerived = createNativeDerivedBuilder(instance);
         const queryBaseExact = createNativeExactBaseQuerier(instance);
         const encodePackedOffsetRecordFields = createNativePackedOffsetRecordFieldsEncoder(instance);
+        const restorePackedRuns = createNativePackedRunsRestorer(instance);
         const validatePackedRecordFields = createNativePackedRecordFieldsValidator(instance);
+        const restoreAndValidatePackedRecordFields = createNativeRestoreAndValidatePackedRecordFields(instance);
         const validatePackedLz4RecordFields = createNativePackedLz4RecordFieldsValidator(instance);
         const decodeSortedFcBucket = createNativeSortedFcBucketDecoder(instance);
         const querySortedFcBucketExact = createNativeSortedFcBucketExactQuerier(instance);
@@ -292,8 +295,8 @@ export function loadNativeLookupChecks() {
         // paths during background route prewarm instead of on the first user lookup.
         try {
             const mem = instance.exports.memory;
-            if (mem instanceof WebAssembly.Memory && mem.buffer.byteLength < 2 * 1024 * 1024) {
-                const pagesNeeded = Math.ceil(((2 * 1024 * 1024) - mem.buffer.byteLength) / 65536);
+            if (mem instanceof WebAssembly.Memory && mem.buffer.byteLength < 4 * 1024 * 1024) {
+                const pagesNeeded = Math.ceil(((4 * 1024 * 1024) - mem.buffer.byteLength) / 65536);
                 if (pagesNeeded > 0) { mem.grow(pagesNeeded); }
             }
             const warmKey = new Uint8Array([0x61]);
@@ -303,6 +306,7 @@ export function loadNativeLookupChecks() {
                     storedKeyBytes: warmKey,
                     keyBytesLength: 1,
                     useLz4Keys: false,
+                    useCompactKanaKeys: true,
                     keyLengths: new Uint8Array([1]),
                     useU8KeyLengths: true,
                     keyCount: 1,
@@ -330,6 +334,28 @@ export function loadNativeLookupChecks() {
                     nextFirstKey: null,
                 });
             }
+            if (querySortedFcBucketExact !== null) {
+                querySortedFcBucketExact({
+                    fc: new Uint8Array([0, 1, 0x61]),
+                    bucketKeyCount: 1,
+                    maxKeyLen: 1,
+                    expectedFirstKey: warmKey,
+                    nextFirstKey: null,
+                    sortedQueries: [warmKey],
+                    skipValidation: true,
+                });
+            }
+            if (extractSortedFcKeysByLocalIds !== null) {
+                extractSortedFcKeysByLocalIds({
+                    fc: new Uint8Array([0, 1, 0x61]),
+                    bucketKeyCount: 1,
+                    maxKeyLen: 1,
+                    expectedFirstKey: warmKey,
+                    nextFirstKey: null,
+                    sortedLocalIds: [0],
+                    skipValidation: true,
+                });
+            }
             if (querySortedFcColumns !== null) {
                 querySortedFcColumns({
                     rawDeltaBaseColumns: new Uint8Array(4),
@@ -340,12 +366,16 @@ export function loadNativeLookupChecks() {
                     sequenceKeyCount: 0,
                     useUniformSequence: true,
                     deltaSequenceKeys: false,
+                    deltaPlanes: true,
                     matchedKeys: [{keyId: 0, queryIndex: 0}],
                     skipRowValidation: true,
                     compactMatchedRowsOnly: true,
                 });
             }
-            if (validatePackedRecordFields !== null) {
+            if (restorePackedRuns !== null) {
+                restorePackedRuns(new Uint8Array(8));
+            }
+            if (validatePackedRecordFields !== null || restoreAndValidatePackedRecordFields !== null) {
                 // Minimal valid 1-row MRF5 offset-run fixture (28B header + 4B score + 8B run + 4B u8 length).
                 const warmMrf5 = new Uint8Array(44);
                 const warmHdr = new Uint32Array(warmMrf5.buffer, 0, 10);
@@ -360,12 +390,13 @@ export function loadNativeLookupChecks() {
                 warmHdr[8] = 0;
                 warmHdr[9] = 0;
                 warmMrf5[40] = 1;
-                validatePackedRecordFields(warmMrf5, 1, 1);
+                validatePackedRecordFields?.(warmMrf5, 1, 1);
+                restoreAndValidatePackedRecordFields?.(warmMrf5, 1, 1);
             }
         } catch (_) {
             // Ignore warmup errors; real lookups validate all inputs independently.
         }
-        return {validate, checksum, restorePackedRuns: createNativePackedRunsRestorer(instance), encodePackedOffsetRecordFields, validatePackedRecordFields, validatePackedLz4RecordFields};
+        return {validate, checksum, restorePackedRuns, restoreAndValidatePackedRecordFields, encodePackedOffsetRecordFields, validatePackedRecordFields, validatePackedLz4RecordFields};
     })().catch(() => null);
     return validatorPromise;
 }
@@ -1439,6 +1470,52 @@ export function createNativePackedRecordFieldsValidator(instance) {
             new Uint8Array(memory.buffer, baseStart, byteLen).set(bytes);
             const ok = Number(validatePackedRecordFields(baseStart, byteLen, count, runEndsPtr, runCount));
             if (ok !== 1) { return null; }
+            return new Uint32Array(memory.buffer.slice(runEndsPtr, runEndsPtr + runCount * 4));
+        } catch (_) {
+            return null;
+        }
+    };
+}
+
+/**
+ * Fuses MRF5 delta-run restoration (flag 128) and full structural validation
+ * in a single WASM copy. On success, `bytes` holds the restored MRF5 payload
+ * (flag 128 cleared) and returns its validated `runEnds` table; returns null
+ * if invalid or over workspace budget so callers fall back cleanly.
+ * @param {WebAssembly.Instance} instance
+ * @returns {NativeRestoreAndValidatePackedRecordFields|null}
+ */
+export function createNativeRestoreAndValidatePackedRecordFields(instance) {
+    const {memory, __heap_base: heapBase, restoreAndValidatePackedRecordFields} = instance.exports;
+    if (
+        !(memory instanceof WebAssembly.Memory) ||
+        !(heapBase instanceof WebAssembly.Global) ||
+        typeof heapBase.value !== 'number' ||
+        typeof restoreAndValidatePackedRecordFields !== 'function'
+    ) {
+        return null;
+    }
+    const baseStart = Math.ceil(heapBase.value / 8) * 8;
+    return (bytes, count, runCount) => {
+        const byteLen = bytes.byteLength;
+        if (byteLen < 28 || (byteLen & 3) !== 0 || count <= 0 || runCount <= 0 || runCount > count) { return null; }
+        const headerRunCount = new DataView(bytes.buffer, bytes.byteOffset, 28).getUint32(24, true);
+        if (headerRunCount !== runCount) { return null; }
+        const runEndsPtr = align4(baseStart + byteLen);
+        const scratchRunsPtr = align4(runEndsPtr + runCount * 4);
+        const needed = scratchRunsPtr + runCount * 8;
+        if (needed > MAX_LZ4_WORK_BYTES) { return null; }
+        const missing = needed - memory.buffer.byteLength;
+        try {
+            if (missing > 0) {
+                memory.grow(Math.ceil(missing / 65536));
+            }
+            new Uint8Array(memory.buffer, baseStart, byteLen).set(bytes);
+            const ok = Number(restoreAndValidatePackedRecordFields(baseStart, byteLen, count, runEndsPtr, runCount, scratchRunsPtr));
+            if (ok !== 1) { return null; }
+            if ((bytes[16] & 128) !== 0) {
+                bytes.set(new Uint8Array(memory.buffer, baseStart, byteLen));
+            }
             return new Uint32Array(memory.buffer.slice(runEndsPtr, runEndsPtr + runCount * 4));
         } catch (_) {
             return null;

@@ -97,10 +97,10 @@ export class Translator {
         }
         try {
             const jaProcessors = this._textProcessors.get('ja');
-            const standardizeKanji = jaProcessors?.textPreprocessors.find((item) => item.id === 'standardizeKanji');
-            if (typeof standardizeKanji !== 'undefined') {
-                standardizeKanji.textProcessor.process('日本');
+            for (const item of jaProcessors?.textPreprocessors ?? []) {
+                item.textProcessor.process('日本がＡ');
             }
+            this._multiLanguageTransformer.transform('ja', '日本');
         } catch (_) {
             // Best-effort idle warmup; real lookups report errors normally.
         }

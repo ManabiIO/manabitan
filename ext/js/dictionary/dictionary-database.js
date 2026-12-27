@@ -1759,6 +1759,10 @@ export class DictionaryDatabase {
                 if (endImportSessionErrors.length > 1) {
                     throw new AggregateError(endImportSessionErrors, 'Failed to finalize dictionary import storage');
                 }
+                // Overlap read-only OPFS file/header prewarm with SQLite
+                // createIndexes + COMMIT. The route stays unpublished until
+                // publishLiveState() runs after COMMIT and is cleared on rollback.
+                this._termRecordStore.prewarmExactLookupRoute?.({allowUnpublished: true});
                 const contentCheckpoint = this._bulkImportJournalRecord?.contentCheckpoint;
                 if (contentCheckpoint?.version === 2) {
                     const sealed = await this._termContentStore.sealImportArena();
@@ -8746,6 +8750,9 @@ db.selectObjects(`
      * @returns {Promise<void>}
      */
     async queuePendingTermContentImportWrites() {
+        if (this._earlyTermContentEndPromise !== null) {
+            return;
+        }
         await this._drainPendingEarlyTermContentCompletions({throwOnError: true});
         await this._termContentStore.queuePendingImportWrites();
     }
@@ -12366,10 +12373,13 @@ this._readTermContentSignature(
                 if (policy === null) {
                     const columnarPrecompressed = chunk.precompressedTermContent?.columnarBlocks === true;
                     let policyLimits;
+                    const bloomBits = (this._rawTermBankSourceBytes ?? 0) < 600 * 1024 * 1024 ? (1 << 23) : (1 << 25);
                     if (this._relaxGroupLocalContentDedup) {
-                        policyLimits = {duplicateMaxBytes: 32 * 1024 * 1024, duplicateRatioDenominator: 2};
+                        policyLimits = {bloomBits, duplicateMaxBytes: 32 * 1024 * 1024, duplicateRatioDenominator: 2};
                     } else if (columnarPrecompressed) {
-                        policyLimits = {duplicateMaxBytes: 16 * 1024 * 1024, duplicateRatioDenominator: 3};
+                        policyLimits = {bloomBits, duplicateMaxBytes: 16 * 1024 * 1024, duplicateRatioDenominator: 3};
+                    } else {
+                        policyLimits = {bloomBits};
                     }
                     policy = new GroupLocalContentDedupPolicy(policyLimits);
                     this._groupLocalContentDedupPolicy = policy;
@@ -12659,7 +12669,29 @@ this._readTermContentSignature(
                         importMetrics.contentStoreMs += safePerformance.now() - tContentStoreStart;
                     }
                     const tContentMetadataStart = safePerformance.now();
-                    if (contentDedupPlan !== null) {
+                    const adoptedPrecompressedOffsets = (
+                        contentDedupPlan !== null &&
+                        precompressedBlockStorage !== null &&
+                        pendingPlanUniqueStart === 0 &&
+                        typeof pendingResolvedDictNames === 'string' &&
+                        !Array.isArray(contentDedupPlan.resolvedDictNames) &&
+                        (typeof contentDedupPlan.resolvedUniformDictName !== 'string' || contentDedupPlan.resolvedUniformDictName === pendingResolvedDictNames) &&
+                        pendingOffsets instanceof Float64Array &&
+                        pendingLengths instanceof Uint32Array &&
+                        pendingOffsets === precompressedBlockStorage.contentOffsets &&
+                        pendingLengths === precompressedBlockStorage.contentLengths &&
+                        pendingOffsets.length === contentDedupPlan.resolvedOffsets.length &&
+                        pendingLengths.length === contentDedupPlan.resolvedLengths.length &&
+                        contentDedupPlan.resolvedFlags.length === pendingOffsets.length
+                    );
+                    if (adoptedPrecompressedOffsets) {
+                        contentDedupPlan.resolvedOffsets = pendingOffsets;
+                        // Rollback clears plan slots. Leave the worker's source
+                        // length column intact for retries of the same chunk.
+                        contentDedupPlan.resolvedLengths.set(pendingLengths);
+                        contentDedupPlan.resolvedUniformDictName = pendingResolvedDictNames;
+                        contentDedupPlan.resolvedFlags.fill(1);
+                    } else if (contentDedupPlan !== null) {
                         /* eslint-disable @stylistic/semi */
                         this._publishResolvedArtifactTermContentPlan(
                             contentDedupPlan,
@@ -15982,7 +16014,15 @@ null :
             null;
         /** @type {Promise<void>|null} */
         let contentReadyPromise = null;
-        if (directReadPromise === null) {
+        const logicalLength = typeof this._termContentStore.getLogicalLength === 'function' ?
+            this._termContentStore.getLogicalLength() :
+            0;
+        const postImportCoversAll = (
+            logicalLength > 0 &&
+            typeof this._termContentStore.hasPostImportReadCacheForSpan === 'function' &&
+            this._termContentStore.hasPostImportReadCacheForSpan(0, logicalLength)
+        );
+        if (directReadPromise === null && !postImportCoversAll) {
             contentReadyPromise = this._termContentStore.ensureLoadedForRead().catch((error) => {
                 // Required reads below attach confirmed content damage to its owning
                 // dictionary. A speculative preparation failure has no row identity.

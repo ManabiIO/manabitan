@@ -18,7 +18,7 @@
 import {hashTermKeyByteRange} from './term-key-hash.js';
 import {decodeCompressedLookupKeys, V9_FLAG_COMPACT_KANA_KEYS, V9_FLAG_SORTED_FC_KEYS, V9_FLAG_ZSTD_BASE_COLUMNS, V9_FLAG_ZSTD_KEYS} from './term-lookup-index.js';
 
-export const MIN_EXACT_LOOKUP_SOURCE_BYTES = 128 * 1024 * 1024;
+export const MIN_EXACT_LOOKUP_SOURCE_BYTES = 32 * 1024 * 1024;
 
 export const MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES = 32 * 1024 * 1024;
 

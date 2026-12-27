@@ -46,12 +46,12 @@ const ZSTD_C_MIN_MATCH = 105;
 const ZSTD_C_STRATEGY = 107;
 const ZSTD_C_USE_ROW_MATCH_FINDER = 1011;
 const ZSTD_PS_DISABLE = 2;
-const ZSTD_STRATEGY_DFAST = 2;
+const ZSTD_STRATEGY_GREEDY = 3;
 const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
-const LARGE_LEVEL1_HASH_LOG = 15;
+const LARGE_LEVEL1_HASH_LOG = 16;
 const LARGE_LEVEL4_HASH_LOG = 18;
 const LARGE_LEVEL4_CHAIN_LOG = 16;
-const LARGE_LEVEL4_SEARCH_LOG = 1;
+const LARGE_LEVEL4_SEARCH_LOG = 2;
 const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
 
@@ -263,8 +263,8 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
     let ok = module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) === 0;
     if (ok && fastLargeLevel4) {
         ok = (
-            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, 2)) === 0 &&
-            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_STRATEGY, ZSTD_STRATEGY_DFAST)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, 4)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_STRATEGY, ZSTD_STRATEGY_GREEDY)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, LARGE_LEVEL4_HASH_LOG)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_CHAIN_LOG, LARGE_LEVEL4_CHAIN_LOG)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_SEARCH_LOG, LARGE_LEVEL4_SEARCH_LOG)) === 0
@@ -1036,7 +1036,7 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
     let ownsSource = false;
     let buffers = null;
     if (useRetainedBuffers) {
-        buffers = ensureContextBuffers(context, content.byteLength, 0, 0);
+        buffers = ensureContextBuffers(context, Math.max(content.byteLength, 512 * 1024), 0, 0);
         source = buffers.source;
     } else {
         source = module._malloc(content.byteLength);
