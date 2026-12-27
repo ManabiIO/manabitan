@@ -1569,7 +1569,7 @@ describe('bounded large ZIP entry reads', () => {
         const trackedPlan = makePipeline(trackedArchive, trackedLargeFiles).createCompressedImportRunPlan(0);
         expect(trackedPlan?.directBlobSource).toBeUndefined();
 
-        // 5. Large native Blob (>= 64 MiB) with VNDB-shaped banks (>= 16 MiB total, >= 64 KiB/bank avg) -> attached.
+        // 5. Large native Blob (>= 24 MiB) with VNDB-shaped banks (>= 8 MiB total, >= 64 KiB/bank avg) -> attached.
         const vndbBankSize = 128 * 1024;
         const vndbBankCount = 128; // 16 MiB total
         const vndbFiles = Array.from({length: vndbBankCount}, (_, i) => ({
@@ -1586,5 +1586,38 @@ describe('bounded large ZIP entry reads', () => {
         const vndbPlan = makePipeline(vndbArchive, vndbFiles).createCompressedImportRunPlan(0);
         expect(vndbPlan?.directBlobSource?.archive).toBe(vndbArchive);
         expect(vndbPlan?.directBlobSource?.entries).toHaveLength(vndbBankCount);
+
+        // 6. Medium native Blob (12 MiB, >= 8 MiB total compressed, >= 64 KiB/bank avg) -> attached.
+        const medBankSize = 256 * 1024;
+        const medBankCount = 40; // 10 MiB total
+        const medFiles = Array.from({length: medBankCount}, (_, i) => ({
+            filename: `term_bank_${i + 1}.json`,
+            rawFilename: name,
+            offset: i * (medBankSize + 64),
+            compressionMethod: /** @type {0|8} */ (8),
+            compressedSize: medBankSize,
+            uncompressedSize: medBankSize * 8,
+            signature: 0x12345678,
+            getData: () => {},
+        }));
+        const medArchive = new Blob(Array.from({length: 12}, () => pad1MiB));
+        const medPlan = makePipeline(medArchive, medFiles).createCompressedImportRunPlan(0);
+        expect(medPlan?.directBlobSource?.archive).toBe(medArchive);
+        expect(medPlan?.directBlobSource?.entries).toHaveLength(medBankCount);
+
+        // 7. Sub-threshold native Blob (< 8 MiB) -> omitted.
+        const subArchive = new Blob(Array.from({length: 7}, () => pad1MiB));
+        const subFiles = Array.from({length: 20}, (_, i) => ({
+            filename: `term_bank_${i + 1}.json`,
+            rawFilename: name,
+            offset: i * (medBankSize + 64),
+            compressionMethod: /** @type {0|8} */ (8),
+            compressedSize: medBankSize,
+            uncompressedSize: medBankSize * 4,
+            signature: 0x12345678,
+            getData: () => {},
+        }));
+        const subPlan = makePipeline(subArchive, subFiles).createCompressedImportRunPlan(0);
+        expect(subPlan?.directBlobSource).toBeUndefined();
     });
 });

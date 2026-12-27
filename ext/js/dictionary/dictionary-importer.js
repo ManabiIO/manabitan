@@ -1194,7 +1194,7 @@ export class DictionaryImporter {
                 !this._disableTermBankWasmFastPath &&
                 archiveContent instanceof Blob &&
                 archiveContent.size >= 1024 * 1024 &&
-                archiveContent.size < 24 * 1024 * 1024 &&
+                archiveContent.size < 8 * 1024 * 1024 &&
                 RawZipPayloadReader.supportsArchive(archiveContent)
             ) {
                 earlyRawZipPayloadReader = new RawZipPayloadReader(archiveContent);
