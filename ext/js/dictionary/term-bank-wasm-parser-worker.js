@@ -741,32 +741,24 @@ async function initialize(data) {
         initialization = initializeTermBankWasmParser();
         const optionalZstdInit = ensureZstdInitialized(data.zstdModule, data.zstdDictionary, false);
         await Promise.all([initialization, optionalZstdInit]);
-        if (data.prewarm === true) {
-            try {
-                // Exercise the same fused, multi-bank route as an import. A
-                // single bank here would compile the fallback parser instead.
-                const rows = Array.from({length: 512}, (_, i) =>
-                    `["語${i}","ご${i}","n","",0,[{"type": "structured-content", "content": [{"tag": "li", "content": "word ${i}"}]}],${i},""]`,
-                );
-                const bank = new TextEncoder().encode(`[${rows.join(',')}]`);
-                await parseTermBankWithWasmColumnChunks([bank, bank], 3, () => {}, rows.length * 2, {
-                    emitContentSlab: true,
-                    emitTokenBinaryContent: true,
-                    validateGlossaryTypes: true,
-                    prepareLookupIndexes: true,
-                    singleChunk: true,
-                    minimalDecode: true,
-                    skipTagRuleDecode: true,
-                    lazyGlossaryDecode: true,
-                    ...(zstdReady ? {compressLookupKeys: compressTermContentZstd} : {}),
-                });
-                if (zstdReady) {
-                    compressTermContentZstd(bank, null, 1);
-                    compressTermContentZstd(bank, null, 3);
-                }
-            } catch (_) {
-                // Best-effort warmup; real imports report errors normally.
-            }
+        try {
+            // Warm hot WASM parse, columnar packing, and Zstd L1/L5/L6 paths during
+            // idle settle so Wave 1 does not run cold under V8 Liftoff.
+            const warmupJson = new TextEncoder().encode(
+                '[["日本","にほん","n","",100,["Japan"],1,""],' +
+                '["東京","とうきょう","n","",90,["Tokyo"],2,""],' +
+                '["学校","がっこう","n","",80,["school"],3,""],' +
+                '["学生","がくせい","n","",70,["student"],4,""]]',
+            );
+            await parseTermBankWithWasmColumnChunks(warmupJson, 3, () => {}, 4, {
+                emitContentSlab: true,
+                prepareLookupIndexes: true,
+            });
+            compressTermContentZstd(warmupJson, null, 1);
+            compressTermContentZstd(warmupJson, null, 3);
+            compressTermContentZstd(warmupJson, null, 5);
+        } catch (_) {
+            // Best-effort warmup; real imports report errors normally.
         }
         self.postMessage({type: 'ready'});
     } catch (error) {
