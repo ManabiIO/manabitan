@@ -351,6 +351,35 @@ test('healthy imports complete all files and publish once', async () => {
     expect(completion).toHaveBeenCalledWith(expect.objectContaining({importRunCurrent: true}));
 });
 
+test('a slow completion callback keeps the optimization hold after the first lookup grace period', async () => {
+    vi.useFakeTimers();
+    const {controller, mode, changed, completion} = setup();
+    const entered = barrier();
+    const resume = barrier();
+    const done = async () => {
+        entered.resolve();
+        await resume.promise;
+    };
+    const pending = controller._importDictionaries(files(), null, done, new ImportProgressTracker([{label: 'Import'}], 1));
+    try {
+        await entered.promise;
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(changed).toHaveBeenCalledOnce();
+        expect(completion).not.toHaveBeenCalled();
+        expect(mode).toHaveBeenCalledTimes(2);
+        expect(mode).toHaveBeenLastCalledWith(false, mode.mock.calls[0][1], true);
+        resume.resolve();
+        await pending;
+        expect(completion).toHaveBeenCalledOnce();
+        expect(mode).toHaveBeenCalledTimes(3);
+        expect(mode).toHaveBeenLastCalledWith(false, mode.mock.calls[0][1]);
+    } finally {
+        resume.resolve();
+        await pending;
+        vi.useRealTimers();
+    }
+});
+
 test('finishing an import closes its suspended source generator', async () => {
     const {controller} = setup();
     const closed = vi.fn();
