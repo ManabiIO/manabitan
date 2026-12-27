@@ -16108,27 +16108,19 @@ null :
             /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>|null} */
             const groupSchedule = groupedForSchedule === null ? null : this._scheduleColdCompactReferenceGroups(view, groupedForSchedule);
             const warmSlices = /** @type {unknown} */ (Reflect.get(this._termContentStore, 'warmSlices'));
-            let singleCachedInlineBlock = false;
-            if (preferFileSnapshots && recordsById.size === 1) {
-                const onlyRecord = recordsById.values().next().value;
-                if (
-                    typeof onlyRecord !== 'undefined' &&
+            const single = recordsById.size === 1 ? recordsById.entries().next().value : void 0;
+            const onlyRecord = single?.[1];
+            const canSkipSliceWarmup = preferFileSnapshots && (
+                typeof onlyRecord !== 'undefined' ?
                     onlyRecord.entryContentOffset >= 0 &&
                     onlyRecord.entryContentLength > 0 &&
                     this._termContentBlockStore.hasCachedInlineBlockHeader?.(
                         onlyRecord.entryContentOffset,
                         onlyRecord.entryContentDictName ?? '',
-                    ) === true
-                ) {
-                    singleCachedInlineBlock = true;
-                }
-            }
-            const canBatchReadDirectly = (
-                preferFileSnapshots &&
-                (recordsById.size >= 2 || singleCachedInlineBlock) &&
-                typeof this._readTermEntryContentBytesDetailedBatch === 'function'
+                    ) === true :
+                    recordsById.size >= 2 && typeof this._readTermEntryContentBytesDetailedBatch === 'function'
             );
-            if (releaseDirectReadSession === null && groupSchedule === null && !canBatchReadDirectly && typeof warmSlices === 'function') {
+            if (releaseDirectReadSession === null && groupSchedule === null && !canSkipSliceWarmup && typeof warmSlices === 'function') {
                 try {
                     await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
                         this._termContentStore,
@@ -16140,12 +16132,21 @@ null :
                 }
                 this._assertTermLookupGeneration(generation);
             }
+            // A single uncached row needs neither a span batch nor a group scheduler.
+            if (typeof single !== 'undefined') {
+                const [id, record] = single;
+                const row = await this._deserializeTermRecord(id, record, null);
+                this._assertTermLookupGeneration(generation, row.dictionary);
+                rowsById.set(id, row);
+                if (view === null) { this._setCachedTermRow(id, row); }
+                return rowsById;
+            }
             /** @type {Array<Array<[number, import('./term-record-opfs-store.js').TermRecord]>>} */
             const entryGroups = groupSchedule ?? groupedForSchedule ?? this._groupTermRecordEntriesByContentCacheKey(recordsById);
             /** @type {Map<string, {status: 'ok', bytes: Uint8Array}|{status: 'temporarilyUnavailable'|'corrupt', reason: string}>|null} */
             let prefetchedContentBySpan = null;
             if (
-                (recordsById.size >= 2 || singleCachedInlineBlock) &&
+                recordsById.size >= 2 &&
                 typeof this._readTermEntryContentBytesDetailedBatch === 'function'
             ) {
                 /** @type {Array<{contentOffset: number, contentLength: number, contentDictName: string}>} */
@@ -16170,7 +16171,7 @@ null :
                     batchKeys.push(spanKey);
                     batchRequests.push({contentOffset, contentLength, contentDictName});
                 }
-                if (singleCachedInlineBlock ? batchRequests.length > 0 : batchRequests.length >= 2) {
+                if (batchRequests.length >= 2) {
                     const batchResults = await this._readTermEntryContentBytesDetailedBatch(batchRequests);
                     this._assertTermLookupGeneration(generation);
                     prefetchedContentBySpan = new Map();
@@ -16191,24 +16192,7 @@ null :
                         if (entryIndex >= entryGroups.length) { return; }
                         for (const [id, record] of entryGroups[entryIndex]) {
                             if (failed) { return; }
-                            const row = await this._deserializeTermRow({
-                                id,
-                                dictionary: this._getDictionaryNameForTermRecordStorage(record.dictionary),
-                                expression: record.expression,
-                                reading: record.reading,
-                                expressionReverse: record.expressionReverse,
-                                readingReverse: record.readingReverse,
-                                entryContentId: null,
-                                entryContentOffset: record.entryContentOffset,
-                                entryContentLength: record.entryContentLength,
-                                entryContentDictName: record.entryContentDictName,
-                                definitionTags: '',
-                                termTags: '',
-                                rules: '',
-                                score: record.score,
-                                glossaryJson: '[]',
-                                sequence: record.sequence,
-                            }, prefetchedContentBySpan);
+                            const row = await this._deserializeTermRecord(id, record, prefetchedContentBySpan);
                             if (failed) { return; }
                             this._assertTermLookupGeneration(generation, row.dictionary);
                             rowsById.set(id, row);
@@ -16232,6 +16216,33 @@ null :
         } finally {
             releaseDirectReadSession?.();
         }
+    }
+
+    /**
+     * @param {number} id
+     * @param {import('./term-record-opfs-store.js').TermRecord} record
+     * @param {Parameters<DictionaryDatabase['_deserializeTermRow']>[1]} prefetchedContentBySpan
+     * @returns {Promise<import('dictionary-database').DatabaseTermEntryWithId>}
+     */
+    _deserializeTermRecord(id, record, prefetchedContentBySpan) {
+        return this._deserializeTermRow({
+            id,
+            dictionary: this._getDictionaryNameForTermRecordStorage(record.dictionary),
+            expression: record.expression,
+            reading: record.reading,
+            expressionReverse: record.expressionReverse,
+            readingReverse: record.readingReverse,
+            entryContentId: null,
+            entryContentOffset: record.entryContentOffset,
+            entryContentLength: record.entryContentLength,
+            entryContentDictName: record.entryContentDictName,
+            definitionTags: '',
+            termTags: '',
+            rules: '',
+            score: record.score,
+            glossaryJson: '[]',
+            sequence: record.sequence,
+        }, prefetchedContentBySpan);
     }
 
     /**

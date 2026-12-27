@@ -333,6 +333,53 @@ describe('First-lookup fast paths', () => {
         }
     });
 
+    test.each(['ok', 'temporarilyUnavailable', 'corrupt'])('reads one cached inline reference without a batch (%s)', async (status) => {
+        const database = new DictionaryDatabase();
+        const warmSlices = vi.fn();
+        const markDictionaryReimportRequired = vi.fn();
+        const readDetailed = vi.fn(async () => (status === 'ok' ?
+            {status, bytes: new TextEncoder().encode('{"glossary":["mountain"]}')} :
+            {status, reason: 'block read failed'}));
+        const readDetailedBatch = vi.fn(async () => { throw new Error('Unexpected batch'); });
+        Reflect.set(database, '_termContentStore', {
+            hasPendingOrReadyFileSnapshots: () => true,
+            ensureLoadedForRead: async () => {},
+            warmSlices,
+        });
+        Reflect.set(database, '_termContentBlockStore', {
+            hasCachedInlineBlockHeader: () => true,
+            readDetailed,
+            readDetailedBatch,
+        });
+        Reflect.set(database, '_termRecordStore', {
+            getDictionaryHealth: () => ({status: 'available'}),
+            markDictionaryReimportRequired,
+            getByIdsAsync: async () => new Map([[1, {
+                dictionary: 'Test',
+                expression: '山',
+                reading: 'やま',
+                entryContentOffset: 42,
+                entryContentLength: 1,
+                entryContentDictName: 'raw-block-v5',
+                score: 0,
+                sequence: 1,
+            }]]),
+        });
+
+        const group = vi.spyOn(database, '_groupTermRecordEntriesByContentCacheKey');
+        const lookup = database._fetchTermRowsByIds([1]);
+        if (status === 'ok') {
+            expect((await lookup).get(1)?.glossary).toEqual(['mountain']);
+        } else {
+            await expect(lookup).rejects.toThrow(status === 'corrupt' ? /damaged/ : /temporarily unavailable/);
+        }
+        expect(markDictionaryReimportRequired).toHaveBeenCalledTimes(status === 'corrupt' ? 1 : 0);
+        expect(readDetailed).toHaveBeenCalledWith(42, 1, 'raw-block-v5');
+        expect(group).not.toHaveBeenCalled();
+        expect(readDetailedBatch).not.toHaveBeenCalled();
+        expect(warmSlices).not.toHaveBeenCalled();
+    });
+
     test('_fetchTermRowsByIds acquires direct read session, skips warmSlices, and releases on error', async () => {
         const database = new DictionaryDatabase();
         const release = vi.fn();
