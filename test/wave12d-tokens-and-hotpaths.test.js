@@ -17,6 +17,7 @@ import {
     setTermBankWasmModule,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
 import {DictionaryImportController} from '../ext/js/pages/settings/dictionary-import-controller.js'
+import {SettingsController} from '../ext/js/pages/settings/settings-controller.js'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', {ignoreBOM: true})
@@ -459,6 +460,32 @@ describe('Wave 12D DictionaryImportController optionsFull prefetch', () => {
         await importZip.call(controller, new File([], 'jmdict.zip'), null, {}, false, false, 1, vi.fn())
         expect(getOptionsFull).toHaveBeenCalledTimes(1)
         expect(addDictionarySettings).toHaveBeenCalledWith(sampleResult.result, null)
+    })
+
+    test('bypasses stale prefetch until all earlier local writes settle, including rejections', async () => {
+        const first = Promise.withResolvers()
+        const second = Promise.withResolvers()
+        const modifySettings = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+        const optionsGetFull = vi.fn().mockResolvedValue(sampleOptions)
+        const api = {modifySettings, optionsGetFull, triggerDatabaseUpdated: vi.fn().mockResolvedValue(void 0)}
+        const settings = new SettingsController(/** @type {import('../ext/js/application.js').Application} */ (/** @type {unknown} */ ({api})))
+        const write1 = settings.modifySettings([])
+        const write2 = settings.modifySettings([])
+        second.resolve([])
+        await write2
+        const {controller, addDictionarySettings} = wireController({}, async () => sampleOptions, async () => {
+            first.reject(new Error('lost write response'))
+            await expect(write1).rejects.toThrow('lost write response')
+            return sampleResult
+        })
+        Reflect.set(controller, '_settingsController', settings)
+        await importZip.call(controller, new File([], 'jmdict.zip'), null, {}, false, false, 1, vi.fn())
+        expect(optionsGetFull).not.toHaveBeenCalled()
+        expect(addDictionarySettings).toHaveBeenCalledWith(sampleResult.result, null)
+        const next = wireController({}, async () => sampleOptions, async () => sampleResult)
+        Reflect.set(next.controller, '_settingsController', settings)
+        await importZip.call(next.controller, new File([], 'jmdict.zip'), null, {}, false, false, 1, vi.fn())
+        expect(next.addDictionarySettings).toHaveBeenCalledWith(sampleResult.result, null, sampleOptions)
     })
 
     test('falls back cleanly to 2-arg _addDictionarySettings when prefetch rejects', async () => {

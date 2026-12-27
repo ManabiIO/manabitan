@@ -49,6 +49,8 @@ export class SettingsController extends EventDispatcher {
         this._optionsRevision = 0;
         /** @type {number} */
         this._localModifyRevision = 0;
+        /** @type {number} */
+        this._pendingSettingsWrites = 0;
         /** @type {string} */
         this._source = generateId(16);
         /** @type {Set<import('settings-controller').PageExitPrevention>} */
@@ -107,6 +109,11 @@ export class SettingsController extends EventDispatcher {
      */
     get localModifyRevision() {
         return this._localModifyRevision ?? 0;
+    }
+
+    /** @type {boolean} */
+    get hasPendingSettingsWrites() {
+        return this._pendingSettingsWrites > 0;
     }
 
     /** */
@@ -173,6 +180,7 @@ export class SettingsController extends EventDispatcher {
     async setAllSettings(value) {
         this._optionsRevision = this.optionsRevision + 1;
         const profileIndex = value.profileCurrent;
+        ++this._pendingSettingsWrites;
         try {
             await this._application.api.setAllSettings(value, this._source);
         } catch (error) {
@@ -180,6 +188,8 @@ export class SettingsController extends EventDispatcher {
             // replacement, including a write whose response may have been lost.
             await this._onOptionsUpdatedInternal(true);
             throw error;
+        } finally {
+            --this._pendingSettingsWrites;
         }
         this._preparedOptionsFull = value;
         const profileId = this._getUniqueProfileId(value.profiles[profileIndex]);
@@ -537,7 +547,13 @@ export class SettingsController extends EventDispatcher {
             return target2;
         });
         this._localModifyRevision = this.localModifyRevision + 1;
-        const results = await this._application.api.modifySettings(targets2, this._source);
+        ++this._pendingSettingsWrites;
+        let results;
+        try {
+            results = await this._application.api.modifySettings(targets2, this._source);
+        } finally {
+            --this._pendingSettingsWrites;
+        }
         /** @type {Map<string, Record<string, unknown>>} */
         const publishedRows = new Map();
         for (let i = 0; i < targets2.length; ++i) {

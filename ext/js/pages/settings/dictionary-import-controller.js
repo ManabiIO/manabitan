@@ -3726,6 +3726,9 @@ export class DictionaryImportController {
      */
     _startPrefetchOptionsFull(deferredFinalizations, importDetails) {
         if (
+            // A write dispatched before this snapshot may still be pending.
+            // Same-tab completion does not send us an options update.
+            this._settingsController?.hasPendingSettingsWrites === true ||
             deferredFinalizations !== null ||
             Boolean(importDetails?.replacementDictionaryTitle) ||
             typeof this._settingsController?.getOptionsFull !== 'function'
