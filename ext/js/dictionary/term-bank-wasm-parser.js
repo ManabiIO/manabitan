@@ -1992,7 +1992,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const nonUniformKeyLevel = balancedStorageTarget ? 3 : 1;
+                    const nonUniformKeyLevel = 1;
                     // Short, repetitive suffixes in uniform, prefix-heavy chunks
                     // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
@@ -2207,7 +2207,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         useCompactKanaKeys = true;
                     }
                 }
-                const keyLevel = balancedStorageTarget ? 3 : 1;
+                const keyLevel = 1;
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -6924,7 +6924,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
             return null;
         }
         const mrf5View = new Uint8Array(wasm.memory.buffer, outPtr, mrf5ByteLength);
-        let output = compressPackedRecordFields(mrf5View, rowCount, compactStorageTarget ? 4 : (balancedStorageTarget ? 3 : 1));
+        let output = compressPackedRecordFields(mrf5View, rowCount, 1);
         const format = output === null ? NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
         /** @type {number} */
         let hash;
