@@ -86,6 +86,7 @@ try {
         blockEnvelopeSource,
         '-O3',
         '-flto',
+        '-Werror=shift-count-overflow',
         '-msimd128',
         '-mbulk-memory',
         '-msign-ext',
@@ -187,7 +188,7 @@ function moveToTrash(directory) {
 
 /**
  * Deterministically patches the amalgamated Zstd source to enable native
- * WASM SIMD128 row-based matchfinder tag scanning, fast 64-bit/128-bit
+ * WASM SIMD128 row-based matchfinder tag scanning, 64-bit
  * match-length counting, and 64-bit bitstream / Huffman coders on wasm32
  * without altering frame format or global 32-bit pointer-size macros.
  * @param {string} filePath
@@ -285,8 +286,24 @@ function patchZstdSourceForWasmSimd(filePath) {
         'ZSTD_encodeSequences_body_loop',
     );
 
-    // 4. zstd_decompress_block.c: use BitContainerType width for reload guards ONLY
-    // (leave pointer-overflow MEM_32bits() guards in ZSTD_execSequence* intact).
+    // 4. zstd_decompress_block.c: offset decoding depends on the accumulator,
+    // not the pointer width. Keep the pointer overflow checks in ZSTD_execSequence*.
+    // A wasm32 size_t cannot represent 1 << (57 + 1), even in a dead branch.
+    replaceOnce(
+        'static size_t ZSTD_maxShortOffset(void)\n{\n    if (MEM_64bits()) {',
+        'static size_t ZSTD_maxShortOffset(void)\n{\n    if (sizeof(BitContainerType) == 8) {',
+        'ZSTD_maxShortOffset_width',
+    );
+    replaceOnce(
+        'size_t const maxOffbase = ((size_t)1 << (STREAM_ACCUMULATOR_MIN + 1)) - 1;',
+        'size_t const maxOffbase = ((size_t)1 << (STREAM_ACCUMULATOR_MIN_32 + 1)) - 1;',
+        'ZSTD_maxShortOffset_narrow',
+    );
+    replaceOnce(
+        'assert(ZSTD_highbit32((U32)maxOffbase) == STREAM_ACCUMULATOR_MIN);',
+        'assert(ZSTD_highbit32((U32)maxOffbase) == STREAM_ACCUMULATOR_MIN_32);',
+        'ZSTD_maxShortOffset_assert',
+    );
     replaceOnce(
         '                if (MEM_32bits() && longOffsets && (ofBits >= STREAM_ACCUMULATOR_MIN_32)) {\n' +
         '                    /* Always read extra bits, this keeps the logic simple,\n' +
@@ -540,32 +557,16 @@ function patchZstdSourceForWasmSimd(filePath) {
         'HUF_decodeStreamX2_dtLog',
     );
 
+    // Short matches dominate the fast compressor. Keep one 64-bit loop and
+    // finish the last zero to seven bytes here. The upstream first-word
+    // mismatch assumes pIn == pStart and would discard a matched prefix.
     replaceOnce(
         'MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n{\n    const BYTE* const pStart = pIn;\n    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
         'MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n' +
         '{\n' +
         '    const BYTE* const pStart = pIn;\n' +
-        '#if defined(__wasm_simd128__)\n' +
-        '    if (pIn + 8 <= pInLimit) {\n' +
-        '        const U64 diff = MEM_read64(pMatch) ^ MEM_read64(pIn);\n' +
-        '        if (diff != 0u) {\n' +
-        '            return (size_t)(ZSTD_countTrailingZeros64(diff) >> 3);\n' +
-        '        }\n' +
-        '        pIn += 8;\n' +
-        '        pMatch += 8;\n' +
-        '    }\n' +
-        '    while (pIn + 16 <= pInLimit) {\n' +
-        '        const v128_t a = wasm_v128_load(pIn);\n' +
-        '        const v128_t b = wasm_v128_load(pMatch);\n' +
-        '        const v128_t x = wasm_v128_xor(a, b);\n' +
-        '        if (wasm_v128_any_true(x)) {\n' +
-        '            const U32 neq = (U32)(~wasm_i8x16_bitmask(wasm_i8x16_eq(a, b))) & 0xffffu;\n' +
-        '            return (size_t)(pIn - pStart) + ZSTD_countTrailingZeros32(neq);\n' +
-        '        }\n' +
-        '        pIn += 16;\n' +
-        '        pMatch += 16;\n' +
-        '    }\n' +
-        '    if (pIn + 8 <= pInLimit) {\n' +
+        '#if defined(__wasm__)\n' +
+        '    while (pInLimit - pIn >= 8) {\n' +
         '        const U64 diff = MEM_read64(pMatch) ^ MEM_read64(pIn);\n' +
         '        if (diff != 0u) {\n' +
         '            return (size_t)(pIn - pStart) + (ZSTD_countTrailingZeros64(diff) >> 3);\n' +
@@ -573,6 +574,11 @@ function patchZstdSourceForWasmSimd(filePath) {
         '        pIn += 8;\n' +
         '        pMatch += 8;\n' +
         '    }\n' +
+        '    while (pIn < pInLimit && *pIn == *pMatch) {\n' +
+        '        ++pIn;\n' +
+        '        ++pMatch;\n' +
+        '    }\n' +
+        '    return (size_t)(pIn - pStart);\n' +
         '#endif\n' +
         '    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
         'ZSTD_count',

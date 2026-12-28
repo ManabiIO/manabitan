@@ -60,6 +60,32 @@ describe('Wave 4O Zstd Pareto tuning and CCtx cache', () => {
         }
     });
 
+    test('keeps the matched prefix when the final partial word differs', () => {
+        const prefix = Uint8Array.from({length: 1024}, (_, i) => i % 251);
+        const cctx = createCCtx();
+        const dctx = createDCtx();
+        try {
+            // Vary the final mismatch through two complete 8-byte cycles.
+            // Dropping the preceding match makes the frame grow by over 30 bytes.
+            const lengths = [];
+            for (let end = 100; end < 116; ++end) {
+                const input = new Uint8Array(prefix.length * 2 + end + 4);
+                input.set(prefix);
+                input.set(prefix, prefix.length);
+                input.set(prefix.subarray(0, end), prefix.length * 2);
+                input.fill(0x21, input.length - 4);
+                const frame = compressUsingDict(cctx, input, new Uint8Array(0), 1);
+                const restored = decompressUsingDict(dctx, frame, null, {maxOutputSize: input.length});
+                expect(Buffer.from(restored).equals(input)).toBe(true);
+                lengths.push(frame.length);
+            }
+            expect(Math.max(...lengths) - Math.min(...lengths)).toBeLessThan(8);
+        } finally {
+            freeCCtx(cctx);
+            freeDCtx(dctx);
+        }
+    });
+
     test('retains matches beyond 1 MiB within a compact level 4 block', () => {
         // Repeat a hard-to-compress prefix beyond the default 1 MiB window.
         const prefix = new Uint8Array(64 * 1024);
