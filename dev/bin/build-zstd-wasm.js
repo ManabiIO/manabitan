@@ -557,11 +557,22 @@ function patchZstdSourceForWasmSimd(filePath) {
         'HUF_decodeStreamX2_dtLog',
     );
 
-    // Short matches dominate the fast compressor. Keep one 64-bit loop and
-    // finish the last zero to seven bytes here. The upstream first-word
-    // mismatch assumes pIn == pStart and would discard a matched prefix.
+    // Keep the common word comparison inline and share the remaining
+    // match logic across compressors. The first scalar mismatch upstream
+    // assumes pIn == pStart, which no longer holds after a matched word.
     replaceOnce(
         'MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n{\n    const BYTE* const pStart = pIn;\n    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
+        '#if defined(__wasm__)\n' +
+        'FORCE_NOINLINE size_t ZSTD_countRest(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n' +
+        '{\n' +
+        '    const BYTE* const pStart = pIn;\n' +
+        '    while (pIn < pInLimit && *pIn == *pMatch) {\n' +
+        '        ++pIn;\n' +
+        '        ++pMatch;\n' +
+        '    }\n' +
+        '    return (size_t)(pIn - pStart);\n' +
+        '}\n' +
+        '#endif\n' +
         'MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* const pInLimit)\n' +
         '{\n' +
         '    const BYTE* const pStart = pIn;\n' +
@@ -574,11 +585,7 @@ function patchZstdSourceForWasmSimd(filePath) {
         '        pIn += 8;\n' +
         '        pMatch += 8;\n' +
         '    }\n' +
-        '    while (pIn < pInLimit && *pIn == *pMatch) {\n' +
-        '        ++pIn;\n' +
-        '        ++pMatch;\n' +
-        '    }\n' +
-        '    return (size_t)(pIn - pStart);\n' +
+        '    return (size_t)(pIn - pStart) + ZSTD_countRest(pIn, pMatch, pInLimit);\n' +
         '#endif\n' +
         '    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
         'ZSTD_count',
