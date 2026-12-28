@@ -366,6 +366,38 @@ describe('final import source worker retirement', () => {
         expect(workers.every((worker) => worker.terminateCount === 0)).toBe(true);
     });
 
+    test.each([
+        {count: 48, media: false, groups: 12},
+        {count: 47, media: false, groups: 8},
+        {count: 48, media: true, groups: 8},
+    ])('groups $count small banks into $groups chunks with media=$media', async ({count, media, groups}) => {
+        const loads = new Uint8Array(count);
+        const loaders = Array.from({length: count}, (_, index) => async () => {
+            ++loads[index];
+            return {
+                filename: `term_bank_${index + 1}.json`,
+                bytes: new Uint8Array([0x5b, 0x5d]),
+                compressionMethod: /** @type {const} */ (0),
+                compressedSize: 2,
+                uncompressedSize: 2,
+                signature: 0,
+            };
+        });
+        /** @type {number[]} */
+        const received = [];
+        expect(await parseTermBankWithWasmColumnChunksParallelCompressedLazy(
+            loaders,
+            loaders.map(() => 768 * 1024),
+            3,
+            (_chunk, progress) => { received.push(progress.chunkIndex); },
+            {emitContentSlab: true, precompressTermContentBlocks: true, mediaHintFastScan: media},
+        )).toBe(true);
+        expect(workers).toHaveLength(4);
+        expect(jobs).toHaveLength(groups);
+        expect(received).toEqual(Array.from({length: groups}, (_, i) => i + 1));
+        expect(loads.every((n) => n === 1)).toBe(true);
+    });
+
     test('caps prestart lead groups to double-buffer depth until finishWithSink attaches', async () => {
         const count = 12;
         let activated = 0;

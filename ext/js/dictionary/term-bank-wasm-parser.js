@@ -5301,13 +5301,18 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
             if (totalBytes >= 96 * 1024 * 1024 && workerCount <= 4) {
                 precompressedTargetGroups = workerCount === 2 ? 10 : workerCount * 3;
             } else if (
-                workerCount === 2 &&
+                (workerCount === 2 || workerCount === MID_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT) &&
                 totalBytes < 96 * 1024 * 1024 &&
                 options.mediaHintFastScan !== true &&
-                sources.length >= 24 &&
+                sources.length >= workerCount * 12 &&
                 (totalBytes / sources.length) < 1.5 * 1024 * 1024
             ) {
-                precompressedTargetGroups = Math.max(8, Math.floor(sources.length / 3) & ~1);
+                // Small, dense banks can exceed the 16-bit row or key limit
+                // in two waves. A third wave on four workers reduces the
+                // extra segmentation work without adding a parser heap.
+                precompressedTargetGroups = workerCount === 2 ?
+                    Math.max(8, Math.floor(sources.length / 3) & ~1) :
+                    workerCount * 3;
             } else if (
                 workerCount === 2 &&
                 totalBytes < 96 * 1024 * 1024 &&
