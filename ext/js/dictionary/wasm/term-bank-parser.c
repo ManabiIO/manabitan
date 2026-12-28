@@ -226,9 +226,8 @@ static __attribute__((always_inline)) inline uint32_t crc32_tail_bytes(const uin
 }
 
 /* Four interleaved eight-byte lanes using scalar uint32 splits cover medium
- * spans (>= 64 B) cleanly in registers. For larger spans (>= 16 KiB) with
- * WASM SIMD128, 32 structure-of-arrays lanes advance via nibble swizzles
- * (0.5 table ops/byte, zero L1D table lookups) over tiled 16x16 transposes. */
+ * spans (>= 64 B) cleanly in registers. SIMD uses transposed nibble
+ * lookups for 1–32 KiB spans and contiguous vector folding above that. */
 static uint32_t crc32_braid4_table[8][256];
 static uint32_t crc32_braid4_initialized = 0u;
 
@@ -251,7 +250,6 @@ static v128_t crc32_simd_hi0, crc32_simd_hi1, crc32_simd_hi2, crc32_simd_hi3;
 static Crc32Shift crc32_shift_32;
 static Crc32Shift crc32_shift_64;
 static Crc32Shift crc32_shift_512;
-static Crc32Shift crc32_shift_1024;
 static v128_t crc32_simd_tile_a[64];
 static v128_t crc32_simd_tile_b[64];
 static uint32_t crc32_simd_initialized = 0u;
@@ -279,7 +277,6 @@ static void crc32_ensure_simd_tables(void) {
     crc32_prepare_shift(&crc32_shift_32, 32u);
     crc32_prepare_shift(&crc32_shift_64, 64u);
     crc32_prepare_shift(&crc32_shift_512, 512u);
-    crc32_prepare_shift(&crc32_shift_1024, 1024u);
     crc32_simd_initialized = 1u;
 }
 
@@ -397,36 +394,6 @@ static __attribute__((noinline)) void crc32_simd_step32(
     st[4] = b0; st[5] = b1; st[6] = b2; st[7] = b3;
 }
 
-static uint32_t crc32_simd_fold_long(
-    uint32_t crc, const uint8_t* chunk, uint32_t lane_len
-) {
-    const v128_t ff = wasm_i8x16_splat((int8_t)0xff);
-    v128_t st[8] = {ff, ff, ff, ff, ff, ff, ff, ff};
-    const uint8_t* pa = chunk;
-    const uint8_t* pb = chunk + 16u * lane_len;
-    for (uint32_t off = 0u; off < lane_len; off += 64u) {
-        crc32_simd_transpose16(pa + off, lane_len, 4u, crc32_simd_tile_a);
-        crc32_simd_transpose16(pb + off, lane_len, 4u, crc32_simd_tile_b);
-        crc32_simd_step32(st, crc32_simd_tile_a, crc32_simd_tile_b, 64u);
-    }
-    Crc32NibbleShift nib;
-    crc32_prepare_nibble_shift(&nib, lane_len, crc32_shift_factor(lane_len));
-    uint8_t out[8][16];
-    for (uint32_t i = 0u; i < 8u; ++i) { wasm_v128_store(out[i], st[i]); }
-    for (uint32_t g = 0u; g < 2u; ++g) {
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            const uint32_t lane_crc = ~(
-                (uint32_t)out[g * 4u][j] |
-                ((uint32_t)out[g * 4u + 1u][j] << 8u) |
-                ((uint32_t)out[g * 4u + 2u][j] << 16u) |
-                ((uint32_t)out[g * 4u + 3u][j] << 24u)
-            );
-            crc = crc32_nibble_shift(&nib, crc) ^ lane_crc;
-        }
-    }
-    return crc;
-}
-
 static uint32_t crc32_simd_fold_chunk(
     uint32_t crc, const uint8_t* chunk, uint32_t lane_len, const Crc32Shift* shift
 ) {
@@ -510,25 +477,60 @@ static void crc32_ensure_tables(void) {
     crc32_table_initialized = 1u;
 }
 
+#if defined(__wasm_simd128__)
+/* For the IEEE CRC polynomial P = 0x104c11db7,
+ * x^203 + x^186 + x^123 + x^85 + x^79 + 1 is divisible by P.
+ * Raising to the 128th power preserves this identity over GF(2), so we
+ * can eliminate one 16-byte vector by XORing it into the vectors 17,
+ * 80, 118, 124 and 203 positions ahead. Gather those contributions from
+ * the previous vectors instead of modifying the source. */
+static __attribute__((noinline)) uint32_t crc32_fold_vectors(
+    uint32_t crc, const uint8_t* data, uint32_t length
+) {
+    enum { history = 203, tile = 1024 };
+    /* Like the transpose tiles, scratch belongs to this synchronous parser
+     * instance. Keep it off the stack shared with the fused JSON parser. */
+    static v128_t work[history + tile];
+    __builtin_memset(work, 0, history * sizeof(v128_t));
+    /* The oldest vector contributes only to the first input word. */
+    work[0] = wasm_i32x4_make((int32_t)~crc, 0, 0, 0);
+    uint32_t count = length / 16u - history;
+    while (count != 0u) {
+        const uint32_t n = count < tile ? count : tile;
+        for (uint32_t i = 0; i < n; ++i) {
+            const v128_t a = wasm_v128_xor(work[i], work[i + 79]);
+            const v128_t b = wasm_v128_xor(work[i + 85], work[i + 123]);
+            const v128_t c = wasm_v128_xor(work[i + 186], wasm_v128_load(data + i * 16u));
+            work[i + history] = wasm_v128_xor(wasm_v128_xor(a, b), c);
+        }
+        data += n * 16u;
+        count -= n;
+        __builtin_memmove(work, work + n, history * sizeof(v128_t));
+    }
+    /* Finish with the last 203 input vectors. Only contributions from
+     * eliminated vectors apply here. The caller handles any partial vector. */
+    for (uint32_t i = 0; i < history; ++i) {
+        v128_t v = wasm_v128_xor(work[i], wasm_v128_load(data + i * 16u));
+        if (i < 124) { v = wasm_v128_xor(v, work[i + 79]); }
+        if (i < 118) { v = wasm_v128_xor(v, work[i + 85]); }
+        if (i < 80) { v = wasm_v128_xor(v, work[i + 123]); }
+        if (i < 17) { v = wasm_v128_xor(v, work[i + 186]); }
+        work[i] = v;
+    }
+    /* The incoming state was already folded into the first word. */
+    return crc32_update_braid4_u32(0xffffffffu, (const uint8_t*)work, history * 16u);
+}
+#endif
+
 static uint32_t crc32_update_bytes(uint32_t crc, const uint8_t* data, uint32_t length) {
     crc32_ensure_tables();
     uint32_t pos = 0u;
 #if defined(__wasm_simd128__)
-    if (length >= 1024u) {
+    if (length >= 32768u) {
+        crc = crc32_fold_vectors(crc, data, length);
+        pos = length & ~15u;
+    } else if (length >= 1024u) {
         crc32_ensure_simd_tables();
-        if (length >= 65536u) {
-            uint32_t lane_len = (length / 32u) & ~63u;
-            /* Avoid power-of-2 / 256B-aligned row strides that alias L1D sets. */
-            if (lane_len > 64u && (lane_len & 255u) == 0u) { lane_len -= 64u; }
-            if (lane_len >= 1024u) {
-                crc = crc32_simd_fold_long(crc, data, lane_len);
-                pos = lane_len * 32u;
-            }
-        }
-        while (length - pos >= 32768u) {
-            crc = crc32_simd_fold_chunk(crc, data + pos, 1024u, &crc32_shift_1024);
-            pos += 32768u;
-        }
         if (length - pos >= 16384u) {
             crc = crc32_simd_fold_chunk(crc, data + pos, 512u, &crc32_shift_512);
             pos += 16384u;
@@ -656,8 +658,8 @@ static int crc32_verify_batch_simd32(
 
 #if defined(TERM_BANK_CRC_TEST)
 __attribute__((visibility("default")))
-uint32_t term_bank_crc32_test(uint32_t data_ptr, uint32_t length) {
-    return crc32_bytes((const uint8_t*)(uintptr_t)data_ptr, length);
+uint32_t term_bank_crc32_test(uint32_t data_ptr, uint32_t length, uint32_t crc) {
+    return crc32_update_bytes(crc, (const uint8_t*)(uintptr_t)data_ptr, length);
 }
 #endif
 
