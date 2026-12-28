@@ -312,7 +312,11 @@ test('splits compact and balanced worker content into independently readable col
             const {blockBatches, blockBatchCounts, blockCompressedLengths, blockUncompressedLengths, blockStartIndexes, uniqueLengths} = precompressed
             expect(precompressed.columnarBlocks).toBe(true)
             expect(uniqueLengths).toHaveLength(rows.length)
-            expect(blockUncompressedLengths).toHaveLength(compactStorageTarget ? 3 : 2)
+            expect(blockUncompressedLengths).toHaveLength(compactStorageTarget ? 7 : 2)
+            if (compactStorageTarget) {
+                // Each row fits comfortably. Leave room for the per-block header and checkpoints.
+                expect(Math.max(...blockUncompressedLengths)).toBeLessThanOrEqual(256 * 1024 + 1024)
+            }
 
             const blocks = []
             for (const [batchIndex, batch] of blockBatches.entries()) {

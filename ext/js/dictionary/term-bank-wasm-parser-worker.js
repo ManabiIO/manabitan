@@ -51,10 +51,10 @@ const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 // Bound the bytes needed to decode one cold definition. Choose the Zstd
 // profile from the whole packed group so splitting it keeps the large-group
 // matcher and does not send its smaller blocks through level -3.
-const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 768 * 1024;
+const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 256 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
 const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
-const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 4;
+const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 1;
 // Keep the balanced profile's first read small and use fast Zstd L1 matching
 // (L-2 inflated Jitendex to 33.95 MB).
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
