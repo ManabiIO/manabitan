@@ -148,7 +148,9 @@ function isKnownImageExtensionFast(path) {
     return false;
 }
 const CRC_REUSE_MIN_SOURCE_BYTES = 4 * 1024 * 1024;
-const CRC_REUSE_MIN_COMPRESSION_RATIO = 10;
+// Contiguous SIMD verification is cheaper than combining short gaps and
+// glossary witnesses except on exceptionally repetitive source groups.
+const CRC_REUSE_MIN_COMPRESSION_RATIO = 64;
 const U32_NULL = 0xffffffff;
 const MAX_META_ROW_CAPACITY = Math.floor(0xffffffff / (META_U32_FIELDS * 4));
 const EMPTY_UINT8_ARRAY = new Uint8Array(0);

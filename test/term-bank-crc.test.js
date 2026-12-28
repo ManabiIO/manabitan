@@ -25,7 +25,7 @@ import {afterAll, beforeAll, describe, expect, test} from 'vitest'
 import {moveFixtureToTrash} from './util/move-fixture-to-trash.js'
 import {findCompiler} from './util/wasm-compiler.js'
 
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, inflate_and_join_term_banks: (...args: number[]) => number, term_bank_crc32_test: (input: number, length: number) => number, term_bank_crc32_combine_test: (first: number, second: number, length: number) => number}} Exports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, inflate_and_join_term_banks: (...args: number[]) => number, term_bank_crc32_test: (input: number, length: number, crc: number) => number, term_bank_crc32_combine_test: (first: number, second: number, length: number) => number}} Exports */
 /** @type {Exports} */
 let wasm
 /** @type {string | undefined} */
@@ -114,7 +114,7 @@ function randomBytes(length, seed) {
  */
 function candidateCrc(bytes, alignment = 0) {
     wasm.wasm_reset_heap()
-    return wasm.term_bank_crc32_test(writeBytes(bytes, alignment), bytes.length) >>> 0
+    return wasm.term_bank_crc32_test(writeBytes(bytes, alignment), bytes.length, 0) >>> 0
 }
 
 /**
@@ -204,6 +204,22 @@ describe('term bank CRC32', () => {
         }
     })
 
+    test('preserves seeded CRCs and input bytes across vector tails and scratch reuse', () => {
+        const tileBoundary = (203 + 2 * 1024) * 16
+        const bytes = randomBytes(tileBoundary + 4096, 0x51a73b92)
+        wasm.wasm_reset_heap()
+        const pointer = writeBytes(bytes, 7)
+        for (const boundary of [32768, tileBoundary, tileBoundary + 203 * 16]) {
+            for (let offset = -1; offset <= 16; ++offset) {
+                const length = boundary + offset
+                const seed = (0xedb88320 ^ length) >>> 0
+                expect(wasm.term_bank_crc32_test(pointer, length, seed) >>> 0)
+                    .toBe(crc32(bytes.subarray(0, length), seed))
+            }
+        }
+        expect(new Uint8Array(wasm.memory.buffer, pointer, bytes.length).every((v, i) => v === bytes[i])).toBe(true)
+    })
+
     /**
      * @param {Uint8Array} bytes
      */
@@ -238,7 +254,7 @@ describe('term bank CRC32', () => {
     test.each([
         {label: 'small', bytes: new TextEncoder().encode('["日本語","crc"]')},
         {
-            label: 'large braided',
+            label: 'large folded',
             bytes: (() => {
                 const bytes = new Uint8Array(262144).fill(0x20)
                 bytes[0] = 0x5b

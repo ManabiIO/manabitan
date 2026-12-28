@@ -340,7 +340,7 @@ describe('Wave 12D WASM hotpaths, native uniqueRowIndexes, and CRC ratio', () =>
         expect(fused.hashes).toEqual(fallback.hashes)
     })
 
-    test('activates deferred CRC reuse at compression ratio 10..31 and rejects corrupted CRC', async () => {
+    test('verifies moderately compressed sources before dispatch and rejects a bad CRC during inflation', async () => {
         // Construct >4 MiB uncompressed data that compresses cleanly to ~11x-20x (between 10 and 31).
         const filler = Array.from({length: 4000}, (_, i) => [
             `term_${i}_${(i * 2654435761 >>> 0).toString(16)}`,
@@ -378,15 +378,12 @@ describe('Wave 12D WASM hotpaths, native uniqueRowIndexes, and CRC ratio', () =>
             filename: 'term_bank_2.json',
         }
         const preloaded = await inflateCompressedTermBankSourcesWasm([goodSource, emptySource], BASE_OPTIONS, true)
-        expect(preloaded.crcSignaturesPtr).toBeGreaterThan(0)
+        expect(preloaded.crcSignaturesPtr).toBe(0)
         await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, () => {}, 65536, {...BASE_OPTIONS, preloadedSource: preloaded})
-        expect(preloaded.crcVerified).toBe(true)
 
         const badSource = {...goodSource, signature: (goodSource.signature ^ 1) >>> 0}
-        const badPreloaded = await inflateCompressedTermBankSourcesWasm([badSource, emptySource], BASE_OPTIONS, true)
-        expect(badPreloaded.crcSignaturesPtr).toBeGreaterThan(0)
         await expect(
-            parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, () => {}, 65536, {...BASE_OPTIONS, preloadedSource: badPreloaded}),
+            inflateCompressedTermBankSourcesWasm([badSource, emptySource], BASE_OPTIONS, true),
         ).rejects.toBeInstanceOf(DictionarySourceIntegrityError)
     })
 })
