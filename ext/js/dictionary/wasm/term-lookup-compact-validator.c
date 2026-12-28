@@ -848,6 +848,45 @@ int32_t restoreDeltaPlanes(
     return 1;
 }
 
+#ifdef __wasm_simd128__
+// End-around carry implements addition modulo 65535. Both 0 and 0xffff
+// represent zero, so a missing reading advances no subsequent key.
+static inline v128_t add_reading_deltas(v128_t a, v128_t b) {
+    const v128_t sum = wasm_i16x8_add(a, b);
+    return wasm_i16x8_sub(sum, wasm_u16x8_lt(sum, a));
+}
+#endif
+
+static inline void restore_reading_keys(uint16_t* read, uint32_t count) {
+    uint32_t i = 0u;
+    uint32_t prev = 0u;
+#ifdef __wasm_simd128__
+    const v128_t zero = wasm_i16x8_splat(0);
+    const v128_t missing = wasm_u16x8_splat(MISSING);
+    v128_t carry = zero;
+    for (; i + 8u <= count; i += 8u) {
+        const v128_t deltas = wasm_v128_load(read + i);
+        v128_t v = add_reading_deltas(deltas, wasm_i16x8_shuffle(zero, deltas, 0, 8, 9, 10, 11, 12, 13, 14));
+        v = add_reading_deltas(v, wasm_i16x8_shuffle(zero, v, 0, 1, 8, 9, 10, 11, 12, 13));
+        v = add_reading_deltas(v, wasm_i16x8_shuffle(zero, v, 0, 1, 2, 3, 8, 9, 10, 11));
+        v = add_reading_deltas(v, carry);
+        // Normalize zero before broadcasting the last key. Restore the
+        // sentinel only in the output, never in the running sum.
+        v = wasm_v128_andnot(v, wasm_i16x8_eq(v, missing));
+        carry = wasm_i16x8_shuffle(v, v, 7, 7, 7, 7, 7, 7, 7, 7);
+        wasm_v128_store(read + i, wasm_v128_or(v, wasm_i16x8_eq(deltas, missing)));
+    }
+    prev = wasm_u16x8_extract_lane(carry, 0);
+#endif
+    for (; i < count; ++i) {
+        const uint32_t v = read[i];
+        if (v == MISSING) { continue; }
+        prev += v;
+        if (prev >= MISSING) { prev -= MISSING; }
+        read[i] = (uint16_t)prev;
+    }
+}
+
 static inline int decode_base_column_deltas(
     uint8_t* const dst,
     const uint32_t dst_len,
@@ -864,16 +903,7 @@ static inline int decode_base_column_deltas(
     cur += row_count * 2u;
     if (!no_readings) {
         uint16_t* const read = (uint16_t*)(dst + cur);
-        uint16_t prev = 0u;
-        for (uint32_t i = 0u; i < row_count; ++i) {
-            const uint32_t v = read[i];
-            if (v != MISSING) {
-                uint32_t next = (uint32_t)prev + v;
-                if (next >= 65535u) { next -= 65535u; }
-                prev = (uint16_t)next;
-                read[i] = prev;
-            }
-        }
+        restore_reading_keys(read, row_count);
         cur += row_count * 2u;
     }
     if (!uniform_sequence) {

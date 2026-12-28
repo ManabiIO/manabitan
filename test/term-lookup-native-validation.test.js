@@ -928,6 +928,33 @@ test('validatePackedRecordFields validates MRF5_FLAG_INLINE_BLOCK_RUNS and rejec
     expect(validatePacked(nullStart, 4, 1)).toBeNull();
 });
 
+test('reading deltas wrap at 65535 and preserve missing rows across SIMD lanes and scalar tails', () => {
+    const decode = createNativeBaseColumnsDecoder(instance);
+    if (decode === null) { throw new Error('Missing native base decoder'); }
+    const missing = 0xffff;
+    const deltas = [
+        [missing, 65533, 2, missing, 65534, 65534, 1, missing],
+        [missing, missing, missing, missing, missing, missing, missing, missing],
+        [1, 0, missing, 32768, 32768, 65533, missing, 1],
+        [65534, 2, missing, 0],
+    ].flat();
+    for (let n = 1; n <= deltas.length; ++n) {
+        const input = new Uint16Array(n * 2);
+        input.set(deltas.slice(0, n), n);
+        const original = new Uint16Array(input);
+        const result = decode(new Uint8Array(input.buffer), input.byteLength, 0, n, false, true, true);
+        if (result === null) { throw new Error('Failed to decode reading column'); }
+        let previous = 0;
+        const expected = deltas.slice(0, n).map((delta) => {
+            if (delta === missing) { return missing; }
+            previous = (previous + delta) % missing;
+            return previous;
+        });
+        expect([...new Uint16Array(result.buffer, result.byteOffset + n * 2, n)]).toEqual(expected);
+        expect(input).toEqual(original);
+    }
+});
+
 test('queryBaseExact and decodeBaseColumns reject empty compressed columns, short sequence buffers, and unaligned delta tails', () => {
     const queryBaseExact = createNativeExactBaseQuerier(instance);
     const decodeBaseColumns = createNativeBaseColumnsDecoder(instance);
