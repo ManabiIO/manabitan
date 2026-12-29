@@ -53,15 +53,15 @@ const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 // matcher and does not send its smaller blocks through level -3.
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 256 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
-const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
+const COLUMNAR_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
-// Trade some compression ratio for faster writes and cold reads on large
-// glossary groups. Small and unclassified sources keep their own settings.
+// Large glossary groups can spend more time finding matches than parsing.
+// Let the initial write use a longer search stride. Background repacking
+// still decides independently whether it can save space.
+const COLUMNAR_LARGE_COMPACT_LEVEL = -32;
+const COLUMNAR_LARGE_BALANCED_LEVEL = -48;
 const COLUMNAR_FAST_GROUP_ZSTD_LEVEL = -2;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
-// Use fast L1 for small/non-compact groups (e.g. JMnedict) to cut Zstd CPU
-// ~25% and share the warm L1 CCtx.
-const COLUMNAR_SMALL_GROUP_ZSTD_LEVEL = 1;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
 // Keep per-worker Zstd WASM scratch bounded while allowing multi-block batching.
 const PRECOMPRESS_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
@@ -233,17 +233,15 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         /** @type {boolean} */ isColumnar,
     ) => {
         const blockCount = localBlockUncompressedLengths.length;
-        let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
-        if (useMediumColumnarGroup) {
-            defaultColumnarLevel = compressSource.byteLength >= COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES ?
-                COLUMNAR_FAST_GROUP_ZSTD_LEVEL :
-                COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
-        } else if (useBalancedColumnarGroup) {
-            defaultColumnarLevel = COLUMNAR_FAST_GROUP_ZSTD_LEVEL;
-        } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
-            defaultColumnarLevel = COLUMNAR_SMALL_GROUP_ZSTD_LEVEL;
+        const largeGroup = isColumnar && compressSource.byteLength >= COLUMNAR_LARGE_GROUP_MIN_BYTES;
+        let level = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
+        if (typeof compressionLevel === 'number') {
+            level = compressionLevel;
+        } else if (isColumnar && useMediumColumnarGroup) {
+            level = largeGroup ? COLUMNAR_LARGE_COMPACT_LEVEL : COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
+        } else if (isColumnar && useBalancedColumnarGroup) {
+            level = largeGroup ? COLUMNAR_LARGE_BALANCED_LEVEL : COLUMNAR_FAST_GROUP_ZSTD_LEVEL;
         }
-        const effectiveCompressionLevel = compressionLevel ?? (isColumnar ? defaultColumnarLevel : DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL);
         const tCompressStart = safePerformance.now();
         try {
             for (let wStart = 0; wStart < blockCount;) {
@@ -255,16 +253,24 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                 }
                 const spanStart = localSpanBlockStarts[wStart];
                 const spanEnd = localSpanBlockStarts[wEnd];
-                const prepared = prepareWrappedTermContentZstdSpansBatch(
-                    compressSource,
-                    localSpanOffsets.subarray(spanStart, spanEnd),
-                    localSpanLengths.subarray(spanStart, spanEnd),
-                    localBlockUncompressedLengths.subarray(wStart, wEnd),
-                    null,
-                    experiments,
-                    effectiveCompressionLevel,
-                );
-                const result = finishWrappedTermContentZstdSpansBatch(prepared);
+                const offsets = localSpanOffsets.subarray(spanStart, spanEnd);
+                const lengths = localSpanLengths.subarray(spanStart, spanEnd);
+                const blockLengths = localBlockUncompressedLengths.subarray(wStart, wEnd);
+                const compressWindow = (/** @type {number} */ windowLevel) => {
+                    const prepared = prepareWrappedTermContentZstdSpansBatch(compressSource, offsets, lengths, blockLengths, null, experiments, windowLevel);
+                    return finishWrappedTermContentZstdSpansBatch(prepared);
+                };
+                let result = compressWindow(level);
+                // Don't let incompressible data force the entire group back
+                // through the coordinator. Retry only this window and retain
+                // the denser matcher for subsequent windows of the same group.
+                if (
+                    largeGroup && typeof compressionLevel === 'undefined' &&
+                    level < COLUMNAR_FAST_GROUP_ZSTD_LEVEL && result.bytes.byteLength >= windowBytes
+                ) {
+                    level = COLUMNAR_FAST_GROUP_ZSTD_LEVEL;
+                    result = compressWindow(level);
+                }
                 const ownedBytes = (
                     result.bytes.buffer instanceof ArrayBuffer &&
                     result.bytes.byteOffset === 0 &&
