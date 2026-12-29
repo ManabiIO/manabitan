@@ -492,7 +492,8 @@ export default [
             }],
 
             '@stylistic/space-unary-ops': 'error',
-            '@stylistic/spaced-comment': ['error', 'always'],
+            // Preserve V8's //# allFunctionsCalledOnLoad directive on the import and lookup path.
+            '@stylistic/spaced-comment': ['error', 'always', {line: {markers: ['#']}}],
 
             '@stylistic/switch-colon-spacing': ['error', {
                 after: true,

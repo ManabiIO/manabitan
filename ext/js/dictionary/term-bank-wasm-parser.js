@@ -14,6 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+//# allFunctionsCalledOnLoad
 
 import {buildTermLookupFilter, buildTermLookupLeadByteMask} from './term-lookup-route.js';
 import {canUsePackedBlockReferences, compressPackedRecordFields} from './term-record-packed-fields.js';
