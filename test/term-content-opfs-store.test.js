@@ -2581,6 +2581,39 @@ describe('TermContentOpfsStore', () => {
         expect(Reflect.get(idleStore, '_pendingWriteBytes')).toBe(0);
     });
 
+    test.each([true, false])('detaching an idle store retires its prewarmed writer (ready: %s)', async (ready) => {
+        const worker = Object.assign(new EventTarget(), {terminate: vi.fn(), postMessage: vi.fn()});
+        const start = vi.fn(function createWorker() { return worker; });
+        vi.stubGlobal('Worker', start);
+        const file = {
+            kind: 'file',
+            name: 'manabitan-term-content.bin',
+            getFile: async () => new File([], 'manabitan-term-content.bin'),
+            createSyncAccessHandle: vi.fn(),
+        };
+        const root = {
+            getFileHandle: async () => file,
+            async *entries() { yield [file.name, file]; },
+        };
+        vi.stubGlobal('navigator', {storage: {getDirectory: async () => root}});
+        const store = new TermContentOpfsStore();
+        await store.prepare();
+        expect(start).not.toHaveBeenCalled();
+        store.prewarmImportIoWorker();
+        store.prewarmImportIoWorker();
+        expect(start).toHaveBeenCalledOnce();
+        const pending = store._ioWorkerClientPromise;
+        if (!ready) { store.detachCommittedRoot(); }
+        worker.dispatchEvent(new MessageEvent('message', {data: {type: 'ready'}}));
+        await pending;
+        if (ready) { store.detachCommittedRoot(); }
+        expect(store._ioWorkerClient).toBeNull();
+        expect(store._ioWorkerClientPromise).toBeNull();
+        expect(worker.terminate).toHaveBeenCalledOnce();
+        expect(worker.postMessage).not.toHaveBeenCalled();
+        expect(file.createSyncAccessHandle).not.toHaveBeenCalled();
+    });
+
     test('worker-backed first legacy sync writer keeps overlay chunks undetached, transfers blobs, and disposes on endImportSession', async () => {
         let storageBytes = new Uint8Array(0);
         let terminated = 0;

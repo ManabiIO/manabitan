@@ -327,7 +327,10 @@ export class TermContentOpfsStore {
         const hasSessionOrPendingState = this._importSessionActive || this._pendingWriteBytes > 0 || this._importReadOverlayBytes > 0;
         ++this._detachGeneration;
         this._closeDirectReadHandles();
-        if (!hasCommittedRoot && !hasOpenWriters && !hasSessionOrPendingState) { return; }
+        if (!hasCommittedRoot && !hasOpenWriters && !hasSessionOrPendingState) {
+            this._disposeImportIoWorker();
+            return;
+        }
         this._queuedWritePromise = null;
         this._writable = null;
         this._firstLegacySyncWriter = null;
@@ -645,15 +648,17 @@ export class TermContentOpfsStore {
             this._lastEndImportSessionMetrics = null;
             this._writeDrainMetrics = this._createEmptyWriteDrainMetrics();
             this._disposeImportIoWorker();
-            if (this._committedRoot === null && this._length === 0) {
-                this._prewarmImportIoWorker();
-            }
         });
     }
 
-    /** Starts the dedicated OPFS sync-writer worker ahead of a fresh import. */
-    _prewarmImportIoWorker() {
-        if (typeof Worker !== 'function' || !this._hasStorageDirectoryApi() || this._ioWorkerClientPromise !== null) {
+    /** Starts the worker without opening a file or reserving the writer. */
+    prewarmImportIoWorker() {
+        if (
+            this._ioWorkerClientPromise !== null || this._committedRoot !== null || this._length !== 0 ||
+            this._importSessionActive || this._firstLegacySyncWriter !== null || this._writable !== null ||
+            typeof this._fileHandle?.createSyncAccessHandle !== 'function' ||
+            typeof Worker !== 'function' || !this._hasStorageDirectoryApi()
+        ) {
             return;
         }
         const promise = createImportIndexWorkerClient().then((client) => {
@@ -670,8 +675,7 @@ export class TermContentOpfsStore {
 
     /** @returns {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>} */
     async _getImportIoWorkerClient() {
-        if (typeof Worker !== 'function') { return null; }
-        this._prewarmImportIoWorker();
+        this.prewarmImportIoWorker();
         const promise = this._ioWorkerClientPromise;
         if (promise === null) { return null; }
         const client = await promise;
@@ -682,14 +686,10 @@ export class TermContentOpfsStore {
     /** Disposes the dedicated OPFS sync-writer worker after all writers settle. */
     _disposeImportIoWorker() {
         const client = this._ioWorkerClient;
-        const promise = this._ioWorkerClientPromise;
         this._ioWorkerClient = null;
+        // The startup continuation disposes a late client on identity mismatch.
         this._ioWorkerClientPromise = null;
-        if (client !== null) {
-            client.dispose();
-        } else if (promise !== null) {
-            void promise.then((lateClient) => { lateClient?.dispose(); }).catch(() => {});
-        }
+        client?.dispose();
     }
 
     /**

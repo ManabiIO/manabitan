@@ -724,6 +724,11 @@ export class DictionaryDatabase {
 
                 this._confirmOnlineContentConnectionRecovery();
                 this._syncMetadataLookupCaches();
+                // Migration and recovery can reset the store, retiring any idle
+                // writer. Start it only once the final empty store is known.
+                if (!this._hasUnresolvedImportJournal() && !this.hasCommittedDictionaries()) {
+                    this._termContentStore.prewarmImportIoWorker();
+                }
 
                 // keep existing draw worker split behaviour.
                 const isWorker = self.constructor.name !== 'Window';
@@ -15340,7 +15345,10 @@ null :
         let currentSchemaVersion = installedSchemaVersion;
         let migrationCount = 0;
         while (currentSchemaVersion < CURRENT_DICTIONARY_SCHEMA_VERSION) {
-            const nextVersion = currentSchemaVersion + 1;
+            // Versions 1 and 3–10 all perform the same inventory-preserving
+            // reset. Version 2 was a no-op. Stop at 10 so later migrations
+            // still run individually, even on an unversioned database.
+            const nextVersion = Math.max(10, currentSchemaVersion + 1);
             const migrationStart = safePerformance.now();
             const migrationSummary = await this._runSchemaMigrationToVersion(nextVersion);
             db.exec(`PRAGMA user_version = ${nextVersion}`);
@@ -15366,24 +15374,6 @@ null :
      */
     async _runSchemaMigrationToVersion(version) {
         switch (version) {
-            case 1:
-                return await this._wipeDictionaryDataForSchemaMigration('wipe-unversioned-dictionary-data');
-            case 2:
-                return await this._migrateSchemaVersion2();
-            case 3:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-raw-v3');
-            case 4:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-raw-v4');
-            case 5:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-opfs-sahpool');
-            case 6:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-lazy-reverse-index');
-            case 7:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-lazy-sorted-indexes');
-            case 8:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-generation-bound-term-indexes');
-            case 9:
-                return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-xxh32-term-storage-integrity');
             case 10:
                 return await this._wipeDictionaryDataForSchemaMigration('reset-dictionary-data-for-authoritative-term-containers');
             default:
@@ -15392,7 +15382,7 @@ null :
     }
 
     /**
-     * Migration v1: reset all imported dictionary data when legacy installs had no schema version.
+     * Reset incompatible payloads while retaining the inventory for reimport.
      * @param {string} migration
      * @returns {Promise<Record<string, number|string|boolean|null>>}
      */
@@ -15503,17 +15493,6 @@ null :
             mediaBefore,
             sharedGlossaryArtifactsBefore,
             retainedDictionaryCount: retainedDictionaries.length,
-        };
-    }
-
-    /**
-     * Migration v2: reserved scaffold for future schema changes.
-     * @returns {Promise<Record<string, number|string|boolean|null>>}
-     */
-    async _migrateSchemaVersion2() {
-        await Promise.resolve();
-        return {
-            migration: 'schema-v2-noop',
         };
     }
 

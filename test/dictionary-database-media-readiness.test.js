@@ -36,7 +36,11 @@ test('dictionary readiness never fetches SVG/font resources or depends on render
     expect(renderer).not.toHaveBeenCalled();
 });
 
-test('concurrent prepare joins startup even after the connection exists', async () => {
+test.each([
+    {committed: false, recovering: false, starts: 1},
+    {committed: true, recovering: false, starts: 0},
+    {committed: false, recovering: true, starts: 0},
+])('concurrent prepare joins startup and prewarms only an empty store (committed: $committed, recovering: $recovering)', async ({committed, recovering, starts}) => {
     const database = new DictionaryDatabase();
     /** @type {PromiseWithResolvers<void>} */
     const gate = Promise.withResolvers();
@@ -53,6 +57,9 @@ test('concurrent prepare joins startup even after the connection exists', async 
     vi.spyOn(database, '_refreshTermRecordStorageNameMappings').mockImplementation(() => {});
     Reflect.set(database, '_cleanupIncompleteImports', vi.fn(async () => {}));
     Reflect.set(database, '_cleanupMissingTermRecordShards', vi.fn(async () => {}));
+    vi.spyOn(database, 'hasCommittedDictionaries').mockReturnValue(committed);
+    Reflect.set(database, '_importJournalRecoveryPending', recovering);
+    const prewarm = vi.spyOn(database._termContentStore, 'prewarmImportIoWorker');
     const first = database.prepare();
     await entered.promise;
     let joined = false;
@@ -60,10 +67,12 @@ test('concurrent prepare joins startup even after the connection exists', async 
     try {
         await Promise.resolve();
         expect(joined).toBe(false);
+        expect(prewarm).not.toHaveBeenCalled();
     } finally {
         gate.resolve();
         await Promise.all([first, second]);
     }
     expect(open).toHaveBeenCalledOnce();
+    expect(prewarm).toHaveBeenCalledTimes(starts);
     expect(joined).toBe(true);
 });
