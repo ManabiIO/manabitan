@@ -6050,6 +6050,29 @@ static int parse_and_encode_content_first_sc_glossary(
     uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
 );
 
+/* The last group overlaps a previous comparison when the length is
+ * not a multiple of 64. Never read outside either tail. */
+static inline __attribute__((always_inline)) int equal_variant_tail(
+    const uint8_t* a, const uint8_t* b, uint32_t size
+) {
+#if defined(__wasm_simd128__)
+    if (size >= 64u) {
+        const uint32_t last = size - 64u;
+        uint32_t off = last;
+        for (;;) {
+            const v128_t d0 = wasm_v128_xor(wasm_v128_load(a + off), wasm_v128_load(b + off));
+            const v128_t d1 = wasm_v128_xor(wasm_v128_load(a + off + 16u), wasm_v128_load(b + off + 16u));
+            const v128_t d2 = wasm_v128_xor(wasm_v128_load(a + off + 32u), wasm_v128_load(b + off + 32u));
+            const v128_t d3 = wasm_v128_xor(wasm_v128_load(a + off + 48u), wasm_v128_load(b + off + 48u));
+            if (wasm_v128_any_true(wasm_v128_or(wasm_v128_or(d0, d1), wasm_v128_or(d2, d3)))) { return 0; }
+            if (off == 0u) { return 1; }
+            off = off >= 64u ? off - 64u : 0u;
+        }
+    }
+#endif
+    return content_bytes_equal_between(a, 0u, b, 0u, size);
+}
+
 static int parse_format3_row(
     const uint8_t* src,
     uint32_t len,
@@ -6108,12 +6131,8 @@ static int parse_format3_row(
             const uint32_t start = prev->definition_tags_start;
             const uint32_t close = prev->term_tags_start + prev->term_tags_length;
             const uint32_t size = close - start + 1u;
-            // Test the final fields before scanning a potentially long shared
-            // glossary. The two comparisons together cover every tail byte.
-            const uint32_t after = prev->glossary_start + prev->glossary_length - start;
             if (src[close] == ']' && size <= len - i &&
-                content_bytes_equal_between(src, i + after, src, start + after, size - after) &&
-                content_bytes_equal_between(src, i, src, start, after)) {
+                equal_variant_tail(src + i, src + start, size)) {
                 const uint32_t delta = i - start;
                 meta->definition_tags_start = i;
                 meta->definition_tags_length = prev->definition_tags_length;
@@ -11722,32 +11741,36 @@ static void term_lookup_sort_packed_range(
 }
 
 /*
- * The initial packed keys are already in ascending ID order. Six stable
- * byte passes sort the 48-bit prefix and preserve the low 16-bit ID tie
+ * The initial packed keys are already in ascending ID order. Four stable
+ * 12-bit passes sort the 48-bit prefix and preserve the low 16-bit ID tie
  * break. Even pass count puts the result back in packed. Equal prefixes
  * still need the full string comparison in term_lookup_sort_packed_range.
  */
 static void term_lookup_sort_prefixes(uint64_t* packed, uint64_t* scratch, uint32_t key_count) {
-    uint32_t positions[6][256] = {{0}};
+    // The caller rejects key_count >= 0xffff, so all bucket counts and
+    // cumulative offsets fit in 16 bits. Keep the 32 KiB scratch off the
+    // stack. Each parser worker owns its instance and this sort cannot yield.
+    static uint16_t positions[4][4096];
+    __builtin_memset(positions, 0, sizeof(positions));
     for (uint32_t i = 0u; i < key_count; ++i) {
         const uint64_t v = packed[i];
-        for (uint32_t pass = 0u; pass < 6u; ++pass) {
-            ++positions[pass][(v >> (16u + 8u * pass)) & 255u];
+        for (uint32_t pass = 0u; pass < 4u; ++pass) {
+            ++positions[pass][(v >> (16u + 12u * pass)) & 4095u];
         }
     }
-    for (uint32_t pass = 0u; pass < 6u; ++pass) {
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
         uint32_t pos = 0u;
-        for (uint32_t b = 0u; b < 256u; ++b) {
+        for (uint32_t b = 0u; b < 4096u; ++b) {
             const uint32_t count = positions[pass][b];
             positions[pass][b] = pos;
             pos += count;
         }
         const uint64_t* src = (pass & 1u) ? scratch : packed;
         uint64_t* dst = (pass & 1u) ? packed : scratch;
-        const uint32_t shift = 16u + 8u * pass;
+        const uint32_t shift = 16u + 12u * pass;
         for (uint32_t i = 0u; i < key_count; ++i) {
             const uint64_t v = src[i];
-            dst[positions[pass][(v >> shift) & 255u]++] = v;
+            dst[positions[pass][(v >> shift) & 4095u]++] = v;
         }
     }
 }

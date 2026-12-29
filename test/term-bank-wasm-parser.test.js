@@ -47,6 +47,7 @@ import {
     planSortedFcPairedBucketJobs,
     rebuildPersistedTermLookupIndexFromBase,
     splitPersistedTermLookupIndex,
+    V9_FLAG_COMPACT_KANA_KEYS,
     V9_FLAG_DELTA_PLANES,
     V9_FLAG_DELTA_SEQUENCE_KEYS,
     V9_FLAG_OMIT_DERIVED,
@@ -5765,6 +5766,59 @@ describe('term bank wide sequence parity', () => {
             expect(() => parsePersistedTermLookupIndex(badFlags)).toThrow('Invalid persisted term lookup index dimensions');
             expect(() => rebuildPersistedTermLookupIndexFromBase(splitPersistedTermLookupIndex(badFlags).base))
                 .toThrow('Invalid persisted term lookup base dimensions');
+        }
+    });
+
+    maybeTest('keeps paired variant keys searchable across large uniform and mixed sequence runs', async () => {
+        const zstdWasmBytes = await readFile(path.resolve(__dirname, '../ext/lib/zstd.wasm'));
+        const zstdModule = await WebAssembly.compile(zstdWasmBytes);
+        await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(0)}, {prewarmWorkers: false});
+
+        const count = 10001;
+        const rows = Array.from({length: count}, (_, i) => {
+            const suffix = String((i * 997) % count).padStart(5, '0');
+            return [`共通表記かな${suffix}`, `きょうつうよみ${suffix}`, '', '', 0, ['d'], 42, ''];
+        });
+        for (const uniform of [true, false]) {
+            if (!uniform) { rows[count - 1][6] = 43; }
+            /** @type {{bytes: Uint8Array|null}} */
+            const captured = {bytes: null};
+            await parseTermBankWithWasmColumnChunks([rows.slice(0, 5000), rows.slice(5000)].map((bank) => textEncoder.encode(JSON.stringify(bank))), 3, (chunk) => {
+                const bytes = chunk.preparedLookupIndexes?.get(`0:${count}`)?.bytes;
+                if (bytes instanceof Uint8Array) { captured.bytes = Uint8Array.from(bytes); }
+            }, count, {
+                emitTermByteLists: false,
+                omitPreparedPlanStrings: true,
+                prepareLookupIndexes: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                singleChunk: true,
+                compressLookupKeys: (bytes, _dict, level) => compressTermContentZstd(bytes, null, level ?? 1),
+            });
+            const encoded = captured.bytes;
+            if (encoded === null) { throw new Error('Missing paired lookup index'); }
+            const {base} = splitPersistedTermLookupIndex(encoded);
+            const flags = new DataView(base.buffer, base.byteOffset).getUint32(24, true);
+            expect(flags & V9_FLAG_SORTED_FC_KEYS).toBe(V9_FLAG_SORTED_FC_KEYS);
+            expect(Boolean(flags & V9_FLAG_COMPACT_KANA_KEYS)).toBe(!uniform);
+            const full = parsePersistedTermLookupIndex(encoded);
+            const queries = [0, 5000, count - 1].map((i) => {
+                const bytes = textEncoder.encode(String(rows[i][1]));
+                return {bytes, hash: hashTermLookupKeyBytes(bytes)};
+            });
+            const exact = parseChecksummedPersistedTermLookupIndex(encoded, null, null, queries, {
+                compactMatchedRowsOnly: true,
+                expectedBaseHash: hashTermLookupKeyBytes(base),
+                baseChecksumFn: hashTermLookupKeyBytes,
+            });
+            for (const [q, i] of [0, 5000, count - 1].entries()) {
+                expect(findExactRows(exact, queries[q].bytes, 'reading', queries[q].hash)).toEqual([i]);
+                for (const index of [full, exact]) {
+                    expect(getPersistedTermKeyBytes(index, i, 'expression')).toEqual(textEncoder.encode(String(rows[i][0])));
+                    expect(getPersistedTermSequence(index, i)).toBe(rows[i][6]);
+                }
+            }
+            expect(findPrefixRows(full, textEncoder.encode('共通表記かな0000'), 'expression')).toHaveLength(10);
         }
     });
 

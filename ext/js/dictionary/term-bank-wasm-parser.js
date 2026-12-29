@@ -1890,8 +1890,13 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             let prepStringsLen = keyBytesLength;
             let prepLengthsPtr = plan.stringLengths.byteOffset;
             let prepOffsetsPtr = plan.stringOffsets.byteOffset;
+            // Large uniform runs of paired variants often share long prefixes.
+            // Front coding already removes those bytes. Avoid transcoding
+            // every spelling and expanding its paired key on the first hit.
+            const useRawVariants = isUniformSequence && keyCount >= 16384 && keyCount > rowCount && keyBytesLength >= keyCount * 12;
+            const compactKeys = useRawVariants ? void 0 : wasm.compact_kana_encode_string_plan;
             const useScratchCk = (
-                typeof wasm.compact_kana_encode_string_plan === 'function' &&
+                typeof compactKeys === 'function' &&
                 scratch.compactKanaStringsPtr !== 0 &&
                 scratch.compactKanaLengthsPtr !== 0 &&
                 scratch.compactKanaOffsetsPtr !== 0 &&
@@ -1900,7 +1905,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             );
             const savedHeapForCk = (
                 !useScratchCk &&
-                typeof wasm.compact_kana_encode_string_plan === 'function' &&
+                typeof compactKeys === 'function' &&
                 typeof wasm.wasm_get_heap_ptr === 'function' &&
                 typeof wasm.wasm_set_heap_ptr === 'function' &&
                 typeof wasm.wasm_alloc_no_grow === 'function'
@@ -1909,7 +1914,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 null;
             let prepStatus = 0;
             try {
-                if (typeof wasm.compact_kana_encode_string_plan === 'function') {
+                if (typeof compactKeys === 'function') {
                     let ckStrPtr = 0;
                     let ckLenPtr = 0;
                     let ckOffPtr = 0;
@@ -1923,7 +1928,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                         ckOffPtr = wasm.wasm_alloc_no_grow(keyCount * 4) >>> 0;
                     }
                     if (ckStrPtr !== 0 && ckLenPtr !== 0 && ckOffPtr !== 0) {
-                        const ckTotal = wasm.compact_kana_encode_string_plan(
+                        const ckTotal = compactKeys(
                             plan.stringsBuffer.byteOffset,
                             keyBytesLength,
                             plan.stringLengths.byteOffset,
@@ -2005,7 +2010,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     // Short, repetitive suffixes in uniform, prefix-heavy chunks
                     // compress more efficiently with level 2's fast matcher.
                     const sortedFcKeyZstdLevel = isUniformSequence ?
-                        (fcTotalBytes * 2 < keyBytesLength ? 2 : 1) :
+                        (!useRawVariants && fcTotalBytes * 2 < keyBytesLength ? 2 : 1) :
                         nonUniformKeyLevel;
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3.
