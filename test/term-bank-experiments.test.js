@@ -1333,13 +1333,15 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
                 for (const {bytes} of chunk.preparedLookupIndexes?.values() ?? []) {
                     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
                     const buckets = view.getUint32(48, true)
-                    expect(buckets).toBe(2)
-                    const boundary = view.getUint16(58, true)
+                    expect(buckets).toBe(12)
                     const {keyOffsets, keyBytes} = parseChecksummedPersistedTermLookupIndex(bytes)
                     const decoder = new TextDecoder()
-                    for (const id of [boundary - 1, boundary]) {
-                        const expected = id < rowCount ? rows[id][0] : rows[id - rowCount][1]
-                        expect(decoder.decode(keyBytes.subarray(keyOffsets[id], keyOffsets[id + 1]))).toBe(expected)
+                    for (let bucket = 1; bucket < buckets; ++bucket) {
+                        const boundary = view.getUint16(56 + bucket * 2, true)
+                        for (const id of [boundary - 1, boundary]) {
+                            const expected = id < rowCount ? rows[id][0] : rows[id - rowCount][1]
+                            expect(decoder.decode(keyBytes.subarray(keyOffsets[id], keyOffsets[id + 1]))).toBe(expected)
+                        }
                     }
                 }
             },
