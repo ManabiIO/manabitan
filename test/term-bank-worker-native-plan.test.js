@@ -300,15 +300,19 @@ test('splits compact and balanced worker content into independently readable col
         for (let i = 0; i < rows.length; ++i) {
             rows[i][5] = [{type: 'structured-content', content: `${i} ${text}`}]
         }
-        for (const compactStorageTarget of [false, true]) {
+        for (const {compactStorageTarget, balancedStorageTarget, level} of [
+            {compactStorageTarget: true, balancedStorageTarget: false, level: -32},
+            {compactStorageTarget: false, balancedStorageTarget: true, level: -48},
+            {compactStorageTarget: false, balancedStorageTarget: false, level: 1},
+        ]) {
             const options = {
                 precompressTermContentBlocks: true,
-                balancedStorageTarget: !compactStorageTarget,
+                balancedStorageTarget,
                 compactStorageTarget,
             }
             const {chunk} = await parseWorker(worker, rows, options, true)
             // Pick the matcher for the entire group, including the short last block.
-            const explicit = await parseWorker(worker, rows, {...options, termContentCompressionLevel: -2}, true)
+            const explicit = await parseWorker(worker, rows, {...options, termContentCompressionLevel: level}, true)
             expect(chunk.precompressedTermContent?.blockCompressedLengths).toEqual(
                 explicit.chunk.precompressedTermContent?.blockCompressedLengths,
             )
@@ -351,6 +355,38 @@ test('splits compact and balanced worker content into independently readable col
                 }
             }
         }
+    } finally { await worker.terminate() }
+})
+
+test('retries sparse matches in the worker without overriding an explicit compression level', async () => {
+    const [bytes, dictionary] = await Promise.all([
+        readFile(new URL('../ext/lib/zstd.wasm', import.meta.url)),
+        readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)),
+    ])
+    const worker = await createWorker(false, true, {module: await WebAssembly.compile(bytes), dictionary})
+    try {
+        // A short repeated suffix among mostly unrelated bytes. The long
+        // stride misses it and returns raw frames larger than the input.
+        const rows = makeRows(1514)
+        let seed = 42
+        for (const row of rows) {
+            let text = ''
+            for (let j = 0; j < 773; ++j) {
+                seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+                text += String.fromCharCode(35 + (seed >>> 24) % 55)
+            }
+            row[5] = [text + ' glossary']
+        }
+        const options = {precompressTermContentBlocks: true, compactStorageTarget: false, balancedStorageTarget: true}
+        const fast = await parseWorker(worker, rows, {...options, termContentCompressionLevel: -48}, true)
+        const dense = await parseWorker(worker, rows, {...options, termContentCompressionLevel: -2}, true)
+        const auto = await parseWorker(worker, rows, options, true)
+        expect(Boolean(fast.chunk.precompressedTermContent)).toBe(false)
+        expect(dense.chunk.precompressedTermContent?.columnarBlocks).toBe(true)
+        expect(auto.chunk.precompressedTermContent?.blockCompressedLengths).toEqual(dense.chunk.precompressedTermContent?.blockCompressedLengths)
+        expect(auto.chunk.precompressedTermContent?.blockBatches.map((block) => createHash('sha256').update(block).digest('hex'))).toEqual(
+            dense.chunk.precompressedTermContent?.blockBatches.map((block) => createHash('sha256').update(block).digest('hex')),
+        )
     } finally { await worker.terminate() }
 })
 
