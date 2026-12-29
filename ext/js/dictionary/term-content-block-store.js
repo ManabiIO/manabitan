@@ -15,6 +15,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+//# allFunctionsCalledOnLoad
 
 import {getLegacyTermContentZstdCodecId} from './term-content-zstd-codec.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';

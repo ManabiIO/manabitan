@@ -15,6 +15,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+//# allFunctionsCalledOnLoad
 
 import {safePerformance} from '../core/safe-performance.js';
 import {reportDiagnosticsLazy} from '../core/diagnostics-reporter.js';

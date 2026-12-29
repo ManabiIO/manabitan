@@ -14,6 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+//# allFunctionsCalledOnLoad
 
 import {hashTermKeyByteRange, hashTermKeyBytes} from './term-key-hash.js';
 import {getValidatedStringOffsets} from './term-record-preinterned-plan.js';

@@ -14,6 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+//# allFunctionsCalledOnLoad
 
 import {compressPackedRecordFields, restorePackedRecordFieldDeltas} from './term-record-packed-fields.js';
 import {MAX_CHECKPOINT_SHARD_NAME_LENGTH} from './dictionary-import-journal.js';
