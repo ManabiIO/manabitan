@@ -78,13 +78,14 @@ function assertMigrationHealth(/** @type {import('@sqlite.org/sqlite-wasm').Data
 }
 
 describe('dictionary schema upgrade inventory recovery', () => {
-    test('schema 5 to 10 retains metadata and source URL, quarantines old content, and removes its operation receipt', async () => {
+    test.each([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])('schema %i to 10 resets once, retains quarantined inventory and removes its operation receipt', async (version) => {
         const {database, connection, summary, contentReset, recordReset} = createDatabase();
+        connection.exec(`PRAGMA user_version = ${version}`);
         await database._runSchemaMigrations();
         expect(connection.selectValue('PRAGMA user_version')).toBe(10);
-        expect(contentReset).toHaveBeenCalledTimes(5);
+        expect(contentReset).toHaveBeenCalledOnce();
         expect(contentReset).toHaveBeenCalledWith({purgeImmutable: true});
-        expect(recordReset).toHaveBeenCalledTimes(5);
+        expect(recordReset).toHaveBeenCalledOnce();
         const {storageImportOperationId: _receipt, ...retainedSummary} = summary;
         expect(JSON.parse(String(connection.selectValue('SELECT summaryJson FROM dictionaries')))).toEqual(retainedSummary);
         expect(database.getPublishedDictionaryImport('old-operation')).toBeNull();
