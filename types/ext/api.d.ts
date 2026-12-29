@@ -159,6 +159,20 @@ type ApiSurface = {
         params: void;
         return: Settings.Options;
     };
+    optionsGetDictionaryVisibility: {
+        params: void;
+        return: {
+            profiles: Array<{
+                id: string;
+                options: {
+                    dictionaries: Array<{
+                        name: string;
+                        enabled: boolean;
+                    }>;
+                };
+            }>;
+        };
+    };
     termsFind: {
         params: {
             text: string;

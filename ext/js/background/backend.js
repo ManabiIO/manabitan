@@ -303,6 +303,7 @@ export class Backend {
             ['optionsGet',                   this._onApiOptionsGet.bind(this)],
             ['optionsGetProfile',            this._onApiOptionsGetProfile.bind(this)],
             ['optionsGetFull',               this._onApiOptionsGetFull.bind(this)],
+            ['optionsGetDictionaryVisibility', this._onApiOptionsGetDictionaryVisibility.bind(this)],
             ['kanjiFind',                    this._onApiKanjiFind.bind(this)],
             ['termsFind',                    this._onApiTermsFind.bind(this)],
             ['parseText',                    this._onApiParseText.bind(this)],
@@ -426,6 +427,8 @@ export class Backend {
         this._orphanedDictionaryImportOwners = new Set();
         /** @type {Set<string>} */
         this._dictionaryImportOwnerPublications = new Set();
+        /** @type {Map<string, import('dictionary-importer').Summary>} */
+        this._dictionaryImportPublishedSummaries = new Map();
         /** @type {Map<string, OwnedDictionaryImportOperation>} */
         this._ownedDictionaryImports = new Map();
         /** @type {Record<string, unknown>|null} */
@@ -930,7 +933,20 @@ export class Backend {
                 details?.type === 'error' && ['DictionaryImportTransportError', 'DictionaryWorkerTransportError', 'OffscreenControlTransportError'].includes(errorName)
             );
             if (terminal && !uncertain && operation && this._ownedDictionaryImports.get(operationId) === operation) {
-                const published = details?.type === 'complete' && isObjectNotArray(completion?.result) && (!outcome || outcome.status === 'published');
+                const publishedSummary = (details?.type === 'complete' && isObjectNotArray(completion?.result) && (!outcome || outcome.status === 'published')) ?
+                    /** @type {import('dictionary-importer').Summary} */ (completion.result) :
+                    null;
+                const published = publishedSummary !== null;
+                if (
+                    this._dictionaryImportModeActive &&
+                    publishedSummary !== null &&
+                    typeof publishedSummary.title === 'string' &&
+                    publishedSummary.title.length > 0 &&
+                    this._dictionaryImportOwners.has(operation.ownerId)
+                ) {
+                    this._dictionaryImportPublishedSummaries ??= new Map();
+                    this._dictionaryImportPublishedSummaries.set(publishedSummary.title, publishedSummary);
+                }
                 void this._completeOwnedDictionaryImport(operationId, operation, published).catch((error) => {
                     reportDiagnostics('dictionary-import-owner-completion-failed', {operationId, error: toError(error).message});
                 });
@@ -1558,6 +1574,19 @@ export class Backend {
         return this._getOptionsFull(false);
     }
 
+    /** @type {import('api').ApiHandler<'optionsGetDictionaryVisibility'>} */
+    _onApiOptionsGetDictionaryVisibility() {
+        const optionsFull = this._getOptionsFull(false);
+        return {
+            profiles: optionsFull.profiles.map(({id, options: {dictionaries}}) => ({
+                id,
+                options: {
+                    dictionaries: dictionaries.map(({name, enabled}) => ({name, enabled})),
+                },
+            })),
+        };
+    }
+
     /** @type {import('api').ApiHandler<'kanjiFind'>} */
     async _onApiKanjiFind({text, optionsContext}) {
         await this._awaitDictionaryMutationSettled();
@@ -2140,7 +2169,9 @@ export class Backend {
 
     /** @type {import('api').ApiHandler<'deleteDictionaryByTitle'>} */
     async _onApiDeleteDictionaryByTitle({dictionaryTitle, expectedGenerationId}) {
+        this._dictionaryImportPublishedSummaries?.clear();
         await this._runDictionaryMutation(async () => {
+            this._dictionaryImportPublishedSummaries?.clear();
             await this._ensureDictionaryDatabaseReady();
             await this._dictionaryDatabase.deleteDictionary(dictionaryTitle, 1000, () => {}, expectedGenerationId);
             await this._refreshDictionaryDatabaseAfterCommittedMutation('delete');
@@ -2151,7 +2182,9 @@ export class Backend {
      * @param {import('api').ApiParams<'replaceDictionaryTitle'>} params
      */
     async _onApiReplaceDictionaryTitle({fromDictionaryTitle, toDictionaryTitle, summary, replacedDictionaryTitle, expectedGenerationId}) {
+        this._dictionaryImportPublishedSummaries?.clear();
         await this._runDictionaryMutation(async () => {
+            this._dictionaryImportPublishedSummaries?.clear();
             await this._ensureDictionaryDatabaseReady();
             await this._dictionaryDatabase.replaceDictionaryTitle(
                 fromDictionaryTitle,
@@ -2558,12 +2591,14 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
 
     /** @type {import('api').ApiHandler<'purgeDatabase'>} */
     async _onApiPurgeDatabase() {
+        this._dictionaryImportPublishedSummaries?.clear();
         await this._runDictionaryMutation(async () => {
             // Explicit reset must remain available after a failed database
             // reopen. The database owner serializes and performs the purge once.
             // Only a worker-returned unknown outcome can be superseded here.
             // Downloads, live relays, and transport uncertainty may still own work.
             const terminalUnknownOperations = [...(this._ownedDictionaryImports ?? [])].filter(([, operation]) => operation.terminalOutcomeUnknown);
+            this._dictionaryImportPublishedSummaries?.clear();
             await this._dictionaryDatabase.purge();
             await this._retirePurgedOrphanedDictionaryImports(terminalUnknownOperations);
             await this._triggerDatabaseUpdated('dictionary', 'purge');
@@ -3029,6 +3064,20 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
             // This also prevents stale reconciliation snapshots from restoring
             // settings for a title deleted before this queued operation.
             return await this._modifySettingsQueued(targets, source, async () => {
+                const publishedSummaries = this._dictionaryImportPublishedSummaries;
+                if (
+                    this._dictionaryImportModeActive &&
+                    this._dictionaryDatabase instanceof DictionaryDatabaseProxy &&
+                    publishedSummaries instanceof Map &&
+                    publishedSummaries.size > 0 &&
+                    targets.every((target) => (
+                        (target.action === 'ensureDictionary' && isObjectNotArray(target.item) && typeof target.item.name === 'string' && publishedSummaries.has(target.item.name)) ||
+                        target.action === 'setDictionaryEnabled' ||
+                        (target.action === 'setDictionarySelector' && !target.requireDictionaryUninstalled && !target.replacementGuard && typeof target.value === 'string' && publishedSummaries.has(target.value))
+                    ))
+                ) {
+                    return [...publishedSummaries.values()];
+                }
                 if (!(this._dictionaryImportModeActive && this._dictionaryDatabase instanceof DictionaryDatabaseProxy)) {
                     await this._ensureDictionaryDatabaseReady();
                 }
@@ -6553,6 +6602,7 @@ null;
             }
 
             this._dictionaryImportModeActive = false;
+            this._dictionaryImportPublishedSummaries?.clear();
             const hadDeferredRefresh = this._deferredDictionaryRefreshDuringImport || this._pendingDatabaseUpdatedNotifications.length > 0;
             let notificationGeneration = 0;
             const queuedNotifications = this._pendingDatabaseUpdatedNotifications;
