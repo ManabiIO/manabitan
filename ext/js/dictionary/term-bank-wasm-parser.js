@@ -4061,6 +4061,34 @@ null :
     };
 }
 
+/**
+ * Make one bounded, dictionary-independent input for the empty-profile pool.
+ * A mix of plain and structured glossaries reaches the fused parser, paired
+ * lookup keys and columnar packer without reading any user archive.
+ * @returns {Promise<CompressedTermBankSource|null>}
+ */
+export async function createFirstImportWarmupSource() {
+    if (typeof CompressionStream !== 'function') { return null; }
+    const rows = Array.from({length: 1536}, (_, i) => {
+        const gloss = i % 3 === 0 ?
+            `"word ${i}"` :
+            (i % 3 === 1 ?
+            `{"content":{"tag":"span","content":"example ${i}"},"type":"structured-content"}` :
+            `{"type": "structured-content", "content": [{"tag": "span", "content": "example ${i}"}]}`);
+        return `["日本語の読み方${i}","にほんごのよみかた${i}","n","",42,[${gloss}],${i},""]`;
+    });
+    const bank = new Blob(['[', rows.join(','), ']']);
+    // Gzip supplies the CRC32 needed by the same checked raw DEFLATE path
+    // as a ZIP entry. Only accept the fixed header with no optional fields.
+    const stream = bank.stream().pipeThrough(new CompressionStream('gzip'));
+    const gzip = new Uint8Array(await new Response(stream).arrayBuffer());
+    if (gzip.length <= 18 || gzip[0] !== 31 || gzip[1] !== 139 || gzip[2] !== 8 || gzip[3] !== 0) { return null; }
+    const trailer = new DataView(gzip.buffer, gzip.length - 8);
+    if (trailer.getUint32(4, true) !== bank.size) { return null; }
+    const bytes = gzip.subarray(10, -8);
+    return {bytes, compressionMethod: 8, compressedSize: bytes.length, uncompressedSize: bank.size, signature: trailer.getUint32(0, true)};
+}
+
 class ParallelTermBankParserPool {
     constructor() {
         /** @type {Promise<{workers: Worker[]}>|null} */
@@ -4085,9 +4113,10 @@ class ParallelTermBankParserPool {
 
     /**
      * @param {import('dictionary-importer').ImportExperiments} [options]
+     * @param {boolean} [firstImport]
      * @returns {Promise<boolean>}
      */
-    async prewarm(options = {}) {
+    async prewarm(options = {}, firstImport = false) {
         // A sink callback may await prewarm. Waiting for that same run to drain
         // would deadlock after retirement invalidates its reusable worker set.
         if (this._activeRun?.retired === true) { return false; }
@@ -4101,7 +4130,21 @@ class ParallelTermBankParserPool {
             }
             if (disposalGeneration !== this._disposalGeneration) { return false; }
             if (this._activeRun !== null && this._workerCount !== workerCount) { return false; }
-            await this._getWorkers(workerCount, disposalGeneration);
+            const starting = this._workersPromise === null;
+            const {workers} = await this._getWorkers(workerCount, disposalGeneration);
+            if (firstImport && starting && this._activeRun === null && this._resolvedWorkers === workers) {
+                // Never hold worker readiness or a real import on compression.
+                // A lease, cancellation or replacement wins the race.
+                void createFirstImportWarmupSource().then((source) => {
+                    if (source === null || this._activeRun !== null || this._resolvedWorkers !== workers ||
+                    disposalGeneration !== this._disposalGeneration) { return; }
+                    // Workers share compiled WASM code. Bound redundant work on
+                    // machines with large pools and independent instance heaps.
+                    for (const worker of workers.slice(0, 3)) {
+                        worker.postMessage({type: 'warm-first-import', source});
+                    }
+                }).catch(() => {});
+            }
             return disposalGeneration === this._disposalGeneration;
         } catch (_) {
             if (disposalGeneration === this._disposalGeneration && this._activeRun === null) {
@@ -5018,11 +5061,12 @@ const parallelTermBankParserPool = /* #__PURE__ */ new ParallelTermBankParserPoo
  * Starts parser workers while source ZIP entries are still being inflated.
  * A failed prewarm is non-fatal; the caller can retain the in-worker parser.
  * @param {import('dictionary-importer').ImportExperiments} [options]
+ * @param {{firstImport?: boolean}} [context]
  * @returns {Promise<boolean>}
  */
-export async function prewarmParallelTermBankParser(options = {}) {
+export async function prewarmParallelTermBankParser(options = {}, context = {}) {
     if (!canUseParallelTermBankParser()) { return false; }
-    return await parallelTermBankParserPool.prewarm(options);
+    return await parallelTermBankParserPool.prewarm(options, context.firstImport);
 }
 
 /** Releases parser heaps after import so lookup workloads do not retain them. */

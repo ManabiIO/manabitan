@@ -877,6 +877,7 @@ describe('term-bank WASM parser', () => {
         const workerCount = getParallelTermBankParserWorkerCount();
         let constructionCount = 0;
         let terminateCount = 0;
+        let warmups = 0;
         /** @implements {WorkerMock} */
         class ReadyWorker {
             constructor() {
@@ -903,6 +904,7 @@ describe('term-bank WASM parser', () => {
 
             /** @param {{type: string, id?: number}} message */
             postMessage(/** @type {WorkerMessage} */ message) {
+                if (message.type === 'warm-first-import') { ++warmups; }
                 if (message.type !== 'initialize') { return; }
                 queueMicrotask(() => emitWorkerMessage(this.listeners, {type: 'ready'}));
             }
@@ -913,11 +915,12 @@ describe('term-bank WASM parser', () => {
         vi.stubGlobal('Worker', ReadyWorker);
         try {
             await expect(Promise.all([
-                prewarmParallelTermBankParser(),
-                prewarmParallelTermBankParser(),
+                prewarmParallelTermBankParser({}, {firstImport: true}),
+                prewarmParallelTermBankParser({}, {firstImport: true}),
                 prewarmParallelTermBankParser(),
             ])).resolves.toStrictEqual([true, true, true]);
             expect(constructionCount).toBe(workerCount);
+            await vi.waitFor(() => expect(warmups).toBe(Math.min(3, workerCount)));
             await disposeParallelTermBankParser();
             expect(terminateCount).toBe(workerCount);
         } finally {
