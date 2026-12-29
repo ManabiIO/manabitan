@@ -54,11 +54,10 @@ const COLUMNAR_MEDIUM_GROUP_MAX_BYTES = 6 * 1024 * 1024;
 const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 256 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
 const COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
-const COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL = 1;
-// Keep the balanced profile's first read small and use fast Zstd L1 matching
-// (L-2 inflated Jitendex to 33.95 MB).
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
-const COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL = 1;
+// Trade some compression ratio for faster writes and cold reads on large
+// glossary groups. Small and unclassified sources keep their own settings.
+const COLUMNAR_FAST_GROUP_ZSTD_LEVEL = -2;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 // Use fast L1 for small/non-compact groups (e.g. JMnedict) to cut Zstd CPU
 // ~25% and share the warm L1 CCtx.
@@ -237,10 +236,10 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         let defaultColumnarLevel = DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
         if (useMediumColumnarGroup) {
             defaultColumnarLevel = compressSource.byteLength >= COLUMNAR_MEDIUM_LARGE_GROUP_MIN_BYTES ?
-                COLUMNAR_MEDIUM_LARGE_GROUP_ZSTD_LEVEL :
+                COLUMNAR_FAST_GROUP_ZSTD_LEVEL :
                 COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
         } else if (useBalancedColumnarGroup) {
-            defaultColumnarLevel = COLUMNAR_BALANCED_GROUP_ZSTD_LEVEL;
+            defaultColumnarLevel = COLUMNAR_FAST_GROUP_ZSTD_LEVEL;
         } else if (compressSource.byteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES) {
             defaultColumnarLevel = COLUMNAR_SMALL_GROUP_ZSTD_LEVEL;
         }
