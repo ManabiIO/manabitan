@@ -469,6 +469,26 @@ describe('span boundaries and validated glossary witnesses', () => {
         await expect(parse([banks[0], broken], {}, true, true, 3, true)).rejects.toThrow()
     })
 
+    test('checks every byte across overlapping variant tail vectors', async () => {
+        /** @type {unknown[][]} */
+        const rows = []
+        for (const size of [191, 192, 193, 255, 256, 257]) {
+            const text = 'x'.repeat(size)
+            for (const offset of [0, 1, 63, 64, size - 65, size - 64, size - 1]) {
+                const changed = `${text.slice(0, offset)}y${text.slice(offset + 1)}`
+                for (const value of [text, text, changed]) {
+                    rows.push([String(rows.length), '', 'n', '', 0, [value], 9, 'tag'])
+                }
+            }
+        }
+        const banks = [JSON.stringify(rows.slice(0, 1)), JSON.stringify(rows.slice(1))]
+        const plain = await parse(banks, {experimentalValidatedGlossaryReuse: false}, true, true, 3, true)
+        const fused = await parse(banks, {}, true, true, 3, true)
+        expect(fused.profile.fusedParseFallbacks).toBe(0)
+        expect(fused.profile.validatedGlossaryReuseCount).toBeGreaterThanOrEqual(rows.length / 3)
+        expect(fused.rows).toEqual(plain.rows)
+    })
+
     test('active glossary reuse does not collapse rule or tag differences', async () => {
         const glossary = [{type: 'structured-content', content: [{tag: 'span', content: 'shared'}]}]
         const prelude = Array.from({length: 6}, (_, i) => row(`same-${i}`, glossary))
