@@ -79,6 +79,7 @@ const DIRECT_BLOB_EXTRA_SLACK_BYTES = 256;
 /** @typedef {{compressionMethod: unknown, compressedSize: unknown, uncompressedSize: unknown, signature: unknown, filename?: unknown}} CompressedSourceMetadata */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {{type: 'initialize', module: unknown, zstdModule?: unknown, zstdDictionary?: unknown}} InitializeRequest */
+/** @typedef {{type: 'warm-first-import', source: CompressedTermBankSource}} WarmupRequest */
 /** @typedef {{type: 'begin-run', runId: unknown, archive: unknown}} BeginRunRequest */
 /** @typedef {{type: 'end-run', runId: unknown}} EndRunRequest */
 /** @typedef {{type: 'parse', id: unknown, directRunId?: unknown, directEntries?: unknown, sourceBuffers?: unknown, sourceMetadata?: unknown, zstdModule?: unknown, zstdDictionary?: unknown, sourceSentEpochMs?: unknown, version: unknown, chunkSize?: unknown, options?: unknown}} ParseRequest */
@@ -707,12 +708,17 @@ async function readDirectTermBankEntries(archive, rawEntries) {
 
 /** @param {MessageEvent<unknown>} event */
 function onMessage(event) {
-    const data = /** @type {InitializeRequest|BeginRunRequest|EndRunRequest|ParseRequest|null} */ (
+    const data = /** @type {InitializeRequest|WarmupRequest|BeginRunRequest|EndRunRequest|ParseRequest|null} */ (
         typeof event.data === 'object' ? event.data : null
     );
     switch (data?.type) {
         case 'initialize':
             void initialize(data);
+            break;
+        case 'warm-first-import':
+            // Share the real parser queue so no warmup view can outlive a
+            // heap reset. Never emit a result or error for idle work.
+            parseQueue = parseQueue.then(() => warmFirstImport(data.source)).catch(() => {});
             break;
         case 'begin-run':
             if (typeof data.runId === 'number' && Number.isSafeInteger(data.runId) && data.runId > 0 && data.archive instanceof Blob) {
@@ -741,6 +747,38 @@ function onMessage(event) {
         }
         default:
             break;
+    }
+}
+
+/**
+ * Exercise the full compressed import path once while the pool is idle.
+ * The four-row initialization below only touches the simple parser.
+ * @param {CompressedTermBankSource} source
+ */
+async function warmFirstImport(source) {
+    const preloadedSource = await inflateCompressedTermBankSourcesWasm([source]);
+    try {
+        await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
+            if (zstdReady) {
+                tryPrecompressChunkTermContent(chunk, DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES, {}, preloadedSource.wasm);
+            }
+        }, void 0, {
+            preloadedSource,
+            singleChunk: true,
+            experimentalFusedSingleBank: true,
+            validateGlossaryTypes: true,
+            emitTermByteLists: false,
+            emitContentSlab: true,
+            emitTokenBinaryContent: true,
+            precompressTermContentBlocks: true,
+            compactContentMetadata: true,
+            prepareLookupIndexes: true,
+            prepareLookupRoute: true,
+            omitPreparedPlanStrings: true,
+            ...(zstdReady ? {compressLookupKeys: compressTermContentZstd, compressLookupKeyBatch: compressTermContentZstdSpansBatch} : {}),
+        });
+    } finally {
+        consumeLastTermBankWasmParseProfile();
     }
 }
 

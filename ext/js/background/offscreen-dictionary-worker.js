@@ -126,7 +126,7 @@ export class OffscreenDictionaryWorkerHandler {
             if (this._dictionaryDatabase.hasCommittedDictionaries?.() === false) {
                 // Match DictionaryDatabase's eager first-import worker prewarm
                 // on empty profiles so the initial import starts immediately.
-                void prewarmParallelTermBankParser();
+                void prewarmParallelTermBankParser({}, {firstImport: true});
                 void loadNativeLookupChecks();
                 void this._dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
             }

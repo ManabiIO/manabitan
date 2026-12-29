@@ -22,13 +22,14 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 import {Worker} from 'node:worker_threads'
-import {crc32, deflateRawSync} from 'node:zlib'
-import {afterAll, beforeAll, describe, expect, test} from 'vitest'
+import {crc32, deflateRawSync, inflateRawSync} from 'node:zlib'
+import {afterAll, beforeAll, describe, expect, test, vi} from 'vitest'
 import {bundleTermBankParserWorker} from '../dev/bundle-term-bank-parser-worker.js'
 import {decodeRawTermContentTokenBinary} from '../ext/js/dictionary/raw-term-content.js'
 import {
     copyWasmBackedColumnChunk,
     copyWasmBackedColumnChunkForWorker,
+    createFirstImportWarmupSource,
     parseTermBankWithWasmColumnChunks,
     setTermBankWasmModule,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
@@ -285,6 +286,42 @@ function expectWholeOwnedPlan(chunk) {
     }
     return prepared.bytes
 }
+
+test('skips the optional first-import source without stream compression', async () => {
+    vi.stubGlobal('CompressionStream', void 0)
+    try {
+        await expect(createFirstImportWarmupSource()).resolves.toBeNull()
+    } finally {
+        vi.unstubAllGlobals()
+    }
+})
+
+test('first-import preparation uses checked DEFLATE and cannot publish or poison the next worker result', async () => {
+    const source = await createFirstImportWarmupSource()
+    if (!source) { throw new Error('Expected a warmup bank') }
+    const raw = inflateRawSync(source.bytes)
+    expect(source.compressionMethod).toBe(8)
+    expect(source.compressedSize).toBe(source.bytes.length)
+    expect(source.uncompressedSize).toBe(raw.length)
+    expect(source.signature).toBe(crc32(raw))
+    expect(raw.length).toBeLessThan(512 * 1024)
+
+    const worker = await createWorker(false, true, {
+        module: await WebAssembly.compile(await readFile(new URL('../ext/lib/zstd.wasm', import.meta.url))),
+        dictionary: await readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)),
+    })
+    try {
+        const rows = makeRows(51)
+        for (const signature of [source.signature, (source.signature ^ 1) >>> 0]) {
+            worker.postMessage({type: 'warm-first-import', source: {...source, signature}})
+            const {chunk} = await parseWorker(worker, rows, {precompressTermContentBlocks: true}, true)
+            expectRows(chunk, rows)
+            expectPreparedParity(chunk)
+        }
+    } finally {
+        await worker.terminate()
+    }
+})
 
 test('splits compact and balanced worker content into independently readable columnar blocks', async () => {
     const [zstdBytes, dictionary] = await Promise.all([
