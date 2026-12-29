@@ -6819,11 +6819,13 @@ EMPTY_BYTES;
                     }
                     let phase2Bytes = 0;
                     for (const job of phase2Candidates) { phase2Bytes += job.content.byteLength; }
+                    let sortedFcBucketBytes = 0;
+                    for (const job of sortedFcBucketJobs) { sortedFcBucketBytes += job.content.byteLength; }
                     const coalesceIntoOneWave = (
                         sortedFcChunks.length > 0 &&
-                        sortedFcChunks.length <= 6 &&
-                        sortedFcBucketJobs.length <= 12 &&
-                        phase2Bytes <= 2 * 1024 * 1024
+                        phase2Bytes <= 128 * 1024 &&
+                        sortedFcChunks.length <= 4 &&
+                        sortedFcBucketJobs.length <= 12
                     );
                     /** @type {Set<number>} */
                     const skippedFalsePositiveChunks = new Set();
@@ -6853,7 +6855,7 @@ EMPTY_BYTES;
                     } else {
                         // Phase 1: Decode tiny SORTED_FC key buckets first so Bloom
                         // false-positive retained chunks skip baseColumns and MRF6 Zstd.
-                        if (sortedFcBucketJobs.length >= 2) {
+                        if (sortedFcBucketJobs.length >= 2 && sortedFcBucketBytes >= 64 * 1024) {
                             const bucketSettled = await zstdTermContent.decompressTermContentZstdBatchParallel(sortedFcBucketJobs);
                             if (!isCurrent()) { return null; }
                             for (let j = 0; j < sortedFcBucketJobs.length; ++j) {
@@ -6862,13 +6864,14 @@ EMPTY_BYTES;
                                     recordPredecoded(sortedFcBucketJobs[j], res.value);
                                 }
                             }
-                        } else if (sortedFcBucketJobs.length === 1) {
-                            const singleJob = sortedFcBucketJobs[0];
-                            try {
-                                const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
-                                recordPredecoded(singleJob, decoded);
-                            } catch {
-                                // Fall back to standard path for this bucket.
+                        } else if (sortedFcBucketJobs.length > 0) {
+                            for (const singleJob of sortedFcBucketJobs) {
+                                try {
+                                    const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
+                                    recordPredecoded(singleJob, decoded);
+                                } catch {
+                                    // Fall back to standard path for this bucket.
+                                }
                             }
                         }
                         /** @type {Set<number>} */
@@ -6897,13 +6900,22 @@ EMPTY_BYTES;
                             phase2Jobs.push(job);
                             phase2CompressedBytes += job.content.byteLength;
                         }
-                        if (phase2Jobs.length >= 2 && phase2CompressedBytes >= 128 * 1024) {
+                        if (phase2Jobs.length >= 2 && phase2CompressedBytes >= 48 * 1024) {
                             const settled = await zstdTermContent.decompressTermContentZstdBatchParallel(phase2Jobs);
                             if (!isCurrent()) { return null; }
                             for (let j = 0; j < phase2Jobs.length; ++j) {
                                 const res = settled[j];
                                 if (res.status === 'fulfilled') {
                                     recordPredecoded(phase2Jobs[j], res.value);
+                                }
+                            }
+                        } else if (phase2Jobs.length > 0) {
+                            for (const singleJob of phase2Jobs) {
+                                try {
+                                    const decoded = decompressTermContentZstd(singleJob.content, null, {maxOutputSize: singleJob.maxOutputSize});
+                                    recordPredecoded(singleJob, decoded);
+                                } catch {
+                                    // Fall back to standard path for this job.
                                 }
                             }
                         }

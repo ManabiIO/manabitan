@@ -87,6 +87,7 @@ const MDX_UPLOAD_PROGRESS_RATIO = 0.45;
  * @property {import('settings-controller').ProfilesDictionarySettings} profilesDictionarySettings
  * @property {Array<{phase: string, elapsedMs: number, startEpochMs?: number, endEpochMs?: number, details?: Record<string, string|number|boolean|null>}>} localPhaseTimings
  * @property {boolean} workerResultAlreadyRecorded
+ * @property {{optionsRevision: number, localModifyRevision: number, profileIndexChangeGeneration: number, profileId: string|null, promise: Promise<import('settings').Options|null>}|null} [prefetchedOptionsState]
  */
 
 /**
@@ -3395,6 +3396,7 @@ export class DictionaryImportController {
                 profilesDictionarySettings,
                 localPhaseTimings,
                 workerResultAlreadyRecorded: true,
+                prefetchedOptionsState,
             });
             localPhaseTimings.push({
                 phase: 'page-side-finalization-queued',
@@ -3729,7 +3731,7 @@ export class DictionaryImportController {
             // A write dispatched before this snapshot may still be pending.
             // Same-tab completion does not send us an options update.
             this._settingsController?.hasPendingSettingsWrites === true ||
-            deferredFinalizations !== null ||
+            (deferredFinalizations !== null && deferredFinalizations.length > 0) ||
             Boolean(importDetails?.replacementDictionaryTitle) ||
             typeof this._settingsController?.getOptionsFull !== 'function'
         ) {
