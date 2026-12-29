@@ -29,6 +29,7 @@ import {
     setTermBankWasmModule,
     TermBankWasmResourceError,
     withColumnarContentBlocksNative,
+    wrapColumnarContentBlocksRawZstdMbc2Native,
 } from './term-bank-wasm-parser.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
@@ -139,9 +140,10 @@ function ensureZstdInitialized(zstdModule, zstdDictionary, allowFetchFallback) {
  * @param {number} [compressionLevel]
  * @param {boolean} [compactStorageTarget=true]
  * @param {boolean} [balancedStorageTarget=false]
+ * @param {boolean} [rawColumnarInitialWrite=false]
  * @returns {import('./zstd-term-content.js').PrecompressedTermContentBlocks|null}
  */
-function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false) {
+function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false, rawColumnarInitialWrite = false) {
     if (
         chunk.contentRowStart !== 0 ||
         chunk.rowCount <= 0 ||
@@ -206,6 +208,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
     let packMs = 0;
     let compressMs = 0;
     let columnarBlocks = false;
+    let rawZstdInitialWrite = false;
     /** @type {Uint32Array|null} */
     let uniqueLengths = null;
     /** @type {Uint32Array|null} */
@@ -335,6 +338,25 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             uncompressedBytes = columnarPacked.packedBuffer.byteLength;
             packMs = Math.max(0, safePerformance.now() - tPackStart);
             columnarBlocks = true;
+            if (rawColumnarInitialWrite && typeof compressionLevel === 'undefined') {
+                const tWrapStart = safePerformance.now();
+                const wrapped = wrapColumnarContentBlocksRawZstdMbc2Native(
+                    wasm,
+                    columnarPacked.packedBuffer,
+                    spanOffsets,
+                    blockUncompressedLengths,
+                );
+                if (wrapped !== null) {
+                    blockBatches.push(wrapped.bytes);
+                    blockBatchCountsList.push(bc);
+                    blockCompressedLengths = wrapped.blockCompressedLengths;
+                    compressedBytes = wrapped.bytes.byteLength;
+                    envelopeMs = Math.max(0, safePerformance.now() - tWrapStart);
+                    compressMs = 0;
+                    rawZstdInitialWrite = true;
+                    return true;
+                }
+            }
             return compressFromSource(
                 columnarPacked.packedBuffer,
                 spanOffsets,
@@ -539,6 +561,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
         compressMs,
         envelopeMs,
         ...(columnarBlocks ? {columnarBlocks: true} : {}),
+        ...(rawZstdInitialWrite ? {rawZstdInitialWrite: true} : {}),
         ...(recordFields !== null ? {recordFields} : {}),
         ...(recordFieldsBySegment !== null ? {recordFieldsBySegment} : {}),
     };
@@ -961,6 +984,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                         options.termContentCompressionLevel,
                         options.compactStorageTarget !== false,
                         options.balancedStorageTarget === true,
+                        options.rawColumnarInitialWrite === true,
                     ) :
                     null;
                 const deduplicateProjectedMedia = options.deduplicateProjectedMedia === true;

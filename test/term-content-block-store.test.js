@@ -1782,6 +1782,52 @@ describe('precompressed term content blocks', () => {
         }, true)).rejects.toThrow('length mismatch');
     });
 
+    test('accepts columnar rawZstdInitialWrite blocks even when larger than uncompressed input', async () => {
+        const contentStore = new TermContentOpfsStore();
+        const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: 0.5});
+        const mbc5Header = new Uint8Array(24 + 8);
+        mbc5Header.set([0x4d, 0x42, 0x43, 0x35], 0);
+        const frame = new Uint8Array(9 + 3 + mbc5Header.byteLength);
+        new DataView(frame.buffer).setUint32(0, 0xfd2fb528, true);
+        frame[4] = 0xa0;
+        new DataView(frame.buffer).setUint32(5, mbc5Header.byteLength, true);
+        const bhdr = 1 | (mbc5Header.byteLength << 3);
+        frame[9] = bhdr & 0xff;
+        frame[10] = (bhdr >>> 8) & 0xff;
+        frame[11] = (bhdr >>> 16) & 0xff;
+        frame.set(mbc5Header, 12);
+        const wrapped = wrapCompressedTermContentBlock(frame);
+        expect(wrapped.byteLength).toBeGreaterThan(mbc5Header.byteLength);
+
+        const baseDescriptor = {
+            compressionDictName: null,
+            blockBatches: [wrapped],
+            blockBatchCounts: new Uint32Array([1]),
+            blockCompressedLengths: new Uint32Array([wrapped.byteLength]),
+            blockUncompressedLengths: new Uint32Array([mbc5Header.byteLength]),
+            blockStartIndexes: new Uint32Array([0, 1]),
+            uniqueLengths: new Uint32Array([1]),
+            uncompressedBytes: mbc5Header.byteLength,
+            compressedBytes: wrapped.byteLength,
+            packMs: 0,
+            compressMs: 0,
+            envelopeMs: 0,
+            columnarBlocks: true,
+        };
+        await expect(blockStore.tryAppendPrecompressedBlocks(baseDescriptor, false)).resolves.toBeNull();
+        const accepted = await blockStore.tryAppendPrecompressedBlocks({...baseDescriptor, rawZstdInitialWrite: true}, false);
+        expect(accepted).not.toBeNull();
+        expect(accepted?.contentDictName).toBe('raw-block-v5');
+
+        const corrupt = new Uint8Array(wrapped);
+        corrupt[0] ^= 0xff;
+        await expect(blockStore.tryAppendPrecompressedBlocks({
+            ...baseDescriptor,
+            rawZstdInitialWrite: true,
+            blockBatches: [corrupt],
+        }, false)).rejects.toThrow('invalid envelope magic');
+    });
+
     test('aliases distant raw-block-v4 offsets into a single 32-bit delta window and preserves raw-block-v3 reads', async () => {
         const contentStore = new TermContentOpfsStore();
         const blockStore = new TermContentBlockStore(contentStore, {minInputBytes: 0, minSavingsRatio: -10});
