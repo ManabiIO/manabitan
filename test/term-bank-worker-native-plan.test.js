@@ -301,11 +301,17 @@ test('splits compact and balanced worker content into independently readable col
             rows[i][5] = [{type: 'structured-content', content: `${i} ${text}`}]
         }
         for (const compactStorageTarget of [false, true]) {
-            const {chunk} = await parseWorker(worker, rows, {
+            const options = {
                 precompressTermContentBlocks: true,
                 balancedStorageTarget: !compactStorageTarget,
                 compactStorageTarget,
-            }, true)
+            }
+            const {chunk} = await parseWorker(worker, rows, options, true)
+            // Pick the matcher for the entire group, including the short last block.
+            const explicit = await parseWorker(worker, rows, {...options, termContentCompressionLevel: -2}, true)
+            expect(chunk.precompressedTermContent?.blockCompressedLengths).toEqual(
+                explicit.chunk.precompressedTermContent?.blockCompressedLengths,
+            )
             const precompressed = chunk.precompressedTermContent
             const rowUniqueIndexes = chunk.contentUniqueIndexList
             if (!precompressed || rowUniqueIndexes === null) { throw new Error('Expected worker-precompressed content') }
