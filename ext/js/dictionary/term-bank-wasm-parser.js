@@ -3087,7 +3087,8 @@ export async function parseTermBankWithWasmColumnChunks(contentBytes, version, o
         normalizedChunkSize >= rowCount && parsed.retiredLookupScratch ?
             createRetiredLookupScratchAllocator(parsed.retiredLookupScratch, parsed.wasm.memory.buffer.byteLength) :
 null;
-        const allowRetiredScratchSpillover = (segmentedLookup || options.compactStorageTarget === true) && experiments.experimentalLookupScratchReuse;
+        const allowCompactOrPrecompressedSpillover = options.compactStorageTarget === true || options.precompressTermContentBlocks === true;
+        const allowRetiredScratchSpillover = (segmentedLookup || allowCompactOrPrecompressedSpillover) && experiments.experimentalLookupScratchReuse;
         const savedSpilloverHeapPtr = (
             allowRetiredScratchSpillover &&
             typeof parsed.wasm.wasm_get_heap_ptr === 'function' &&
@@ -3106,7 +3107,7 @@ null :
         const spillover = activeWasm.wasm_alloc_no_grow(size) >>> 0;
         if (spillover !== 0) { return spillover; }
     }
-    if (!segmentedLookup && options.compactStorageTarget === true) {
+    if (!segmentedLookup && allowCompactOrPrecompressedSpillover) {
         return allocateWasmBuffer(activeWasm, size, label);
     }
     throw new TermBankWasmResourceError(`Retired parser workspace cannot fit ${label}`);
@@ -4072,13 +4073,24 @@ null :
  */
 export async function createFirstImportWarmupSource() {
     if (typeof CompressionStream !== 'function') { return null; }
-    const rows = Array.from({length: 1536}, (_, i) => {
-        const gloss = i % 3 === 0 ?
-            `"word ${i}"` :
-            (i % 3 === 1 ?
-            `{"content":{"tag":"span","content":"example ${i}"},"type":"structured-content"}` :
-            `{"type": "structured-content", "content": [{"tag": "span", "content": "example ${i}"}]}`);
-        return `["日本語の読み方${i}","にほんごのよみかた${i}","n","",42,[${gloss}],${i},""]`;
+    // Cover plain/empty-reading (JMnedict), compact SC (JMdict), and spaced
+    // SC with div/ul/li/span/a/img (Jitendex/VNDB) with >= 256 KiB key bytes
+    // so SORTED_FC and compact_kana tier up too, while staying < 512 KiB.
+    const rows = Array.from({length: 2048}, (_, i) => {
+        const mod = i % 4;
+        if (mod === 0) {
+            return `["人名試験漢字表記語彙確認項目見出し標本語例${i}","","n","",0,["N${i}"],${5000000 + i},""]`;
+        }
+        if (mod === 1) {
+            return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれい${i}","n","v5",42,[{"type":"structured-content","content":[{"tag":"span","content":"e${i}"}," n"]}],${i},""]`;
+        }
+        if (mod === 2) {
+            const tail = (i % 32 === 2) ?
+                `, {"tag": "img", "path": "img/p${i}.webp"}` :
+                `, {"tag": "a", "href": "?query=q${i}", "content": "r"}`;
+            return `["語彙確認表現辞書見出し項目標本語例${i}","ごいかくにんひょうげんじしょみだしこうもくひょうほんごれい${i}","n","",10,[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "glossary"}, "content": [{"tag": "ul", "content": [{"tag": "li", "content": [{"tag": "span", "lang": "en", "content": "x${i}"}${tail}]}]}]}]}],${i},""]`;
+        }
+        return `["確認単語辞書見出し項目標本語彙表現語例${i}","かくにんたんごじしょみだしこうもくひょうほんごいひょうげんごれい${i}","n","",100,["w${i}","g${i}"],${i},""]`;
     });
     const bank = new Blob(['[', rows.join(','), ']']);
     // Gzip supplies the CRC32 needed by the same checked raw DEFLATE path
@@ -4141,10 +4153,11 @@ class ParallelTermBankParserPool {
                 void createFirstImportWarmupSource().then((source) => {
                     if (source === null || this._activeRun !== null || this._resolvedWorkers !== workers ||
                     disposalGeneration !== this._disposalGeneration) { return; }
-                    // Workers share compiled WASM code. Bound redundant work on
-                    // machines with large pools and independent instance heaps.
-                    for (const worker of workers.slice(0, 3)) {
-                        worker.postMessage({type: 'warm-first-import', source});
+                    // Workers share compiled WASM code. Warm up to 4 workers so
+                    // all 4-vCPU runners finish TurboFan tier-up before import.
+                    const warmTargets = workers.slice(0, Math.min(workers.length, 4));
+                    for (const worker of warmTargets) {
+                        worker.postMessage({type: 'warm-first-import', source, passes: 2});
                     }
                 }).catch(() => {});
             }
@@ -5371,6 +5384,17 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
                 sources.length >= 12
             ) {
                 precompressedTargetGroups = 8;
+            } else if (
+                workerCount > 2 &&
+                totalBytes < 96 * 1024 * 1024 &&
+                options.mediaHintFastScan !== true &&
+                sources.length >= workerCount * 6 &&
+                (totalBytes / sources.length) < 1.5 * 1024 * 1024
+            ) {
+                // Keep small-bank imports (e.g. JMnedict) under the 65,535-row
+                // segmentedLookup threshold so workers emit single SORTED_FC chunks
+                // with smaller heaps and better work stealing.
+                precompressedTargetGroups = Math.min(Math.floor(sources.length / 2), workerCount * 4);
             } else if (
                 options.mediaHintFastScan === true ||
                 (totalBytes < 96 * 1024 * 1024 && sources.length >= workerCount * 6)
@@ -7318,10 +7342,12 @@ export function packPrecompressedContentSpansNative(wasm, params) {
  *   compactDedup?: boolean,
  *   noNulGuaranteed?: boolean,
  *   compactKana?: boolean,
+ *   reserveRawZstdHeadroom?: boolean,
  *   deadScratchRegions?: Array<{pointer: number, byteLength: number}>,
  * }} params
  * @param {(packed: {
  *   packedBuffer: Uint8Array,
+ *   packedBufferCapacity?: number,
  *   uniqueHash1s: Uint32Array,
  *   uniqueHash2s: Uint32Array,
  *   blockStartIndexes: Uint32Array,
@@ -7341,7 +7367,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
     ) {
         return null;
     }
-    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes, compactDedup = false, noNulGuaranteed = false, compactKana = false, deadScratchRegions} = params;
+    const {source, contentMeta, uniqueRowIndexes, uniqueCount, useUniqueMeta, targetBytes, compactDedup = false, noNulGuaranteed = false, compactKana = false, reserveRawZstdHeadroom = false, deadScratchRegions} = params;
     if (
         uniqueCount <= 0 ||
         source.byteLength <= 0 ||
@@ -7444,13 +7470,18 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
         // Conservative output capacity: columnar blocks are smaller than raw MBR6
         // entries except for 24-byte block headers + checkpoints + varint metaIds.
         const outBufCapacity = source.byteLength + (uniqueCount * 4) + 65536;
+        const maxBlocks = Math.min(4096, uniqueCount + 1);
+        const estimatedRawBlocks = Math.min(maxBlocks, Math.max(8, Math.ceil(outBufCapacity / Math.max(targetBytes, 65536)) * 2 + 8));
+        const rawHeadroom = reserveRawZstdHeadroom ?
+            ((estimatedRawBlocks * 21) + (Math.ceil(outBufCapacity / 131072) * 3) + 64) :
+            0;
+        const allocatedOutBufCapacity = outBufCapacity + rawHeadroom;
         const baseScratchCapacity = (32768 * 4) + (16384 * 20) + (65536 * 12) + (16384 * 32);
         const scratchCapacity = compactDedup ?
             (baseScratchCapacity + (65536 * 4) + (65536 * 4)) :
             baseScratchCapacity;
         const encodedTargetBytes = compactDedup ? ((targetBytes | 0x80000000) >>> 0) : (targetBytes >>> 0);
-        const maxBlocks = Math.min(4096, uniqueCount + 1);
-        const outBufPtr = allocScratch(outBufCapacity);
+        const outBufPtr = allocScratch(allocatedOutBufCapacity);
         const scratchPtr = allocScratch(scratchCapacity);
         const outUniqueHash1sPtr = allocScratch(uniqueCount * 4);
         const outUniqueHash2sPtr = allocScratch(uniqueCount * 4);
@@ -7508,6 +7539,7 @@ export function withColumnarContentBlocksNative(wasm, params, onPacked) {
         blockUncompressedLengths.set(new Uint32Array(mem, outBlockLengthsPtr, blockCount));
         return onPacked({
             packedBuffer,
+            packedBufferCapacity: allocatedOutBufCapacity,
             uniqueHash1s,
             uniqueHash2s,
             blockStartIndexes,
@@ -7562,9 +7594,10 @@ export function packColumnarContentBlocksNative(wasm, params) {
  * @param {Uint8Array} packedBuffer
  * @param {Uint32Array} blockOffsets
  * @param {Uint32Array} blockUncompressedLengths
+ * @param {number} [inPlaceCapacity=0]
  * @returns {{bytes: Uint8Array, blockCompressedLengths: Uint32Array}|null}
  */
-export function wrapColumnarContentBlocksRawZstdMbc2Native(wasm, packedBuffer, blockOffsets, blockUncompressedLengths) {
+export function wrapColumnarContentBlocksRawZstdMbc2Native(wasm, packedBuffer, blockOffsets, blockUncompressedLengths, inPlaceCapacity = 0) {
     if (
         typeof wasm !== 'object' || wasm === null ||
         typeof wasm.wrap_columnar_blocks_raw_zstd_mbc2 !== 'function' ||
@@ -7596,8 +7629,14 @@ export function wrapColumnarContentBlocksRawZstdMbc2Native(wasm, packedBuffer, b
     try {
         const alloc = (/** @type {number} */ size) => (wasm.wasm_alloc(size) >>> 0);
         let packedPtr = 0;
+        let outBufPtr = 0;
+        let wrapOutCapacity = outCapacity;
         if (packedBuffer.buffer === wasm.memory.buffer) {
             packedPtr = packedBuffer.byteOffset;
+            if (inPlaceCapacity >= outCapacity && packedPtr + inPlaceCapacity <= wasm.memory.buffer.byteLength) {
+                outBufPtr = packedPtr;
+                wrapOutCapacity = inPlaceCapacity;
+            }
         } else {
             packedPtr = alloc(packedBuffer.byteLength);
             if (packedPtr === 0) { return null; }
@@ -7606,7 +7645,9 @@ export function wrapColumnarContentBlocksRawZstdMbc2Native(wasm, packedBuffer, b
         const offsetsPtr = alloc(blockCount * 4);
         const lengthsPtr = alloc(blockCount * 4);
         const outLengthsPtr = alloc(blockCount * 4);
-        const outBufPtr = alloc(outCapacity);
+        if (outBufPtr === 0) {
+            outBufPtr = alloc(outCapacity);
+        }
         if (offsetsPtr === 0 || lengthsPtr === 0 || outLengthsPtr === 0 || outBufPtr === 0) {
             return null;
         }
@@ -7620,7 +7661,7 @@ export function wrapColumnarContentBlocksRawZstdMbc2Native(wasm, packedBuffer, b
             lengthsPtr,
             blockCount,
             outBufPtr,
-            outCapacity,
+            wrapOutCapacity,
             outLengthsPtr,
         );
         if (totalWrappedBytes <= 0 || totalWrappedBytes > outCapacity) {

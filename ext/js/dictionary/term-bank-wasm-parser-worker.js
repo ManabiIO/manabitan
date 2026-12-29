@@ -80,7 +80,7 @@ const DIRECT_BLOB_EXTRA_SLACK_BYTES = 256;
 /** @typedef {{compressionMethod: unknown, compressedSize: unknown, uncompressedSize: unknown, signature: unknown, filename?: unknown}} CompressedSourceMetadata */
 /** @typedef {{bytes: Uint8Array, compressionMethod: 0|8, compressedSize: number, uncompressedSize: number, signature: number, filename?: string}} CompressedTermBankSource */
 /** @typedef {{type: 'initialize', module: unknown, zstdModule?: unknown, zstdDictionary?: unknown}} InitializeRequest */
-/** @typedef {{type: 'warm-first-import', source: CompressedTermBankSource}} WarmupRequest */
+/** @typedef {{type: 'warm-first-import', source: CompressedTermBankSource, passes?: unknown}} WarmupRequest */
 /** @typedef {{type: 'begin-run', runId: unknown, archive: unknown}} BeginRunRequest */
 /** @typedef {{type: 'end-run', runId: unknown}} EndRunRequest */
 /** @typedef {{type: 'parse', id: unknown, directRunId?: unknown, directEntries?: unknown, sourceBuffers?: unknown, sourceMetadata?: unknown, zstdModule?: unknown, zstdDictionary?: unknown, sourceSentEpochMs?: unknown, version: unknown, chunkSize?: unknown, options?: unknown}} ParseRequest */
@@ -312,6 +312,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             compactDedup: useMediumColumnarGroup || (!useBalancedColumnarGroup && sourceByteLength <= COLUMNAR_SMALL_GROUP_MAX_BYTES),
             noNulGuaranteed: true,
             compactKana: !useBalancedColumnarGroup,
+            reserveRawZstdHeadroom: rawColumnarInitialWrite && typeof compressionLevel === 'undefined',
             deadScratchRegions: chunk.retiredScratchRegions,
         }, (columnarPacked) => {
             uniqueLengths = new Uint32Array(uniqueCount);
@@ -345,6 +346,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     columnarPacked.packedBuffer,
                     spanOffsets,
                     blockUncompressedLengths,
+                    columnarPacked.packedBufferCapacity ?? 0,
                 );
                 if (wrapped !== null) {
                     blockBatches.push(wrapped.bytes);
@@ -741,7 +743,7 @@ function onMessage(event) {
         case 'warm-first-import':
             // Share the real parser queue so no warmup view can outlive a
             // heap reset. Never emit a result or error for idle work.
-            parseQueue = parseQueue.then(() => warmFirstImport(data.source)).catch(() => {});
+            parseQueue = parseQueue.then(() => warmFirstImport(data.source, data.passes)).catch(() => {});
             break;
         case 'begin-run':
             if (typeof data.runId === 'number' && Number.isSafeInteger(data.runId) && data.runId > 0 && data.archive instanceof Blob) {
@@ -774,34 +776,63 @@ function onMessage(event) {
 }
 
 /**
- * Exercise the full compressed import path once while the pool is idle.
- * The four-row initialization below only touches the simple parser.
+ * Exercise the full compressed import path while the pool is idle so V8
+ * finishes TurboFan tier-up of parse, columnar pack, raw-Zstd wrap, record
+ * fields, SORTED_FC, and media-hint paths before the first real import.
  * @param {CompressedTermBankSource} source
+ * @param {unknown} [rawPasses=1]
  */
-async function warmFirstImport(source) {
-    const preloadedSource = await inflateCompressedTermBankSourcesWasm([source]);
+async function warmFirstImport(source, rawPasses = 1) {
+    const passes = typeof rawPasses === 'number' && Number.isInteger(rawPasses) ?
+        Math.max(1, Math.min(8, rawPasses)) :
+        1;
+    let lastWasm = null;
     try {
-        await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
-            if (zstdReady) {
-                tryPrecompressChunkTermContent(chunk, DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES, {}, preloadedSource.wasm);
-            }
-        }, void 0, {
-            preloadedSource,
-            singleChunk: true,
-            experimentalFusedSingleBank: true,
-            validateGlossaryTypes: true,
-            emitTermByteLists: false,
-            emitContentSlab: true,
-            emitTokenBinaryContent: true,
-            precompressTermContentBlocks: true,
-            compactContentMetadata: true,
-            prepareLookupIndexes: true,
-            prepareLookupRoute: true,
-            omitPreparedPlanStrings: true,
-            ...(zstdReady ? {compressLookupKeys: compressTermContentZstd, compressLookupKeyBatch: compressTermContentZstdSpansBatch} : {}),
-        });
+        for (let pass = 0; pass < passes; ++pass) {
+            const mediaPass = (pass & 1) === 1;
+            const preloadedSource = await inflateCompressedTermBankSourcesWasm([source]);
+            lastWasm = preloadedSource.wasm;
+            await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
+                if (zstdReady) {
+                    tryPrecompressChunkTermContent(
+                        chunk,
+                        DEFAULT_PRECOMPRESS_BLOCK_TARGET_BYTES,
+                        {experimentalReferenceTableFields: true},
+                        preloadedSource.wasm,
+                        void 0,
+                        true,
+                        false,
+                        true,
+                    );
+                }
+            }, void 0, {
+                preloadedSource,
+                singleChunk: true,
+                experimentalFusedSingleBank: true,
+                experimentalReferenceTableFields: true,
+                validateGlossaryTypes: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                precompressTermContentBlocks: true,
+                compactContentMetadata: true,
+                compactStorageTarget: true,
+                balancedStorageTarget: false,
+                rawColumnarInitialWrite: true,
+                mediaHintFastScan: mediaPass,
+                projectImagePaths: mediaPass,
+                deduplicateProjectedMedia: mediaPass,
+                batchProjectFusedMedia: mediaPass,
+                prepareLookupIndexes: true,
+                prepareLookupRoute: true,
+                omitPreparedPlanStrings: true,
+                ...(zstdReady ? {compressLookupKeys: compressTermContentZstd, compressLookupKeyBatch: compressTermContentZstdSpansBatch} : {}),
+            });
+            consumeLastTermBankWasmParseProfile();
+        }
     } finally {
         consumeLastTermBankWasmParseProfile();
+        lastWasm?.wasm_reset_heap?.();
     }
 }
 

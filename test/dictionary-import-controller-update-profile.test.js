@@ -452,6 +452,75 @@ describe('DictionaryImportController staged update profile rewrites', () => {
         ]);
     });
 
+    test('prefetches optionsFull for first deferred dictionary and skips it for subsequent ones', async () => {
+        const controller = createControllerForInternalTests();
+        const optionsFull = {
+            profiles: [
+                {
+                    id: 'profile-1',
+                    options: {
+                        dictionaries: /** @type {Array<{name: string, enabled: boolean}>} */ ([]),
+                        general: {mainDictionary: '', sortFrequencyDictionary: '', popupBlurByFrequencyDictionary: ''},
+                    },
+                },
+            ],
+        };
+        const getOptionsFull = vi.fn().mockResolvedValue(optionsFull);
+        const modifyGlobalSettings = vi.fn().mockResolvedValue([{result: null}]);
+        const triggerDatabaseUpdated = vi.fn().mockResolvedValue(void 0);
+        Reflect.set(controller, '_activeImportRunGeneration', 23);
+        Reflect.set(controller, '_settingsController', {
+            optionsRevision: 3,
+            localModifyRevision: 1,
+            profileIndexChangeGeneration: 2,
+            profileIndex: 0,
+            getOptionsContext: () => ({profileId: 'profile-1', index: 0}),
+            application: {api: {triggerDatabaseUpdated}},
+            getOptionsFull,
+            modifyGlobalSettings,
+        });
+        Reflect.set(controller, '_recordImportDebugSnapshot', vi.fn());
+        Reflect.set(controller, '_showErrors', vi.fn());
+        const startPrefetch = Reflect.get(controller, '_startPrefetchOptionsFull');
+        const finalizeItem = Reflect.get(controller, '_finalizeImportedDictionaryResult');
+        const finalizeDeferred = Reflect.get(controller, '_finalizeDeferredImportedDictionaries');
+
+        /** @type {import('../ext/js/pages/settings/dictionary-import-controller.js').DeferredDictionaryFinalization[]} */
+        const deferredFinalizations = [];
+        const firstPrefetch = startPrefetch.call(controller, deferredFinalizations, {});
+        expect(firstPrefetch).not.toBeNull();
+        if (firstPrefetch === null) { throw new Error('Expected prefetch state'); }
+        await firstPrefetch.promise;
+        expect(getOptionsFull).toHaveBeenCalledTimes(1);
+
+        await finalizeItem.call(controller, {
+            dictionaryTitle: 'JMdict.zip',
+            importStartTime: performance.now(),
+            importDetails: {},
+            importResult: {
+                result: {title: 'JMdict', revision: '1', sequenced: false, styles: '', version: 3, importDate: 0, prefixWildcardsSupported: false},
+                errors: [],
+                debug: {usesFallbackStorage: false, useImportSession: true, finalizeImportSession: true, phaseTimings: []},
+            },
+            workerImportStartTime: performance.now(),
+            workerImportEndTime: performance.now(),
+            useImportSession: true,
+            finalizeImportSession: true,
+            importRunGeneration: 23,
+            profilesDictionarySettings: null,
+            localPhaseTimings: [],
+            deferredFinalizations,
+            prefetchedOptionsState: firstPrefetch,
+        });
+        expect(startPrefetch.call(controller, deferredFinalizations, {})).toBeNull();
+
+        optionsFull.profiles[0].options.dictionaries.push({name: 'JMdict', enabled: true});
+        const result = await finalizeDeferred.call(controller, deferredFinalizations, 23);
+        expect(result.errors).toHaveLength(0);
+        // Once for initial prefetch, once for post-trigger visibility read (not a second read inside _addDictionarySettings).
+        expect(getOptionsFull).toHaveBeenCalledTimes(2);
+    });
+
     test('continues deferred finalization after an item failure and still refreshes once', async () => {
         const controller = createControllerForInternalTests();
         const triggerDatabaseUpdated = vi.fn().mockResolvedValue(void 0);

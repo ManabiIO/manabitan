@@ -35,7 +35,7 @@ const ddictCache = [];
 const MAX_CACHED_DICTS = 8;
 const MAX_SECONDARY_LEVEL_CCTXS = 6;
 const MIN_CACHED_DICT_BYTES = 1024;
-const MAX_RETAINED_DECODE_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_RETAINED_DECODE_BUFFER_BYTES = 4 * 1024 * 1024 + 65536;
 const TERM_CONTENT_BLOCK_ENVELOPE_BYTES = 12;
 const ZSTD_RESET_SESSION_AND_PARAMETERS = 3;
 const ZSTD_C_COMPRESSION_LEVEL = 100;
@@ -1022,6 +1022,72 @@ export function decompressUsingDict(context, content, dictionary, options = {}) 
 }
 
 /**
+ * Unpacks an RFC 8878 single-segment raw-block-only Zstd frame directly in JS
+ * when it has no dictionary ID and no content checksum. Returns `null` on any
+ * non-matching header, block type, size mismatch, or output-limit violation so
+ * the caller falls back to libzstd with identical error semantics.
+ * @param {Uint8Array} content
+ * @param {number} frameOffset
+ * @param {number} frameLength
+ * @param {number|null} maxOutputSize
+ * @returns {Uint8Array|null}
+ */
+function tryUnpackSingleSegmentRawZstdFrame(content, frameOffset, frameLength, maxOutputSize) {
+    if (frameLength < 12) { return null; }
+    if (
+        content[frameOffset] !== 0x28 ||
+        content[frameOffset + 1] !== 0xb5 ||
+        content[frameOffset + 2] !== 0x2f ||
+        content[frameOffset + 3] !== 0xfd ||
+        content[frameOffset + 4] !== 0xa0
+    ) {
+        return null;
+    }
+    const fcs = (
+        content[frameOffset + 5] |
+        (content[frameOffset + 6] << 8) |
+        (content[frameOffset + 7] << 16) |
+        (content[frameOffset + 8] << 24)
+    ) >>> 0;
+    if (maxOutputSize !== null && fcs > maxOutputSize) {
+        return null;
+    }
+    const end = frameOffset + frameLength;
+    let pos = frameOffset + 9;
+    let totalRaw = 0;
+    let lastBlock = 0;
+    while (pos < end) {
+        if (pos + 3 > end) { return null; }
+        const hdr = content[pos] | (content[pos + 1] << 8) | (content[pos + 2] << 16);
+        lastBlock = hdr & 1;
+        const blockType = (hdr >>> 1) & 3;
+        const blockSize = hdr >>> 3;
+        if (blockType !== 0 || blockSize > 131072 || pos + 3 + blockSize > end) {
+            return null;
+        }
+        pos += 3 + blockSize;
+        totalRaw += blockSize;
+        if (lastBlock === 1) { break; }
+    }
+    if (lastBlock !== 1 || pos !== end || totalRaw !== fcs) {
+        return null;
+    }
+    const output = new Uint8Array(fcs);
+    pos = frameOffset + 9;
+    let dst = 0;
+    while (pos < end) {
+        const hdr = content[pos] | (content[pos + 1] << 8) | (content[pos + 2] << 16);
+        lastBlock = hdr & 1;
+        const blockSize = hdr >>> 3;
+        output.set(content.subarray(pos + 3, pos + 3 + blockSize), dst);
+        pos += 3 + blockSize;
+        dst += blockSize;
+        if (lastBlock === 1) { break; }
+    }
+    return output;
+}
+
+/**
  * @param {number} context
  * @param {Uint8Array} content
  * @param {Uint8Array|null} dictionary
@@ -1035,6 +1101,19 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
     const module = getModule();
     if (verifyEnvelope && typeof module._manabitan_verify_block_envelope !== 'function') {
         throw new Error('Native Zstd block envelope verification is unavailable');
+    }
+    if (
+        !verifyEnvelope &&
+        maxOutputSize !== null &&
+        (!Number.isSafeInteger(maxOutputSize) || maxOutputSize <= 0)
+    ) {
+        throw new RangeError(`Invalid Zstd output limit: ${String(maxOutputSize)}`);
+    }
+    if (!verifyEnvelope) {
+        const rawUnpacked = tryUnpackSingleSegmentRawZstdFrame(content, 0, content.byteLength, maxOutputSize);
+        if (rawUnpacked !== null) {
+            return rawUnpacked;
+        }
     }
     const useRetainedBuffers = (
         context !== 0 &&
@@ -1102,6 +1181,17 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
             )
         ) {
             throw new RangeError(`Invalid Zstd output limit: ${String(maxOutputSize)}`);
+        }
+        if (verifyEnvelope) {
+            const rawUnpacked = tryUnpackSingleSegmentRawZstdFrame(
+                content,
+                TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
+                content.byteLength - TERM_CONTENT_BLOCK_ENVELOPE_BYTES,
+                maxOutputSize,
+            );
+            if (rawUnpacked !== null) {
+                return rawUnpacked;
+            }
         }
         const frameSizeValue = /** @type {bigint|number} */ (module._ZSTD_getFrameContentSize(frameSource, frameLength));
         if (frameSizeValue === -2n || frameSizeValue === -2) {

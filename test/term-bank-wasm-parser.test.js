@@ -920,7 +920,7 @@ describe('term-bank WASM parser', () => {
                 prewarmParallelTermBankParser(),
             ])).resolves.toStrictEqual([true, true, true]);
             expect(constructionCount).toBe(workerCount);
-            await vi.waitFor(() => expect(warmups).toBe(Math.min(3, workerCount)));
+            await vi.waitFor(() => expect(warmups).toBe(Math.min(4, workerCount)));
             await disposeParallelTermBankParser();
             expect(terminateCount).toBe(workerCount);
         } finally {

@@ -14,6 +14,7 @@ import {
     freeDCtx,
     init as initZstd,
 } from '../dev/lib/zstd-wasm.js';
+import {wrapColumnarContentBlocksRawZstdMbc2Native} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 
 const encoder = new TextEncoder();
 
@@ -112,5 +113,103 @@ describe('Wave 4O Zstd Pareto tuning and CCtx cache', () => {
             freeCCtx(cctx);
             freeDCtx(dctx);
         }
+    });
+
+    test('unpacks valid single-segment raw-block Zstd frames and preserves envelope/limit checks', async () => {
+        const parserBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(parserBytes, {});
+        const parserWasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (instance.exports);
+
+        /**
+         * @param {Uint8Array} rawPayload
+         * @returns {Uint8Array}
+         */
+        const wrapMbc2Raw = (rawPayload) => {
+            const wrapped = wrapColumnarContentBlocksRawZstdMbc2Native(
+                parserWasm,
+                rawPayload,
+                new Uint32Array([0]),
+                new Uint32Array([rawPayload.byteLength]),
+            );
+            expect(wrapped).not.toBeNull();
+            if (wrapped === null) { throw new Error('Expected wrapped raw Zstd MBC2 frame'); }
+            return wrapped.bytes;
+        };
+
+        const dctx = createDCtx();
+        try {
+            for (const size of [4096, 300 * 1024, 4 * 1024 * 1024]) {
+                const payload = buildSamplePayload(size);
+                const mbc2 = wrapMbc2Raw(payload);
+                const rawFrame = mbc2.subarray(12);
+
+                const fromMbc2 = decompressUsingDict(dctx, mbc2, null, {verifyEnvelope: true, maxOutputSize: size});
+                expect(Buffer.from(fromMbc2).equals(payload)).toBe(true);
+
+                const fromBare = decompressUsingDict(dctx, rawFrame, null, {maxOutputSize: size});
+                expect(Buffer.from(fromBare).equals(payload)).toBe(true);
+
+                expect(() => decompressUsingDict(dctx, rawFrame, null, {maxOutputSize: size - 1})).toThrow(RangeError);
+                expect(() => decompressUsingDict(dctx, mbc2, null, {verifyEnvelope: true, maxOutputSize: size - 1})).toThrow(RangeError);
+
+                if (size === 4096) {
+                    const corrupted = new Uint8Array(mbc2);
+                    corrupted[corrupted.byteLength - 1] ^= 0xff;
+                    let caught = null;
+                    try {
+                        decompressUsingDict(dctx, corrupted, null, {verifyEnvelope: true, maxOutputSize: size});
+                    } catch (error) {
+                        caught = error;
+                    }
+                    expect(caught).toBeInstanceOf(Error);
+                    expect(Reflect.get(/** @type {Error} */ (caught), 'envelopeError')).toBe('checksum-mismatch');
+                }
+            }
+        } finally {
+            freeDCtx(dctx);
+        }
+    });
+
+    test('wraps columnar raw Zstd MBC2 blocks in place identically to out-of-place and rejects partial overlap', async () => {
+        const parserBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(parserBytes, {});
+        const parserWasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (instance.exports);
+
+        for (const lengths of [[131072], [131073], [1000, 131072, 131073, 500000, 77]]) {
+            parserWasm.wasm_reset_heap();
+            const total = lengths.reduce((sum, len) => sum + len, 0);
+            const headroom = (lengths.length * 21) + (Math.ceil(total / 131072) * 3) + 64;
+            const packedPtr = parserWasm.wasm_alloc(total + headroom) >>> 0;
+            const heap = new Uint8Array(parserWasm.memory.buffer);
+            for (let i = 0; i < total; ++i) {
+                heap[packedPtr + i] = ((i * 73) ^ (i >>> 5)) & 0xff;
+            }
+            const offsets = new Uint32Array(lengths.length);
+            let cursor = 0;
+            for (let i = 0; i < lengths.length; ++i) {
+                offsets[i] = cursor;
+                cursor += lengths[i];
+            }
+            const blockLengths = new Uint32Array(lengths);
+            const refInput = new Uint8Array(heap.subarray(packedPtr, packedPtr + total));
+            const ref = wrapColumnarContentBlocksRawZstdMbc2Native(parserWasm, refInput, offsets, blockLengths, 0);
+            expect(ref).not.toBeNull();
+            const inPlaceView = new Uint8Array(parserWasm.memory.buffer, packedPtr, total);
+            const inPlace = wrapColumnarContentBlocksRawZstdMbc2Native(parserWasm, inPlaceView, offsets, blockLengths, total + headroom);
+            expect(inPlace).not.toBeNull();
+            if (ref === null || inPlace === null) { throw new Error('Expected wrapped raw Zstd MBC2 output'); }
+            expect(Buffer.from(inPlace.bytes).equals(ref.bytes)).toBe(true);
+            expect([...inPlace.blockCompressedLengths]).toStrictEqual([...ref.blockCompressedLengths]);
+        }
+
+        parserWasm.wasm_reset_heap();
+        const overlapPtr = parserWasm.wasm_alloc(2048) >>> 0;
+        const offPtr = parserWasm.wasm_alloc(4) >>> 0;
+        const lenPtr = parserWasm.wasm_alloc(4) >>> 0;
+        const outLenPtr = parserWasm.wasm_alloc(4) >>> 0;
+        new Uint32Array(parserWasm.memory.buffer, offPtr, 1)[0] = 0;
+        new Uint32Array(parserWasm.memory.buffer, lenPtr, 1)[0] = 1024;
+        const wrapRaw = /** @type {NonNullable<typeof parserWasm.wrap_columnar_blocks_raw_zstd_mbc2>} */ (parserWasm.wrap_columnar_blocks_raw_zstd_mbc2);
+        expect(wrapRaw(overlapPtr, 1024, offPtr, lenPtr, 1, overlapPtr + 16, 1500, outLenPtr)).toBe(0);
     });
 });
