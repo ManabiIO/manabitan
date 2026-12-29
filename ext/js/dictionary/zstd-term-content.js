@@ -130,6 +130,7 @@ const EMPTY_COMPRESSION_DICTIONARY = new Uint8Array(0);
  *   compressMs: number,
  *   envelopeMs: number,
  *   columnarBlocks?: boolean,
+ *   rawZstdInitialWrite?: boolean,
  *   recordFields?: import('./term-record-packed-fields.js').PrecompressedPackedRecordFields,
  *   recordFieldsBySegment?: Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>,
  * }} PrecompressedTermContentBlocks

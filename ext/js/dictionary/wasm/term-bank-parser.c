@@ -13596,6 +13596,91 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
             continue;
         }
         if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
+#if defined(__wasm_simd128__)
+            if (b0 == 0xe3u && i + 12u <= src_len) {
+                const v128_t h_mask = wasm_u8x16_make(0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0, 0, 0, 0);
+                const v128_t h_expect = wasm_u8x16_make(0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0, 0, 0, 0);
+                const v128_t k_mask = wasm_u8x16_make(0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0, 0, 0, 0);
+                const v128_t k_expect = wasm_u8x16_make(0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0, 0, 0, 0);
+                const v128_t k_add = wasm_u8x16_make(0, 0x3e, 0, 0, 0x3e, 0, 0, 0x3e, 0, 0, 0x3e, 0, 0, 0, 0, 0);
+                while (i + 12u <= src_len) {
+                    const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
+                    if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_and(v, h_mask), h_expect))) {
+                        const v128_t packed = wasm_i8x16_shuffle(v, v, 2, 5, 8, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                        const uint32_t lane0 = wasm_u32x4_extract_lane(packed, 0);
+                        __builtin_memcpy(dst + out, &lane0, 4u);
+                        i += 12u;
+                        out += 4u;
+                        continue;
+                    }
+                    if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_and(v, k_mask), k_expect))) {
+                        const v128_t va = wasm_i8x16_add(v, k_add);
+                        const v128_t packed = wasm_i8x16_shuffle(va, va, 1, 2, 4, 5, 7, 8, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0);
+                        const uint64_t lane0 = wasm_u64x2_extract_lane(packed, 0);
+                        __builtin_memcpy(dst + out, &lane0, 8u);
+                        i += 12u;
+                        out += 8u;
+                        continue;
+                    }
+                    break;
+                }
+                if (i >= src_len) { break; }
+                const uint8_t nb0 = src[i];
+                if (nb0 != b0) { continue; }
+            } else if (b0 >= 0xe4u && b0 <= 0xecu && i + 12u <= src_len) {
+                const v128_t cjk_base = wasm_u8x16_make(0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0, 0, 0, 0);
+                const v128_t cjk_max = wasm_u8x16_make(8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 0xff, 0xff, 0xff, 0xff);
+                int progressed = 0;
+                while (i + 12u <= src_len) {
+                    const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
+                    if (!wasm_i8x16_all_true(wasm_u8x16_le(wasm_i8x16_sub(v, cjk_base), cjk_max))) { break; }
+                    uint64_t lo;
+                    uint32_t hi;
+                    __builtin_memcpy(&lo, src + i, 8u);
+                    __builtin_memcpy(&hi, src + i + 8u, 4u);
+                    __builtin_memcpy(dst + out, &lo, 8u);
+                    __builtin_memcpy(dst + out + 8u, &hi, 4u);
+                    i += 12u;
+                    out += 12u;
+                    progressed = 1;
+                }
+                if (progressed) { continue; }
+            }
+#endif
+            if (i + 6u <= src_len) {
+                uint32_t w0;
+                uint16_t w1;
+                __builtin_memcpy(&w0, src + i, 4u);
+                __builtin_memcpy(&w1, src + i + 4u, 2u);
+                if ((w0 & 0xffc0ffffu) == 0xe38081e3u && (w1 & 0xc0ffu) == 0x8081u) {
+                    dst[out] = (uint8_t)(w0 >> 16u);
+                    dst[out + 1u] = (uint8_t)(w1 >> 8u);
+                    i += 6u;
+                    out += 2u;
+                    continue;
+                }
+                if ((w0 & 0xffc0feffu) == 0xe38082e3u && (w1 & 0xc0feu) == 0x8082u) {
+                    dst[out] = (uint8_t)(((w0 >> 8u) & 0xffu) + 0x3eu);
+                    dst[out + 1u] = (uint8_t)(w0 >> 16u);
+                    dst[out + 2u] = (uint8_t)((w1 & 0xffu) + 0x3eu);
+                    dst[out + 3u] = (uint8_t)(w1 >> 8u);
+                    i += 6u;
+                    out += 4u;
+                    continue;
+                }
+                if (
+                    (uint8_t)((w0 & 0xffu) - 0xe4u) <= 8u &&
+                    (uint8_t)((w0 >> 24u) - 0xe4u) <= 8u &&
+                    (w0 & 0x00c0c000u) == 0x00808000u &&
+                    (w1 & 0xc0c0u) == 0x8080u
+                ) {
+                    __builtin_memcpy(dst + out, &w0, 4u);
+                    __builtin_memcpy(dst + out + 4u, &w1, 2u);
+                    i += 6u;
+                    out += 6u;
+                    continue;
+                }
+            }
             if (src_len - i < 3u) { return -1; }
             const uint8_t b1 = src[i + 1u];
             const uint8_t b2 = src[i + 2u];
@@ -13775,6 +13860,31 @@ int32_t compact_kana_encode_string_plan(
     }
     if ((uint64_t)out_pos * 100ull > (uint64_t)strings_len * 96ull) { return 0; }
     return (int32_t)out_pos;
+}
+
+static inline uint32_t hash_short_meta_transient(const uint8_t* p, uint32_t len) {
+    uint32_t h = FNV1A_OFFSET ^ (len * 2654435761u);
+    uint32_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w;
+        __builtin_memcpy(&w, p + i, 8u);
+        h = (h ^ (uint32_t)w) * 2246822519u;
+        h = (h ^ (uint32_t)(w >> 32u)) * 3266489917u;
+        i += 8u;
+    }
+    if (i + 4u <= len) {
+        uint32_t w;
+        __builtin_memcpy(&w, p + i, 4u);
+        h = (h ^ w) * 2246822519u;
+        i += 4u;
+    }
+    while (i < len) {
+        h = (h ^ (uint32_t)p[i++]) * 16777619u;
+    }
+    h ^= h >> 15u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    return h;
 }
 
 /* Packs unique MBR6 (raw-v6) term-content entries into columnar MBC5 blocks:
@@ -14008,7 +14118,7 @@ int32_t pack_columnar_content_blocks(
             ) {
                 matched_id = prev_meta_id;
             } else {
-                const uint32_t h = hash_content_xxh32(src + meta_off, meta_len, FNV1A_OFFSET);
+                const uint32_t h = hash_short_meta_transient(src + meta_off, meta_len);
                 slot = (h ^ (h >> 15u)) & MBC5_META_HASH_MASK;
                 for (uint32_t probes = 0u; probes < MBC5_META_HASH_SIZE; ++probes) {
                     const uint32_t stored = hash_table[slot];
@@ -14153,7 +14263,7 @@ int32_t pack_columnar_content_blocks(
                     }
                     part_offs[m] = p_off;
                     part_lens[m] = p_len;
-                    const uint32_t ph = hash_content_xxh32(src + p_off, p_len, FNV1A_OFFSET);
+                    const uint32_t ph = hash_short_meta_transient(src + p_off, p_len);
                     uint32_t pslot = (ph ^ (ph >> 15u)) & MBC5_META_HASH_MASK;
                     uint32_t found = 0xffffffffu;
                     for (uint32_t probes = 0u; probes < MBC5_META_HASH_SIZE; ++probes) {
@@ -14297,33 +14407,55 @@ int32_t pack_columnar_content_blocks(
             uint32_t r_pos = 0u;
             uint32_t d_pos = 0u;
             uint32_t t_pos = 0u;
-            for (uint32_t e = 0u; e < block_entries; ++e) {
-                if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
-                    const uint32_t cp_idx = e >> 8u;
-                    const uint32_t triple[3] = {r_pos, d_pos, t_pos};
-                    __builtin_memcpy(checkpoints_dst + (cp_idx * 16u), triple, 12u);
+            if (comp_counts[0] <= 128u && comp_counts[1] <= 128u && comp_counts[2] <= 128u) {
+                for (uint32_t e = 0u; e < block_entries; ++e) {
+                    const uint32_t em = entry_meta_ids[e];
+                    r_dst[e] = (uint8_t)mr[em];
+                    d_dst[e] = (uint8_t)md[em];
+                    t_dst[e] = (uint8_t)mt[em];
                 }
-                const uint32_t em = entry_meta_ids[e];
-                uint32_t vr = mr[em];
-                if (vr < 128u) {
-                    r_dst[r_pos++] = (uint8_t)vr;
-                } else {
-                    while (vr >= 128u) { r_dst[r_pos++] = (uint8_t)((vr & 127u) | 128u); vr >>= 7u; }
-                    r_dst[r_pos++] = (uint8_t)vr;
+                if (checkpoint_stride != 0u) {
+                    for (uint32_t cp_idx = 0u; cp_idx < checkpoint_count; ++cp_idx) {
+                        const uint32_t cp_pos = cp_idx << 8u;
+                        const uint32_t triple[3] = {cp_pos, cp_pos, cp_pos};
+                        __builtin_memcpy(checkpoints_dst + (cp_idx * 16u), triple, 12u);
+                    }
                 }
-                uint32_t vd = md[em];
-                if (vd < 128u) {
-                    d_dst[d_pos++] = (uint8_t)vd;
-                } else {
-                    while (vd >= 128u) { d_dst[d_pos++] = (uint8_t)((vd & 127u) | 128u); vd >>= 7u; }
-                    d_dst[d_pos++] = (uint8_t)vd;
-                }
-                uint32_t vt = mt[em];
-                if (vt < 128u) {
-                    t_dst[t_pos++] = (uint8_t)vt;
-                } else {
-                    while (vt >= 128u) { t_dst[t_pos++] = (uint8_t)((vt & 127u) | 128u); vt >>= 7u; }
-                    t_dst[t_pos++] = (uint8_t)vt;
+                r_pos = block_entries;
+                d_pos = block_entries;
+                t_pos = block_entries;
+            } else {
+                for (uint32_t e_base = 0u; e_base < block_entries; e_base += MBC5_CHECKPOINT_STRIDE) {
+                    if (checkpoint_stride != 0u) {
+                        const uint32_t cp_idx = e_base >> 8u;
+                        const uint32_t triple[3] = {r_pos, d_pos, t_pos};
+                        __builtin_memcpy(checkpoints_dst + (cp_idx * 16u), triple, 12u);
+                    }
+                    const uint32_t e_end = (e_base + MBC5_CHECKPOINT_STRIDE < block_entries) ? (e_base + MBC5_CHECKPOINT_STRIDE) : block_entries;
+                    for (uint32_t e = e_base; e < e_end; ++e) {
+                        const uint32_t em = entry_meta_ids[e];
+                        uint32_t vr = mr[em];
+                        if (vr < 128u) {
+                            r_dst[r_pos++] = (uint8_t)vr;
+                        } else {
+                            while (vr >= 128u) { r_dst[r_pos++] = (uint8_t)((vr & 127u) | 128u); vr >>= 7u; }
+                            r_dst[r_pos++] = (uint8_t)vr;
+                        }
+                        uint32_t vd = md[em];
+                        if (vd < 128u) {
+                            d_dst[d_pos++] = (uint8_t)vd;
+                        } else {
+                            while (vd >= 128u) { d_dst[d_pos++] = (uint8_t)((vd & 127u) | 128u); vd >>= 7u; }
+                            d_dst[d_pos++] = (uint8_t)vd;
+                        }
+                        uint32_t vt = mt[em];
+                        if (vt < 128u) {
+                            t_dst[t_pos++] = (uint8_t)vt;
+                        } else {
+                            while (vt >= 128u) { t_dst[t_pos++] = (uint8_t)((vt & 127u) | 128u); vt >>= 7u; }
+                            t_dst[t_pos++] = (uint8_t)vt;
+                        }
+                    }
                 }
             }
             dst = checkpoints_dst + checkpoint_bytes;
@@ -14339,30 +14471,48 @@ int32_t pack_columnar_content_blocks(
                 uint64_t kana_saved = 0ull;
                 int kana_ok = 1;
                 uint32_t g_rel = 0u;
-                for (uint32_t e = 0u; e < block_entries; ++e) {
-                    if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
-                        const uint32_t cp_idx = e >> 8u;
+                for (uint32_t e_base = 0u; e_base < block_entries && kana_ok; e_base += MBC5_CHECKPOINT_STRIDE) {
+                    if (checkpoint_stride != 0u) {
+                        const uint32_t cp_idx = e_base >> 8u;
                         __builtin_memcpy(checkpoints_dst + (cp_idx * 16u) + 12u, &g_rel, 4u);
                     }
-                    const uint32_t delta = use_gloss_backrefs != 0u ? entry_gloss_backref[e] : 0u;
-                    if (delta != 0u) {
-                        *dst++ = 0x07u;
-                        uint32_t dv = delta;
-                        while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
-                        *dst++ = (uint8_t)dv;
-                        *dst++ = 0u;
-                        g_rel += 2u + mbc5_leb128_size(delta);
-                    } else {
-                        const uint32_t glen = entry_gloss_lens[e];
-                        const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
-                        if (enc_len <= 0 || (uint32_t)enc_len > glen) {
-                            kana_ok = 0;
-                            break;
+                    const uint32_t e_end = (e_base + MBC5_CHECKPOINT_STRIDE < block_entries) ? (e_base + MBC5_CHECKPOINT_STRIDE) : block_entries;
+                    if (use_gloss_backrefs == 0u) {
+                        for (uint32_t e = e_base; e < e_end; ++e) {
+                            const uint32_t glen = entry_gloss_lens[e];
+                            const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
+                            if (enc_len <= 0 || (uint32_t)enc_len > glen) {
+                                kana_ok = 0;
+                                break;
+                            }
+                            kana_saved += (uint64_t)(glen - (uint32_t)enc_len);
+                            dst += (uint32_t)enc_len;
+                            *dst++ = 0u;
+                            g_rel += (uint32_t)enc_len + 1u;
                         }
-                        kana_saved += (uint64_t)(glen - (uint32_t)enc_len);
-                        dst += (uint32_t)enc_len;
-                        *dst++ = 0u;
-                        g_rel += (uint32_t)enc_len + 1u;
+                    } else {
+                        for (uint32_t e = e_base; e < e_end; ++e) {
+                            const uint32_t delta = entry_gloss_backref[e];
+                            if (delta != 0u) {
+                                *dst++ = 0x07u;
+                                uint32_t dv = delta;
+                                while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
+                                *dst++ = (uint8_t)dv;
+                                *dst++ = 0u;
+                                g_rel += 2u + mbc5_leb128_size(delta);
+                            } else {
+                                const uint32_t glen = entry_gloss_lens[e];
+                                const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
+                                if (enc_len <= 0 || (uint32_t)enc_len > glen) {
+                                    kana_ok = 0;
+                                    break;
+                                }
+                                kana_saved += (uint64_t)(glen - (uint32_t)enc_len);
+                                dst += (uint32_t)enc_len;
+                                *dst++ = 0u;
+                                g_rel += (uint32_t)enc_len + 1u;
+                            }
+                        }
                     }
                 }
                 const uint64_t min_kana_saved = gloss_bytes_total >= 16384ull ? (gloss_bytes_total >> 8u) : 64ull;
@@ -14374,25 +14524,38 @@ int32_t pack_columnar_content_blocks(
             }
             if (use_compact_kana == 0u) {
                 uint32_t g_rel = 0u;
-                for (uint32_t e = 0u; e < block_entries; ++e) {
-                    if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
-                        const uint32_t cp_idx = e >> 8u;
+                for (uint32_t e_base = 0u; e_base < block_entries; e_base += MBC5_CHECKPOINT_STRIDE) {
+                    if (checkpoint_stride != 0u) {
+                        const uint32_t cp_idx = e_base >> 8u;
                         __builtin_memcpy(checkpoints_dst + (cp_idx * 16u) + 12u, &g_rel, 4u);
                     }
-                    const uint32_t delta = use_gloss_backrefs != 0u ? entry_gloss_backref[e] : 0u;
-                    if (delta != 0u) {
-                        *dst++ = 0x07u;
-                        uint32_t dv = delta;
-                        while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
-                        *dst++ = (uint8_t)dv;
-                        *dst++ = 0u;
-                        g_rel += 2u + mbc5_leb128_size(delta);
+                    const uint32_t e_end = (e_base + MBC5_CHECKPOINT_STRIDE < block_entries) ? (e_base + MBC5_CHECKPOINT_STRIDE) : block_entries;
+                    if (use_gloss_backrefs == 0u) {
+                        for (uint32_t e = e_base; e < e_end; ++e) {
+                            const uint32_t glen = entry_gloss_lens[e];
+                            copy_term_span(dst, src + entry_gloss_offs[e], glen);
+                            dst += glen;
+                            *dst++ = 0u;
+                            g_rel += glen + 1u;
+                        }
                     } else {
-                        const uint32_t glen = entry_gloss_lens[e];
-                        copy_term_span(dst, src + entry_gloss_offs[e], glen);
-                        dst += glen;
-                        *dst++ = 0u;
-                        g_rel += glen + 1u;
+                        for (uint32_t e = e_base; e < e_end; ++e) {
+                            const uint32_t delta = entry_gloss_backref[e];
+                            if (delta != 0u) {
+                                *dst++ = 0x07u;
+                                uint32_t dv = delta;
+                                while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
+                                *dst++ = (uint8_t)dv;
+                                *dst++ = 0u;
+                                g_rel += 2u + mbc5_leb128_size(delta);
+                            } else {
+                                const uint32_t glen = entry_gloss_lens[e];
+                                copy_term_span(dst, src + entry_gloss_offs[e], glen);
+                                dst += glen;
+                                *dst++ = 0u;
+                                g_rel += glen + 1u;
+                            }
+                        }
                     }
                 }
             } else {
@@ -14470,20 +14633,36 @@ int32_t pack_columnar_content_blocks(
         /* Plane 2: LEB128 varint metaIds (recording checkpoint offsets) */
         uint8_t* const checkpoints_dst = dst + meta_ids_bytes;
         uint32_t meta_id_pos = 0u;
-        for (uint32_t e = 0u; e < block_entries; ++e) {
-            if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
-                const uint32_t cp_idx = e >> 8u;
-                __builtin_memcpy(checkpoints_dst + (cp_idx * 8u), &meta_id_pos, 4u);
+        if (unique_meta_count <= 128u) {
+            for (uint32_t e = 0u; e < block_entries; ++e) {
+                dst[e] = (uint8_t)meta_remap[entry_meta_ids[e]];
             }
-            uint32_t v = meta_remap[entry_meta_ids[e]];
-            if (v < 128u) {
-                dst[meta_id_pos++] = (uint8_t)v;
-            } else {
-                while (v >= 128u) {
-                    dst[meta_id_pos++] = (uint8_t)((v & 127u) | 128u);
-                    v >>= 7u;
+            if (checkpoint_stride != 0u) {
+                for (uint32_t cp_idx = 0u; cp_idx < checkpoint_count; ++cp_idx) {
+                    const uint32_t cp_pos = cp_idx << 8u;
+                    __builtin_memcpy(checkpoints_dst + (cp_idx * 8u), &cp_pos, 4u);
                 }
-                dst[meta_id_pos++] = (uint8_t)v;
+            }
+            meta_id_pos = block_entries;
+        } else {
+            for (uint32_t e_base = 0u; e_base < block_entries; e_base += MBC5_CHECKPOINT_STRIDE) {
+                if (checkpoint_stride != 0u) {
+                    const uint32_t cp_idx = e_base >> 8u;
+                    __builtin_memcpy(checkpoints_dst + (cp_idx * 8u), &meta_id_pos, 4u);
+                }
+                const uint32_t e_end = (e_base + MBC5_CHECKPOINT_STRIDE < block_entries) ? (e_base + MBC5_CHECKPOINT_STRIDE) : block_entries;
+                for (uint32_t e = e_base; e < e_end; ++e) {
+                    uint32_t v = meta_remap[entry_meta_ids[e]];
+                    if (v < 128u) {
+                        dst[meta_id_pos++] = (uint8_t)v;
+                    } else {
+                        while (v >= 128u) {
+                            dst[meta_id_pos++] = (uint8_t)((v & 127u) | 128u);
+                            v >>= 7u;
+                        }
+                        dst[meta_id_pos++] = (uint8_t)v;
+                    }
+                }
             }
         }
         dst += meta_ids_bytes + checkpoint_bytes;
@@ -14499,30 +14678,48 @@ int32_t pack_columnar_content_blocks(
             uint64_t kana_saved = 0ull;
             int kana_ok = 1;
             uint32_t g_rel = 0u;
-            for (uint32_t e = 0u; e < block_entries; ++e) {
-                if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
-                    const uint32_t cp_idx = e >> 8u;
+            for (uint32_t e_base = 0u; e_base < block_entries && kana_ok; e_base += MBC5_CHECKPOINT_STRIDE) {
+                if (checkpoint_stride != 0u) {
+                    const uint32_t cp_idx = e_base >> 8u;
                     __builtin_memcpy(checkpoints_dst + (cp_idx * 8u) + 4u, &g_rel, 4u);
                 }
-                const uint32_t delta = use_gloss_backrefs != 0u ? entry_gloss_backref[e] : 0u;
-                if (delta != 0u) {
-                    *dst++ = 0x07u;
-                    uint32_t dv = delta;
-                    while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
-                    *dst++ = (uint8_t)dv;
-                    *dst++ = 0u;
-                    g_rel += 2u + mbc5_leb128_size(delta);
-                } else {
-                    const uint32_t glen = entry_gloss_lens[e];
-                    const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
-                    if (enc_len <= 0 || (uint32_t)enc_len > glen) {
-                        kana_ok = 0;
-                        break;
+                const uint32_t e_end = (e_base + MBC5_CHECKPOINT_STRIDE < block_entries) ? (e_base + MBC5_CHECKPOINT_STRIDE) : block_entries;
+                if (use_gloss_backrefs == 0u) {
+                    for (uint32_t e = e_base; e < e_end; ++e) {
+                        const uint32_t glen = entry_gloss_lens[e];
+                        const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
+                        if (enc_len <= 0 || (uint32_t)enc_len > glen) {
+                            kana_ok = 0;
+                            break;
+                        }
+                        kana_saved += (uint64_t)(glen - (uint32_t)enc_len);
+                        dst += (uint32_t)enc_len;
+                        *dst++ = 0u;
+                        g_rel += (uint32_t)enc_len + 1u;
                     }
-                    kana_saved += (uint64_t)(glen - (uint32_t)enc_len);
-                    dst += (uint32_t)enc_len;
-                    *dst++ = 0u;
-                    g_rel += (uint32_t)enc_len + 1u;
+                } else {
+                    for (uint32_t e = e_base; e < e_end; ++e) {
+                        const uint32_t delta = entry_gloss_backref[e];
+                        if (delta != 0u) {
+                            *dst++ = 0x07u;
+                            uint32_t dv = delta;
+                            while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
+                            *dst++ = (uint8_t)dv;
+                            *dst++ = 0u;
+                            g_rel += 2u + mbc5_leb128_size(delta);
+                        } else {
+                            const uint32_t glen = entry_gloss_lens[e];
+                            const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
+                            if (enc_len <= 0 || (uint32_t)enc_len > glen) {
+                                kana_ok = 0;
+                                break;
+                            }
+                            kana_saved += (uint64_t)(glen - (uint32_t)enc_len);
+                            dst += (uint32_t)enc_len;
+                            *dst++ = 0u;
+                            g_rel += (uint32_t)enc_len + 1u;
+                        }
+                    }
                 }
             }
             const uint64_t min_kana_saved = gloss_bytes_total >= 16384ull ? (gloss_bytes_total >> 8u) : 64ull;
@@ -14534,25 +14731,38 @@ int32_t pack_columnar_content_blocks(
         }
         if (use_compact_kana == 0u) {
             uint32_t g_rel = 0u;
-            for (uint32_t e = 0u; e < block_entries; ++e) {
-                if (checkpoint_stride != 0u && (e & (MBC5_CHECKPOINT_STRIDE - 1u)) == 0u) {
-                    const uint32_t cp_idx = e >> 8u;
+            for (uint32_t e_base = 0u; e_base < block_entries; e_base += MBC5_CHECKPOINT_STRIDE) {
+                if (checkpoint_stride != 0u) {
+                    const uint32_t cp_idx = e_base >> 8u;
                     __builtin_memcpy(checkpoints_dst + (cp_idx * 8u) + 4u, &g_rel, 4u);
                 }
-                const uint32_t delta = use_gloss_backrefs != 0u ? entry_gloss_backref[e] : 0u;
-                if (delta != 0u) {
-                    *dst++ = 0x07u;
-                    uint32_t dv = delta;
-                    while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
-                    *dst++ = (uint8_t)dv;
-                    *dst++ = 0u;
-                    g_rel += 2u + mbc5_leb128_size(delta);
+                const uint32_t e_end = (e_base + MBC5_CHECKPOINT_STRIDE < block_entries) ? (e_base + MBC5_CHECKPOINT_STRIDE) : block_entries;
+                if (use_gloss_backrefs == 0u) {
+                    for (uint32_t e = e_base; e < e_end; ++e) {
+                        const uint32_t glen = entry_gloss_lens[e];
+                        copy_term_span(dst, src + entry_gloss_offs[e], glen);
+                        dst += glen;
+                        *dst++ = 0u;
+                        g_rel += glen + 1u;
+                    }
                 } else {
-                    const uint32_t glen = entry_gloss_lens[e];
-                    copy_term_span(dst, src + entry_gloss_offs[e], glen);
-                    dst += glen;
-                    *dst++ = 0u;
-                    g_rel += glen + 1u;
+                    for (uint32_t e = e_base; e < e_end; ++e) {
+                        const uint32_t delta = entry_gloss_backref[e];
+                        if (delta != 0u) {
+                            *dst++ = 0x07u;
+                            uint32_t dv = delta;
+                            while (dv >= 128u) { *dst++ = (uint8_t)((dv & 127u) | 128u); dv >>= 7u; }
+                            *dst++ = (uint8_t)dv;
+                            *dst++ = 0u;
+                            g_rel += 2u + mbc5_leb128_size(delta);
+                        } else {
+                            const uint32_t glen = entry_gloss_lens[e];
+                            copy_term_span(dst, src + entry_gloss_offs[e], glen);
+                            dst += glen;
+                            *dst++ = 0u;
+                            g_rel += glen + 1u;
+                        }
+                    }
                 }
             }
         } else {
@@ -14657,4 +14867,88 @@ int32_t encode_v9_delta_planes(
     }
 
     return (int32_t)src_len;
+}
+
+/* Wraps columnar MBC5 blocks into MBC2-enveloped RFC 8878 raw Zstd frames
+ * (blockType = 0, single-segment header with 4-byte content size, no checksum).
+ * Applies the exact zero-pair guard used by hashTermEntryContentBytesPair(). */
+__attribute__((visibility("default")))
+int32_t wrap_columnar_blocks_raw_zstd_mbc2(
+    uint32_t packed_ptr,
+    uint32_t packed_len,
+    uint32_t block_offsets_ptr,
+    uint32_t block_lengths_ptr,
+    uint32_t block_count,
+    uint32_t out_buf_ptr,
+    uint32_t out_buf_capacity,
+    uint32_t out_block_compressed_lengths_ptr
+) {
+    const uint64_t memory_bytes = (uint64_t)__builtin_wasm_memory_size(0) * WASM_PAGE_SIZE;
+    if (
+        packed_ptr == 0u || packed_len == 0u ||
+        block_offsets_ptr == 0u || block_lengths_ptr == 0u || block_count == 0u ||
+        out_buf_ptr == 0u || out_buf_capacity == 0u ||
+        out_block_compressed_lengths_ptr == 0u ||
+        (uint64_t)packed_ptr + packed_len > memory_bytes ||
+        (uint64_t)block_offsets_ptr + (uint64_t)block_count * 4u > memory_bytes ||
+        (uint64_t)block_lengths_ptr + (uint64_t)block_count * 4u > memory_bytes ||
+        (uint64_t)out_buf_ptr + out_buf_capacity > memory_bytes ||
+        (uint64_t)out_block_compressed_lengths_ptr + (uint64_t)block_count * 4u > memory_bytes
+    ) {
+        return 0;
+    }
+    const uint8_t* const packed = (const uint8_t*)(uintptr_t)packed_ptr;
+    const uint32_t* const block_offsets = (const uint32_t*)(uintptr_t)block_offsets_ptr;
+    const uint32_t* const block_lengths = (const uint32_t*)(uintptr_t)block_lengths_ptr;
+    uint8_t* const out_buf = (uint8_t*)(uintptr_t)out_buf_ptr;
+    uint32_t* const out_block_compressed_lengths = (uint32_t*)(uintptr_t)out_block_compressed_lengths_ptr;
+    uint32_t out_cursor = 0u;
+    for (uint32_t b = 0u; b < block_count; ++b) {
+        const uint32_t off = block_offsets[b];
+        const uint32_t len = block_lengths[b];
+        if (len == 0u || off > packed_len || len > packed_len - off) { return 0; }
+        const uint64_t num_raw = ((uint64_t)len + 131071ull) >> 17u;
+        const uint64_t frame_len_64 = 9ull + (num_raw * 3ull) + (uint64_t)len;
+        const uint64_t total_len_64 = 12ull + frame_len_64;
+        if (
+            total_len_64 > 0x7fffffffull ||
+            (uint64_t)out_cursor + total_len_64 > (uint64_t)out_buf_capacity ||
+            (uint64_t)out_cursor + total_len_64 > 0x7fffffffull
+        ) {
+            return 0;
+        }
+        const uint32_t frame_len = (uint32_t)frame_len_64;
+        const uint32_t total_len = (uint32_t)total_len_64;
+        uint8_t* const out_ptr = out_buf + out_cursor;
+        const uint32_t mbc2_magic = 0x3243424du;
+        const uint32_t zstd_magic = 0xfd2fb528u;
+        __builtin_memcpy(out_ptr, &mbc2_magic, 4u);
+        __builtin_memcpy(out_ptr + 12u, &zstd_magic, 4u);
+        out_ptr[16u] = 0xa0u;
+        __builtin_memcpy(out_ptr + 17u, &len, 4u);
+        const uint8_t* src_p = packed + off;
+        uint8_t* dst_p = out_ptr + 21u;
+        uint32_t remaining = len;
+        while (remaining > 0u) {
+            const uint32_t slice_len = remaining > 131072u ? 131072u : remaining;
+            const uint32_t is_last = (remaining == slice_len) ? 1u : 0u;
+            const uint32_t bhdr = is_last | (slice_len << 3u);
+            dst_p[0] = (uint8_t)(bhdr & 0xffu);
+            dst_p[1] = (uint8_t)((bhdr >> 8u) & 0xffu);
+            dst_p[2] = (uint8_t)((bhdr >> 16u) & 0xffu);
+            __builtin_memcpy(dst_p + 3u, src_p, slice_len);
+            src_p += slice_len;
+            dst_p += 3u + slice_len;
+            remaining -= slice_len;
+        }
+        uint32_t h1 = 0u;
+        uint32_t h2 = 0u;
+        hash_content_xxh32_pair(out_ptr + 12u, frame_len, FNV1A_OFFSET, MIX_OFFSET, &h1, &h2);
+        if ((h1 | h2) == 0u) { h1 = 1u; }
+        __builtin_memcpy(out_ptr + 4u, &h1, 4u);
+        __builtin_memcpy(out_ptr + 8u, &h2, 4u);
+        out_block_compressed_lengths[b] = total_len;
+        out_cursor += total_len;
+    }
+    return (int32_t)out_cursor;
 }

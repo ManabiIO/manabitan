@@ -34,6 +34,7 @@ import {
     setTermBankWasmModule,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
 import {unpackColumnarContentBlocksToEntries} from '../ext/js/dictionary/term-content-block-store.js'
+import {advanceZstdFrameInspection, beginZstdFrameInspection} from '../ext/js/dictionary/term-content-zstd-frame-inspector.js'
 import {encodePersistedTermLookupIndexFromPreinternedPlan} from '../ext/js/dictionary/term-lookup-index.js'
 import {hasCompletePreparedTermLookupIndexes} from '../ext/js/dictionary/term-lookup-index-preparation.js'
 import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js'
@@ -425,6 +426,190 @@ test('retries sparse matches in the worker without overriding an explicit compre
             dense.chunk.precompressedTermContent?.blockBatches.map((block) => createHash('sha256').update(block).digest('hex')),
         )
     } finally { await worker.terminate() }
+})
+
+test('emits valid MBC2 raw Zstd columnar frames when rawColumnarInitialWrite is enabled', async () => {
+    const [bytes, dictionary] = await Promise.all([
+        readFile(new URL('../ext/lib/zstd.wasm', import.meta.url)),
+        readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url)),
+    ])
+    await initializeTermContentZstd({module: await WebAssembly.compile(bytes), dictionary})
+    const worker = await createWorker(false, true, {module: await WebAssembly.compile(bytes), dictionary})
+    try {
+        const rows = makeRows(1200)
+        for (let i = 0; i < rows.length; ++i) {
+            rows[i][5] = [`定義テキストあいうえおカキクケコ漢字テスト ${i} ` + 'abcdefghij'.repeat(20)]
+        }
+        const options = {precompressTermContentBlocks: true, compactStorageTarget: true, balancedStorageTarget: false}
+        const raw = await parseWorker(worker, rows, {...options, rawColumnarInitialWrite: true}, true)
+        const pre = raw.chunk.precompressedTermContent
+        expect(pre?.columnarBlocks).toBe(true)
+        expect(pre?.rawZstdInitialWrite).toBe(true)
+        if (!pre) { throw new Error('Expected raw precompressed content') }
+        expect(pre.compressedBytes).toBeGreaterThan(pre.uncompressedBytes)
+
+        /** @type {Uint8Array[]} */
+        const decodedBlocks = []
+        let blockIndex = 0
+        for (let bi = 0; bi < pre.blockBatches.length; ++bi) {
+            const batch = pre.blockBatches[bi]
+            let off = 0
+            for (let local = 0; local < pre.blockBatchCounts[bi]; ++local) {
+                const len = pre.blockCompressedLengths[blockIndex]
+                const stored = batch.subarray(off, off + len)
+                const frame = stored.subarray(12)
+                const read = async (/** @type {number} */ o, /** @type {number} */ l) => frame.subarray(o, o + l)
+                const startCursor = await beginZstdFrameInspection(read, 0, frame.byteLength, {
+                    expectedDecodedLength: pre.blockUncompressedLengths[blockIndex],
+                })
+                const inspected = await advanceZstdFrameInspection(read, startCursor, {maxBlockHeaders: 256})
+                expect(inspected.cursor.complete).toBe(true)
+                expect(inspected.sourceStoredLength).toBe(frame.byteLength)
+                const decoded = decompressEnvelopedTermContentZstd(stored, null, {maxOutputSize: pre.blockUncompressedLengths[blockIndex]})
+                expect(decoded.byteLength).toBe(pre.blockUncompressedLengths[blockIndex])
+                decodedBlocks.push(decoded)
+                off += len
+                ++blockIndex
+            }
+        }
+        const compressed = await parseWorker(worker, rows, {...options, rawColumnarInitialWrite: true, termContentCompressionLevel: -2}, true)
+        expect(compressed.chunk.precompressedTermContent?.rawZstdInitialWrite).toBeUndefined()
+        const {buffer, offsets, lengths} = unpackColumnarContentBlocksToEntries(decodedBlocks, pre.blockStartIndexes, pre.uniqueLengths.length)
+        const rowUniqueIndexes = raw.chunk.contentUniqueIndexList
+        if (!rowUniqueIndexes) { throw new Error('Expected rowUniqueIndexes') }
+        const decoder = new TextDecoder()
+        for (const r of [0, 1, 599, 1199]) {
+            const u = rowUniqueIndexes[r]
+            const decoded = decodeRawTermContentTokenBinary(buffer.subarray(offsets[u], offsets[u] + lengths[u]), decoder)
+            if (decoded === null) { throw new Error('Expected decoded entry') }
+            expect(JSON.parse(decoded.glossaryJson)).toEqual(rows[r][5])
+        }
+    } finally { await worker.terminate() }
+})
+
+test('SIMD128 compact_kana_encode_utf8 matches scalar reference and rejects invalid UTF-8', async () => {
+    const instance = await WebAssembly.instantiate(/** @type {WebAssembly.Module} */ (wasmModule), {})
+    const wasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports))
+    if (typeof wasm.encode_compact_kana_utf8 !== 'function') {
+        throw new Error('Expected encode_compact_kana_utf8 export')
+    }
+    /**
+     * @param {Uint8Array} src
+     * @returns {Uint8Array|null}
+     */
+    const refEncode = (src) => {
+        /** @type {number[]} */
+        const out = []
+        for (let i = 0; i < src.length;) {
+            const b0 = src[i]
+            if (b0 < 0x80) {
+                out.push(b0)
+                ++i
+            } else if (b0 >= 0xe1 && b0 <= 0xef && b0 !== 0xed) {
+                if (src.length - i < 3) { return null }
+                const b1 = src[i + 1]
+                const b2 = src[i + 2]
+                if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) { return null }
+                if (b0 === 0xe3 && b1 >= 0x81 && b1 <= 0x83) {
+                    if (b1 === 0x81) {
+                        out.push(b2)
+                    } else {
+                        out.push((b1 + 0x3e) & 0xff, b2)
+                    }
+                } else {
+                    out.push(b0, b1, b2)
+                }
+                i += 3
+            } else if (b0 === 0xe0 || b0 === 0xed) {
+                if (src.length - i < 3) { return null }
+                const b1 = src[i + 1]
+                const b2 = src[i + 2]
+                if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 > 0x9f)) { return null }
+                out.push(b0, b1, b2)
+                i += 3
+            } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+                if (src.length - i < 2 || (src[i + 1] & 0xc0) !== 0x80) { return null }
+                out.push(b0, src[i + 1])
+                i += 2
+            } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+                if (src.length - i < 4) { return null }
+                const b1 = src[i + 1]
+                const b2 = src[i + 2]
+                const b3 = src[i + 3]
+                if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80 || (b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 > 0x8f)) { return null }
+                out.push(b0, b1, b2, b3)
+                i += 4
+            } else {
+                return null
+            }
+        }
+        return Uint8Array.from(out)
+    }
+    const enc = new TextEncoder()
+    const samples = [
+        '',
+        'a',
+        'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん',
+        'アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲンー・',
+        '漢字表現日本語辞書大規模検証用文字列テスト遠近高低大小',
+        'abcあいうdefアイウghi漢字jkl😀mnoあいうえおp',
+        'ぁぃぅぇぉっゃゅょゎゟ゠ァィゥェォヵヶヿ',
+        '日本語のtest😀123漢字あいうえおカタカナ混合abc',
+        'ééééαβγδ😀😀😀😀',
+        'あい',
+        'アイ',
+        '漢字',
+        'あいうえ',
+        'アイウエ',
+        '漢字表現',
+        'あいうえお',
+        'アイウエオ',
+        '漢字表現語',
+        new Uint8Array([0xe4, 0xb8, 0x80, 0xe4, 0xb8, 0x40]),
+        new Uint8Array([0xe3, 0x82, 0x80, 0xe3, 0x83, 0x40]),
+        // Invalid sequences must fail identically
+        new Uint8Array([0xe3, 0x81, 0x82, 0xe3, 0x81, 0x82, 0xe3, 0x81, 0x82, 0xe3, 0x81, 0x82, 0xe3, 0x81]),
+        new Uint8Array([0xe4, 0xb8, 0x80, 0xe4, 0xb8, 0x80, 0xe4, 0xb8, 0x80, 0xe4, 0xb8, 0x80, 0xe4, 0x00, 0x80, 0x80]),
+        new Uint8Array([0xe3, 0x82, 0x80, 0xe3, 0x83, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x83, 0x40, 0, 0, 0, 0]),
+        new Uint8Array([0xe3, 0x81, 0x82, 0xe3, 0x81, 0x7f, 0, 0, 0, 0]),
+        new Uint8Array([0xed, 0xa0, 0x80]),
+        new Uint8Array([0xe0, 0x9f, 0x80]),
+    ]
+    const saved = wasm.wasm_get_heap_ptr?.() ?? 0
+    try {
+        for (const s of samples) {
+            const input = typeof s === 'string' ? enc.encode(s) : s
+            const srcPtr = wasm.wasm_alloc(Math.max(16, input.byteLength + 16))
+            const dstPtr = wasm.wasm_alloc(Math.max(16, input.byteLength + 16))
+            new Uint8Array(wasm.memory.buffer, srcPtr, input.byteLength).set(input)
+            const actualLen = wasm.encode_compact_kana_utf8(srcPtr, input.byteLength, dstPtr)
+            const expected = refEncode(input)
+            if (expected === null) {
+                expect(actualLen).toBe(-1)
+            } else {
+                expect(actualLen).toBe(expected.byteLength)
+                expect(new Uint8Array(wasm.memory.buffer, dstPtr, actualLen)).toEqual(expected)
+            }
+        }
+        // Prefix length sweep on mixed Japanese string
+        const longJp = enc.encode('あいうえおアイウエオ漢字ABCDE12345をんー・遠近')
+        for (let len = 0; len <= longJp.byteLength; ++len) {
+            const slice = longJp.subarray(0, len)
+            const srcPtr = wasm.wasm_alloc(Math.max(16, len + 16))
+            const dstPtr = wasm.wasm_alloc(Math.max(16, len + 16))
+            new Uint8Array(wasm.memory.buffer, srcPtr, len).set(slice)
+            const actualLen = wasm.encode_compact_kana_utf8(srcPtr, len, dstPtr)
+            const expected = refEncode(slice)
+            if (expected === null) {
+                expect(actualLen).toBe(-1)
+            } else {
+                expect(actualLen).toBe(expected.byteLength)
+                expect(new Uint8Array(wasm.memory.buffer, dstPtr, actualLen)).toEqual(expected)
+            }
+        }
+    } finally {
+        wasm.wasm_set_heap_ptr?.(saved)
+    }
 })
 
 describe.each([

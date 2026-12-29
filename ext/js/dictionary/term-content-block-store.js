@@ -3717,7 +3717,11 @@ await readContext.resolveFrame(identity) :
             (packedPlan !== null ?
                 packedPlan.totalBytes :
                 uniqueLengths.length * RAW_TERM_CONTENT_COMPACT_BLOCK_REFERENCE_BYTES);
-        if (!force && (verifiedCompressedBytes + referenceBytes) > uncompressedBytes * (1 - this._minSavingsRatio)) {
+        if (
+            !force &&
+            !(columnarBlocks && precompressed.rawZstdInitialWrite === true) &&
+            (verifiedCompressedBytes + referenceBytes) > uncompressedBytes * (1 - this._minSavingsRatio)
+        ) {
             return null;
         }
         const packMs = typeof precompressed.packMs === 'number' && Number.isFinite(precompressed.packMs) && precompressed.packMs >= 0 ? precompressed.packMs : 0;

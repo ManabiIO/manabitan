@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "ba58b3180c20aac68e515a66ad4dba56eb2ec1b50c84b283172533e29ed0b9cb",
+    "sourceDigest": "46c385fbc30475d52112e6d122a0a9f695d5dfb4a8eb8ed56b67dbf85f74810d",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -84,6 +84,7 @@
                 "-Wl,--export=encode_precompressed_packed_record_fields_lz4",
                 "-Wl,--export=pack_precompressed_content_spans",
                 "-Wl,--export=pack_columnar_content_blocks",
+                "-Wl,--export=wrap_columnar_blocks_raw_zstd_mbc2",
                 "-Wl,--export=encode_compact_kana_utf8",
                 "-Wl,--export=compact_kana_encode_string_plan",
                 "-Wl,--export=encode_term_content",
@@ -92,7 +93,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "8fa8986ca80e1d749ee3dcd8d8c4a8aa73f497e4d2466df2514b7147331f3b26"
+            "sha256": "3ddd23d4b73ae7c936ee69bfff5d3c63f78348d16de732e5fd345610c71b5b17"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
