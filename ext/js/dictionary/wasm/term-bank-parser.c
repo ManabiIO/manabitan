@@ -13737,6 +13737,29 @@ static int block_has_kana_sample(
     return sampled_bytes > 0u && kana_bytes * 100u >= sampled_bytes * 12u ? 1 : 0;
 }
 
+#if defined(__wasm_simd128__)
+/* Build the 81 reachable swizzles from the three valid widths per
+ * character. Index fields run from low bits (first) to high (last). */
+#define KANA_KEEP_0(i) i, i+1, i+2
+#define KANA_KEEP_1(i) i+1, i+2
+#define KANA_KEEP_2(i) i+2
+#define KANA_ROW(a,b,c,d) [a + 4*b + 16*c + 64*d] = { \
+    {KANA_KEEP_##a(0), KANA_KEEP_##b(3), KANA_KEEP_##c(6), KANA_KEEP_##d(9)}, 12-a-b-c-d }
+#define KANA_FOURTH(a,b,c) KANA_ROW(a,b,c,0), KANA_ROW(a,b,c,1), KANA_ROW(a,b,c,2)
+#define KANA_THIRD(a,b) KANA_FOURTH(a,b,0), KANA_FOURTH(a,b,1), KANA_FOURTH(a,b,2)
+#define KANA_SECOND(a) KANA_THIRD(a,0), KANA_THIRD(a,1), KANA_THIRD(a,2)
+static const struct { uint8_t lanes[15]; uint8_t length; } kana_gather[] = {
+    KANA_SECOND(0), KANA_SECOND(1), KANA_SECOND(2)
+};
+#undef KANA_SECOND
+#undef KANA_THIRD
+#undef KANA_FOURTH
+#undef KANA_ROW
+#undef KANA_KEEP_2
+#undef KANA_KEEP_1
+#undef KANA_KEEP_0
+#endif
+
 static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, uint8_t* dst) {
     uint32_t i = 0u;
     uint32_t out = 0u;
@@ -13767,54 +13790,32 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
         }
         if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
 #if defined(__wasm_simd128__)
-            if (b0 == 0xe3u && i + 12u <= src_len) {
-                const v128_t h_mask = wasm_u8x16_make(0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0, 0, 0, 0);
-                const v128_t h_expect = wasm_u8x16_make(0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0, 0, 0, 0);
-                const v128_t k_mask = wasm_u8x16_make(0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0, 0, 0, 0);
-                const v128_t k_expect = wasm_u8x16_make(0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0, 0, 0, 0);
-                const v128_t k_add = wasm_u8x16_make(0, 0x3e, 0, 0, 0x3e, 0, 0, 0x3e, 0, 0, 0x3e, 0, 0, 0, 0, 0);
-                while (i + 12u <= src_len) {
-                    const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
-                    if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_and(v, h_mask), h_expect))) {
-                        const v128_t packed = wasm_i8x16_shuffle(v, v, 2, 5, 8, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-                        const uint32_t lane0 = wasm_u32x4_extract_lane(packed, 0);
-                        __builtin_memcpy(dst + out, &lane0, 4u);
-                        i += 12u;
-                        out += 4u;
-                        continue;
-                    }
-                    if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_and(v, k_mask), k_expect))) {
-                        const v128_t va = wasm_i8x16_add(v, k_add);
-                        const v128_t packed = wasm_i8x16_shuffle(va, va, 1, 2, 4, 5, 7, 8, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0);
-                        const uint64_t lane0 = wasm_u64x2_extract_lane(packed, 0);
-                        __builtin_memcpy(dst + out, &lane0, 8u);
-                        i += 12u;
-                        out += 8u;
-                        continue;
-                    }
-                    break;
-                }
-                if (i >= src_len) { break; }
-                const uint8_t nb0 = src[i];
-                if (nb0 != b0) { continue; }
-            } else if (b0 >= 0xe4u && b0 <= 0xecu && i + 12u <= src_len) {
-                const v128_t cjk_base = wasm_u8x16_make(0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0, 0, 0, 0);
-                const v128_t cjk_max = wasm_u8x16_make(8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 0xff, 0xff, 0xff, 0xff);
-                int progressed = 0;
-                while (i + 12u <= src_len) {
-                    const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
-                    if (!wasm_i8x16_all_true(wasm_u8x16_le(wasm_i8x16_sub(v, cjk_base), cjk_max))) { break; }
-                    uint64_t lo;
-                    uint32_t hi;
-                    __builtin_memcpy(&lo, src + i, 8u);
-                    __builtin_memcpy(&hi, src + i + 8u, 4u);
-                    __builtin_memcpy(dst + out, &lo, 8u);
-                    __builtin_memcpy(dst + out + 8u, &hi, 4u);
+            if (i + 12u <= src_len) {
+                // Accept four independent 3-byte sequences. E0, ED and EF take
+                // the scalar path (E0 and ED have restricted second bytes).
+                const v128_t lo = wasm_u8x16_make(0xe1,128,128, 0xe1,128,128, 0xe1,128,128, 0xe1,128,128, 0,0,0,0);
+                const v128_t range = wasm_u8x16_make(11,63,63, 11,63,63, 11,63,63, 11,63,63, 0,0,0,0);
+                const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
+                if (wasm_i8x16_all_true(wasm_u8x16_le(wasm_i8x16_sub(v, lo), range))) {
+                    // Each two-bit field counts the omitted bytes. E3 81
+                    // keeps the last byte, E3 82/83 keeps the last two and
+                    // adds 0x3e to the second, everything else keeps all three.
+                    const v128_t pairs = wasm_i8x16_shuffle(v, v, 0,1, 3,4, 6,7, 9,10, 12,12,12,12,12,12,12,12);
+                    const v128_t omit_two = wasm_i16x8_eq(pairs, wasm_i16x8_splat((int16_t)0x81e3));
+                    const v128_t masked = wasm_v128_and(pairs, wasm_i16x8_splat((int16_t)0xfeff));
+                    const v128_t omit_one = wasm_i16x8_eq(masked, wasm_i16x8_splat((int16_t)0x82e3));
+                    const uint32_t code = (wasm_i8x16_bitmask(omit_two) & 0xaau) | (wasm_i8x16_bitmask(omit_one) & 0x55u);
+                    const v128_t adjust = wasm_i8x16_shuffle(omit_one, omit_one, 8,0,8, 8,2,8, 8,4,8, 8,6,8, 8,8,8,8);
+                    const v128_t bytes = wasm_i8x16_add(v, wasm_v128_and(adjust, wasm_i8x16_splat(0x3e)));
+                    const v128_t packed = wasm_i8x16_swizzle(bytes, wasm_v128_load(&kana_gather[code]));
+                    // Every caller reserves the uncompressed length. Each
+                    // store ends within these 12 consumed bytes, even in place.
+                    wasm_v128_store64_lane(dst + out, packed, 0);
+                    wasm_v128_store32_lane(dst + out + 8u, packed, 2);
+                    out += kana_gather[code].length;
                     i += 12u;
-                    out += 12u;
-                    progressed = 1;
+                    continue;
                 }
-                if (progressed) { continue; }
             }
 #endif
             if (i + 6u <= src_len) {

@@ -575,6 +575,18 @@ test('SIMD128 compact_kana_encode_utf8 matches scalar reference and rejects inva
         new Uint8Array([0xed, 0xa0, 0x80]),
         new Uint8Array([0xe0, 0x9f, 0x80]),
     ]
+    // Exercise all 3^4 widths and both two-byte prefixes, including
+    // the next group starting at an unaligned output position.
+    for (let code = 0; code < 256; ++code) {
+        const chars = ['漢', 'あ', 'ん', 'カ']
+        const group = [0, 2, 4, 6].map((shift) => chars[(code >> shift) & 3]).join('')
+        samples.push(group, `x${group}カ漢あん!`)
+    }
+    for (let pos = 0; pos < 12; ++pos) {
+        const invalid = enc.encode('漢あんカ')
+        invalid[pos] = 0xff
+        samples.push(invalid)
+    }
     const saved = wasm.wasm_get_heap_ptr?.() ?? 0
     try {
         for (const s of samples) {
@@ -582,7 +594,10 @@ test('SIMD128 compact_kana_encode_utf8 matches scalar reference and rejects inva
             const srcPtr = wasm.wasm_alloc(Math.max(16, input.byteLength + 16))
             const dstPtr = wasm.wasm_alloc(Math.max(16, input.byteLength + 16))
             new Uint8Array(wasm.memory.buffer, srcPtr, input.byteLength).set(input)
+            const guard = new Uint8Array(wasm.memory.buffer, dstPtr + input.byteLength, 16)
+            guard.fill(0xa5)
             const actualLen = wasm.encode_compact_kana_utf8(srcPtr, input.byteLength, dstPtr)
+            expect(guard.every((byte) => byte === 0xa5)).toBe(true)
             const expected = refEncode(input)
             if (expected === null) {
                 expect(actualLen).toBe(-1)
