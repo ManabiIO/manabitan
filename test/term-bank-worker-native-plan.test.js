@@ -303,7 +303,7 @@ test('splits compact and balanced worker content into independently readable col
         for (const {compactStorageTarget, balancedStorageTarget, level} of [
             {compactStorageTarget: true, balancedStorageTarget: false, level: -32},
             {compactStorageTarget: false, balancedStorageTarget: true, level: -48},
-            {compactStorageTarget: false, balancedStorageTarget: false, level: -12},
+            {compactStorageTarget: false, balancedStorageTarget: false, level: 1},
         ]) {
             const options = {
                 precompressTermContentBlocks: true,

@@ -60,7 +60,6 @@ const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
 // still decides independently whether it can save space.
 const COLUMNAR_LARGE_COMPACT_LEVEL = -32;
 const COLUMNAR_LARGE_BALANCED_LEVEL = -48;
-const COLUMNAR_LARGE_DEFAULT_LEVEL = -12;
 const COLUMNAR_FAST_GROUP_ZSTD_LEVEL = -2;
 const COLUMNAR_SMALL_GROUP_MAX_BYTES = 768 * 1024;
 const DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL = 1;
@@ -242,8 +241,6 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
             level = largeGroup ? COLUMNAR_LARGE_COMPACT_LEVEL : COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL;
         } else if (isColumnar && useBalancedColumnarGroup) {
             level = largeGroup ? COLUMNAR_LARGE_BALANCED_LEVEL : COLUMNAR_FAST_GROUP_ZSTD_LEVEL;
-        } else if (largeGroup) {
-            level = COLUMNAR_LARGE_DEFAULT_LEVEL;
         }
         const tCompressStart = safePerformance.now();
         try {
@@ -271,9 +268,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     largeGroup && typeof compressionLevel === 'undefined' &&
                     level < COLUMNAR_FAST_GROUP_ZSTD_LEVEL && result.bytes.byteLength >= windowBytes
                 ) {
-                    level = useMediumColumnarGroup || useBalancedColumnarGroup ?
-                        COLUMNAR_FAST_GROUP_ZSTD_LEVEL :
-                        DEFAULT_CONTENT_BLOCK_ZSTD_LEVEL;
+                    level = COLUMNAR_FAST_GROUP_ZSTD_LEVEL;
                     result = compressWindow(level);
                 }
                 const ownedBytes = (
