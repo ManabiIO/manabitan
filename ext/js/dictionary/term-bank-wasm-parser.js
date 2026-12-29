@@ -1881,9 +1881,9 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
         if (isUniformSequence || plan.stringsBuffer.byteLength >= 96 * 1024) {
             const keyCount = plan.stringLengths.length;
             const keyBytesLength = plan.stringsBuffer.byteLength;
-            // Only use a full Zstd block on large, non-uniform key sets.
-            // Keep cold reads small for shorter sets and prefix-heavy uniform keys.
-            const bucketTargetBytes = isUniformSequence ? 96 * 1024 : (keyBytesLength > 768 * 1024 ? 128 * 1024 : 64 * 1024);
+            // Exact hits decode an entire bucket and may need a second for
+            // the paired reading. Keep larger buckets for prefix-heavy variants.
+            const bucketTargetBytes = isUniformSequence ? 96 * 1024 : 16 * 1024;
             let useCompactKanaSortedFc = false;
             let hasCanonicalKeyOver255 = false;
             let prepStringsPtr = plan.stringsBuffer.byteOffset;

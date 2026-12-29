@@ -5526,6 +5526,17 @@ describe('term bank wide sequence parity', () => {
         // Stored key container should be strictly smaller than raw key bytes.
         expect(baseHeader[7]).toBeLessThan(baseHeader[2]);
 
+        // Check the uncompressed spans read on a cold exact hit. None of
+        // these keys needs an oversized bucket for a single long spelling.
+        const directory = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+        const bucketCount = directory.getUint32(48, true);
+        const idsBytes = ((bucketCount + 1) * 2 + 3) & ~3;
+        const rawLengthsStart = 48 + 8 + idsBytes + (bucketCount + 1) * 8;
+        expect(bucketCount).toBeGreaterThan(1);
+        for (let i = 0; i < bucketCount; ++i) {
+            expect(directory.getUint32(rawLengthsStart + i * 4, true)).toBeLessThanOrEqual(16 * 1024);
+        }
+
         // 1) Full decode (decodeAllSortedFcBuckets) round-trips every row, prefix, and sequence.
         const full = parsePersistedTermLookupIndex(encoded);
         expect(full.expressionKeys.length).toBe(rows.length);
@@ -5610,9 +5621,7 @@ describe('term bank wide sequence parity', () => {
 
         // 4c) Corrupt firstKey byte in directory breaks sorted-order / first-key parity.
         const badFirstKey = new Uint8Array(encoded);
-        const bucketCount = new DataView(encoded.buffer, encoded.byteOffset + 48, 8).getUint32(0, true);
-        const idsBytes = ((bucketCount + 1) * 2 + 3) & ~3;
-        const fkBytesStart = 48 + 8 + idsBytes + (bucketCount + 1) * 8 + bucketCount * 4;
+        const fkBytesStart = rawLengthsStart + bucketCount * 4;
         badFirstKey[fkBytesStart] ^= 0xff;
         expect(() => parsePersistedTermLookupIndex(badFirstKey)).toThrow();
         expect(() => parseChecksummedPersistedTermLookupIndex(badFirstKey, null, null, exactQueries)).toThrow();
