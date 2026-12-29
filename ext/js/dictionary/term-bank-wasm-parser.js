@@ -1826,12 +1826,12 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
- * @param {boolean} [compactStorageTarget=false]
- * @param {boolean} [balancedStorageTarget=false]
+ * @param {boolean} [_compactStorageTarget=false]
+ * @param {boolean} [_balancedStorageTarget=false]
  * @param {((source: Uint8Array, sourceOffsets: Uint32Array, sourceLengths: Uint32Array, blockLengths: Uint32Array, compressionLevel: number) => {bytes: Uint8Array, blockCompressedLengths: Uint32Array})|null} [compressLookupKeyBatch=null]
  * @returns {Uint8Array|null}
  */
-function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, balancedStorageTarget = false, compressLookupKeyBatch = null) {
+function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, _compactStorageTarget = false, _balancedStorageTarget = false, compressLookupKeyBatch = null) {
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
@@ -2009,15 +2009,8 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const nonUniformKeyLevel = (balancedStorageTarget || (compactStorageTarget && keyBytesLength >= 192 * 1024)) ? 2 : 1;
-                    // Short, repetitive suffixes in uniform, prefix-heavy chunks
-                    // compress more efficiently with level 2's fast matcher.
-                    const sortedFcKeyZstdLevel = isUniformSequence ?
-                        (!useRawVariants && fcTotalBytes * 2 < keyBytesLength ? 2 : 1) :
-                        nonUniformKeyLevel;
-                    // Zigzag planes make small deltas cheap even at low levels.
-                    // Uniform chunks retain interleaved words and benefit from level 3.
-                    const sortedFcColsZstdLevel = isUniformSequence ? 3 : 1;
+                    const sortedFcKeyZstdLevel = 1;
+                    const sortedFcColsZstdLevel = 1;
                     if (compBuckets !== null) {
                         if (typeof compressLookupKeyBatch === 'function' && bucketCount > 1) {
                             const rawLengths = new Uint32Array(bucketCount);
@@ -2273,7 +2266,7 @@ encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, 0);
                         useCompactKanaKeys = true;
                     }
                 }
-                const keyLevel = (balancedStorageTarget || (compactStorageTarget && keyBytesLength >= 192 * 1024)) ? 2 : 1;
+                const keyLevel = 1;
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -7008,7 +7001,6 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
         blockUncompressedLengths,
         scoreList,
         inlineBlockOffsets = false,
-        compactStorageTarget = true,
     } = params;
     const uniqueCount = uniqueLengths.length;
     const blockCount = blockUncompressedLengths.length;
@@ -7111,7 +7103,7 @@ export function encodePrecompressedPackedRecordFieldsNative(wasm, params) {
             return null;
         }
         const mrf5View = new Uint8Array(wasm.memory.buffer, outPtr, mrf5ByteLength);
-        let output = compressPackedRecordFields(mrf5View, rowCount, compactStorageTarget ? 2 : 1);
+        let output = compressPackedRecordFields(mrf5View, rowCount, 1);
         const format = output === null ? NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : NATIVE_LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
         /** @type {number} */
         let hash;

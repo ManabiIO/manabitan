@@ -1037,7 +1037,7 @@ describe('compression experiment admission', () => {
 })
 
 describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
-    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 2 keys and level 3 columns', async () => {
+    test('pack_media_diagnostic_keys matches JS diagnostic keys and uniform SORTED_FC uses level 1 keys and level 1 columns', async () => {
         const wasmBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url))
         const module = await WebAssembly.compile(wasmBytes)
         const instance = await WebAssembly.instantiate(module, {env: {}})
@@ -1149,8 +1149,8 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         )
         expect(preparedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
-        expect(seenLevels.at(-1)).toBe(3)
+        expect(seenLevels.slice(0, -1).every((level) => level === 1)).toBe(true)
+        expect(seenLevels.at(-1)).toBe(1)
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
@@ -1227,8 +1227,8 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        // Keys use level 2 on compactStorageTarget >= 192 KiB for faster SORTED_FC builds under JMdict's 10 MiB quota; delta planes use level 1.
-        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
+        // Keys and delta planes use level 1 for fast SORTED_FC builds without inflating settled storage.
+        expect(seenLevels.slice(0, -1).every((level) => level === 1)).toBe(true)
         expect(seenLevels[seenLevels.length - 1]).toBe(1)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
@@ -1251,7 +1251,7 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         }
     })
 
-    test('compactStorageTarget enables SORTED_FC at level 2 even when keyCount <= rowCount', async () => {
+    test('compactStorageTarget enables SORTED_FC at level 1 even when keyCount <= rowCount', async () => {
         const {initializeTermContentZstd, compressTermContentZstd} = await import('../ext/js/dictionary/zstd-term-content.js')
         const {parseChecksummedPersistedTermLookupIndex} = await import('../ext/js/dictionary/term-lookup-index.js')
         await initializeTermContentZstd(void 0, {prewarmWorkers: false})
@@ -1288,7 +1288,7 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
+        expect(seenLevels.slice(0, -1).every((level) => level === 1)).toBe(true)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const keyCount = dv.getUint32(20, true)

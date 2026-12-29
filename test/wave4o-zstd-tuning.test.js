@@ -14,6 +14,7 @@ import {
     freeDCtx,
     init as initZstd,
 } from '../dev/lib/zstd-wasm.js';
+import {wrapColumnarContentBlocksRawZstdMbc2Native} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 
 const encoder = new TextEncoder();
 
@@ -110,6 +111,65 @@ describe('Wave 4O Zstd Pareto tuning and CCtx cache', () => {
             }
         } finally {
             freeCCtx(cctx);
+            freeDCtx(dctx);
+        }
+    });
+
+    test('unpacks valid single-segment raw-block Zstd frames and preserves envelope/limit checks', async () => {
+        const parserBytes = await readFile(new URL('../ext/lib/term-bank-parser.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(parserBytes, {});
+        const parserWasm = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (instance.exports);
+
+        /**
+         * @param {Uint8Array} rawPayload
+         * @returns {Uint8Array}
+         */
+        const wrapMbc2Raw = (rawPayload) => {
+            const wrapped = wrapColumnarContentBlocksRawZstdMbc2Native(
+                parserWasm,
+                rawPayload,
+                new Uint32Array([0]),
+                new Uint32Array([rawPayload.byteLength]),
+            );
+            expect(wrapped).not.toBeNull();
+            if (wrapped === null) { throw new Error('Expected wrapped raw Zstd MBC2 frame'); }
+            return wrapped.bytes;
+        };
+
+        const dctx = createDCtx();
+        try {
+            for (const size of [4096, 300 * 1024, 4 * 1024 * 1024]) {
+                const payload = buildSamplePayload(size);
+                const mbc2 = wrapMbc2Raw(payload);
+                const rawFrame = mbc2.subarray(12);
+
+                // With envelope verification.
+                const fromMbc2 = decompressUsingDict(dctx, mbc2, null, {verifyEnvelope: true, maxOutputSize: size});
+                expect(Buffer.from(fromMbc2).equals(payload)).toBe(true);
+
+                // Without envelope verification (bare raw Zstd frame).
+                const fromBare = decompressUsingDict(dctx, rawFrame, null, {maxOutputSize: size});
+                expect(Buffer.from(fromBare).equals(payload)).toBe(true);
+
+                // Output size limit must still throw RangeError.
+                expect(() => decompressUsingDict(dctx, rawFrame, null, {maxOutputSize: size - 1})).toThrow(RangeError);
+                expect(() => decompressUsingDict(dctx, mbc2, null, {verifyEnvelope: true, maxOutputSize: size - 1})).toThrow(RangeError);
+
+                // Corrupted MBC2 envelope must still be rejected.
+                if (size === 4096) {
+                    const corrupted = new Uint8Array(mbc2);
+                    corrupted[corrupted.byteLength - 1] ^= 0xff;
+                    let caught = null;
+                    try {
+                        decompressUsingDict(dctx, corrupted, null, {verifyEnvelope: true, maxOutputSize: size});
+                    } catch (error) {
+                        caught = error;
+                    }
+                    expect(caught).toBeInstanceOf(Error);
+                    expect(Reflect.get(/** @type {Error} */ (caught), 'envelopeError')).toBe('checksum-mismatch');
+                }
+            }
+        } finally {
             freeDCtx(dctx);
         }
     });

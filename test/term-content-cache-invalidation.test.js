@@ -210,4 +210,30 @@ describe('content cache invalidation during asynchronous reads', () => {
         expect(store.hasPostImportReadCacheForSpan(0, 4)).toBe(false);
         expect(store._readSliceFromPostImportCache(0, 4, false)).toBeNull();
     });
+
+    test('scales post-import content cache budget to 112 MiB on high-memory hosts', () => {
+        const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'deviceMemory');
+        Object.defineProperty(globalThis.navigator, 'deviceMemory', {
+            configurable: true,
+            value: 8,
+        });
+        try {
+            const highMemStore = new TermContentOpfsStore();
+            const fortyMiB = 40 * 1024 * 1024;
+            const oneTwelveMiB = 112 * 1024 * 1024;
+            highMemStore._recordStagedPostImportChunks(0, fortyMiB, [new Uint8Array(fortyMiB)]);
+            expect(Reflect.get(highMemStore, '_stagedPostImportOverflowed')).toBe(false);
+            expect(Reflect.get(highMemStore, '_stagedPostImportBytes')).toBe(fortyMiB);
+
+            highMemStore._clearStagedPostImportCache();
+            highMemStore._recordStagedPostImportChunks(0, oneTwelveMiB + 1, [new Uint8Array(1)]);
+            expect(Reflect.get(highMemStore, '_stagedPostImportOverflowed')).toBe(true);
+        } finally {
+            if (typeof originalDescriptor === 'undefined') {
+                Reflect.deleteProperty(globalThis.navigator, 'deviceMemory');
+            } else {
+                Object.defineProperty(globalThis.navigator, 'deviceMemory', originalDescriptor);
+            }
+        }
+    });
 });
