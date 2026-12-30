@@ -164,7 +164,6 @@ export function encodePrecompressedPackedRecordFields(params) {
         blockUncompressedLengths,
         scoreList,
         inlineBlockOffsets = false,
-        compactStorageTarget = true,
     } = params;
     const refCount = uniqueLengths.length;
     const blockCount = blockStartIndexes.length - 1;
@@ -558,7 +557,7 @@ export function encodePrecompressedPackedRecordFields(params) {
         }
     }
 
-    const compressed = compressPackedRecordFields(mrf5, count, compactStorageTarget ? 2 : 1);
+    const compressed = compressPackedRecordFields(mrf5, count, 1);
     const output = compressed ?? mrf5;
     const format = compressed === null ? LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED : LOOKUP_INDEX_RECORD_FIELDS_FORMAT_PACKED_ZSTD;
     return {
