@@ -93,7 +93,7 @@ import {createDictionaryImportSessionId, DictionaryImportJournal} from './dictio
 import {computeGenerationMediaCrc, DictionaryGenerationMediaStore, encodeGenerationMediaDescriptor, isGenerationMediaDescriptor} from './dictionary-generation-media-store.js';
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {hashPairToHex, hashTermEntryContentBytes, hashTermEntryContentBytesPair} from './term-entry-content-hash.js';
-import {copyContentReferenceCursor, createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from './term-record-opfs-store.js';
+import {copyContentReferenceCursor, createArtifactTermRecordChunkWithResolvedContent, prewarmLookupZstdDecoder, TermRecordOpfsStore} from './term-record-opfs-store.js';
 import {hasCompletePreparedTermLookupIndexes} from './term-lookup-index-preparation.js';
 import {
     GLOSSARY_SEARCH_RESULT_LIMIT,
@@ -106,6 +106,7 @@ import {registerTermsVirtualTableModule} from './dictionary-terms-virtual-table.
 import {getTermRecordPreinternedPlan, sliceTermRecordPreinternedPlan} from './term-record-preinterned-plan.js';
 import {takeOwnedTermContent, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_BYTES, TERM_CONTENT_RECENT_SOURCE_CACHE_MAX_AVERAGE_BYTES} from './term-content-ownership.js';
 import {initializeTermContentPlanResolution} from './term-content-plan-resolution.js';
+import {isTrustedWorkerContentDedupPlan} from './term-bank-wasm-parser.js';
 import {GroupLocalContentDedupPolicy} from './group-local-content-dedup-policy.js';
 import {
     ZIP_COMPRESSION_METHOD_STORE,
@@ -705,6 +706,7 @@ export class DictionaryDatabase {
                 // fallback compression pool lazy so it does not compete for CPU cores.
                 await initializeTermContentZstd(void 0, {prewarmWorkers: false, initializeDecoder: true});
                 this._termContentZstdInitialized = true;
+                prewarmLookupZstdDecoder();
                 this._prewarmTermContentDecodeWorkers();
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();
@@ -11245,7 +11247,9 @@ this._readTermContentSignature(
         for (let i = 0; i < count; ++i) {
             const uniqueIndex = start === null ? indexes[i] : start + i;
             plan.resolvedFlags[uniqueIndex] = 0;
-            plan.resolvedOffsets[uniqueIndex] = 0;
+            if (uniqueIndex < plan.resolvedOffsets.length) {
+                plan.resolvedOffsets[uniqueIndex] = 0;
+            }
             plan.resolvedLengths[uniqueIndex] = 0;
             if (Array.isArray(plan.resolvedDictNames)) {
                 plan.resolvedDictNames[uniqueIndex] = void 0;
@@ -12331,6 +12335,7 @@ this._readTermContentSignature(
         for (; flagIndex < resolvedFlagsLength; ++flagIndex) {
             if (resolvedFlags[flagIndex] !== 0) { return false; }
         }
+        if (isTrustedWorkerContentDedupPlan(chunk)) { return true; }
         const uniqueIndexList = chunk.contentUniqueIndexList;
         const uniqueRowIndexes = plan.uniqueRowIndexes;
         const rowCount = chunk.rowCount;
@@ -12407,7 +12412,9 @@ this._readTermContentSignature(
                 if (policy === null) {
                     const columnarPrecompressed = chunk.precompressedTermContent?.columnarBlocks === true;
                     let policyLimits;
-                    const bloomBits = (this._rawTermBankSourceBytes ?? 0) < 600 * 1024 * 1024 ? (1 << 23) : (1 << 25);
+                    const bloomBits = columnarPrecompressed ?
+                        (1 << 22) :
+                        ((this._rawTermBankSourceBytes ?? 0) < 600 * 1024 * 1024 ? (1 << 23) : (1 << 25));
                     if (this._relaxGroupLocalContentDedup) {
                         policyLimits = {bloomBits, duplicateMaxBytes: 32 * 1024 * 1024, duplicateRatioDenominator: 2};
                     } else if (columnarPrecompressed) {
@@ -12479,6 +12486,15 @@ this._readTermContentSignature(
                 if (typeof chunk.precompressedTermContent === 'object' && chunk.precompressedTermContent !== null) {
                     this._materializePrecompressedTermContent(chunk);
                 }
+                if (
+                    chunk.contentDedupPlan !== null &&
+                    typeof chunk.contentDedupPlan === 'object' &&
+                    chunk.contentDedupPlan.resolutionDeferred !== true &&
+                    typeof chunk.contentDedupPlan.uniqueCount === 'number' &&
+                    chunk.contentDedupPlan.resolvedOffsets.length < chunk.contentDedupPlan.uniqueCount
+                ) {
+                    chunk.contentDedupPlan.resolvedOffsets = new Float64Array(chunk.contentDedupPlan.uniqueCount);
+                }
                 dedup = await this._resolveArtifactTermContentDedup(chunk, !perGroupContentOnly, perGroupContentOnly);
             }
             if (groupLocalContentDedup) {
@@ -12544,6 +12560,7 @@ this._readTermContentSignature(
             /** @type {Map<string, import('./term-record-packed-fields.js').PrecompressedPackedRecordFields>|null} */
             let precompressedRecordFieldsBySegment = null;
             let recordAppended = false;
+            let adoptedPrecompressedPlan = false;
             /** @type {Awaited<ReturnType<import('./term-content-block-store.js').TermContentBlockImportSession['appendPrecompressedBlocks']>>} */
             let precompressedBlockStorage = null;
             if (pendingContentCount > 0) {
@@ -12714,11 +12731,12 @@ this._readTermContentSignature(
                         pendingLengths instanceof Uint32Array &&
                         pendingOffsets === precompressedBlockStorage.contentOffsets &&
                         pendingLengths === precompressedBlockStorage.contentLengths &&
-                        pendingOffsets.length === contentDedupPlan.resolvedOffsets.length &&
+                        (contentDedupPlan.resolvedOffsets.length === 0 || pendingOffsets.length === contentDedupPlan.resolvedOffsets.length) &&
                         pendingLengths.length === contentDedupPlan.resolvedLengths.length &&
                         contentDedupPlan.resolvedFlags.length === pendingOffsets.length
                     );
                     if (adoptedPrecompressedOffsets) {
+                        adoptedPrecompressedPlan = true;
                         contentDedupPlan.resolvedOffsets = pendingOffsets;
                         // Rollback clears plan slots. Leave the worker's source
                         // length column intact for retries of the same chunk.
@@ -13067,7 +13085,8 @@ this._readTermContentSignature(
                     useResolvedContentReferences &&
                     contentDedupPlan !== null &&
                     contentDedupPlan.resolvedOffsets === precompressedBlockStorage.contentOffsets &&
-                    contentDedupPlan.resolvedLengths === precompressedBlockStorage.contentLengths
+                    adoptedPrecompressedPlan &&
+                    contentDedupPlan.resolvedLengths.length === precompressedBlockStorage.contentLengths.length
                 );
                 const recordChunk = this._createResolvedArtifactTermRecordChunk(
                     chunk,
@@ -13317,7 +13336,15 @@ this._readTermContentSignature(
         ) ?
             /** @type {ArtifactTermContentDedupPlan} */ (candidateDedupPlan) :
             null;
-        if (contentDedupPlan !== null) { initializeTermContentPlanResolution(contentDedupPlan); }
+        if (contentDedupPlan !== null) {
+            const omitOffsets = (
+                groupLocalContentDedup &&
+                typeof chunk.precompressedTermContent === 'object' &&
+                chunk.precompressedTermContent !== null &&
+                contentDedupPlan.resolutionDeferred === true
+            );
+            initializeTermContentPlanResolution(contentDedupPlan, omitOffsets ? {omitOffsets: true} : void 0);
+        }
         const useResolvedContentReferences = chunk.useResolvedContentReferences === true && contentDedupPlan !== null;
         const omittedPrecompressedContentMeta = (
             useUniqueContentMetadata &&
@@ -14505,6 +14532,9 @@ null :
      * @param {string|string[]} pendingDictNames
      */
     _publishResolvedArtifactTermContentPlan(plan, pendingStart, pendingIndexes, pendingOffsets, pendingLengths, pendingDictNames) {
+        if (plan.resolvedOffsets.length === 0 && plan.resolvedFlags.length > 0) {
+            plan.resolvedOffsets = new Float64Array(plan.resolvedFlags.length)
+        }
         const {resolvedFlags, resolvedOffsets, resolvedLengths} = plan
         const count = pendingStart === null ? pendingIndexes.length : pendingOffsets.length
         if (count === 0) { return }
@@ -14777,6 +14807,14 @@ null :
         // The complete-group diagnostic keeps the parser's exact references,
         // but never publishes global hash slots or retains source-cache slabs.
         if (!publishGlobalMetadata) {
+            if (
+                metadataValidated &&
+                pendingContentSpans !== null &&
+                pendingLengths === pendingContentSpans.lengths &&
+                pendingOffsets.length === pendingLengths.length
+            ) {
+                return resolvedContentDictNames;
+            }
             // Preserve the persisted-coordinate validation normally performed
             // while publishing staged hash slots, without allocating a table.
             for (let i = 0; i < pendingOffsets.length; ++i) {

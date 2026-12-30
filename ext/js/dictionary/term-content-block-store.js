@@ -3708,7 +3708,7 @@ await readContext.resolveFrame(identity) :
         if (!force && !allowSmallInput && !columnarBlocks && uncompressedBytes < this._minInputBytes) {
             return null;
         }
-        const inlinePlan = planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, uniqueLengths);
+        const inlinePlan = planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, uniqueLengths, columnarBlocks);
         if (columnarBlocks && (inlinePlan === null || this._contentStore.getLogicalLength() >= 120 * 1024 * 1024 * 1024)) {
             return null;
         }
@@ -3817,6 +3817,7 @@ await readContext.resolveFrame(identity) :
                 blockUncompressedLengths,
                 uniqueLengths,
                 inlineHeaderBaseSlot,
+                columnarBlocks,
                 columnarBlocks,
             ) :
             (packedPlan !== null ?
@@ -4767,9 +4768,10 @@ function createTermContentReferenceOffsets(entryCount, slabOffsets, entriesPerSl
  * @param {Uint32Array} blockStartIndexes
  * @param {Uint32Array} blockUncompressedLengths
  * @param {Uint32Array} sourceLengths
+ * @param {boolean} [columnarBlocks]
  * @returns {{blockCount: number, maxDerivedBytes: number}|null}
  */
-function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sourceLengths) {
+function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sourceLengths, columnarBlocks = false) {
     const blockCount = blockUncompressedLengths.length;
     if (
         blockCount === 0 ||
@@ -4785,7 +4787,7 @@ function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sou
         if (!Number.isInteger(start) || !Number.isInteger(end) || end <= start || end > sourceLengths.length || blockLen <= 0) {
             return null;
         }
-        if (blockLen > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET + 1) {
+        if (!columnarBlocks && blockLen > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET + 1) {
             let offset = 0;
             for (let i = start; i < end; ++i) {
                 const len = sourceLengths[i];
@@ -4845,6 +4847,7 @@ function createTermContentInlineBlockHeaderSlab(
  * @param {Uint32Array} sourceLengths
  * @param {number} headerBaseSlot
  * @param {boolean} [columnarBlocks]
+ * @param {boolean} [prevalidatedColumnar]
  * @returns {Float64Array}
  * @throws {RangeError} If the header slot or any entry offset is invalid.
  */
@@ -4855,6 +4858,7 @@ function createTermContentInlineBlockOffsets(
     sourceLengths,
     headerBaseSlot,
     columnarBlocks = false,
+    prevalidatedColumnar = false,
 ) {
     const blockCount = blockUncompressedLengths.length;
     if (
@@ -4865,6 +4869,17 @@ function createTermContentInlineBlockOffsets(
         throw new RangeError(`Invalid term content inline block header slot: ${headerBaseSlot}`);
     }
     const contentOffsets = new Float64Array(entryCount);
+    if (columnarBlocks && prevalidatedColumnar) {
+        for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+            const blockStart = blockStartIndexes[blockIndex];
+            const blockEnd = blockStartIndexes[blockIndex + 1];
+            const blockBase = (headerBaseSlot + blockIndex) * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE;
+            for (let i = blockStart, local = 0; i < blockEnd; ++i, ++local) {
+                contentOffsets[i] = blockBase + local;
+            }
+        }
+        return contentOffsets;
+    }
     for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
         const blockStart = blockStartIndexes[blockIndex];
         const blockEnd = blockStartIndexes[blockIndex + 1];

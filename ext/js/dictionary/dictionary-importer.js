@@ -87,7 +87,7 @@ import {copyMediaDiagnosticKeys} from './dictionary-media-diagnostics.js';
 import {DenseZipFileMap} from './dense-zip-file-map.js'
 import {snapshotTermBankExperiments} from './term-bank-experiments.js';
 import {MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT, MIN_SOURCE_ZIP_IMAGE_COUNT, preparePackedSourceZipMedia} from './source-zip-media-pack.js';
-import {createGenerationMediaIndex, restrictGenerationMediaIndex} from './dictionary-generation-media-store.js';
+import {createGenerationMediaIndex, createIncrementalGenerationMediaRestrictor, restrictGenerationMediaIndex} from './dictionary-generation-media-store.js';
 import {startSmallSourceZipMediaWorker, startSourceZipMediaPreparation} from './source-zip-media-preparation.js';
 import {tryCollectStrictGlossaryImagePaths} from './dictionary-image-references.js';
 
@@ -1671,6 +1671,10 @@ export class DictionaryImporter {
         let directMediaPortAttached = false;
         /** @type {import('./dictionary-generation-media-store.js').GenerationMediaGeometry|null} */
         let pendingMediaGeometry = null;
+        /** @type {ReturnType<typeof createIncrementalGenerationMediaRestrictor>} */
+        let incrementalMediaRestrictor = null;
+        let incrementalMediaRestrictorVersion = 0;
+        let incrementalMediaRestrictorChunkCursor = 0;
         /** @type {Array<{geometry: import('./dictionary-generation-media-store.js').GenerationMediaGeometry, offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number}>} */
         const pendingEarlyMediaRanges = [];
         /**
@@ -1704,6 +1708,12 @@ export class DictionaryImporter {
          */
         const handlePreparedMediaGeometry = (geometry) => {
             if (!acceptMediaPrefetch || this._isCancelled() || stagedSourceMedia.failure !== null) { return; }
+            if (incrementalMediaRestrictor === null && (geometry.version === 4 || geometry.version === 5)) {
+                incrementalMediaRestrictor = createIncrementalGenerationMediaRestrictor(geometry, true);
+                if (incrementalMediaRestrictor !== null) {
+                    incrementalMediaRestrictorVersion = geometry.version;
+                }
+            }
             if (!bulkImportStartedForMedia) {
                 pendingMediaGeometry = geometry;
                 return;
@@ -1843,7 +1853,7 @@ export class DictionaryImporter {
                     termArtifactManifest === null &&
                     effectiveTermContentStorageMode === 'raw-bytes' &&
                     termContentStorageMode === 'raw-bytes' &&
-                    (!earlyUseMediaPipeline || (earlyUseMediaDirectArtifact && fileMap.size < MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT)) &&
+                    (!earlyUseMediaPipeline || earlyUseMediaDirectArtifact) &&
                     dictionaryDatabase.canPrestartGroupLocalPrecompressedContent?.() === true
                 ) {
                     const prestartPlan = compressedImportRunPlan;
@@ -3258,6 +3268,11 @@ export class DictionaryImporter {
                                 if (deferredProjectedMedia !== null) {
                                     deferredProjectedMediaChunks.push(deferredProjectedMedia);
                                     deferredProjectedMediaPathCount += deferredProjectedMedia.paths.length;
+                                    if (incrementalMediaRestrictor !== null) {
+                                        while (incrementalMediaRestrictorChunkCursor < deferredProjectedMediaChunks.length) {
+                                            incrementalMediaRestrictor.addPaths(deferredProjectedMediaChunks[incrementalMediaRestrictorChunkCursor++].paths);
+                                        }
+                                    }
                                 }
                                 const tChunkWorkStart = Date.now();
                                 const chunkMetrics = await processTermChunk(sourceTermFileForProcessing, termListChunk, requirementsChunk, streamProgress, streamedProgressStartIndex, sourceTermFileProgressAllowance);
@@ -3551,26 +3566,36 @@ export class DictionaryImporter {
                         totalDeferredMediaCount >= (prepared.plan.descriptor.version === 3 ? MIN_EXTERNAL_SOURCE_ZIP_IMAGE_COUNT : MIN_SOURCE_ZIP_IMAGE_COUNT)
                     ) {
                         const hasProjectedChunks = deferredProjectedMediaChunks.length > 0;
-                        /** @type {Iterable<string>} */
-                        let deferredPaths;
-                        if (deferredNoMetadataMediaRequirements.length === 0 && deferredProjectedMediaChunks.length === 1) {
-                            deferredPaths = deferredProjectedMediaChunks[0].paths;
+                        /** @type {import('./dictionary-generation-media-store.js').GenerationMediaIndex|null} */
+                        let plan = null;
+                        const activeIncrementalRestrictor = /** @type {ReturnType<typeof createIncrementalGenerationMediaRestrictor>} */ (incrementalMediaRestrictor);
+                        if (deferredNoMetadataMediaRequirements.length === 0 && activeIncrementalRestrictor !== null && prepared.plan.descriptor.version === incrementalMediaRestrictorVersion) {
+                            while (incrementalMediaRestrictorChunkCursor < deferredProjectedMediaChunks.length) {
+                                activeIncrementalRestrictor.addPaths(deferredProjectedMediaChunks[incrementalMediaRestrictorChunkCursor++].paths);
+                            }
+                            plan = activeIncrementalRestrictor.finalize(prepared.plan);
                         } else {
-                            const reqs = deferredNoMetadataMediaRequirements;
-                            const projChunks = deferredProjectedMediaChunks;
-                            deferredPaths = (function *iterDeferredPaths() {
-                                for (let i = 0; i < reqs.length; ++i) {
-                                    yield reqs[i].source.path;
-                                }
-                                for (let chunkIndex = 0; chunkIndex < projChunks.length; ++chunkIndex) {
-                                    const {paths} = projChunks[chunkIndex];
-                                    for (let i = 0; i < paths.length; ++i) {
-                                        yield paths[i];
+                            /** @type {Iterable<string>} */
+                            let deferredPaths;
+                            if (deferredNoMetadataMediaRequirements.length === 0 && deferredProjectedMediaChunks.length === 1) {
+                                deferredPaths = deferredProjectedMediaChunks[0].paths;
+                            } else {
+                                const reqs = deferredNoMetadataMediaRequirements;
+                                const projChunks = deferredProjectedMediaChunks;
+                                deferredPaths = (function *iterDeferredPaths() {
+                                    for (let i = 0; i < reqs.length; ++i) {
+                                        yield reqs[i].source.path;
                                     }
-                                }
-                            })();
+                                    for (let chunkIndex = 0; chunkIndex < projChunks.length; ++chunkIndex) {
+                                        const {paths} = projChunks[chunkIndex];
+                                        for (let i = 0; i < paths.length; ++i) {
+                                            yield paths[i];
+                                        }
+                                    }
+                                })();
+                            }
+                            plan = restrictGenerationMediaIndex(prepared.plan, deferredPaths, hasProjectedChunks);
                         }
-                        const plan = restrictGenerationMediaIndex(prepared.plan, deferredPaths, hasProjectedChunks);
                         if (plan !== null) {
                             packedCandidate = {...prepared, plan};
                             sourcePackedMediaParallel = true;

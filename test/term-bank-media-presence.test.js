@@ -104,8 +104,8 @@ describe('native media-presence summary', () => {
         expect(skipped.profile.mediaHintRowsSkipped).toBe(4)
         expect(skipped.profile.rowDecodeMs).toBe(0)
         expect(skipped.chunks.flatMap((chunk) => chunk.mediaRows)).toEqual([])
-        expect(calls[0].before).toBe(1)
-        expect(calls[0].after).toBe(0)
+        expect(calls[0].before).toBe(3)
+        expect(calls[0].after).toBe(4)
         const projected = await parse(banks, {singleChunk, emitTermByteLists: true})
         expect(projected.profile.mediaHintRowsSkipped).toBe(0)
         expect(columnsWithoutKeyByteLists(skipped.chunks)).toStrictEqual(columnsWithoutKeyByteLists(projected.chunks))
@@ -122,7 +122,7 @@ describe('native media-presence summary', () => {
         const banks = [JSON.stringify([row('plain')]), `[["image","","","",1,${glossary},12,""]]`]
         const actual = await parse(banks)
         expect(actual.profile.mediaHintRowsSkipped).toBe(0)
-        expect(calls.at(-1)?.after).toBe(1)
+        expect(calls.at(-1)?.after).toBe(5)
         expect(actual.chunks[0].mediaRows.map(({index}) => index)).toEqual([1])
         legacyAbi = true
         const legacy = await parse(banks)
@@ -149,7 +149,7 @@ describe('native media-presence summary', () => {
         expect(legacy.profile.mediaHintRowsSkipped).toBe(0)
         expect(columnsWithoutKeyByteLists(legacy.chunks)).toStrictEqual(columnsWithoutKeyByteLists(current.chunks))
         const call = calls.at(-1)
-        expect(call?.after).toBe(1)
+        expect(call?.after).toBe(3)
         expect(call?.zeroAfter).toBe(call?.zeroBefore)
     })
 
@@ -158,7 +158,7 @@ describe('native media-presence summary', () => {
         await parse(banks)
         const disabled = await parse(banks, {mediaHintFastScan: false})
         expect(disabled.profile.mediaHintRowsSkipped).toBe(0)
-        expect(calls.at(-1)?.after).toBe(1)
+        expect(calls.at(-1)?.after).toBe(5)
         expect((await parse(banks)).profile.mediaHintRowsSkipped).toBe(1)
     })
 
@@ -170,7 +170,7 @@ describe('native media-presence summary', () => {
         expect(actual.profile.mediaHintRowsSkipped).toBe(0)
         expect(actual.chunks[0].mediaRows.map(({index}) => index)).toEqual([1])
         expect(calls.at(-1)?.status).toBe(-5)
-        expect(calls.at(-1)?.after).toBe(1)
+        expect(calls.at(-1)?.after).toBe(3)
     })
 
     test.each([
@@ -184,7 +184,7 @@ describe('native media-presence summary', () => {
         await expect(parse([JSON.stringify([row('valid')]), invalid])).rejects.toThrow()
         for (const call of calls) {
             expect(call.status).toBeLessThan(0)
-            expect(call.after).toBe(1)
+            expect(call.after).toBe(3)
         }
         expect((await parse([JSON.stringify([row('next')]), '[]'])).profile.mediaHintRowsSkipped).toBe(1)
     })

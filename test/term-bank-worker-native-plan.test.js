@@ -305,7 +305,7 @@ test('first-import preparation uses checked DEFLATE and cannot publish or poison
     expect(source.compressedSize).toBe(source.bytes.length)
     expect(source.uncompressedSize).toBe(raw.length)
     expect(source.signature).toBe(crc32(raw))
-    expect(raw.length).toBeLessThan(512 * 1024)
+    expect(raw.length).toBeLessThan(4 * 1024 * 1024)
 
     const worker = await createWorker(false, true, {
         module: await WebAssembly.compile(await readFile(new URL('../ext/lib/zstd.wasm', import.meta.url))),

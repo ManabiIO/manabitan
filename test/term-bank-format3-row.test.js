@@ -241,4 +241,40 @@ describe.each([false, true])('strict format-3 row grammar, columns=%s', (columns
         const malformed = JSON.stringify([['語', 'ご', null, '', 0, glossary('voir: '), null, '']]).replace('"tag":"span"', '"tag"]:"span"')
         await expect(parse(malformed, true, columns)).rejects.toThrow()
     })
+
+    test('matches generic parser for equal readings, shared prefixes, escapes, and non-empty termTags in MBR6 fast path', async () => {
+        const makeCompactGlossary = (/** @type {string} */ text) => [{
+            content: {
+                content: {content: text, tag: 'li'},
+                data: {content: 'glossary'},
+                lang: 'en',
+                style: {listStyleType: 'circle'},
+                tag: 'ul',
+            },
+            type: 'structured-content',
+        }]
+        const makeContentFirstArrGlossary = (/** @type {string} */ text) => [{
+            content: [
+                {content: {content: text, tag: 'li'}, data: {content: 'glossary'}, lang: 'en', style: {listStyleType: 'circle'}, tag: 'ul'},
+            ],
+            type: 'structured-content',
+        }]
+        const rows = [
+            ['日本', '日本', 'n', 'v5', 100, makeCompactGlossary('Japan compact term tag'), 1, 'news'],
+            ['日本', '', 'n', '', 90, makeCompactGlossary('Japan empty reading tag'), 2, 'ichi P'],
+            ['日本語', '日本', 'n', 'v1', 80, makeCompactGlossary('shared prefix shorter reading'), 3, ''],
+            ['日本', '日本語', 'n', 'adj-i', 70, makeCompactGlossary('shared prefix longer reading'), 4, 'spec'],
+            ['esc\\u0020k', 'esc\\u0020k', 'exp', '', 60, makeContentFirstArrGlossary('escaped equal key'), 5, 'P'],
+            ['カタカナ', 'カタカナ', 'n', '', 50, makeContentFirstArrGlossary('non-ascii equal key'), 6, 'news ichi'],
+            ['漢字', 'かんじ', 'n', '', 40, makeCompactGlossary('plain kanji unequal reading'), 7, 'r'],
+        ]
+        const source = JSON.stringify(rows)
+        const strict = await parse(source, true, columns)
+        const generic = await parse(source, false, columns)
+        expect(strict.rows).toStrictEqual(generic.rows)
+        expect(strict.rows).toHaveLength(rows.length)
+        if (columns) {
+            expect(strict.profile?.fusedParseFallbacks).toBe(0)
+        }
+    })
 })

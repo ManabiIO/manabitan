@@ -176,7 +176,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {Array<() => Promise<ParallelTermBankSourceValue>>} ParallelTermBankSourceLoaders */
 /** @typedef {{getWorkers: () => Promise<{workers: Worker[]}>, getReadyWorkers?: () => Worker[]|null, retire: (worker: Worker) => boolean, release: (keepWorkers: boolean) => Promise<void>}} ParallelTermBankParserPoolLease */
 /** @typedef {{wasm: TermBankWasmExports, jsonPtr: number, jsonLength: number, sourceCount: number, bankSpansPtr?: number, bankSpanCount?: number, crcSignaturesPtr?: number, crcStatsPtr?: number, crcVerified?: boolean, crcError?: Error, crcMs?: number, crcScannedBytes?: number, crcReusedBytes?: number, crcReusedGlossaryCount?: number, denseFormMetaCapacity?: number, inflateMs: number, compressedBytes: number, uncompressedBytes: number}} PreloadedTermBankSource */
-/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact_v5?: (...args: number[]) => number, validate_raw_zip_media_batch?: (...args: number[]) => number, compact_webp_block_headers_v5?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_batch_unescaped_paths?: (jsonPtr: number, jsonLen: number, spansPtr: number, rowsCount: number, outPtr: number, outCap: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, encode_v9_delta_planes?: (srcPtr: number, srcLen: number, dstPtr: number, flags: number, rowCount: number, keyCount: number) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, build_term_lookup_lead_byte_mask?: (stringsPtr: number, stringsLen: number, offsetsPtr: number, lengthsPtr: number, keyCount: number, outMaskPtr: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, wrap_columnar_blocks_raw_zstd_mbc2?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
+/** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, wasm_get_heap_ptr?: () => number, wasm_set_heap_ptr?: (ptr: number) => void, wasm_alloc_no_grow?: (size: number) => number, wasm_zero?: (ptr: number, byteLen: number) => number, wasm_get_last_parse_capacity: () => number, wasm_get_last_content_capacity: () => number, inflate_and_join_term_banks: (...args: number[]) => number, verify_term_bank_source_crcs?: (...args: number[]) => number, inflate_zip_media_batch: (...args: number[]) => number, pack_zip_media_batch?: (...args: number[]) => number, pack_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact?: (...args: number[]) => number, pack_raw_zip_media_batch_webp_compact_v5?: (...args: number[]) => number, validate_raw_zip_media_batch?: (...args: number[]) => number, compact_webp_block_headers_v5?: (...args: number[]) => number, project_single_glossary_image_path?: (sourcePtr: number, sourceLength: number) => bigint, get_media_batch_rows_ptr?: () => number, get_media_batch_spans_ptr?: () => number, project_glossary_image_paths_batch?: (jsonPtr: number, jsonLength: number, metasPtr: number, rowCount: number, rowsPtr: number, rowsCount: number, outSpansPtr: number) => number, pack_media_batch_unescaped_paths?: (jsonPtr: number, jsonLen: number, spansPtr: number, rowsCount: number, outPtr: number, outCap: number) => number, pack_media_diagnostic_keys?: (...args: number[]) => number, parse_term_bank: (...args: number[]) => number, parse_term_bank_with_media_hints: (...args: number[]) => number, parse_and_encode_term_bank_token_binary_dedup: (...args: number[]) => number, build_term_string_plan: (...args: number[]) => number, compact_term_lookup_keys?: (...args: number[]) => number, encode_term_lookup_index: (...args: number[]) => number, prepare_sorted_fc_term_lookup_keys?: (...args: number[]) => number, encode_v9_delta_planes?: (srcPtr: number, srcLen: number, dstPtr: number, flags: number, rowCount: number, keyCount: number) => number, hash_term_lookup_index_section?: (ptr: number, length: number) => number, build_term_lookup_filter?: (hashesPtr: number, keyCount: number, outWordsPtr: number, outWordCapacity: number) => number, build_term_lookup_lead_byte_mask?: (stringsPtr: number, stringsLen: number, offsetsPtr: number, lengthsPtr: number, keyCount: number, outMaskPtr: number) => number, encode_precompressed_packed_record_fields?: (...args: number[]) => number, encode_precompressed_packed_record_fields_lz4?: (...args: number[]) => number, pack_precompressed_content_spans?: (...args: number[]) => number, pack_columnar_content_blocks?: (...args: number[]) => number, wrap_columnar_blocks_raw_zstd_mbc2?: (...args: number[]) => number, encode_compact_kana_utf8?: (srcPtr: number, srcLen: number, dstPtr: number) => number, compact_kana_encode_string_plan?: (...args: number[]) => number, encode_term_content: (...args: number[]) => number, encode_term_content_no_hash: (...args: number[]) => number, encode_term_content_token_binary: (...args: number[]) => number, encode_term_content_token_binary_dedup: (...args: number[]) => number}} TermBankWasmExports */
 /**
  * Options shared by column parsing and its worker transport. Keep per-call
  * preloaded WASM memory separate from the transferable worker options.
@@ -217,7 +217,79 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  */
 /** @typedef {{stringLengths: Uint16Array, stringOffsets: Uint32Array, stringHashes: Uint32Array, stringsBuffer: Uint8Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array, readingEqualsExpressionList: Uint8Array, scoreList: Int32Array, sequenceList: Int32Array}} FusedTermStringPlan */
 /** @typedef {{experiments?: ReturnType<typeof snapshotTermBankExperiments>, fusedParseAttempts?: number, fusedParseFallbacks?: number, discardedFusedParseMs?: number, discardedFusedRows?: number, bankSpanCount?: number, escapedKeyDecodeCount?: number, validatedGlossaryReuseCount?: number, globalExactContentReuseCount?: number, fastGlossaryNormalizationCount?: number, fastGlossaryNormalizationFallbackCount?: number, fusedSingleBankGroups?: number, maxWasmHeapBytes?: number, compactContentMetadataGroups?: number, compactContentMetadataBytesAvoided?: number, mediaHintRowsSkipped?: number}} TermBankExperimentProfile */
-/** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueRowIndexesPtr?: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, mediaHintPresent?: boolean, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
+/** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueRowIndexesPtr?: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, mediaHintPresent?: boolean, mediaHintLateDuplicate?: boolean, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
+/** @type {WeakMap<object, {uniqueIndexList: Uint32Array, uniqueIndexBuffer: ArrayBuffer, uniqueRowIndexes: Uint32Array, uniqueRowBuffer: ArrayBuffer, rowCount: number, uniqueCount: number}>} */
+const trustedWorkerContentDedupPlans = new WeakMap();
+
+/**
+ * Records a worker-produced canonical content-dedup mapping whose dense
+ * `0..uniqueCount-1` order and first-occurrence rows are guaranteed by the
+ * parser's native encoder.
+ * @param {TermBankColumnChunk} chunk
+ */
+function registerTrustedWorkerContentDedupPlan(chunk) {
+    /** @type {unknown} */
+    const rawPlan = chunk.contentDedupPlan;
+    if (rawPlan === null || typeof rawPlan !== 'object') { return; }
+    const plan = /** @type {object} */ (rawPlan);
+    const uniqueIndexList = chunk.contentUniqueIndexList;
+    const uniqueRowIndexes = /** @type {unknown} */ (Reflect.get(plan, 'uniqueRowIndexes'));
+    const sourceRowCount = /** @type {unknown} */ (Reflect.get(plan, 'sourceRowCount'));
+    const uniqueCount = /** @type {unknown} */ (Reflect.get(plan, 'uniqueCount'));
+    if (
+        !(uniqueIndexList instanceof Uint32Array) ||
+        !(uniqueIndexList.buffer instanceof ArrayBuffer) ||
+        Reflect.get(uniqueIndexList.buffer, 'resizable') === true ||
+        !(uniqueRowIndexes instanceof Uint32Array) ||
+        !(uniqueRowIndexes.buffer instanceof ArrayBuffer) ||
+        Reflect.get(uniqueRowIndexes.buffer, 'resizable') === true ||
+        !Number.isSafeInteger(chunk.rowCount) || chunk.rowCount <= 0 ||
+        sourceRowCount !== chunk.rowCount ||
+        typeof uniqueCount !== 'number' || !Number.isSafeInteger(uniqueCount) || uniqueCount <= 0 ||
+        uniqueCount > chunk.rowCount ||
+        uniqueIndexList.length !== chunk.rowCount ||
+        uniqueRowIndexes.length !== uniqueCount
+    ) {
+        return;
+    }
+    trustedWorkerContentDedupPlans.set(plan, {
+        uniqueIndexList,
+        uniqueIndexBuffer: uniqueIndexList.buffer,
+        uniqueRowIndexes,
+        uniqueRowBuffer: uniqueRowIndexes.buffer,
+        rowCount: chunk.rowCount,
+        uniqueCount,
+    });
+}
+
+/**
+ * Checks whether `chunk` carries an unmodified canonical content-dedup plan
+ * stamped upon arrival from the parallel term-bank parser worker.
+ * @param {{rowCount?: unknown, contentUniqueIndexList?: unknown, contentDedupPlan?: unknown}} chunk
+ * @returns {boolean}
+ */
+export function isTrustedWorkerContentDedupPlan(chunk) {
+    /** @type {unknown} */
+    const rawPlan = chunk?.contentDedupPlan;
+    if (rawPlan === null || typeof rawPlan !== 'object') { return false; }
+    const plan = /** @type {object} */ (rawPlan);
+    const witness = trustedWorkerContentDedupPlans.get(plan);
+    if (typeof witness === 'undefined') { return false; }
+    const uniqueIndexList = chunk.contentUniqueIndexList;
+    const uniqueRowIndexes = /** @type {unknown} */ (Reflect.get(plan, 'uniqueRowIndexes'));
+    return (
+        chunk.rowCount === witness.rowCount &&
+        Reflect.get(plan, 'sourceRowCount') === witness.rowCount &&
+        Reflect.get(plan, 'uniqueCount') === witness.uniqueCount &&
+        uniqueIndexList === witness.uniqueIndexList &&
+        uniqueIndexList instanceof Uint32Array &&
+        uniqueIndexList.buffer === witness.uniqueIndexBuffer &&
+        uniqueRowIndexes === witness.uniqueRowIndexes &&
+        uniqueRowIndexes instanceof Uint32Array &&
+        uniqueRowIndexes.buffer === witness.uniqueRowBuffer
+    );
+}
+
 const wasmCache = new RetryablePromiseCache();
 const wasmModuleCache = new RetryablePromiseCache();
 /** @type {WebAssembly.Module|null} */
@@ -365,6 +437,7 @@ async function getWasm() {
             wasm_get_heap_ptr: typeof exports.wasm_get_heap_ptr === 'function' ? exports.wasm_get_heap_ptr : void 0,
             wasm_set_heap_ptr: typeof exports.wasm_set_heap_ptr === 'function' ? exports.wasm_set_heap_ptr : void 0,
             wasm_alloc_no_grow: typeof exports.wasm_alloc_no_grow === 'function' ? exports.wasm_alloc_no_grow : void 0,
+            wasm_zero: typeof exports.wasm_zero === 'function' ? exports.wasm_zero : void 0,
             wasm_get_last_parse_capacity: exports.wasm_get_last_parse_capacity,
             wasm_get_last_content_capacity: exports.wasm_get_last_content_capacity,
             inflate_and_join_term_banks: exports.inflate_and_join_term_banks,
@@ -1222,19 +1295,25 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
         ) {
             throw new TermBankWasmResourceError('Failed to allocate fused term-bank parser buffers');
         }
-        new Uint32Array(wasm.memory.buffer, contentHashTablePtr, contentHashTableSize).fill(0);
+        const zeroWasmUint32Range = (/** @type {number} */ ptr, /** @type {number} */ count) => {
+            if (typeof wasm.wasm_zero === 'function' && wasm.wasm_zero(ptr, count * 4) === 1) {
+                return;
+            }
+            new Uint32Array(wasm.memory.buffer, ptr, count).fill(0);
+        };
+        zeroWasmUint32Range(contentHashTablePtr, contentHashTableSize);
         if (rawContentHashTablePtr !== 0) {
-            new Uint32Array(wasm.memory.buffer, rawContentHashTablePtr, contentHashTableSize).fill(0);
+            zeroWasmUint32Range(rawContentHashTablePtr, contentHashTableSize);
         }
-        new Uint32Array(wasm.memory.buffer, stringHashTablePtr, stringHashTableSize).fill(0);
+        zeroWasmUint32Range(stringHashTablePtr, stringHashTableSize);
         new Uint32Array(wasm.memory.buffer, contentUniqueCountPtr, 1)[0] = 0;
         new Uint32Array(wasm.memory.buffer, rowCountPtr, 1)[0] = 0;
         new Uint32Array(wasm.memory.buffer, stringUniqueCountPtr, 1)[0] = 0;
         new Uint32Array(wasm.memory.buffer, stringBytesCountPtr, 1)[0] = 0;
         new Uint32Array(wasm.memory.buffer, recentContentHitsPtr, 1)[0] = 0;
-        // Older WASM ignores the optional output argument. Only an explicit
-        // native absence result can suppress JavaScript media-hint projection.
-        new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0] = 1;
+        // Older WASM ignores the optional output argument or omits bit 4.
+        // Initialize present=1 and lateDuplicate=1 until native code proves otherwise.
+        new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0] = 3;
         // Sentinel detects legacy WASM builds that omit the optional arg 42.
         new Uint32Array(wasm.memory.buffer, contentUniqueRowIndexesPtr, 1)[0] = 0xffffffff;
         tStart = Date.now();
@@ -1357,10 +1436,12 @@ Array.from({length: bankSpanCount}, (_, i) => owned.subarray(spans[i * 2], spans
         const stringBytesCount = new Uint32Array(wasm.memory.buffer, stringBytesCountPtr, 1)[0];
         const recentContentDedupHitCount = new Uint32Array(wasm.memory.buffer, recentContentHitsPtr, 1)[0];
         const contentCapacity = wasm.wasm_get_last_content_capacity();
+        const mediaHintFlags = new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0];
         const heap = new Uint8Array(wasm.memory.buffer);
         return {
             wasm,
-            mediaHintPresent: new Uint32Array(wasm.memory.buffer, mediaHintPresentPtr, 1)[0] !== 0,
+            mediaHintPresent: (mediaHintFlags & 1) !== 0,
+            mediaHintLateDuplicate: (mediaHintFlags & 4) === 0 || (mediaHintFlags & 2) !== 0,
             bankSpanCount,
             jsonPtr,
             jsonLength,
@@ -3229,16 +3310,29 @@ null :
         {metas, rows: []} :
         null;
     const contentUniqueRowIndexesPtr = parsed.contentUniqueRowIndexesPtr ?? 0;
-    const uniqueRowIndexes = (
+    let uniqueRowIndexes = EMPTY_UINT32_ARRAY;
+    if (
         hasContentDedupPlan &&
-        fusedMedia === null &&
         parsed.wasm !== null &&
-        contentUniqueRowIndexesPtr !== 0
-    ) ?
-        (options.borrowWasmUniqueRowIndexes === true ?
+        contentUniqueRowIndexesPtr !== 0 &&
+        (fusedMedia === null || parsed.mediaHintLateDuplicate !== true)
+    ) {
+        uniqueRowIndexes = options.borrowWasmUniqueRowIndexes === true ?
             new Uint32Array(parsed.wasm.memory.buffer, contentUniqueRowIndexesPtr, contentUniqueCount) :
-            new Uint32Array(new Uint32Array(parsed.wasm.memory.buffer, contentUniqueRowIndexesPtr, contentUniqueCount))) :
-        (hasContentDedupPlan ? buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount, fusedMedia) : EMPTY_UINT32_ARRAY);
+            new Uint32Array(new Uint32Array(parsed.wasm.memory.buffer, contentUniqueRowIndexesPtr, contentUniqueCount));
+        if (fusedMedia !== null) {
+            const mediaMetas = fusedMedia.metas;
+            const mediaRows = fusedMedia.rows;
+            for (let u = 0; u < contentUniqueCount; ++u) {
+                const rowIndex = uniqueRowIndexes[u];
+                if (mediaMetas[rowIndex * META_U32_FIELDS + 14] !== 0) {
+                    mediaRows.push(rowIndex);
+                }
+            }
+        }
+    } else if (hasContentDedupPlan) {
+        uniqueRowIndexes = buildContentUniqueRowIndexes(contentUniqueIndexes, contentUniqueCount, fusedMedia);
+    }
     const contentDedupPlan = hasContentDedupPlan ?
         {
             uniqueCount: contentUniqueCount,
@@ -4116,33 +4210,36 @@ null :
  */
 export async function createFirstImportWarmupSource() {
     if (typeof CompressionStream !== 'function') { return null; }
-    // Cover plain/empty-reading (JMnedict), content-first simple & multi-section
-    // SC with kana refs/backrefs/split-meta (JMdict), and spaced SC with
-    // div/ul/li/span/a/img (Jitendex/VNDB) with >= 256 KiB key bytes so
-    // SORTED_FC, compact_kana, and Zstd L2 tier up too, while staying < 512 KiB.
+    // Cover adjacent duplicate clusters with media hints (VNDB), content-first
+    // compact glossary lists with non-empty rules/termTags (JMdict), multi-section
+    // content-first SC with kana refs (JMdict), and plain string arrays with
+    // equal/empty readings (JMnedict). 4,800 rows (> 4,096 keys) reach
+    // term_lookup_sort_prefixes, reuse_format3_tail, parse_adjacent_variant,
+    // compact_kana, MBR6 termTags, media batch projection, and Zstd L2/L3.
     const defTags = ['n', 'v5', 'v1', 'adj-i', 'adj-na', 'adv', 'exp', 'n-t', 'vs', 'prt'];
     const ruleTags = ['', 'v5', 'v1', 'adj-i'];
-    const rows = Array.from({length: 1280}, (_, i) => {
-        const mod = i & 3;
+    const termTags = ['', 'news', 'ichi', 'P'];
+    const rows = Array.from({length: 4800}, (_, i) => {
         const dt = defTags[i % defTags.length];
         const rl = ruleTags[i & 3];
+        const tt = termTags[(i >>> 2) & 3];
         const g = i & 31;
-        if (mod === 0) {
-            return `["人名試験漢字表記語彙確認項目見出し標本語例漢字表記確認項目語彙見出し標${i}","","${dt}","${rl}",0,["N${i}"],${5000000 + i},""]`;
+        if (i < 1200) {
+            const cid = i >> 3;
+            return `["人名試験漢字表記語彙確認項目見出し標本語例漢字表記確認項目語彙見出し標${i}","じんめいしけんかんじひょうきごいかくにんこうもくみだしひょうほんごれい${i}","${dt}","${rl}",0,[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "glossary"}, "content": [{"tag": "ul", "content": [{"tag": "li", "content": [{"tag": "span", "lang": "en", "content": "character description text block with enough length to pass validated glossary reuse threshold ${cid}"}, {"tag": "img", "path": "img/cc${cid + 1}.webp"}]}]}]}]}],0,""]`;
         }
-        if (mod === 1) {
-            if ((i & 4) === 0) {
-                return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":[{"content":"g ${g}","tag":"li"},{"content":"h ${g}","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},""]`;
+        if (i < 2400) {
+            if ((i & 1) === 0) {
+                return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":[{"content":"g ${g}","tag":"li"},{"content":"h ${g}","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},"${tt}"]`;
             }
-            return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":{"content":"single gloss text ${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},""]`;
+            return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":{"content":"single gloss text ${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},"${tt}"]`;
         }
-        if (mod === 2) {
-            return `["確認単語辞書見出し項目標本語彙表現語例${i}","かくにんたんごじしょみだしこうもくひょうほんごいひょうげんごれいけんさくあ${i}","${dt}","${rl}",100,[{"content":[{"content":{"content":"かな説明項目${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":{"content":["see: ",{"content":"かな見出","href":"?query=かな見出\\u0026wildcards=off","lang":"ja","tag":"a"}],"tag":"li"},"data":{"content":"references"},"lang":"en","style":{"listStyleType":"'➡️ '"},"tag":"ul"}],"type":"structured-content"}],${i},""]`;
+        if (i < 3600) {
+            return `["確認単語辞書見出し項目標本語彙表現語例${i}","かくにんたんごじしょみだしこうもくひょうほんごいひょうげんごれいけんさくあ${i}","${dt}","${rl}",100,[{"content":[{"content":{"content":"かな説明項目${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":{"content":["see: ",{"content":"かな見出","href":"?query=かな見出\\u0026wildcards=off","lang":"ja","tag":"a"}],"tag":"li"},"data":{"content":"references"},"lang":"en","style":{"listStyleType":"'➡️ '"},"tag":"ul"}],"type":"structured-content"}],${i},"${tt}"]`;
         }
-        const tail = (i % 32 === 3) ?
-            `, {"tag": "img", "path": "img/p${i}.webp"}` :
-            `, {"tag": "a", "href": "?query=q${i}", "content": "r"}`;
-        return `["語彙確認表現辞書見出し項目標本語例${i}","ごいかくにんひょうげんじしょみだしこうもくひょうほんごれいけんさくあ${i}","${dt}","${rl}",10,[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "glossary"}, "content": [{"tag": "ul", "content": [{"tag": "li", "content": [{"tag": "span", "lang": "en", "content": "x${g}"}${tail}]}]}]}]}],${i},""]`;
+        const expr = `人名固有名詞標本確認漢字項目語彙${i}`;
+        const read = (i & 1) === 0 ? expr : '';
+        return `["${expr}","${read}","${dt}","",0,["Name ${i}"],${5000000 + i},""]`;
     });
     const bank = new Blob(['[', rows.join(','), ']']);
     // Gzip supplies the CRC32 needed by the same checked raw DEFLATE path
@@ -4205,11 +4302,11 @@ class ParallelTermBankParserPool {
                 void createFirstImportWarmupSource().then((source) => {
                     if (source === null || this._activeRun !== null || this._resolvedWorkers !== workers ||
                     disposalGeneration !== this._disposalGeneration) { return; }
-                    // Workers share compiled WASM code. Warm up to 4 workers so
-                    // all 4-vCPU runners finish TurboFan tier-up before import.
-                    const warmTargets = workers.slice(0, Math.min(workers.length, 4));
+                    // Workers share compiled WASM code. Warm up to 8 workers so
+                    // 4- and 8-vCPU runners finish TurboFan tier-up before import.
+                    const warmTargets = workers.slice(0, Math.min(workers.length, 8));
                     for (const worker of warmTargets) {
-                        worker.postMessage({type: 'warm-first-import', source, passes: 2});
+                        worker.postMessage({type: 'warm-first-import', source, passes: 6});
                     }
                 }).catch(() => {});
             }
@@ -4870,6 +4967,19 @@ class ParallelTermBankPipelineRun {
                 }
                 if (this._nextWorkerGroupIndex >= this._groups.length) { break; }
                 const groupIndex = this._nextWorkerGroupIndex++;
+                if (
+                    !this._workersDrainingNotified &&
+                    this._onWorkersDraining !== null &&
+                    !this._failed &&
+                    this._groups.length - this._nextWorkerGroupIndex <= this._workerLoops.length * 2
+                ) {
+                    this._workersDrainingNotified = true;
+                    try {
+                        this._onWorkersDraining();
+                    } catch (_) {
+                        // Best-effort boost signal.
+                    }
+                }
                 if (this._pipelineShouldCancel()) { throw createParallelParserCancellationError(); }
                 await this._waitForLead(groupIndex);
                 const sourceGroup = this._groups[groupIndex];
@@ -4941,6 +5051,9 @@ class ParallelTermBankPipelineRun {
                     }
                     if (result.chunk !== null && result.chunk.rowCount !== result.rowCount) {
                         throw new Error('Parallel term-bank parser row count changed during result transfer');
+                    }
+                    if (result.chunk !== null) {
+                        registerTrustedWorkerContentDedupPlan(result.chunk);
                     }
                     if (pipelineDepth > 1 && result.borrowsWorkerMemory) {
                         throw new Error('Pipelined term-bank parser worker returned borrowed memory');
