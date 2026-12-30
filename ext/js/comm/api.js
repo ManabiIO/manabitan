@@ -268,6 +268,13 @@ export class API {
     }
 
     /**
+     * @returns {Promise<import('api').ApiReturn<'optionsGetDictionaryVisibility'>>}
+     */
+    optionsGetDictionaryVisibility() {
+        return this._invoke('optionsGetDictionaryVisibility', void 0);
+    }
+
+    /**
      * @param {import('api').ApiParam<'termsFind', 'text'>} text
      * @param {import('api').ApiParam<'termsFind', 'details'>} details
      * @param {import('api').ApiParam<'termsFind', 'optionsContext'>} optionsContext
@@ -1052,6 +1059,7 @@ export class API {
             case 'optionsGet':
             case 'optionsGetProfile':
             case 'optionsGetFull':
+            case 'optionsGetDictionaryVisibility':
             case 'termsFind':
             case 'parseText':
             case 'kanjiFind':

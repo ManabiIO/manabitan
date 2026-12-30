@@ -444,6 +444,23 @@ describe('private completed fused source CRC receipt', () => {
         expect(actual.digest).toBe(expected.digest)
     })
 
+    test('uses full-bank SIMD CRC verification when repeated glossaries are short', async () => {
+        const shortGlossary = `short ${'gloss '.repeat(200)}`
+        const shortRows = Array.from({length: 2000}, (_, i) => [`short${i}`, 'reading', '', '', i, [shortGlossary], i, ''])
+        const values = [encoder.encode(JSON.stringify(shortRows)), encoder.encode(JSON.stringify(shortRows))]
+        const preloaded = await inflateCompressedTermBankSourcesWasm(sourcesFor(values), options, true)
+        expect(preloaded.crcSignaturesPtr).toBeGreaterThan(0)
+        const result = await parse(preloaded)
+        expect(result.rows).toBe(4000)
+        expect(preloaded.crcVerified).toBe(true)
+        expect(preloaded.crcReusedGlossaryCount).toBe(0)
+        expect(preloaded.crcScannedBytes).toBe(preloaded.uncompressedBytes)
+
+        const corrupt = sourcesFor(values)
+        corrupt[1].signature = (corrupt[1].signature ^ 1) >>> 0
+        await expect(parse(await inflateCompressedTermBankSourcesWasm(corrupt, options, true))).rejects.toBeInstanceOf(DictionarySourceIntegrityError)
+    })
+
     test.each(['omitted', 'mismatched'])('consumes a pending receipt on %s verifier entry', async (mode) => {
         await inspectSourceCrcReceipt(({wasm}, args, verify) => {
             const changed = mode === 'omitted' ? args.slice(0, 9) : [...args.slice(0, 9), args[9] + 4]

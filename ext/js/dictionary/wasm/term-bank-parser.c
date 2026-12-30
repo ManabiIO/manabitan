@@ -2184,7 +2184,21 @@ static __attribute__((noinline)) int source_crc_compute_post_parse(
     uint32_t* out_reused_bytes, uint32_t* out_reused_glossaries
 ) {
     if (spans == 0 || bank_count == 0u || results == 0 || row_count == 0u) { return 0; }
-    if (total_witness_hits == 0u) {
+    // SIMD128 folded crc32_bytes scans contiguous banks at ~10 GB/s; witness-combine
+    // only beats it when reused glossaries cover >= 50% of bank bytes and average >= 2 KiB.
+    uint64_t total_witness_bytes = 0ull;
+    if (total_witness_hits != 0u) {
+        for (uint32_t r = 0u; r < row_count; ++r) {
+            if (witnesses[r] != 0xffffffffu) {
+                total_witness_bytes += rows[r].glossary_length;
+            }
+        }
+    }
+    if (
+        total_witness_hits == 0u ||
+        total_witness_bytes < (uint64_t)(length >> 1u) ||
+        total_witness_bytes < (uint64_t)total_witness_hits * 2048ull
+    ) {
         uint32_t end = 0u;
         for (uint32_t bank = 0u; bank < bank_count; ++bank) {
             const uint32_t start = spans[bank * 2u];

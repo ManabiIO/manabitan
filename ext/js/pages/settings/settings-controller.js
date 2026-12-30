@@ -164,6 +164,13 @@ export class SettingsController extends EventDispatcher {
     }
 
     /**
+     * @returns {Promise<import('api').ApiReturn<'optionsGetDictionaryVisibility'>>}
+     */
+    async getOptionsDictionaryVisibility() {
+        return await this._application.api.optionsGetDictionaryVisibility();
+    }
+
+    /**
      * Returns prepared profile options when available to avoid duplicate startup fetches.
      * @returns {import('settings').ProfileOptions|null}
      */

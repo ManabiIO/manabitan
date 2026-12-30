@@ -112,7 +112,16 @@ export class OffscreenProxy {
         this._offscreenControlResponseHandlers = new Map();
         /** @type {import('offscreen').TermContentOptimizationState|undefined} */
         this._termContentOptimizationState = void 0;
+        /** @type {boolean|null} */
+        this._freshRuntimeSession = null;
         this._resetOffscreenPortReadyPromise();
+    }
+
+    /**
+     * @returns {boolean}
+     */
+    isFreshRuntimeSession() {
+        return this._freshRuntimeSession === true;
     }
 
     /**
@@ -147,7 +156,12 @@ export class OffscreenProxy {
         // Coalesce the existence probe as well as creation so two delayed
         // negative probes cannot race into duplicate createDocument calls.
         const creatingPromise = (async () => {
-            if (await this._hasOffscreenDocument()) { return; }
+            if (await this._hasOffscreenDocument()) {
+                if (this._freshRuntimeSession === null) {
+                    this._freshRuntimeSession = false;
+                }
+                return;
+            }
             const port = this._currentOffscreenPort;
             if (port !== null) { this._clearCurrentOffscreenPort(port); }
             await chrome.offscreen.createDocument({
@@ -157,6 +171,7 @@ export class OffscreenProxy {
                 ],
                 justification: 'Access to the clipboard',
             });
+            this._freshRuntimeSession = true;
         })();
         this._creatingOffscreen = creatingPromise;
         try {
@@ -585,7 +600,8 @@ null,
 /**
  * @typedef {{
  *   sendMessagePromise: (message: import('offscreen').ApiMessageAny) => Promise<unknown>,
- *   sendMessageViaPort: (message: import('offscreen').McApiMessageAny, transfers: Transferable[]) => Promise<unknown>
+ *   sendMessageViaPort: (message: import('offscreen').McApiMessageAny, transfers: Transferable[]) => Promise<unknown>,
+ *   isFreshRuntimeSession?: () => boolean
  * }} DictionaryRuntimeMessenger
  */
 
@@ -613,6 +629,13 @@ export class DictionaryRuntimeWorkerProxy {
         });
         /** @type {import('offscreen').TermContentOptimizationState|undefined} */
         this._termContentOptimizationState = void 0;
+    }
+
+    /**
+     * @returns {boolean}
+     */
+    isFreshRuntimeSession() {
+        return true;
     }
 
     /**
@@ -895,6 +918,10 @@ export class TranslatorProxy {
     constructor(offscreen) {
         /** @type {DictionaryRuntimeMessenger} */
         this._offscreen = offscreen;
+        /** @type {number} */
+        this._lookupActivityGeneration = 0;
+        /** @type {number} */
+        this._clearedAtLookupGeneration = -1;
     }
 
     /**
@@ -903,6 +930,7 @@ export class TranslatorProxy {
      * @returns {Promise<import('dictionary').KanjiDictionaryEntry[]>}
      */
     async findKanji(text, options) {
+        ++this._lookupActivityGeneration;
         const enabledDictionaryMapList = [...options.enabledDictionaryMap];
         /** @type {import('offscreen').FindKanjiOptionsOffscreen} */
         const modifiedOptions = {
@@ -920,6 +948,7 @@ export class TranslatorProxy {
      * @returns {Promise<import('translator').FindTermsResult>}
      */
     async findTerms(mode, text, options, responseLimit = void 0) {
+        ++this._lookupActivityGeneration;
         return /** @type {Promise<import('translator').FindTermsResult>} */ (
             this._offscreen.sendMessageViaPort({action: 'findTermsStructuredOffscreen', params: {mode, text, options, ...(typeof responseLimit === 'number' ? {responseLimit} : {})}}, [])
         );
@@ -931,12 +960,21 @@ export class TranslatorProxy {
      * @returns {Promise<import('translator').TermFrequencySimple[]>}
      */
     async getTermFrequencies(termReadingList, dictionaries) {
+        ++this._lookupActivityGeneration;
         return /** @type {Promise<import('translator').TermFrequencySimple[]>} */ (this._offscreen.sendMessagePromise({action: 'getTermFrequenciesOffscreen', params: {termReadingList, dictionaries}}));
     }
 
     /** */
     async clearDatabaseCaches() {
+        const generation = this._lookupActivityGeneration;
+        if (
+            this._clearedAtLookupGeneration === generation ||
+            (generation === 0 && typeof this._offscreen.isFreshRuntimeSession === 'function' && this._offscreen.isFreshRuntimeSession())
+        ) {
+            return;
+        }
         await this._offscreen.sendMessagePromise({action: 'clearDatabaseCachesOffscreen'});
+        this._clearedAtLookupGeneration = Math.max(this._clearedAtLookupGeneration, generation);
     }
 }
 

@@ -2879,7 +2879,9 @@ export class DictionaryImportController {
         let optionsFull = optionsFullOverride;
         if (optionsFull === null) {
             try {
-                optionsFull = await this._settingsController.getOptionsFull();
+                optionsFull = typeof this._settingsController.getOptionsDictionaryVisibility === 'function' ?
+                    /** @type {import('settings').Options} */ (/** @type {unknown} */ (await this._settingsController.getOptionsDictionaryVisibility())) :
+                    await this._settingsController.getOptionsFull();
             } catch (error) {
                 reportDiagnostics('dictionary-import-visibility-options-fetch-failed', {
                     dictionaryTitle: normalizedTitle,
@@ -3652,7 +3654,9 @@ export class DictionaryImportController {
                 verificationActiveProfileId = typeof activeProfileContext?.profileId === 'string' ? activeProfileContext.profileId : '';
                 verificationOptionsReadStartTime = safePerformance.now();
                 try {
-                    verificationOptionsFull = await this._settingsController.getOptionsFull();
+                    verificationOptionsFull = typeof this._settingsController.getOptionsDictionaryVisibility === 'function' ?
+                        /** @type {import('settings').Options} */ (/** @type {unknown} */ (await this._settingsController.getOptionsDictionaryVisibility())) :
+                        await this._settingsController.getOptionsFull();
                 } catch (error) {
                     reportDiagnostics('dictionary-import-batch-visibility-options-fetch-failed', {
                         message: toError(error).message,
