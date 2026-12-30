@@ -6825,7 +6825,9 @@ EMPTY_BYTES;
                         sortedFcChunks.length > 0 &&
                         phase2Bytes <= 128 * 1024 &&
                         sortedFcChunks.length <= 4 &&
-                        sortedFcBucketJobs.length <= 12
+                        sortedFcBucketJobs.length <= 12 &&
+                        (sortedFcBucketJobs.length + phase2Candidates.length) >= 2 &&
+                        (sortedFcBucketBytes + phase2Bytes) >= 128 * 1024
                     );
                     /** @type {Set<number>} */
                     const skippedFalsePositiveChunks = new Set();
