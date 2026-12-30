@@ -20,8 +20,16 @@ import {deferPromise} from '../core/utilities.js';
 /** Browser-owned port lifetime survives cancelled beforeunload prompts. */
 export class DictionaryImportOwnerClient {
     constructor() {
-        /** @type {Map<string, {port: chrome.runtime.Port, ready: Promise<void>, stop: () => void}>} */
+        /** @type {Map<string, {port: chrome.runtime.Port, ready: Promise<void>, stop: () => void, prefixWildcardsSupported: boolean|null}>} */
         this._connections = new Map();
+    }
+
+    /**
+     * @param {string} ownerId
+     * @returns {boolean|null}
+     */
+    getPrefixWildcardsSupported(ownerId) {
+        return this._connections.get(ownerId)?.prefixWildcardsSupported ?? null;
     }
 
     /**
@@ -56,7 +64,14 @@ export class DictionaryImportOwnerClient {
         /** @param {unknown} message */
         const onMessage = (message) => {
             if (typeof message !== 'object' || message === null || Reflect.get(message, 'ownerId') !== ownerId) { return; }
-            if (Reflect.get(message, 'type') === 'ready') { finish(null); }
+            if (Reflect.get(message, 'type') === 'ready') {
+                const wildcardSupport = /** @type {unknown} */ (Reflect.get(message, 'prefixWildcardsSupported'));
+                const connection = this._connections.get(ownerId);
+                if (connection?.ready === ready && typeof wildcardSupport === 'boolean') {
+                    connection.prefixWildcardsSupported = wildcardSupport;
+                }
+                finish(null);
+            }
             if (Reflect.get(message, 'type') === 'error') { finish(new Error(String(Reflect.get(message, 'message')))); }
         };
         const onDisconnect = () => {
@@ -71,7 +86,7 @@ export class DictionaryImportOwnerClient {
             removeMessageListener();
             finish(new Error('Dictionary import owner disconnected before readiness'));
         };
-        this._connections.set(ownerId, {port, ready, stop});
+        this._connections.set(ownerId, {port, ready, stop, prefixWildcardsSupported: null});
         try {
             port.onMessage.addListener(onMessage);
             port.onDisconnect.addListener(onDisconnect);

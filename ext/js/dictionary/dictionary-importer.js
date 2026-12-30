@@ -57,6 +57,7 @@ import {
     canUseParallelTermBankParser,
     consumeLastParallelParserSkipReason,
     consumeLastTermBankWasmParseProfile,
+    compileTermBankWasmModule,
     disposeParallelTermBankParser,
     flushPrestartedParallelTermBankDispatch,
     getCompiledTermBankWasmModule,
@@ -4310,7 +4311,10 @@ export class DictionaryImporter {
                     }
                     return await entry.getData(writer, options);
                 };
-                const fileMap = await readDenseZipFileMap(archiveContent, getData, () => this._throwIfCancelled(), {allowSmallArchive: true});
+                const fileMap = await readDenseZipFileMap(archiveContent, getData, () => this._throwIfCancelled(), {
+                    allowSmallArchive: true,
+                    compileWasmModule: compileTermBankWasmModule,
+                });
                 if (fileMap !== null) {
                     return {fileMap, zipReader, catalog: 'dense-zip'};
                 }

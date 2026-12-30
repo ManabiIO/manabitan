@@ -424,7 +424,7 @@ type ApiSurface = {
             ownerId?: string;
             frontendPending?: boolean;
         };
-        return: void;
+        return: {prefixWildcardsSupported?: boolean} | undefined;
     };
     getDictionaryImportOperationStatus: {
         params: {operationId: string, workerGeneration?: string};

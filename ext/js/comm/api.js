@@ -574,6 +574,10 @@ export class API {
                 if (session.active && this._dictionaryImportOwnerSessions.get(ownerId) === session) { this._dictionaryImportOwnerSessions.delete(ownerId); }
                 throw error;
             }
+            const prefixWildcardsSupported = this._dictionaryImportOwnerClient.getPrefixWildcardsSupported(ownerId);
+            if (typeof prefixWildcardsSupported === 'boolean') {
+                return {prefixWildcardsSupported};
+            }
             return;
         }
         const session = typeof ownerId === 'string' ? this._dictionaryImportOwnerSessions.get(ownerId) : void 0;

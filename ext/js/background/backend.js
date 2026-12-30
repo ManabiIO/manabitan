@@ -558,7 +558,12 @@ export class Backend {
                 if (disconnected) { return; }
                 await this._setDictionaryImportMode(true, ownerId);
                 if (disconnected) { return; }
-                port.postMessage({type: 'ready', ownerId});
+                const prefixWildcardsSupported = this._options?.global?.database?.prefixWildcardsSupported;
+                port.postMessage({
+                    type: 'ready',
+                    ownerId,
+                    ...(typeof prefixWildcardsSupported === 'boolean' ? {prefixWildcardsSupported} : {}),
+                });
             } catch (error) {
                 try { port.postMessage({type: 'error', ownerId, message: toError(error).message}); } catch (_) { /* Observer already departed. */ }
                 onDisconnect();
@@ -2544,6 +2549,7 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
     /** @type {import('api').ApiHandler<'setDictionaryImportMode'>} */
     async _onApiSetDictionaryImportMode({active, ownerId, frontendPending}) {
         await this._setDictionaryImportMode(active, ownerId, frontendPending);
+        return void 0;
     }
 
     /**
