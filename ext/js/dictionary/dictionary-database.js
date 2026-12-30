@@ -728,6 +728,7 @@ export class DictionaryDatabase {
                 // writer. Start it only once the final empty store is known.
                 if (!this._hasUnresolvedImportJournal() && !this.hasCommittedDictionaries()) {
                     this._termContentStore.prewarmImportIoWorker();
+                    this._termRecordStore.prewarmImportIndexWorker?.();
                 }
 
                 // keep existing draw worker split behaviour.
@@ -1434,35 +1435,17 @@ export class DictionaryDatabase {
                 null;
             let preparedJournalConsumed = false;
             try {
-                const checkpointReads = [
-                    this._termContentStore.createImportCheckpoint(),
-                    this._termRecordStore.createImportCheckpoint(),
-                ];
-                let contentCheckpoint;
-                let recordCheckpoint;
-                try {
-                    [contentCheckpoint, recordCheckpoint] = await Promise.all(checkpointReads);
-                } catch (error) {
-                    // Keep bulk-import ownership until both stores finish their checkpoint work.
-                    // A late checkpoint can close storage resources, so it must not overlap the
-                    // next import after its sibling fails early.
-                    await Promise.allSettled(checkpointReads);
-                    throw error;
-                }
-                // Experimental first-import writer. Reserve the exclusive zero-length
-                // handle before creating a rollback target. A stale physical size
-                // must never create a journal that would truncate another owner.
-                if (
+                // Experimental first-import writer. Check SQLite emptiness before
+                // checkpointing so handle reservation overlaps record checkpointing
+                // and journal pre-open. A stale physical size still never creates a
+                // journal that would truncate another owner.
+                const eligibleForFirstLegacySyncWriter = (
                     firstWriterPlaceholder !== null &&
-                    contentCheckpoint.version !== 2 &&
-                    recordCheckpoint.shards.length === 0 &&
                     this._onlineContentSnapshots === null &&
                     !this._onlineContentPublicationRecoveryRequired &&
                     this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1 &&
-                    (firstWriterPlaceholder === null || (
-                        Number.isSafeInteger(firstWriterPlaceholder.primaryKey) && firstWriterPlaceholder.primaryKey > 0 &&
-                        typeof firstWriterPlaceholder.title === 'string' && firstWriterPlaceholder.title.length > 0
-                    )) &&
+                    Number.isSafeInteger(firstWriterPlaceholder.primaryKey) && firstWriterPlaceholder.primaryKey > 0 &&
+                    typeof firstWriterPlaceholder.title === 'string' && firstWriterPlaceholder.title.length > 0 &&
                     db.selectValue(`SELECT 1
                         FROM termContentStorageState AS s
                         JOIN termContentStorageRoots AS r ON r.rootId = s.activeRootId
@@ -1488,6 +1471,51 @@ export class DictionaryDatabase {
                         $placeholderId: firstWriterPlaceholder?.primaryKey ?? null,
                         $placeholderTitle: firstWriterPlaceholder?.title ?? null,
                     }) === 1
+                );
+                const checkpointReads = [
+                    eligibleForFirstLegacySyncWriter ?
+                        this._termContentStore.createImportCheckpoint({reserveFirstLegacySyncWriter: true}) :
+                        this._termContentStore.createImportCheckpoint(),
+                    this._termRecordStore.createImportCheckpoint(),
+                ];
+                let contentCheckpoint;
+                let recordCheckpoint;
+                try {
+                    [contentCheckpoint, recordCheckpoint] = await Promise.all(checkpointReads);
+                } catch (error) {
+                    // Keep bulk-import ownership until both stores finish their checkpoint work.
+                    // A late checkpoint can close storage resources, so it must not overlap the
+                    // next import after its sibling fails early.
+                    await Promise.allSettled(checkpointReads);
+                    if (
+                        typeof this._termContentStore.hasReservedFirstLegacySyncWriter === 'function' &&
+                        this._termContentStore.hasReservedFirstLegacySyncWriter()
+                    ) {
+                        await this._termContentStore.releaseReservedFirstLegacySyncWriter?.().catch(() => {});
+                    }
+                    throw error;
+                }
+                const reservedDuringCheckpoint = (
+                    eligibleForFirstLegacySyncWriter &&
+                    typeof this._termContentStore.hasReservedFirstLegacySyncWriter === 'function' &&
+                    this._termContentStore.hasReservedFirstLegacySyncWriter()
+                );
+                if (reservedDuringCheckpoint) {
+                    const checkpointMatchesEmpty = (
+                        contentCheckpoint.version !== 2 &&
+                        contentCheckpoint.segments.length === 1 &&
+                        contentCheckpoint.segments[0].fileLength === 0 &&
+                        recordCheckpoint.shards.length === 0
+                    );
+                    if (checkpointMatchesEmpty) {
+                        termContentSessionStartAttempted = true;
+                    } else {
+                        await this._termContentStore.releaseReservedFirstLegacySyncWriter?.();
+                    }
+                } else if (
+                    eligibleForFirstLegacySyncWriter &&
+                    contentCheckpoint.version !== 2 &&
+                    recordCheckpoint.shards.length === 0
                 ) {
                     termContentSessionStartAttempted = await this._termContentStore.reserveFirstLegacySyncWriter(contentCheckpoint);
                 }

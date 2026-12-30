@@ -557,9 +557,10 @@ export class API {
      * @param {import('api').ApiParam<'setDictionaryImportMode', 'active'>} active
      * @param {string|undefined} [ownerId]
      * @param {boolean} [frontendPending]
+     * @param {import('api').ApiParam<'setDictionaryImportMode', 'databaseUpdated'>} [databaseUpdated]
      * @returns {Promise<import('api').ApiReturn<'setDictionaryImportMode'>>}
      */
-    async setDictionaryImportMode(active, ownerId, frontendPending = false) {
+    async setDictionaryImportMode(active, ownerId, frontendPending = false, databaseUpdated = void 0) {
         if (active && typeof ownerId === 'string') {
             if (this._runtimeConnectionsShutdown) { throw new Error('Runtime connections have been shut down. Refresh the page to reconnect.'); }
             let session = this._dictionaryImportOwnerSessions.get(ownerId);
@@ -583,7 +584,12 @@ export class API {
         const session = typeof ownerId === 'string' ? this._dictionaryImportOwnerSessions.get(ownerId) : void 0;
         if (session) { session.active = false; }
         try {
-            await this._invoke('setDictionaryImportMode', {active, ownerId, frontendPending});
+            await this._invoke('setDictionaryImportMode', {
+                active,
+                ownerId,
+                frontendPending,
+                ...(typeof databaseUpdated !== 'undefined' ? {databaseUpdated} : {}),
+            });
         } finally {
             if (!frontendPending && typeof ownerId === 'string' && this._dictionaryImportOwnerSessions.get(ownerId) === session) {
                 this._dictionaryImportOwnerClient.close(ownerId);

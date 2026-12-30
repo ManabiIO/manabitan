@@ -2452,16 +2452,24 @@ export class DictionaryImportController {
         let importModeEnabled = false;
         /** @type {Promise<void>|null} */
         let earlyImportModeExitPromise = null;
-        const startEarlyImportModeExit = () => {
-            if (!importModeEnabled || earlyImportModeExitPromise !== null) { return; }
-            // Overlap backend import-mode exit with options read-back and
-            // UI completion once database-updated notification has settled.
-            earlyImportModeExitPromise = Promise.resolve()
-                .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true))
-                .then(() => {});
-            earlyImportModeExitPromise.catch(() => {
-                // Handled when awaited below in the import-mode exit block.
-            });
+        /**
+         * @param {{type: import('backend').DatabaseUpdateType, cause: import('backend').DatabaseUpdateCause}|undefined} [databaseUpdated]
+         * @returns {Promise<void>}
+         */
+        const startEarlyImportModeExit = (databaseUpdated = void 0) => {
+            if (!importModeEnabled) { return Promise.resolve(); }
+            if (earlyImportModeExitPromise === null) {
+                // Overlap backend import-mode exit (optionally coalescing the
+                // final database-updated notification) with options read-back
+                // and UI completion.
+                earlyImportModeExitPromise = Promise.resolve()
+                    .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true, databaseUpdated))
+                    .then(() => {});
+                earlyImportModeExitPromise.catch(() => {
+                    // Handled when awaited below in the import-mode exit block.
+                });
+            }
+            return earlyImportModeExitPromise;
         };
         const singleDictionaryEarlyImportModeExit = (
             deferredFinalizations === null && importProgressTracker.dictionaryCount === 1
@@ -2664,6 +2672,7 @@ export class DictionaryImportController {
                         deferredFinalizations,
                         importRunGeneration,
                         startEarlyImportModeExit,
+                        importModeEnabled ? startEarlyImportModeExit : null,
                     );
                     errors = [...errors, ...deferredResult.errors];
                     importedTitles.push(...deferredResult.importedTitles);
@@ -3588,9 +3597,15 @@ export class DictionaryImportController {
      * @param {DeferredDictionaryFinalization[]} deferredFinalizations
      * @param {number} importRunGeneration
      * @param {(() => void)|null} [onDatabaseUpdatedTriggered=null]
+     * @param {((databaseUpdated: {type: import('backend').DatabaseUpdateType, cause: import('backend').DatabaseUpdateCause}) => Promise<void>)|null} [coalescedDatabaseUpdatedExit=null]
      * @returns {Promise<{errors: Error[], importedTitles: string[]}>}
      */
-    async _finalizeDeferredImportedDictionaries(deferredFinalizations, importRunGeneration, onDatabaseUpdatedTriggered = null) {
+    async _finalizeDeferredImportedDictionaries(
+        deferredFinalizations,
+        importRunGeneration,
+        onDatabaseUpdatedTriggered = null,
+        coalescedDatabaseUpdatedExit = null,
+    ) {
         const pending = deferredFinalizations.splice(0, deferredFinalizations.length);
         /** @type {Error[]} */
         const errors = [];
@@ -3634,14 +3649,19 @@ export class DictionaryImportController {
             (async () => {
                 const triggerStartTime = safePerformance.now();
                 try {
-                    await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import');
-                    onDatabaseUpdatedTriggered?.();
+                    if (coalescedDatabaseUpdatedExit !== null) {
+                        await coalescedDatabaseUpdatedExit({type: 'dictionary', cause: 'import'});
+                    } else {
+                        await this._settingsController.application.api.triggerDatabaseUpdated('dictionary', 'import');
+                        onDatabaseUpdatedTriggered?.();
+                    }
                     const triggerEndTime = safePerformance.now();
                     reportDiagnostics('dictionary-import-batch-database-updated', {
                         dictionaryCount: pending.length,
                         importedTitleCount: importedTitles.length,
                         elapsedMs: Math.max(0, triggerEndTime - triggerStartTime),
                         importRunGeneration,
+                        coalescedWithImportModeExit: coalescedDatabaseUpdatedExit !== null,
                     });
                 } catch (error) {
                     const triggerError = toError(error);

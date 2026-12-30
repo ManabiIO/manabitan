@@ -423,6 +423,10 @@ type ApiSurface = {
             active: boolean;
             ownerId?: string;
             frontendPending?: boolean;
+            databaseUpdated?: {
+                type: import('backend').DatabaseUpdateType;
+                cause: import('backend').DatabaseUpdateCause;
+            };
         };
         return: {prefixWildcardsSupported?: boolean} | undefined;
     };

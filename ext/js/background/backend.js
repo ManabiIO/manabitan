@@ -2547,8 +2547,8 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
     }
 
     /** @type {import('api').ApiHandler<'setDictionaryImportMode'>} */
-    async _onApiSetDictionaryImportMode({active, ownerId, frontendPending}) {
-        await this._setDictionaryImportMode(active, ownerId, frontendPending);
+    async _onApiSetDictionaryImportMode({active, ownerId, frontendPending, databaseUpdated}) {
+        await this._setDictionaryImportMode(active, ownerId, frontendPending, databaseUpdated);
         return void 0;
     }
 
@@ -6481,12 +6481,14 @@ null;
      * @param {boolean} active
      * @param {string|undefined} [ownerId]
      * @param {boolean} [frontendPending]
+     * @param {{type: import('backend').DatabaseUpdateType, cause: import('backend').DatabaseUpdateCause}|undefined} [databaseUpdated]
      * @returns {Promise<void>}
      */
-    async _setDictionaryImportMode(active, ownerId, frontendPending = false) {
+    async _setDictionaryImportMode(active, ownerId, frontendPending = false, databaseUpdated = void 0) {
         if (
             this._setDictionaryImportModePromise === null &&
             !active &&
+            typeof databaseUpdated === 'undefined' &&
             typeof ownerId === 'string' &&
             !frontendPending &&
             /^[a-zA-Z0-9:_-]{1,128}$/.test(ownerId) &&
@@ -6510,6 +6512,21 @@ null;
             this._dictionaryImportOwners ??= new Set();
             this._ownedDictionaryImports ??= new Map();
             this._pendingOptimizationHoldReleases ??= new Set();
+            if (
+                !active &&
+                databaseUpdated &&
+                typeof databaseUpdated.type === 'string' &&
+                typeof databaseUpdated.cause === 'string'
+            ) {
+                this._clearTextParseCache();
+                if (databaseUpdated.type === 'dictionary' && databaseUpdated.cause !== 'import') {
+                    this._dictionaryCacheInvalidationGeneration = (this._dictionaryCacheInvalidationGeneration ?? 0) + 1;
+                }
+                if (databaseUpdated.type === 'dictionary') {
+                    this._deferredDictionaryRefreshDuringImport = true;
+                }
+                this._queueDeferredDatabaseUpdatedNotification(databaseUpdated.type, databaseUpdated.cause);
+            }
             const maintenanceHoldId = ownerId ?? 'anonymous-import-mode';
             const releaseCompletedOptimizationHolds = () => {
                 if (!frontendPending) {

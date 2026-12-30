@@ -2383,6 +2383,7 @@ export class TermRecordOpfsStore {
         }
         await this._awaitPersistentIndexRepairs();
         await this._clearPrewarmedExactLookupRoute();
+        await this._retireImportIndexWorker();
     }
 
     /**
@@ -2580,6 +2581,22 @@ export class TermRecordOpfsStore {
         if (typeof navigator === 'undefined' || !('storage' in navigator) || !('getDirectory' in navigator.storage)) { return; }
         this._rootDirectoryHandle = await navigator.storage.getDirectory();
         this._recordsDirectoryHandle = await this._rootDirectoryHandle.getDirectoryHandle(SHARD_DIRECTORY_NAME, {create: true});
+    }
+
+    /** Starts the lookup-index I/O worker before import setup begins. */
+    prewarmImportIndexWorker() {
+        if (
+            typeof Worker !== 'function' ||
+            this._recordsDirectoryHandle === null ||
+            this._importIndexWorkerPromise !== null ||
+            this._importSessionActive ||
+            this._shardStateByFileName.size > 0
+        ) {
+            return;
+        }
+        const promise = createImportIndexWorkerClient();
+        this._importIndexWorkerPromise = promise;
+        void promise.catch(() => {});
     }
 
     /**
@@ -9959,7 +9976,6 @@ null;
                 await this._flushPendingLookupIndexChunks(state, !this._importSessionActive);
             } else if (
                 this._importSessionActive &&
-                (this._rawTermBankSourceBytes ?? 0) < MIN_INDEX_WORKER_SOURCE_BYTES &&
                 state.lookupIndexChunkCount === 0 &&
                 state.lookupIndexWritePromise === null &&
                 state.pendingLookupIndexBytes >= EAGER_IMPORT_LOOKUP_INDEX_WRITE_START_BYTES
