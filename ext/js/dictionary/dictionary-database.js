@@ -705,6 +705,7 @@ export class DictionaryDatabase {
                 // fallback compression pool lazy so it does not compete for CPU cores.
                 await initializeTermContentZstd(void 0, {prewarmWorkers: false, initializeDecoder: true});
                 this._termContentZstdInitialized = true;
+                this._termRecordStore.prewarmLookupDecoder?.();
                 this._prewarmTermContentDecodeWorkers();
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();

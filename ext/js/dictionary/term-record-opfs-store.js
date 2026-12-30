@@ -66,6 +66,7 @@ import {
     warmPersistedTermPrefixIndex,
 } from './term-lookup-index.js';
 import {wrapCompressedTermContentBlock} from './term-content-block-envelope.js';
+import {prewarmColumnarContentBlockDecode} from './term-content-block-store.js';
 import * as zstdTermContent from './zstd-term-content.js';
 import {
     ZSTD_DECODER_WARMUP_FRAME,
@@ -7546,6 +7547,38 @@ EMPTY_BYTES;
      * integrity checks still run on lookup.
      */
     /**
+     * Idempotently warms the lookup Zstd decoder, native lookup checks, token
+     * glossary decoder, and MBC5 columnar entry extractor outside timed lookups.
+     */
+    prewarmLookupDecoder() {
+        void getNativeLookupChecks();
+        if (zstdDecoderWarmedUp) { return; }
+        const runWarmup = () => {
+            if (zstdDecoderWarmedUp || !isTermContentZstdInitialized()) { return; }
+            zstdDecoderWarmedUp = true;
+            try {
+                envelopedZstdDecoderWarmupFrame ??= wrapCompressedTermContentBlock(ZSTD_DECODER_WARMUP_FRAME);
+                decompressEnvelopedTermContentZstd(envelopedZstdDecoderWarmupFrame, null, {maxOutputSize: 4096});
+                try {
+                    const envelopedJmdict = wrapCompressedTermContentBlock(ZSTD_JMDICT_DECODER_WARMUP_FRAME);
+                    decompressEnvelopedTermContentZstd(envelopedJmdict, 'jmdict', {maxOutputSize: 4096});
+                } catch (_) {
+                    // Best-effort dictionary warmup; mock/dictless envs remain valid.
+                }
+                decodeRawTermContentTokenGlossaryJson(TOKEN_GLOSSARY_WARMUP_SAMPLE, 0, TOKEN_GLOSSARY_WARMUP_SAMPLE.byteLength, this._textDecoder);
+                prewarmColumnarContentBlockDecode();
+            } catch (_) {
+                zstdDecoderWarmedUp = false;
+            }
+        };
+        if (isTermContentZstdInitialized()) {
+            runWarmup();
+        } else {
+            void initializeTermContentZstd(void 0, {prewarmWorkers: false}).then(runWarmup).catch(() => {});
+        }
+    }
+
+    /**
      * @param {{allowUnpublished?: boolean}} [options]
      */
     prewarmExactLookupRoute(options = {}) {
@@ -7562,31 +7595,7 @@ EMPTY_BYTES;
         const shards = new Map();
         const entry = {route, shards};
         this._prewarmedExactLookupRoute = entry;
-        void getNativeLookupChecks();
-        if (!zstdDecoderWarmedUp) {
-            const runWarmup = () => {
-                if (zstdDecoderWarmedUp || !isTermContentZstdInitialized()) { return; }
-                zstdDecoderWarmedUp = true;
-                try {
-                    envelopedZstdDecoderWarmupFrame ??= wrapCompressedTermContentBlock(ZSTD_DECODER_WARMUP_FRAME);
-                    decompressEnvelopedTermContentZstd(envelopedZstdDecoderWarmupFrame, null, {maxOutputSize: 4096});
-                    try {
-                        const envelopedJmdict = wrapCompressedTermContentBlock(ZSTD_JMDICT_DECODER_WARMUP_FRAME);
-                        decompressEnvelopedTermContentZstd(envelopedJmdict, 'jmdict', {maxOutputSize: 4096});
-                    } catch (_) {
-                        // Best-effort dictionary warmup; mock/dictless envs remain valid.
-                    }
-                    decodeRawTermContentTokenGlossaryJson(TOKEN_GLOSSARY_WARMUP_SAMPLE, 0, TOKEN_GLOSSARY_WARMUP_SAMPLE.byteLength, this._textDecoder);
-                } catch (_) {
-                    zstdDecoderWarmedUp = false;
-                }
-            };
-            if (isTermContentZstdInitialized()) {
-                runWarmup();
-            } else {
-                void initializeTermContentZstd(void 0, {prewarmWorkers: false}).then(runWarmup).catch(() => {});
-            }
-        }
+        this.prewarmLookupDecoder();
         for (const [state, shard] of route.shards) {
             const indexFileHandle = shard.indexFileHandle;
             if (indexFileHandle === null) { continue; }

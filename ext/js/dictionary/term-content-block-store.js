@@ -997,6 +997,61 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
     return out;
 }
 
+const COLUMNAR_WARMUP_BLOCK = new Uint8Array([
+    0x4d,
+    0x42,
+    0x43,
+    0x35, // magic MBC5
+    0x01,
+    0x00,
+    0x00,
+    0x00, // entryCount = 1
+    0x01,
+    0x00,
+    0x00,
+    0x00, // metaCount = 1
+    0x09,
+    0x00,
+    0x00,
+    0x00, // metaTableBytes = 9
+    0x01,
+    0x00,
+    0x00,
+    0x00, // metaIdsBytes = 1
+    0x00,
+    0x00,
+    0x00,
+    0x00, // checkpointStride = 0, flags = 0
+    0x22,
+    0x22,
+    0x00,
+    0x22,
+    0x22,
+    0x00,
+    0x22,
+    0x22,
+    0x00, // ""\0""\0""\0
+    0x00, // metaId = 0
+    0x5b,
+    0x22,
+    0x61,
+    0x22,
+    0x5d,
+    0x00, // ["a"]\0
+]);
+let columnarBlockDecodeWarmedUp = false;
+
+/**
+ * Idempotently warms the MBC5 columnar block parser and single-entry extractor
+ * outside timed lookup paths.
+ * @returns {Uint8Array|null}
+ */
+export function prewarmColumnarContentBlockDecode() {
+    const entry = extractColumnarContentBlockEntry(COLUMNAR_WARMUP_BLOCK, 0);
+    if (entry !== null) { columnarBlockDecodeWarmedUp = true; }
+    return columnarBlockDecodeWarmedUp ? entry : null;
+}
+
 /**
  * Losslessly unpacks decoded `MBC5` (`raw-block-v5`) blocks back into
  * contiguous canonical `MBR6` (`raw-v6`) entries for fallback materialization.

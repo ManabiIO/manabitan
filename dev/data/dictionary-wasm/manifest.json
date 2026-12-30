@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "e895f92beb1ad17bef801509b71b8b85303af98d91ff3c67a15c9f7346362d1f",
+    "sourceDigest": "adaa857f09a896ab6f215715e5daa4efc947fa94444d4e33fc8c5d3c70008159",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -52,6 +52,7 @@
                 "-Wl,--export=wasm_get_heap_ptr",
                 "-Wl,--export=wasm_set_heap_ptr",
                 "-Wl,--export=wasm_alloc_no_grow",
+                "-Wl,--export=wasm_zero",
                 "-Wl,--export=wasm_get_last_parse_capacity",
                 "-Wl,--export=wasm_get_last_content_capacity",
                 "-Wl,--export=inflate_and_join_term_banks",
@@ -95,7 +96,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "7551ce9919dceca15203d540e71a719ab856d073eb1c018dabb0751483936863"
+            "sha256": "ccfc1ba8403b2c5b9dfc505a90957c821a7399829ec0054d9a7642af8a2b42c3"
         },
         {
             "name": "term-lookup-compact-validator.wasm",

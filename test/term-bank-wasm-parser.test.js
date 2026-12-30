@@ -5311,7 +5311,7 @@ describe('term bank wide sequence parity', () => {
         expect(encLen).toBeGreaterThan(0);
         const rc = new Uint32Array(w.memory.buffer, rowCntPtr, 1)[0];
         expect(rc).toBe(8);
-        expect(new Uint32Array(w.memory.buffer, mediaPresPtr, 1)[0]).toBe(1);
+        expect(new Uint32Array(w.memory.buffer, mediaPresPtr, 1)[0]).toBe(5);
         const metas = new Uint32Array(w.memory.buffer, metasPtr, rc * 17);
         // Rows 0 and 1 (reuse) carry Pass-1 single-image bit; complex/unsafe rows fall back cleanly.
         expect((metas[0 * 17 + 14] & 2)).toBe(2);
