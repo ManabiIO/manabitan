@@ -790,7 +790,7 @@ async function warmFirstImport(source, rawPasses = 1) {
     try {
         for (let pass = 0; pass < passes; ++pass) {
             const mediaPass = (pass & 1) === 1;
-            const preloadedSource = await inflateCompressedTermBankSourcesWasm([source]);
+            const preloadedSource = await inflateCompressedTermBankSourcesWasm([source], {}, true);
             lastWasm = preloadedSource.wasm;
             await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
                 if (zstdReady) {

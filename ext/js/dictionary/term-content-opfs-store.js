@@ -1117,10 +1117,30 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * @returns {boolean}
+     */
+    hasReservedFirstLegacySyncWriter() {
+        return this._firstLegacySyncWriter !== null && !this._firstLegacySyncWriter.active && !this._firstLegacySyncWriter.released;
+    }
+
+    /**
+     * Releases an inactive reserved first-import sync writer handle.
+     * @returns {Promise<void>}
+     */
+    async releaseReservedFirstLegacySyncWriter() {
+        await this._runMutationExclusive(async () => {
+            if (this._firstLegacySyncWriter !== null && !this._firstLegacySyncWriter.active) {
+                await this._finishFirstLegacySyncWriter(true);
+            }
+        });
+    }
+
+    /**
      * Captures persisted file lengths before an import mutates OPFS.
+     * @param {{reserveFirstLegacySyncWriter?: boolean}} [options]
      * @returns {Promise<import('dictionary-import-journal').TermContentCheckpoint>}
      */
-    async createImportCheckpoint() {
+    async createImportCheckpoint(options = {}) {
         return await this._runMutationExclusive(async () => {
             if (this._committedRoot !== null) {
                 if (this._arenaCheckpoint !== null) { throw new Error('Cannot checkpoint an active content arena'); }
@@ -1132,9 +1152,79 @@ export class TermContentOpfsStore {
             await this._closeWritable();
             if (!this._hasStorageDirectoryApi()) { return {segments: []}; }
             const root = await this._getStorageDirectory();
+            const state = this._getActiveSegmentState();
+            if (
+                options?.reserveFirstLegacySyncWriter === true &&
+                this._logicalBase === 0 && this._length === 0 &&
+                this._segmentStates.length === 1 && state !== null && state.index === 0 &&
+                state.fileName === FILE_NAME && state.startOffset === 0 && state.fileLength === 0 &&
+                this._writable === null && this._firstLegacySyncWriter === null && !this._importSessionActive &&
+                this._pendingWriteBytes === 0 && this._queuedWriteBytes === 0 && this._queuedWritePromise === null &&
+                typeof state.fileHandle.createSyncAccessHandle === 'function'
+            ) {
+                if (!this._loadedForRead) { await this._ensureLoadedForRead(); }
+                if (state === this._getActiveSegmentState() && state.fileLength === 0 && this._length === 0) {
+                    const entryScanPromise = this._verifyOnlyEmptyPrimarySegmentName(root);
+                    const reserveWorkerPromise = this._getImportIoWorkerClient()
+                        .then((workerClient) => {
+                            if (workerClient === null) { return null; }
+                            return workerClient.openStrictEmpty(state.fileHandle, {
+                                throwIfNonEmpty: true,
+                                maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
+                                periodicFlush: true,
+                                periodicFlushBytes: 4 * 1024 * 1024,
+                            });
+                        })
+                        .catch(() => null);
+                    const [onlyPrimarySegment, workerWriter] = await Promise.all([entryScanPromise, reserveWorkerPromise]);
+                    if (onlyPrimarySegment && workerWriter !== null) {
+                        this._firstLegacySyncWriter = {
+                            access: null,
+                            writer: workerWriter,
+                            fileHandle: state.fileHandle,
+                            active: false,
+                            released: false,
+                            releaseError: null,
+                        };
+                        return {segments: [{fileName: FILE_NAME, fileLength: 0}]};
+                    }
+                    if (workerWriter !== null) {
+                        try {
+                            await workerWriter.abort();
+                        } catch (_) {
+                            // Fall back to standard checkpoint inventory below.
+                        }
+                    }
+                }
+            }
             const states = await this._loadSegmentStates(root);
             return {segments: states.map(({fileName, fileLength}) => ({fileName, fileLength}))};
         });
+    }
+
+    /**
+     * Checks directory entry names without calling getFile() on the primary
+     * segment so it can run concurrently with opening its SyncAccessHandle.
+     * @param {FileSystemDirectoryHandle} root
+     * @returns {Promise<boolean>}
+     */
+    async _verifyOnlyEmptyPrimarySegmentName(root) {
+        const entriesMethod = /** @type {unknown} */ (Reflect.get(root, 'entries'));
+        if (typeof entriesMethod !== 'function') { return false; }
+        const entries = /** @type {() => AsyncIterable<[string, FileSystemHandle]>} */ (entriesMethod).call(root);
+        let sawPrimary = false;
+        for await (const [name, handle] of entries) {
+            if (handle.kind !== 'file') { continue; }
+            const fileName = String(name);
+            const index = this._parseSegmentIndexFromFileName(fileName);
+            if (index === null) {
+                if (this._isSegmentFileNameCandidate(fileName)) { return false; }
+                continue;
+            }
+            if (index !== 0 || fileName !== FILE_NAME) { return false; }
+            sawPrimary = true;
+        }
+        return sawPrimary;
     }
 
     /**
