@@ -1226,7 +1226,28 @@ export function hasPersistedTermLookupWriterProof(bytes, chunk, baseHash, derive
     );
 }
 
-/** @typedef {{hasMatch: boolean, exactOnlyMatches: Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>, matchedKeyMap: Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>, nativeResult: {exprRows: number[][], readRows: number[][], matchedRowMeta: Map<number, {expressionKey: number, readingKey: number, sequence: number|null}>|null, decodedBaseColumns: Uint8Array|null}|null, queryKeysRef: Array<{bytes: Uint8Array, hash: number}>}} PrecomputedSortedFcColumns */
+/** @typedef {Map<number, {payload: Uint8Array, queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>} SortedFcBucketMatchCache */
+/**
+ * @typedef {object} PrecomputedSortedFcColumns
+ * @property {Uint8Array} payload
+ * @property {boolean} skipRowValidation
+ * @property {boolean} hasMatch
+ * @property {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} exactOnlyMatches
+ * @property {Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} matchedKeyMap
+ * @property {{exprRows: number[][], readRows: number[][], matchedRowMeta: Map<number, {expressionKey: number, readingKey: number, sequence: number|null}>|null, decodedBaseColumns: Uint8Array|null}|null} nativeResult
+ * @property {Array<{bytes: Uint8Array, hash: number}>} queryKeysRef
+ */
+
+/**
+ * Read and planning phases can create separate views of the same immutable chunk.
+ * @param {Uint8Array} a
+ * @param {Uint8Array} b
+ * @returns {boolean}
+ */
+function sameLookupPayload(a, b) {
+    return a.buffer === b.buffer && a.byteOffset === b.byteOffset && a.byteLength === b.byteLength;
+}
+
 /**
  * Parses an index whose complete byte payload has already passed its persisted
  * checksum. Structural validation remains strict, but recalculating every key
@@ -1235,7 +1256,7 @@ export function hasPersistedTermLookupWriterProof(bytes, chunk, baseHash, derive
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {{chunk: Uint8Array, baseHash: number, derivedHash: number}|null} [writerEvidence=null] The retained writer range and both independently verified payload checksums.
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null] Optional exact query set for single-use exact lookup views.
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null, sortedFcBucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null, precomputedSortedFcColumns?: PrecomputedSortedFcColumns|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null, sortedFcBucketMatchCache?: SortedFcBucketMatchCache|null, precomputedSortedFcColumns?: PrecomputedSortedFcColumns|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1353,7 +1374,7 @@ function undoV9BaseColumnDeltas(expressionKeys, readingKeys, sequenceRowKeys, se
  * @param {((bytes: Uint8Array, index: PersistedTermLookupIndex) => boolean)|null} [validateCompact=null]
  * @param {boolean} [hasNativeWriterProof=false]
  * @param {Array<{bytes: Uint8Array, hash: number}>|null} [exactQueryKeys=null]
- * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null, sortedFcBucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null, precomputedSortedFcColumns?: PrecomputedSortedFcColumns|null}|null} [exactOptions=null]
+ * @param {{compactMatchedRowsOnly?: boolean, expectedBaseHash?: number|null, baseChecksumFn?: ((bytes: Uint8Array) => number)|null, predecodedZstdKeyBytes?: Uint8Array|null, predecodedZstdBaseColumns?: Uint8Array|null, predecodedSortedFcBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null, sortedFcBucketMatchCache?: SortedFcBucketMatchCache|null, precomputedSortedFcColumns?: PrecomputedSortedFcColumns|null}|null} [exactOptions=null]
  * @returns {PersistedTermLookupIndex}
  * @throws {Error} If the persisted index is malformed.
  */
@@ -1554,6 +1575,7 @@ function parsePersistedTermLookupIndexInternal(bytes, validateKeyHashBuckets, va
             exactOptions.predecodedZstdBaseColumns :
             null;
         const sortedExact = querySortedFcBaseExact({
+            payload: bytes,
             storedKeyBytes,
             keyCount,
             keyBytesLength,
@@ -4828,7 +4850,7 @@ function parseSortedFcKeyContainer(storedKeyBytes, keyCount, keyBytesLength) {
  * @param {Uint8Array} bytes
  * @param {Array<{bytes: Uint8Array, hash: number}>} exactQueryKeys
  * @param {Map<number, Uint8Array|DecodedSortedFcBucket>} predecodedBuckets
- * @param {Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null} [bucketMatchCache=null]
+ * @param {SortedFcBucketMatchCache|null} [bucketMatchCache=null]
  * @returns {boolean}
  */
 export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predecodedBuckets, bucketMatchCache = null) {
@@ -4934,7 +4956,7 @@ export function checkPredecodedSortedFcBucketMatch(bytes, exactQueryKeys, predec
                                 matches.push({qIdx: sorted[i].qIdx, localId});
                             }
                         }
-                        bucketMatchCache.set(b, {queryKeysRef: exactQueryKeys, matches});
+                        bucketMatchCache.set(b, {payload: bytes, queryKeysRef: exactQueryKeys, matches});
                     }
                     if (streamed.matched > 0) { return true; }
                     continue;
@@ -5260,7 +5282,7 @@ function findSortedFcBucketForKeyId(bucketFirstKeyIds, bucketCount, keyId) {
  *   exactQueryKeys: Array<{bytes: Uint8Array, hash: number}>,
  *   predecodedBaseColumns: Uint8Array,
  *   predecodedBuckets: Map<number, Uint8Array|DecodedSortedFcBucket>,
- *   bucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null,
+ *   bucketMatchCache?: SortedFcBucketMatchCache|null,
  *   skipRowValidation: boolean,
  * }} options
  * @returns {{pairedBuckets: Array<{bucketIndex: number, src: Uint8Array, maxOutputSize: number}>, precomputedColumns: PrecomputedSortedFcColumns|null}|null}
@@ -5354,7 +5376,7 @@ export function planSortedFcPairedBucketJobs({
     for (const [b, qItems] of queriesByBucket) {
         if (skipRowValidation && bucketMatchCache !== null) {
             const cachedMatch = bucketMatchCache.get(b);
-            if (typeof cachedMatch !== 'undefined' && cachedMatch.queryKeysRef === exactQueryKeys) {
+            if (typeof cachedMatch !== 'undefined' && cachedMatch.queryKeysRef === exactQueryKeys && sameLookupPayload(cachedMatch.payload, payload)) {
                 const firstKeyId = container.bucketFirstKeyIds[b];
                 for (let i = 0; i < cachedMatch.matches.length; ++i) {
                     const {qIdx, localId} = cachedMatch.matches[i];
@@ -5428,7 +5450,7 @@ export function planSortedFcPairedBucketJobs({
         return {
             pairedBuckets: [],
             precomputedColumns: skipRowValidation ?
-                {hasMatch: false, exactOnlyMatches, matchedKeyMap, nativeResult: null, queryKeysRef: exactQueryKeys} :
+                {payload, skipRowValidation, hasMatch: false, exactOnlyMatches, matchedKeyMap, nativeResult: null, queryKeysRef: exactQueryKeys} :
                 null,
         };
     }
@@ -5477,6 +5499,8 @@ export function planSortedFcPairedBucketJobs({
     return {
         pairedBuckets,
         precomputedColumns: {
+            payload,
+            skipRowValidation,
             hasMatch: true,
             exactOnlyMatches,
             matchedKeyMap,
@@ -5490,6 +5514,7 @@ export function planSortedFcPairedBucketJobs({
  * Exact lookup over a `V9_FLAG_SORTED_FC_KEYS` chunk that decompresses only the
  * 1-2 key buckets matching the query terms (and any matched rows' paired keys).
  * @param {{
+ *   payload: Uint8Array,
  *   storedKeyBytes: Uint8Array,
  *   keyCount: number,
  *   keyBytesLength: number,
@@ -5510,7 +5535,7 @@ export function planSortedFcPairedBucketJobs({
  *   sliceBaseColumns: (colsBuf: Uint8Array) => {keyLengths: Uint8Array|Uint16Array, expressionKeys: Uint16Array, readingKeys: Uint16Array, sequenceRowKeys: Uint16Array, sequenceKeys: Int32Array|Float64Array, uniformSequence: number|null},
  *   predecodedBaseColumns?: Uint8Array|null,
  *   predecodedBuckets?: Map<number, Uint8Array|DecodedSortedFcBucket>|null,
- *   bucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>|null,
+ *   bucketMatchCache?: SortedFcBucketMatchCache|null,
  *   precomputedSortedFcColumns?: PrecomputedSortedFcColumns|null,
  * }} params
  * @returns {{
@@ -5522,6 +5547,7 @@ export function planSortedFcPairedBucketJobs({
  * @throws {Error} If any container table, bucket, or column fails validation.
  */
 function querySortedFcBaseExact({
+    payload,
     storedKeyBytes,
     keyCount,
     keyBytesLength,
@@ -5554,7 +5580,9 @@ function querySortedFcBaseExact({
     const usePrecomputedColumns = (
         precomputedSortedFcColumns !== null &&
         compactMatchedRowsOnly &&
-        precomputedSortedFcColumns.queryKeysRef === exactQueryKeys
+        precomputedSortedFcColumns.queryKeysRef === exactQueryKeys &&
+        (!precomputedSortedFcColumns.skipRowValidation || skipRowValidation) &&
+        sameLookupPayload(precomputedSortedFcColumns.payload, payload)
     );
     /** @type {Map<number, {bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
     const matchedKeyMap = usePrecomputedColumns ? precomputedSortedFcColumns.matchedKeyMap : new Map();
@@ -5596,7 +5624,9 @@ function querySortedFcBaseExact({
     };
 
     /** @type {Array<{bytes: Uint8Array, hash: number, expressionRows: number[], readingRows: number[]}>} */
-    const exactOnlyMatches = usePrecomputedColumns ? precomputedSortedFcColumns.exactOnlyMatches : [];
+    const exactOnlyMatches = usePrecomputedColumns ?
+        precomputedSortedFcColumns.exactOnlyMatches.map(({bytes, hash}) => ({bytes, hash, expressionRows: [], readingRows: []})) :
+        [];
     let minMatchedKey = U16_NULL;
     let maxMatchedKey = -1;
 
@@ -5621,7 +5651,7 @@ function querySortedFcBaseExact({
         for (const [b, qItems] of queriesByBucket) {
             if (skipRowValidation && bucketMatchCache !== null) {
                 const cachedMatch = bucketMatchCache.get(b);
-                if (typeof cachedMatch !== 'undefined' && cachedMatch.queryKeysRef === exactQueryKeys) {
+                if (typeof cachedMatch !== 'undefined' && cachedMatch.queryKeysRef === exactQueryKeys && sameLookupPayload(cachedMatch.payload, payload)) {
                     const firstKeyId = container.bucketFirstKeyIds[b];
                     for (let i = 0; i < cachedMatch.matches.length; ++i) {
                         const {qIdx, localId} = cachedMatch.matches[i];

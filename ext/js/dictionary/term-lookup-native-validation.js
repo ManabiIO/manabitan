@@ -1745,7 +1745,10 @@ export function createNativeSortedFcBucketKeyExtractor(instance) {
         const nextLen = hasNext ? nextFirstKey.byteLength : 0;
         const targetCount = sortedLocalIds.length;
         if (bucketKeyCount <= 0 || maxKeyLen <= 0 || fcLen <= 0 || targetCount <= 0) { return null; }
-        const outBytesCap = Math.min(Math.floor(MAX_LZ4_WORK_BYTES / 2), Math.max(256, Math.min(fcLen, targetCount * maxKeyLen)));
+        // The first selected key fits in the encoded stream. Each later key
+        // can repeat up to 255 prefix bytes in addition to its stored suffix.
+        const expandedLimit = fcLen + (targetCount - 1) * 255;
+        const outBytesCap = Math.min(Math.floor(MAX_LZ4_WORK_BYTES / 2), expandedLimit, targetCount * maxKeyLen);
         let cursor = dataStart;
         const fcPtr = cursor; cursor = align4(cursor + fcLen);
         const expPtr = cursor; cursor = align4(cursor + expLen);
