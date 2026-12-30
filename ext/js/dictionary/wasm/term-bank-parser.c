@@ -6179,9 +6179,19 @@ static inline __attribute__((always_inline)) uint32_t variant_key_end(
         const uint32_t n = (uint32_t)__builtin_ctz(mask);
         if (n % 3u != 0u) { return 0u; }
         i += n;
-        if (src[i] == '"') { return i + 1u; }
-        if (src[i] != ' ') { return 0u; }
-        ++i;
+        const uint8_t b = src[i];
+        if (b == '"') { return i + 1u; }
+        if (b >= 0x20u && b < 0x7fu && b != '\\') {
+            ++i;
+            while (i < len) {
+                const uint8_t c = src[i];
+                if (c < 0x20u || c >= 0x7fu || c == '\\') { break; }
+                if (c == '"') { return i + 1u; }
+                ++i;
+            }
+            continue;
+        }
+        return 0u;
     }
     return 0u;
 }
@@ -11693,6 +11703,11 @@ static inline uint64_t term_lookup_pack_prefix6(
                 __builtin_memcpy(&h, s + 4u, sizeof(h));
                 p = ((uint64_t)__builtin_bswap32(w) << 16u) | (uint64_t)__builtin_bswap16(h);
             }
+        } else if (start <= strings_length && strings_length - start >= 8u) {
+            uint64_t w8;
+            __builtin_memcpy(&w8, s, sizeof(w8));
+            const uint64_t mask = ~UINT64_C(0) << ((8u - rem) * 8u);
+            p = (__builtin_bswap64(w8) & mask) >> 16u;
         } else {
             if (rem >= 1u) { p |= (uint64_t)s[0] << 40u; }
             if (rem >= 2u) { p |= (uint64_t)s[1] << 32u; }
@@ -13420,11 +13435,12 @@ int32_t encode_precompressed_packed_record_fields(
         INLINE_BLOCK_MAX_ENTRY_OFFSET_P = 0xfffffu,
     };
     const uint32_t inline_block_offsets = (block_count & 0x80000000u) != 0u ? 1u : 0u;
-    const uint32_t actual_block_count = block_count & 0x7fffffffu;
+    const uint32_t unit_lengths_flag = (block_count & 0x40000000u) != 0u ? 1u : 0u;
+    const uint32_t actual_block_count = block_count & 0x3fffffffu;
     if (
         row_count < 512u || row_count >= MRF5_MAX_PACKED_BYTES_P || unique_count == 0u || actual_block_count == 0u ||
         (inline_block_offsets != 0u && actual_block_count > INLINE_BLOCK_MAX_BATCH_BLOCKS_P) ||
-        unique_index_list_ptr == 0u || unique_lengths_ptr == 0u ||
+        unique_index_list_ptr == 0u || (unit_lengths_flag == 0u && unique_lengths_ptr == 0u) ||
         block_start_indexes_ptr == 0u || score_list_ptr == 0u ||
         out_ptr == 0u || scratch_ptr == 0u
     ) {
@@ -13432,18 +13448,20 @@ int32_t encode_precompressed_packed_record_fields(
     }
 
     const uint32_t* const unique_index_list = (const uint32_t*)(uintptr_t)unique_index_list_ptr;
-    const uint32_t* const unique_lengths = (const uint32_t*)(uintptr_t)unique_lengths_ptr;
+    const uint32_t* const unique_lengths = unit_lengths_flag != 0u ? 0 : (const uint32_t*)(uintptr_t)unique_lengths_ptr;
     const uint32_t* const block_start_indexes = (const uint32_t*)(uintptr_t)block_start_indexes_ptr;
     const int32_t* const score_list = (const int32_t*)(uintptr_t)score_list_ptr;
     uint8_t* const out = (uint8_t*)(uintptr_t)out_ptr;
 
-    uint32_t min_len = 0xffffffffu;
-    uint32_t max_len = 0u;
-    for (uint32_t u = 0u; u < unique_count; ++u) {
-        const uint32_t len = unique_lengths[u];
-        if (len >= 0xffffu) { return 0; }
-        if (len < min_len) { min_len = len; }
-        if (len > max_len) { max_len = len; }
+    uint32_t min_len = unit_lengths_flag != 0u ? 1u : 0xffffffffu;
+    uint32_t max_len = unit_lengths_flag != 0u ? 1u : 0u;
+    if (unit_lengths_flag == 0u) {
+        for (uint32_t u = 0u; u < unique_count; ++u) {
+            const uint32_t len = unique_lengths[u];
+            if (len >= 0xffffu) { return 0; }
+            if (len < min_len) { min_len = len; }
+            if (len > max_len) { max_len = len; }
+        }
     }
 
     uint32_t* const delta_offsets = (uint32_t*)(uintptr_t)scratch_ptr;
@@ -13459,16 +13477,25 @@ int32_t encode_precompressed_packed_record_fields(
             const uint32_t block_start = block_start_indexes[b];
             const uint32_t block_end = block_start_indexes[b + 1u];
             if (block_end <= block_start || block_end > unique_count) { return 0; }
-            uint64_t block_len = 0ull;
-            for (uint32_t i = block_start; i < block_end; ++i) {
-                block_len += (uint64_t)unique_lengths[i];
-            }
-            uint64_t entry_off = 0ull;
-            for (uint32_t i = block_start; i < block_end; ++i) {
-                const uint64_t encoded_off = (entry_off == block_len) ? 0ull : entry_off;
-                if (encoded_off > (uint64_t)INLINE_BLOCK_MAX_ENTRY_OFFSET_P) { return 0; }
-                delta_offsets[i] = (b << 20u) | (uint32_t)encoded_off;
-                entry_off += (uint64_t)unique_lengths[i];
+            if (unit_lengths_flag != 0u) {
+                const uint32_t block_len = block_end - block_start;
+                if (block_len - 1u > INLINE_BLOCK_MAX_ENTRY_OFFSET_P) { return 0; }
+                const uint32_t block_hi = b << 20u;
+                for (uint32_t i = block_start; i < block_end; ++i) {
+                    delta_offsets[i] = block_hi | (i - block_start);
+                }
+            } else {
+                uint64_t block_len = 0ull;
+                for (uint32_t i = block_start; i < block_end; ++i) {
+                    block_len += (uint64_t)unique_lengths[i];
+                }
+                uint64_t entry_off = 0ull;
+                for (uint32_t i = block_start; i < block_end; ++i) {
+                    const uint64_t encoded_off = (entry_off == block_len) ? 0ull : entry_off;
+                    if (encoded_off > (uint64_t)INLINE_BLOCK_MAX_ENTRY_OFFSET_P) { return 0; }
+                    delta_offsets[i] = (b << 20u) | (uint32_t)encoded_off;
+                    entry_off += (uint64_t)unique_lengths[i];
+                }
             }
         }
     } else {
@@ -13611,7 +13638,11 @@ int32_t encode_precompressed_packed_record_fields(
                 cursor += unique_count * 4u;
 
                 uint16_t* const out_ref_lens = (uint16_t*)(out + cursor);
-                for (uint32_t u = 0u; u < unique_count; ++u) { out_ref_lens[u] = (uint16_t)unique_lengths[u]; }
+                if (unit_lengths_flag != 0u) {
+                    for (uint32_t u = 0u; u < unique_count; ++u) { out_ref_lens[u] = 1u; }
+                } else {
+                    for (uint32_t u = 0u; u < unique_count; ++u) { out_ref_lens[u] = (uint16_t)unique_lengths[u]; }
+                }
                 for (uint32_t p = unique_count * 2u; p < ref_lengths_bytes; ++p) { out[cursor + p] = 0u; }
                 cursor += ref_lengths_bytes;
 
@@ -13652,7 +13683,7 @@ int32_t encode_precompressed_packed_record_fields(
                 ++j;
                 while (j < row_count && delta_offsets[unique_index_list[j]] == start_delta) { ++j; }
             } else if (inline_block_offsets != 0u) {
-                const uint32_t len0 = unique_lengths[unique_index_list[i]];
+                const uint32_t len0 = unit_lengths_flag != 0u ? 1u : unique_lengths[unique_index_list[i]];
                 const uint32_t block_hi = start_delta >> 20u;
                 const uint32_t next_in_block = (start_delta & INLINE_BLOCK_MAX_ENTRY_OFFSET_P) + len0;
                 if (
@@ -13664,13 +13695,24 @@ int32_t encode_precompressed_packed_record_fields(
                     const uint32_t limit = (row_count - i < inline_max) ?
                         row_count :
                         (i + inline_max);
-                    uint32_t cur_in_block = next_in_block + unique_lengths[unique_index_list[j]];
-                    ++j;
-                    while (j < limit && cur_in_block <= INLINE_BLOCK_MAX_ENTRY_OFFSET_P) {
-                        const uint32_t uj = unique_index_list[j];
-                        if (delta_offsets[uj] != ((block_hi << 20u) | cur_in_block)) { break; }
-                        cur_in_block += unique_lengths[uj];
+                    if (unit_lengths_flag != 0u) {
+                        uint32_t cur_in_block = next_in_block + 1u;
                         ++j;
+                        const uint32_t base_hi = block_hi << 20u;
+                        while (j < limit && cur_in_block <= INLINE_BLOCK_MAX_ENTRY_OFFSET_P) {
+                            if (delta_offsets[unique_index_list[j]] != (base_hi | cur_in_block)) { break; }
+                            ++cur_in_block;
+                            ++j;
+                        }
+                    } else {
+                        uint32_t cur_in_block = next_in_block + unique_lengths[unique_index_list[j]];
+                        ++j;
+                        while (j < limit && cur_in_block <= INLINE_BLOCK_MAX_ENTRY_OFFSET_P) {
+                            const uint32_t uj = unique_index_list[j];
+                            if (delta_offsets[uj] != ((block_hi << 20u) | cur_in_block)) { break; }
+                            cur_in_block += unique_lengths[uj];
+                            ++j;
+                        }
                     }
                 }
             } else if (d1 == start_delta + 4u && start_delta <= MRF5_MAX_OFFSET_DELTA_P - 4u) {
@@ -14419,9 +14461,7 @@ int32_t pack_columnar_content_blocks(
     memset(hash_table, 0, MBC5_META_HASH_SIZE * sizeof(uint32_t));
     uint32_t meta_gen = 1u;
     uint32_t gloss_gen = 1u;
-    if (enable_compact_dedup != 0u) {
-        memset(gloss_hash_table, 0, MBC5_GLOSS_HASH_SIZE * sizeof(uint32_t));
-    }
+    uint32_t gloss_table_zeroed = 0u;
 
     uint32_t u = 0u;
     while (u < unique_count) {
@@ -14434,7 +14474,9 @@ int32_t pack_columnar_content_blocks(
         uint32_t gloss_tag = 0u;
         if (enable_compact_dedup != 0u) {
             if (gloss_gen >= 0x7fffu) {
-                memset(gloss_hash_table, 0, MBC5_GLOSS_HASH_SIZE * sizeof(uint32_t));
+                if (gloss_table_zeroed != 0u) {
+                    memset(gloss_hash_table, 0, MBC5_GLOSS_HASH_SIZE * sizeof(uint32_t));
+                }
                 gloss_gen = 1u;
             }
             gloss_tag = gloss_gen << 17u;
@@ -14446,6 +14488,7 @@ int32_t pack_columnar_content_blocks(
         uint64_t backref_saved_bytes = 0ull;
         uint64_t est_block_bytes = MBC5_HEADER_BYTES;
         uint32_t has_literal_0x07 = 0u;
+        uint32_t gloss_ge_48_count = 0u;
         uint32_t backref_hit_count = 0u;
         uint32_t prev_meta_id = 0xffffffffu;
         uint32_t prev_meta_off = 0u;
@@ -14614,7 +14657,9 @@ int32_t pack_columnar_content_blocks(
                 if (gp[0] == 0x07u) {
                     has_literal_0x07 = 1u;
                 }
-                entry_gloss_backref[block_entries] = 0u;
+                if (gloss_len >= 48u) {
+                    ++gloss_ge_48_count;
+                }
             }
 
             unique_hash1s[u] = content_meta[mi + 2u];
@@ -14632,7 +14677,12 @@ int32_t pack_columnar_content_blocks(
         ++meta_gen;
         if (block_entries == 0u || unique_meta_count == 0u) { return 0; }
 
-        if (enable_compact_dedup != 0u && has_literal_0x07 == 0u && unique_meta_count > 1u) {
+        if (enable_compact_dedup != 0u && has_literal_0x07 == 0u && unique_meta_count > 1u && gloss_ge_48_count >= 2u) {
+            if (gloss_table_zeroed == 0u) {
+                memset(gloss_hash_table, 0, MBC5_GLOSS_HASH_SIZE * sizeof(uint32_t));
+                gloss_table_zeroed = 1u;
+            }
+            memset(entry_gloss_backref, 0, block_entries * sizeof(uint32_t));
             for (uint32_t e = 0u; e < block_entries; ++e) {
                 const uint32_t e_off = entry_gloss_offs[e];
                 const uint32_t e_len = entry_gloss_lens[e];

@@ -139,6 +139,24 @@ describe.each([false, true])('strict format-3 row grammar, columns=%s', (columns
         if (columns) { expect(actual.profile?.fusedParseFallbacks).toBe(0) }
     })
 
+    test('preserves mixed ASCII and Japanese keys in adjacent variant runs', async () => {
+        const tail = ['名', '', 0, ['長'.repeat(70)], 0, '']
+        const rows = [
+            ['鈴木', 'すずき', ...tail],
+            ['Parkerくん', 'Parkerくん', ...tail],
+            ['Suzukiさん', 'Suzukiさん', ...tail],
+            ['Yamamoto先生', 'Yamamotoせんせい', ...tail],
+            ['A "B" C', 'a b c', ...tail],
+            ['A\\B', 'a\\b', ...tail],
+            ['純漢字表現見出語', 'じゅんかんじひょうげん', ...tail],
+            ['Parkerちゃん', 'Parkerちゃん', '名', '', 1, ['別'.repeat(70)], 1, ''],
+        ]
+        const source = JSON.stringify(rows)
+        const actual = await parse(source, true, columns)
+        expect(actual.rows).toStrictEqual((await parse(source, false, columns)).rows)
+        if (columns) { expect(actual.profile?.fusedParseFallbacks).toBe(0) }
+    })
+
     test('preserves compact list bytes, media hints and changed list structures', async () => {
         const item = (/** @type {string} */ text) => ({content: text, tag: 'li'})
         const leafSets = [

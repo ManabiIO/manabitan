@@ -444,3 +444,44 @@ test('native run restoration matches JS across 32-bit wraps and falls back safel
     expect(trap).toHaveBeenCalledOnce();
     expect(input).toEqual(expected);
 });
+
+test('encodePrecompressedPackedRecordFieldsNative unitLengths fast path matches JS encoder bit-for-bit for OFFSET_RUNS and REF_RUNS', () => {
+    const cases = [
+        // OFFSET_RUNS with inline block runs > 256
+        {
+            rowCount: 1200,
+            uniqueCount: 1200,
+            uniqueIndexList: Uint32Array.from({length: 1200}, (_, i) => i),
+            blockStartIndexes: new Uint32Array([0, 600, 1200]),
+            blockUncompressedLengths: new Uint32Array([600, 600]),
+            scoreList: Int32Array.from({length: 1200}, (_, i) => (i % 4) * 5),
+        },
+        // REF_RUNS (uniqueCount * 2 <= rowCount)
+        {
+            rowCount: 1400,
+            uniqueCount: 400,
+            uniqueIndexList: Uint32Array.from({length: 1400}, (_, i) => i % 400),
+            blockStartIndexes: new Uint32Array([0, 200, 400]),
+            blockUncompressedLengths: new Uint32Array([200, 200]),
+            scoreList: Int32Array.from({length: 1400}, () => 42),
+        },
+    ];
+    for (const c of cases) {
+        const params = {
+            rowCount: c.rowCount,
+            uniqueIndexList: c.uniqueIndexList,
+            uniqueLengths: new Uint32Array(c.uniqueCount).fill(1),
+            blockStartIndexes: c.blockStartIndexes,
+            blockUncompressedLengths: c.blockUncompressedLengths,
+            scoreList: c.scoreList,
+            inlineBlockOffsets: true,
+        };
+        wasm.wasm_reset_heap();
+        const jsEncoded = encodePrecompressedPackedRecordFields(params);
+        const wasmExplicit = encodePrecompressedPackedRecordFieldsNative(wasm, params);
+        const wasmUnit = encodePrecompressedPackedRecordFieldsNative(wasm, {...params, unitLengths: true});
+        expect(jsEncoded).not.toBeNull();
+        expect(wasmUnit).toEqual(jsEncoded);
+        expect(wasmUnit).toEqual(wasmExplicit);
+    }
+});

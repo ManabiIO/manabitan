@@ -520,6 +520,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     blockUncompressedLengths,
                     scoreList: chunk.scoreList.subarray(segStart, segStart + segRows),
                     inlineBlockOffsets,
+                    ...(columnarBlocks ? {unitLengths: true} : {}),
                     compactStorageTarget,
                     balancedStorageTarget,
                 };
@@ -540,6 +541,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                 blockUncompressedLengths,
                 scoreList: chunk.scoreList,
                 inlineBlockOffsets,
+                ...(columnarBlocks ? {unitLengths: true} : {}),
                 compactStorageTarget,
                 balancedStorageTarget,
             };
