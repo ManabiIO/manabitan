@@ -30,6 +30,7 @@ import {
     copyWasmBackedColumnChunk,
     copyWasmBackedColumnChunkForWorker,
     createFirstImportWarmupSource,
+    createFirstImportWarmupUniformSource,
     parseTermBankWithWasmColumnChunks,
     setTermBankWasmModule,
 } from '../ext/js/dictionary/term-bank-wasm-parser.js'
@@ -292,9 +293,21 @@ test('skips the optional first-import source without stream compression', async 
     vi.stubGlobal('CompressionStream', void 0)
     try {
         await expect(createFirstImportWarmupSource()).resolves.toBeNull()
+        await expect(createFirstImportWarmupUniformSource()).resolves.toBeNull()
     } finally {
         vi.unstubAllGlobals()
     }
+})
+
+test('uniform first-import warmup source uses checked DEFLATE and exercises multi-bucket uniform keys', async () => {
+    const source = await createFirstImportWarmupUniformSource()
+    if (!source) { throw new Error('Expected a uniform warmup bank') }
+    const raw = inflateRawSync(source.bytes)
+    expect(source.compressionMethod).toBe(8)
+    expect(source.compressedSize).toBe(source.bytes.length)
+    expect(source.uncompressedSize).toBe(raw.length)
+    expect(source.signature).toBe(crc32(raw))
+    expect(raw.length).toBeLessThan(4 * 1024 * 1024)
 })
 
 test('first-import preparation uses checked DEFLATE and cannot publish or poison the next worker result', async () => {

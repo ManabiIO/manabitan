@@ -24,9 +24,11 @@ import {arrayBufferToBase64} from '../data/array-buffer-util.js';
 import {DictionaryDatabase} from '../dictionary/dictionary-database.js';
 import {DictionaryImporter} from '../dictionary/dictionary-importer.js';
 import {DictionaryImporterMediaLoader} from '../dictionary/dictionary-importer-media-loader.js';
+import {prewarmDenseZipCdWasm} from '../dictionary/dense-zip-directory.js';
 import {TermContentIdleScheduler} from '../dictionary/term-content-idle-scheduler.js';
-import {prewarmParallelTermBankParser} from '../dictionary/term-bank-wasm-parser.js';
+import {compileTermBankWasmModule, prewarmParallelTermBankParser} from '../dictionary/term-bank-wasm-parser.js';
 import {loadNativeLookupChecks} from '../dictionary/term-lookup-native-validation.js';
+import {prewarmZipMediaWasm} from '../dictionary/zip-media-wasm-validator.js';
 import {Translator} from '../language/translator.js';
 import {termContentOptimizationNotificationId, TermContentOptimizationControl} from './term-content-optimization-control.js';
 import {getDictionaryRuntimeActionPolicy} from './dictionary-runtime-action-policy.js';
@@ -127,6 +129,8 @@ export class OffscreenDictionaryWorkerHandler {
                 // Match DictionaryDatabase's eager first-import worker prewarm
                 // on empty profiles so the initial import starts immediately.
                 void prewarmParallelTermBankParser({}, {firstImport: true});
+                void prewarmDenseZipCdWasm(compileTermBankWasmModule);
+                void compileTermBankWasmModule().then((wasmModule) => prewarmZipMediaWasm(wasmModule)).catch(() => {});
                 void loadNativeLookupChecks();
                 void this._dictionaryDatabase.prewarmGenerationMediaImportWorker?.();
             }

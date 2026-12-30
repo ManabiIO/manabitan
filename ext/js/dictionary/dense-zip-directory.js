@@ -45,6 +45,70 @@ async function getDenseZipCdWasm(compileWasmModule) {
     }
 }
 
+/**
+ * Best-effort idle warmup of `parse_dense_zip_cd_strict` on an ephemeral
+ * instance so V8 TurboFan tiers up the shared module before the first import.
+ * @param {() => Promise<WebAssembly.Module|null>} compileWasmModule
+ * @returns {Promise<void>}
+ */
+export async function prewarmDenseZipCdWasm(compileWasmModule) {
+    try {
+        const wasmCd = await getDenseZipCdWasm(compileWasmModule);
+        if (wasmCd === null) { return; }
+        const count = 256;
+        const nameLen = 16;
+        const recBytes = 46 + nameLen;
+        const cdBytes = count * recBytes;
+        const cd = new Uint8Array(cdBytes);
+        const dv = new DataView(cd.buffer);
+        let localOffset = 0;
+        for (let i = 0; i < count; ++i) {
+            const base = i * recBytes;
+            dv.setUint32(base, 0x02014b50, true);
+            dv.setUint16(base + 10, 0, true);
+            dv.setUint32(base + 20, 4, true);
+            dv.setUint32(base + 24, 4, true);
+            dv.setUint16(base + 28, nameLen, true);
+            dv.setUint32(base + 42, localOffset, true);
+            const name = `img/w${String(i).padStart(6, '0')}.webp`;
+            for (let k = 0; k < nameLen; ++k) {
+                cd[base + 46 + k] = name.charCodeAt(k);
+            }
+            localOffset += 30 + nameLen + 4;
+        }
+        const hashSlotsCount = 512;
+        wasmCd.wasm_reset_heap();
+        const cdPtr = wasmCd.wasm_alloc(cdBytes);
+        const metaPtr = wasmCd.wasm_alloc(count * 24);
+        const fnPtr = wasmCd.wasm_alloc(count * nameLen);
+        const hsPtr = wasmCd.wasm_alloc(hashSlotsCount * 4);
+        const outPtr = wasmCd.wasm_alloc(12);
+        if (cdPtr === 0 || metaPtr === 0 || fnPtr === 0 || hsPtr === 0 || outPtr === 0) { return; }
+        new Uint8Array(wasmCd.memory.buffer, cdPtr, cdBytes).set(cd);
+        for (let pass = 0; pass < 16; ++pass) {
+            new Uint32Array(wasmCd.memory.buffer, hsPtr, hashSlotsCount).fill(0);
+            wasmCd.parse_dense_zip_cd_strict(
+                cdPtr,
+                cdBytes,
+                count,
+                localOffset,
+                metaPtr,
+                fnPtr,
+                count * nameLen,
+                hsPtr,
+                hashSlotsCount - 1,
+                1,
+                outPtr,
+                outPtr + 4,
+                outPtr + 8,
+            );
+        }
+        wasmCd.wasm_reset_heap();
+    } catch (_) {
+        // Best-effort idle warmup; real imports handle errors normally.
+    }
+}
+
 const SEARCH_BYTES = 98;
 const LOCAL_HEADER_BYTES = 30;
 const DIRECTORY_HEADER_BYTES = 46;
