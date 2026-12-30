@@ -4253,41 +4253,6 @@ export async function createFirstImportWarmupSource() {
     return {bytes, compressionMethod: 8, compressedSize: bytes.length, uncompressedSize: bank.size, signature: trailer.getUint32(0, true)};
 }
 
-/**
- * Make one bounded uniform-sequence bank that reaches `useRawVariants=true`,
- * multi-bucket `compressTermContentZstdSpansBatch`, and `sortedFcColsZstdLevel=3`
- * during idle settle on an empty profile.
- * @returns {Promise<CompressedTermBankSource|null>}
- */
-export async function createFirstImportWarmupUniformSource() {
-    if (typeof CompressionStream !== 'function') { return null; }
-    // Reach isUniformSequence=true, useRawVariants=true (>=16,384 keys, >rowCount,
-    // >=12 B/key), multi-bucket compressTermContentZstdSpansBatch (>256 KiB FC),
-    // and sortedFcColsZstdLevel=3 during idle settle before the first real import.
-    const rowCount = 8400;
-    const rows = Array.from({length: rowCount}, (_, i) => {
-        // Vary leading kanji and mid-string kanji so front-coded bytes exceed
-        // 256 KiB and reach multi-bucket compressTermContentZstdSpansBatch as
-        // well as useRawVariants=true and sortedFcColsZstdLevel=3.
-        const a = String.fromCharCode(0x4e00 + ((i * 7) & 255));
-        const b = String.fromCharCode(0x5000 + ((i * 13) & 255));
-        const c = String.fromCharCode(0x5200 + ((i * 19) & 255));
-        const d = String.fromCharCode(0x5400 + ((i * 29) & 255));
-        const e = String.fromCharCode(0x5600 + ((i * 37) & 255));
-        const expr = `${a}${b}${c}${d}${e}漢字${i}人物${(i * 31) & 1023}乙`;
-        const read = `${b}${c}${d}${e}${a}かな${i}みだし${(i * 41) & 1023}甲`;
-        return `["${expr}","${read}","n","",0,["u${i & 31}"],0,""]`;
-    });
-    const bank = new Blob(['[', rows.join(','), ']']);
-    const stream = bank.stream().pipeThrough(new CompressionStream('gzip'));
-    const gzip = new Uint8Array(await new Response(stream).arrayBuffer());
-    if (gzip.length <= 18 || gzip[0] !== 31 || gzip[1] !== 139 || gzip[2] !== 8 || gzip[3] !== 0) { return null; }
-    const trailer = new DataView(gzip.buffer, gzip.length - 8);
-    if (trailer.getUint32(4, true) !== bank.size) { return null; }
-    const bytes = gzip.subarray(10, -8);
-    return {bytes, compressionMethod: 8, compressedSize: bytes.length, uncompressedSize: bank.size, signature: trailer.getUint32(0, true)};
-}
-
 class ParallelTermBankParserPool {
     constructor() {
         /** @type {Promise<{workers: Worker[]}>|null} */
@@ -4334,14 +4299,14 @@ class ParallelTermBankParserPool {
             if (firstImport && starting && this._activeRun === null && this._resolvedWorkers === workers) {
                 // Never hold worker readiness or a real import on compression.
                 // A lease, cancellation or replacement wins the race.
-                void Promise.all([createFirstImportWarmupSource(), createFirstImportWarmupUniformSource()]).then(([source, uniformSource]) => {
+                void createFirstImportWarmupSource().then((source) => {
                     if (source === null || this._activeRun !== null || this._resolvedWorkers !== workers ||
                     disposalGeneration !== this._disposalGeneration) { return; }
                     // Workers share compiled WASM code. Warm up to 8 workers so
                     // 4- and 8-vCPU runners finish TurboFan tier-up before import.
                     const warmTargets = workers.slice(0, Math.min(workers.length, 8));
                     for (const worker of warmTargets) {
-                        worker.postMessage({type: 'warm-first-import', source, uniformSource, passes: 6});
+                        worker.postMessage({type: 'warm-first-import', source, passes: 6});
                     }
                 }).catch(() => {});
             }
