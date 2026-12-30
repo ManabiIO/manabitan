@@ -224,6 +224,20 @@ describe('raw glossary witness source CRC verification', () => {
         expect(preloaded.crcReusedBytes).toBeGreaterThan(preloaded.uncompressedBytes * 0.9)
     })
 
+    test('retains adjacent variant witnesses across empty banks and verifies every signature', async () => {
+        const variants = rows.map((_, i) => ['語'.repeat(i % 13 + 1), 'ご'.repeat(i % 11 + 1), '名', '', 7, [glossary], 18, ''])
+        const bank = encoder.encode(JSON.stringify(variants))
+        const source = sourcesFor([bank, encoder.encode('[]'), bank])
+        const ordinary = await parse(await inflateCompressedTermBankSourcesWasm(source, options), {experimentalValidatedGlossaryReuse: false})
+        const preloaded = await inflateCompressedTermBankSourcesWasm(source, options, true)
+        expect(preloaded.crcSignaturesPtr).toBeGreaterThan(0)
+        const reused = await parse(preloaded)
+        expect(reused.digest).toBe(ordinary.digest)
+        expect(preloaded.crcReusedGlossaryCount).toBe(variants.length * 2 - 1)
+        source[2].signature = (source[2].signature ^ 1) >>> 0
+        await expect(parse(await inflateCompressedTermBankSourcesWasm(source, options, true))).rejects.toBeInstanceOf(DictionarySourceIntegrityError)
+    })
+
     test('verifies alternating glossary lengths that share a shift-table slot', async () => {
         const suffixes = ['', 'x', 'x'.repeat(64), 'x']
         const varyingRows = rows.map((row, i) => [
