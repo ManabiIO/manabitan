@@ -40,6 +40,7 @@ import {
     createNativePackedLz4RecordFieldsValidator,
     createNativePackedOffsetRecordFieldsEncoder,
     createNativePackedRecordFieldsValidator,
+    createNativeSortedFcBucketKeyExtractor,
     createNativeSortedFcColumnsQuerier,
 } from '../ext/js/dictionary/term-lookup-native-validation.js';
 
@@ -1176,4 +1177,19 @@ test('createNativeSortedFcColumnsQuerier matches 0/1/2/3+ keys across layouts wi
     expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: new Array(rowCount).fill(0), seqKeys: [], deltaSeqKeys: false}), sequenceKeyCount: 0, deltaSequenceKeys: false})).toBeNull();
     expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: new Array(rowCount).fill(0xffff), seqKeys: [100], deltaSeqKeys: false}), sequenceKeyCount: 1, deltaSequenceKeys: false})).toBeNull();
     expect(querySortedFcColumns({...baseOpts, rawDeltaBaseColumns: encodeDeltaCols({expr, read, seqRow: null, seqKeys: [-1], deltaSeqKeys: false}), useUniformSequence: true, sequenceKeyCount: 1, deltaSequenceKeys: false})).toBeNull();
+});
+
+test('extracts expanded keys when repeated prefixes outgrow the front-coded source', () => {
+    const extract = createNativeSortedFcBucketKeyExtractor(instance);
+    const prefix = encoder.encode('あ'.repeat(70));
+    const keys = [97, 98, 99].map((last) => Uint8Array.of(...prefix, last));
+    const length = keys[0].length;
+    const fc = Uint8Array.of(0, (length & 127) | 128, length >>> 7, ...keys[0], prefix.length, 1, 98, prefix.length, 1, 99);
+    for (const skipValidation of [false, true]) {
+        const params = {fc, bucketKeyCount: 3, maxKeyLen: 255, expectedFirstKey: keys[0], nextFirstKey: null, sortedLocalIds: [1, 2], skipValidation};
+        const result = extract?.(params);
+        expect(result?.keyBytes).toStrictEqual(Uint8Array.of(...keys[1], ...keys[2]));
+        expect(result?.offsets).toStrictEqual(Uint32Array.of(0, length, length * 2));
+        expect(extract?.({...params, fc: fc.subarray(0, -1)})).toBeNull();
+    }
 });

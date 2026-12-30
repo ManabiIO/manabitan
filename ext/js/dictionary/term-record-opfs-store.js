@@ -6505,7 +6505,7 @@ EMPTY_BYTES;
                     validateCompact = checks?.validate ?? null;
                     checksum = checks?.checksum ?? hashLookupIndexBytes;
                 }
-                /** @type {{map: Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array|import('./term-lookup-index.js').DecodedSortedFcBucket>, sortedFcBucketMatchCache?: Map<number, {queryKeysRef: Array<{bytes: Uint8Array, hash: number}>, matches: Array<{qIdx: number, localId: number}>}>, precomputedSortedFcColumns?: import('./term-lookup-index.js').PrecomputedSortedFcColumns|null, cachedCompactRecordFields?: CompactRecordFields|null, baseHash: number, baseVerified: true, recordFieldsBytes?: Uint8Array, recordFieldsHash?: number, recordFieldsVerified?: true}>|null}} */
+                /** @type {{map: Map<number, {keyBytes?: Uint8Array, baseColumns?: Uint8Array, sortedFcBuckets?: Map<number, Uint8Array|import('./term-lookup-index.js').DecodedSortedFcBucket>, sortedFcBucketMatchCache?: import('./term-lookup-index.js').SortedFcBucketMatchCache, precomputedSortedFcColumns?: import('./term-lookup-index.js').PrecomputedSortedFcColumns|null, cachedCompactRecordFields?: CompactRecordFields|null, baseHash: number, baseVerified: true, recordFieldsBytes?: Uint8Array, recordFieldsHash?: number, recordFieldsVerified?: true}>|null}} */
                 const predecodedZstdState = {map: null};
                 /** @type {Map<number, {baseHash: number, recordFieldsHash?: number}>|null} */
                 let verifiedChunkChecksums = null;

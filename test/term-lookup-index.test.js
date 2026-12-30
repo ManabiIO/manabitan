@@ -19,6 +19,7 @@ import {
     V9_FLAG_ZSTD_BASE_COLUMNS,
     V9_FLAG_ZSTD_KEYS,
     appendExactRowMatches,
+    checkPredecodedSortedFcBucketMatch,
     encodeV9DeltaPlanes,
     encodePersistedTermLookupIndexFromPreinternedPlan,
     copyTermLookupWriterPayload,
@@ -2287,6 +2288,54 @@ describe('compact v9 persisted term lookup index', () => {
             });
             expect(actual.exactOnlyMatches).toEqual(expected.exactOnlyMatches);
             expect(actual.exactMatchedRows).toEqual(expected.exactMatchedRows);
+
+            // A bucket hit in one chunk cannot replace missing input from the next.
+            const chunks = new Uint8Array(payload.length * 2);
+            chunks.set(payload);
+            chunks.set(payload, payload.length);
+            const bucketMatchCache = new Map();
+            expect(checkPredecodedSortedFcBucketMatch(chunks.subarray(0, payload.length), exactQueryKeys, predecodedBuckets, bucketMatchCache)).toBe(true);
+            expect(bucketMatchCache.size).toBe(1);
+            const cachedPlan = (/** @type {Uint8Array} */ chunk) => planSortedFcPairedBucketJobs({
+                payload: chunk,
+                exactQueryKeys,
+                predecodedBaseColumns: rawCols,
+                predecodedBuckets: new Map(),
+                bucketMatchCache,
+                skipRowValidation: true,
+            });
+            expect(cachedPlan(chunks.subarray(0, payload.length))?.precomputedColumns?.hasMatch).toBe(true);
+            expect(cachedPlan(chunks.subarray(payload.length))).toBeNull();
+
+            // A reused query array does not make a different index interchangeable.
+            const invalid = new Uint8Array(payload);
+            new DataView(invalid.buffer).setUint32(36, readingPostingCount - 1, true);
+            const parseInvalid = (/** @type {import('../ext/js/dictionary/term-lookup-index.js').PrecomputedSortedFcColumns|null} */ precomputedSortedFcColumns) => {
+                return parseChecksummedPersistedTermLookupIndex(invalid, null, null, exactQueryKeys, {precomputedSortedFcColumns});
+            };
+            expect(() => parseInvalid(null)).toThrow(/Incomplete persisted term lookup posting rows/);
+            expect(() => parseInvalid(plan?.precomputedColumns ?? null)).toThrow(/Incomplete persisted term lookup posting rows/);
+
+            // A scan made with writer trust cannot stand in for strict validation.
+            const trusted = planSortedFcPairedBucketJobs({
+                payload: invalid,
+                exactQueryKeys,
+                predecodedBaseColumns: rawCols,
+                predecodedBuckets,
+                skipRowValidation: true,
+            });
+            expect(trusted?.precomputedColumns?.hasMatch).toBe(true);
+            expect(() => parseInvalid(trusted?.precomputedColumns ?? null)).toThrow(/Incomplete persisted term lookup posting rows/);
+
+            // Separate views of the same payload can reuse a plan without sharing result lists.
+            const replay = parseChecksummedPersistedTermLookupIndex(payload.subarray(), null, null, exactQueryKeys, {
+                predecodedZstdBaseColumns: rawCols,
+                predecodedSortedFcBuckets: predecodedBuckets,
+                precomputedSortedFcColumns: plan?.precomputedColumns ?? null,
+            });
+            expect(replay.exactOnlyMatches).toEqual(expected.exactOnlyMatches);
+            expect(actual.exactOnlyMatches).toEqual(expected.exactOnlyMatches);
+            expect(replay.exactOnlyMatches?.[0].expressionRows).not.toBe(actual.exactOnlyMatches?.[0].expressionRows);
         } finally {
             globalThis.fetch = origFetch;
             registerNativeLookupIndexAccelerators(null);
