@@ -2186,8 +2186,11 @@ static __attribute__((noinline)) int source_crc_compute_post_parse(
     if (spans == 0 || bank_count == 0u || results == 0 || row_count == 0u) { return 0; }
     // SIMD128 folded crc32_bytes scans contiguous banks at ~10 GB/s; witness-combine
     // only beats it when reused glossaries cover >= 50% of bank bytes and average >= 2 KiB.
+    const uint64_t min_witness_bytes = (uint64_t)total_witness_hits * 2048ull;
     uint64_t total_witness_bytes = 0ull;
-    if (total_witness_hits != 0u) {
+    // Witness spans are disjoint. If even the entire source would miss
+    // the average, skip the row metadata walk and verify each full bank.
+    if (total_witness_hits != 0u && min_witness_bytes <= length) {
         for (uint32_t r = 0u; r < row_count; ++r) {
             if (witnesses[r] != 0xffffffffu) {
                 total_witness_bytes += rows[r].glossary_length;
@@ -2197,7 +2200,7 @@ static __attribute__((noinline)) int source_crc_compute_post_parse(
     if (
         total_witness_hits == 0u ||
         total_witness_bytes < (uint64_t)(length >> 1u) ||
-        total_witness_bytes < (uint64_t)total_witness_hits * 2048ull
+        total_witness_bytes < min_witness_bytes
     ) {
         uint32_t end = 0u;
         for (uint32_t bank = 0u; bank < bank_count; ++bank) {
@@ -6145,8 +6148,9 @@ static inline __attribute__((always_inline)) uint32_t reuse_format3_tail(
 
 #if defined(__wasm_simd128__) && RECENT_CONTENT_DEDUP_WINDOW > 0
 // Five complete UTF-8 triples per vector. E1..EC followed by two 80..BF
-// bytes is always a scalar, never a JSON escape or delimiter. Any other
-// encoding or a partial triple goes back to the ordinary string parser.
+// bytes is always a scalar, never a JSON escape or delimiter. A space
+// between scalars starts a new vector. Unsupported input or a partial
+// triple goes back to the ordinary parser without consuming the key.
 static inline __attribute__((always_inline)) uint32_t variant_key_end(
     const uint8_t* src, uint32_t len, uint32_t start
 ) {
@@ -6155,12 +6159,17 @@ static inline __attribute__((always_inline)) uint32_t variant_key_end(
         0xe1, 128, 128, 0xe1, 128, 128, 0xe1, 128, 128, 0xe1, 128, 128, 0xe1, 128, 128, 0);
     const v128_t limit = wasm_u8x16_make(
         11, 63, 63, 11, 63, 63, 11, 63, 63, 11, 63, 63, 11, 63, 63, 0);
-    for (uint32_t i = start + 1u; len - i >= 16u; i += 15u) {
+    uint32_t i = start + 1u;
+    while (len - i >= 16u) {
         const v128_t delta = wasm_i8x16_sub(wasm_v128_load(src + i), base);
         const uint32_t mask = wasm_i8x16_bitmask(wasm_u8x16_gt(delta, limit)) & 0x7fffu;
-        if (mask == 0u) { continue; }
+        if (mask == 0u) { i += 15u; continue; }
         const uint32_t n = (uint32_t)__builtin_ctz(mask);
-        return n % 3u == 0u && src[i + n] == '"' ? i + n + 1u : 0u;
+        if (n % 3u != 0u) { return 0u; }
+        i += n;
+        if (src[i] == '"') { return i + 1u; }
+        if (src[i] != ' ') { return 0u; }
+        ++i;
     }
     return 0u;
 }
@@ -13106,11 +13115,11 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         ++row_count;
         status = next_term_row(&source, row_end);
 #if defined(__wasm_simd128__) && RECENT_CONTENT_DEDUP_WINDOW > 0
-        // Once repeated content has opened the lookback window, consume
-        // adjacent spelling variants without re-entering the full grammar.
-        // A miss leaves the cursor untouched for the ordinary parser.
+        // One byte-identical tail is enough to try another adjacent variant.
+        // For other content matches keep the longer admission streak. A miss
+        // leaves the cursor untouched for the ordinary parser.
         if (validate_glossary_types && validated_glossary_reuse_enabled &&
-            recent_content_match_streak >= VALIDATED_GLOSSARY_REUSE_ADMISSION_MATCHES &&
+            (parsed == FORMAT3_REUSED_TAIL || recent_content_match_streak >= VALIDATED_GLOSSARY_REUSE_ADMISSION_MATCHES) &&
             metas_capacity <= 0x7ffffu && (experiment_mask & EXPERIMENT_GLOBAL_EXACT_CONTENT_REUSE) == 0u &&
             parsed_row->glossary_length >= VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES) {
             while (status > 0 && row_count < metas_capacity) {
