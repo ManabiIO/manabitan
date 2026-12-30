@@ -1302,26 +1302,31 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
         const isV5 = descriptor.version === 5;
         const blockHeaderBytes = isV5 ? V5_BLOCK_HEADER_BYTES : V4_BLOCK_HEADER_BYTES;
         const blockStrideBytes = isV5 ? V5_BLOCK_STRIDE_BYTES : V4_BLOCK_STRIDE_BYTES;
+        const {prefix, suffix, firstId, slotCount} = descriptor;
+        const prefixLen = prefix.length;
+        const suffixLen = suffix.length;
+        const minLen = prefixLen + suffixLen + 1;
+        const idEnd = firstId + slotCount;
         for (const path of paths) {
-            const id = getPathId(path, descriptor.prefix, descriptor.suffix);
-            if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
-            const slot = id - descriptor.firstId;
-            const blockIndex = slot >>> 6;
-            const localSlot = slot & 63;
-            const row = (blockIndex * blockStrideBytes) + blockHeaderBytes + (localSlot * V4_ROW_BYTES);
-            const modeAndLen = source.getUint16(row, true);
-            const storedLen = modeAndLen & V4_LENGTH_MASK;
-            const mode = modeAndLen >>> 14;
-            if (storedLen === 0 || mode === V4_MODE_DROPPED) { return null; }
+            const id = parseMediaPathIdFast(path, prefix, prefixLen, suffix, suffixLen, minLen);
+            if (id === null || id < firstId || id >= idEnd) { return null; }
+            const slot = id - firstId;
             if (keep[slot] !== 0) {
                 if (allowDuplicates) { continue; }
                 return null;
             }
+            const blockIndex = slot >>> 6;
+            const localSlot = slot & 63;
+            const row = (blockIndex * blockStrideBytes) + blockHeaderBytes + (localSlot * V4_ROW_BYTES);
+            const modeAndLen = index[row] | (index[row + 1] << 8);
+            const storedLen = modeAndLen & V4_LENGTH_MASK;
+            const mode = modeAndLen >>> 14;
+            if (storedLen === 0 || mode === V4_MODE_DROPPED) { return null; }
             keep[slot] = 1;
             ++count;
         }
         if (count === 0 || count > descriptor.count) { return null; }
-        if (count === descriptor.slotCount) {
+        if (count === slotCount) {
             return {descriptor: {...descriptor, count}, index};
         }
         let selected = index;
@@ -1333,7 +1338,7 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
             const blockIndex = slot >>> 6;
             const localSlot = slot & 63;
             const row = (blockIndex * blockStrideBytes) + blockHeaderBytes + (localSlot * V4_ROW_BYTES);
-            const modeAndLen = source.getUint16(row, true);
+            const modeAndLen = index[row] | (index[row + 1] << 8);
             const storedLen = modeAndLen & V4_LENGTH_MASK;
             const mode = modeAndLen >>> 14;
             if (storedLen === 0 || mode === V4_MODE_DROPPED) { continue; }
@@ -1351,8 +1356,8 @@ export function restrictGenerationMediaIndex({descriptor, index}, paths, allowDu
         if (dirtyBlocks !== null) {
             for (const blockIndex of dirtyBlocks) {
                 const blockByteStart = blockIndex * blockStrideBytes;
-                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, descriptor.slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
-                const blockFirstId = descriptor.firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
+                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
+                const blockFirstId = firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
                 target.setUint32(
                     blockByteStart + 8,
                     isV5 ?
@@ -1450,6 +1455,162 @@ function createHeader(generationId, descriptorKey) {
     new DataView(header.buffer).setUint32(HEADER_MAGIC.byteLength, identity.length, true);
     header.set(identity, metadataOffset);
     return header;
+}
+
+/**
+ * Fast canonical positive decimal ID parser matching `getPathId` strictly.
+ * @param {string} path
+ * @param {string} prefix
+ * @param {number} prefixLen
+ * @param {string} suffix
+ * @param {number} suffixLen
+ * @param {number} minLen
+ * @returns {number|null}
+ */
+function parseMediaPathIdFast(path, prefix, prefixLen, suffix, suffixLen, minLen) {
+    if (
+        typeof path !== 'string' ||
+        suffixLen === 0 ||
+        path.length < minLen ||
+        !path.startsWith(prefix) ||
+        !path.endsWith(suffix)
+    ) {
+        return null;
+    }
+    const end = path.length - suffixLen;
+    const length = end - prefixLen;
+    if (length < 1 || length > 16) { return null; }
+    let id = path.charCodeAt(prefixLen) - 0x30;
+    if (id < 1 || id > 9) { return null; }
+    for (let i = prefixLen + 1; i < end; ++i) {
+        const digit = path.charCodeAt(i) - 0x30;
+        if (digit < 0 || digit > 9) { return null; }
+        id = (id * 10) + digit;
+    }
+    return Number.isSafeInteger(id) ? id : null;
+}
+
+/**
+ * Incrementally collects referenced v4/v5 media slot indices as term chunks
+ * arrive, avoiding a post-terms generator walk over 100k+ path strings.
+ * @param {GenerationMediaGeometry} geometry
+ * @param {boolean} [allowDuplicates=false]
+ * @returns {{addPaths: (paths: ArrayLike<string>) => boolean, finalize: (plan: GenerationMediaIndex) => GenerationMediaIndex|null}|null}
+ */
+export function createIncrementalGenerationMediaRestrictor(geometry, allowDuplicates = false) {
+    if (
+        geometry === null ||
+        typeof geometry !== 'object' ||
+        (geometry.version !== 4 && geometry.version !== 5) ||
+        !Number.isSafeInteger(geometry.slotCount) || geometry.slotCount <= 0 ||
+        !Number.isSafeInteger(geometry.firstId) || geometry.firstId <= 0 ||
+        typeof geometry.prefix !== 'string' ||
+        typeof geometry.suffix !== 'string' ||
+        geometry.suffix.length === 0
+    ) {
+        return null;
+    }
+    const {version, prefix, suffix, firstId, slotCount} = geometry;
+    const prefixLen = prefix.length;
+    const suffixLen = suffix.length;
+    const minLen = prefixLen + suffixLen + 1;
+    const idEnd = firstId + slotCount;
+    const isV5 = version === 5;
+    const blockHeaderBytes = isV5 ? V5_BLOCK_HEADER_BYTES : V4_BLOCK_HEADER_BYTES;
+    const blockStrideBytes = isV5 ? V5_BLOCK_STRIDE_BYTES : V4_BLOCK_STRIDE_BYTES;
+    const keep = new Uint8Array(slotCount);
+    let count = 0;
+    let invalid = false;
+
+    return {
+        /**
+         * @param {ArrayLike<string>} paths
+         * @returns {boolean}
+         */
+        addPaths(paths) {
+            if (invalid) { return false; }
+            for (let i = 0; i < paths.length; ++i) {
+                const id = parseMediaPathIdFast(paths[i], prefix, prefixLen, suffix, suffixLen, minLen);
+                if (id === null || id < firstId || id >= idEnd) {
+                    invalid = true;
+                    return false;
+                }
+                const slot = id - firstId;
+                if (keep[slot] !== 0) {
+                    if (allowDuplicates) { continue; }
+                    invalid = true;
+                    return false;
+                }
+                keep[slot] = 1;
+                ++count;
+            }
+            return true;
+        },
+        /**
+         * @param {GenerationMediaIndex} plan
+         * @returns {GenerationMediaIndex|null}
+         */
+        finalize({descriptor, index}) {
+            if (
+                invalid ||
+                !isGenerationMediaDescriptor(descriptor) ||
+                descriptor.version !== version ||
+                descriptor.prefix !== prefix ||
+                descriptor.suffix !== suffix ||
+                descriptor.firstId !== firstId ||
+                descriptor.slotCount !== slotCount ||
+                index.length !== getGenerationMediaIndexBytes(descriptor) ||
+                count === 0 ||
+                count > descriptor.count
+            ) {
+                return null;
+            }
+            let selected = index;
+            /** @type {DataView|null} */
+            let target = null;
+            /** @type {Set<number>|null} */
+            let dirtyBlocks = null;
+            for (let slot = 0; slot < slotCount; ++slot) {
+                const blockIndex = slot >>> 6;
+                const localSlot = slot & 63;
+                const row = (blockIndex * blockStrideBytes) + blockHeaderBytes + (localSlot * V4_ROW_BYTES);
+                const modeAndLen = index[row] | (index[row + 1] << 8);
+                const storedLen = modeAndLen & V4_LENGTH_MASK;
+                const mode = modeAndLen >>> 14;
+                const occupied = storedLen !== 0 && mode !== V4_MODE_DROPPED;
+                if (keep[slot] !== 0) {
+                    if (!occupied) { return null; }
+                    continue;
+                }
+                if (!occupied) { continue; }
+                if (selected === index) {
+                    selected = new Uint8Array(index);
+                    target = new DataView(selected.buffer);
+                    dirtyBlocks = new Set();
+                }
+                // Preserve storedLen so subsequent slots in the same 64-slot block
+                // retain exact cumulative offsets while marking this slot dropped.
+                /** @type {DataView} */ (target).setUint16(row, (V4_MODE_DROPPED << 14) | storedLen, true);
+                /** @type {DataView} */ (target).setUint32(row + 2, 0, true);
+                dirtyBlocks?.add(blockIndex);
+            }
+            if (dirtyBlocks !== null && target !== null) {
+                for (const blockIndex of dirtyBlocks) {
+                    const blockByteStart = blockIndex * blockStrideBytes;
+                    const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
+                    const blockFirstId = firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
+                    target.setUint32(
+                        blockByteStart + 8,
+                        isV5 ?
+                            computeGenerationMediaV5BlockCrc(selected, blockByteStart, blockFirstId, blockSlots) :
+                            computeGenerationMediaV4BlockCrc(selected, blockByteStart, blockFirstId, blockSlots),
+                        true,
+                    );
+                }
+            }
+            return {descriptor: {...descriptor, count}, index: selected};
+        },
+    };
 }
 
 /**

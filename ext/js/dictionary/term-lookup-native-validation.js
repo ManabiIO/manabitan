@@ -296,102 +296,113 @@ export function loadNativeLookupChecks() {
         try {
             const mem = instance.exports.memory;
             if (mem instanceof WebAssembly.Memory && mem.buffer.byteLength < 4 * 1024 * 1024) {
-                const pagesNeeded = Math.ceil(((4 * 1024 * 1024) - mem.buffer.byteLength) / 65536);
-                if (pagesNeeded > 0) { mem.grow(pagesNeeded); }
+                const prevBytes = mem.buffer.byteLength;
+                const pagesNeeded = Math.ceil(((4 * 1024 * 1024) - prevBytes) / 65536);
+                if (pagesNeeded > 0) {
+                    mem.grow(pagesNeeded);
+                    const touchView = new Uint8Array(mem.buffer);
+                    for (let off = prevBytes; off < touchView.byteLength; off += 4096) {
+                        touchView[off] = 0;
+                    }
+                }
             }
             const warmKey = new Uint8Array([0x61]);
-            checksum(new Uint8Array(16 * 1024));
-            if (queryBaseExact !== null) {
-                queryBaseExact({
-                    storedKeyBytes: warmKey,
-                    keyBytesLength: 1,
-                    useLz4Keys: false,
-                    useCompactKanaKeys: true,
-                    keyLengths: new Uint8Array([1]),
-                    useU8KeyLengths: true,
-                    keyCount: 1,
-                    expressionKeys: new Uint16Array([0]),
-                    readingKeys: new Uint16Array(0),
-                    rowCount: 1,
-                    readingPostingCount: 0,
-                    noReadings: true,
-                    sequenceKeys: new Int32Array(0),
-                    sequenceKeyCount: 0,
-                    sequenceRowKeys: new Uint16Array(0),
-                    useUniformSequence: true,
-                    exactQueryKeys: [{bytes: warmKey, hash: 0}],
-                    skipRowValidation: true,
-                    compactMatchedRowsOnly: true,
-                });
-            }
-            if (decodeSortedFcBucket !== null) {
-                decodeSortedFcBucket({
-                    fc: new Uint8Array([0, 1, 0x61]),
-                    bucketKeyCount: 1,
-                    maxKeyLen: 1,
-                    maxTotalKeyBytes: 1,
-                    expectedFirstKey: warmKey,
-                    nextFirstKey: null,
-                });
-            }
-            if (querySortedFcBucketExact !== null) {
-                querySortedFcBucketExact({
-                    fc: new Uint8Array([0, 1, 0x61]),
-                    bucketKeyCount: 1,
-                    maxKeyLen: 1,
-                    expectedFirstKey: warmKey,
-                    nextFirstKey: null,
-                    sortedQueries: [warmKey],
-                    skipValidation: true,
-                });
-            }
-            if (extractSortedFcKeysByLocalIds !== null) {
-                extractSortedFcKeysByLocalIds({
-                    fc: new Uint8Array([0, 1, 0x61]),
-                    bucketKeyCount: 1,
-                    maxKeyLen: 1,
-                    expectedFirstKey: warmKey,
-                    nextFirstKey: null,
-                    sortedLocalIds: [0],
-                    skipValidation: true,
-                });
-            }
-            if (querySortedFcColumns !== null) {
-                querySortedFcColumns({
-                    rawDeltaBaseColumns: new Uint8Array(4),
-                    rowCount: 1,
-                    keyCount: 1,
-                    readingPostingCount: 0,
-                    noReadings: true,
-                    sequenceKeyCount: 0,
-                    useUniformSequence: true,
-                    deltaSequenceKeys: false,
-                    deltaPlanes: true,
-                    matchedKeys: [{keyId: 0, queryIndex: 0}],
-                    skipRowValidation: true,
-                    compactMatchedRowsOnly: true,
-                });
-            }
-            if (restorePackedRuns !== null) {
-                restorePackedRuns(new Uint8Array(8));
-            }
-            if (validatePackedRecordFields !== null || restoreAndValidatePackedRecordFields !== null) {
-                // Minimal valid 1-row MRF5 offset-run fixture (28B header + 4B score + 8B run + 4B u8 length).
-                const warmMrf5 = new Uint8Array(44);
-                const warmHdr = new Uint32Array(warmMrf5.buffer, 0, 10);
-                warmHdr[0] = 0x3546524d;
-                warmHdr[1] = 1;
-                warmHdr[2] = 1;
-                warmHdr[3] = 5;
-                warmHdr[4] = 1 | 8 | 16;
-                warmHdr[5] = 0;
-                warmHdr[6] = 1;
-                warmHdr[7] = 0;
-                warmHdr[8] = 0;
-                warmHdr[9] = 0;
-                warmMrf5[40] = 1;
-                validatePackedRecordFields?.(warmMrf5, 1, 1);
-                restoreAndValidatePackedRecordFields?.(warmMrf5, 1, 1);
+            // Minimal valid 1-row MRF5 offset-run fixture (28B header + 4B score + 8B run + 4B u8 length).
+            const warmMrf5 = new Uint8Array(44);
+            const warmHdr = new Uint32Array(warmMrf5.buffer, 0, 10);
+            warmHdr[0] = 0x3546524d;
+            warmHdr[1] = 1;
+            warmHdr[2] = 1;
+            warmHdr[3] = 5;
+            warmHdr[4] = 1 | 8 | 16;
+            warmHdr[5] = 0;
+            warmHdr[6] = 1;
+            warmHdr[7] = 0;
+            warmHdr[8] = 0;
+            warmHdr[9] = 0;
+            warmMrf5[40] = 1;
+            for (let warmPass = 0; warmPass < 2; ++warmPass) {
+                checksum(new Uint8Array(16 * 1024));
+                decodeCompactKana?.(warmKey, 1);
+                if (queryBaseExact !== null) {
+                    queryBaseExact({
+                        storedKeyBytes: warmKey,
+                        keyBytesLength: 1,
+                        useLz4Keys: false,
+                        useCompactKanaKeys: true,
+                        keyLengths: new Uint8Array([1]),
+                        useU8KeyLengths: true,
+                        keyCount: 1,
+                        expressionKeys: new Uint16Array([0]),
+                        readingKeys: new Uint16Array(0),
+                        rowCount: 1,
+                        readingPostingCount: 0,
+                        noReadings: true,
+                        sequenceKeys: new Int32Array(0),
+                        sequenceKeyCount: 0,
+                        sequenceRowKeys: new Uint16Array(0),
+                        useUniformSequence: true,
+                        exactQueryKeys: [{bytes: warmKey, hash: 0}],
+                        skipRowValidation: true,
+                        compactMatchedRowsOnly: true,
+                    });
+                }
+                if (decodeSortedFcBucket !== null) {
+                    decodeSortedFcBucket({
+                        fc: new Uint8Array([0, 1, 0x61]),
+                        bucketKeyCount: 1,
+                        maxKeyLen: 1,
+                        maxTotalKeyBytes: 1,
+                        expectedFirstKey: warmKey,
+                        nextFirstKey: null,
+                    });
+                }
+                if (querySortedFcBucketExact !== null) {
+                    querySortedFcBucketExact({
+                        fc: new Uint8Array([0, 1, 0x61]),
+                        bucketKeyCount: 1,
+                        maxKeyLen: 1,
+                        expectedFirstKey: warmKey,
+                        nextFirstKey: null,
+                        sortedQueries: [warmKey],
+                        skipValidation: true,
+                    });
+                }
+                if (extractSortedFcKeysByLocalIds !== null) {
+                    extractSortedFcKeysByLocalIds({
+                        fc: new Uint8Array([0, 1, 0x61]),
+                        bucketKeyCount: 1,
+                        maxKeyLen: 1,
+                        expectedFirstKey: warmKey,
+                        nextFirstKey: null,
+                        sortedLocalIds: [0],
+                        skipValidation: true,
+                    });
+                }
+                if (querySortedFcColumns !== null) {
+                    querySortedFcColumns({
+                        rawDeltaBaseColumns: new Uint8Array(4),
+                        rowCount: 1,
+                        keyCount: 1,
+                        readingPostingCount: 0,
+                        noReadings: true,
+                        sequenceKeyCount: 0,
+                        useUniformSequence: true,
+                        deltaSequenceKeys: false,
+                        deltaPlanes: true,
+                        matchedKeys: [{keyId: 0, queryIndex: 0}],
+                        skipRowValidation: true,
+                        compactMatchedRowsOnly: true,
+                    });
+                }
+                if (restorePackedRuns !== null) {
+                    restorePackedRuns(new Uint8Array(8));
+                }
+                if (validatePackedRecordFields !== null || restoreAndValidatePackedRecordFields !== null) {
+                    validatePackedRecordFields?.(warmMrf5, 1, 1);
+                    restoreAndValidatePackedRecordFields?.(warmMrf5, 1, 1);
+                }
+                validatePackedLz4RecordFields?.(new Uint8Array(0), 1, 1);
             }
         } catch (_) {
             // Ignore warmup errors; real lookups validate all inputs independently.

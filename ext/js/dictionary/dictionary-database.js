@@ -93,7 +93,7 @@ import {createDictionaryImportSessionId, DictionaryImportJournal} from './dictio
 import {computeGenerationMediaCrc, DictionaryGenerationMediaStore, encodeGenerationMediaDescriptor, isGenerationMediaDescriptor} from './dictionary-generation-media-store.js';
 import {getImageMediaTypeFromFileName} from '../media/media-util.js';
 import {hashPairToHex, hashTermEntryContentBytes, hashTermEntryContentBytesPair} from './term-entry-content-hash.js';
-import {copyContentReferenceCursor, createArtifactTermRecordChunkWithResolvedContent, TermRecordOpfsStore} from './term-record-opfs-store.js';
+import {copyContentReferenceCursor, createArtifactTermRecordChunkWithResolvedContent, prewarmLookupZstdDecoder, TermRecordOpfsStore} from './term-record-opfs-store.js';
 import {hasCompletePreparedTermLookupIndexes} from './term-lookup-index-preparation.js';
 import {
     GLOSSARY_SEARCH_RESULT_LIMIT,
@@ -706,6 +706,7 @@ export class DictionaryDatabase {
                 // fallback compression pool lazy so it does not compete for CPU cores.
                 await initializeTermContentZstd(void 0, {prewarmWorkers: false, initializeDecoder: true});
                 this._termContentZstdInitialized = true;
+                prewarmLookupZstdDecoder();
                 this._prewarmTermContentDecodeWorkers();
                 await this._deleteLegacyIndexedDb();
                 this._refreshTermRecordStorageNameMappings();

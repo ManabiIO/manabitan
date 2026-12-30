@@ -790,6 +790,7 @@ async function warmFirstImport(source, rawPasses = 1) {
     try {
         for (let pass = 0; pass < passes; ++pass) {
             const mediaPass = (pass & 1) === 1;
+            const rawColumnarInitialWrite = (pass & 1) === 0;
             const preloadedSource = await inflateCompressedTermBankSourcesWasm([source], {}, true);
             lastWasm = preloadedSource.wasm;
             await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => {
@@ -802,7 +803,7 @@ async function warmFirstImport(source, rawPasses = 1) {
                         void 0,
                         true,
                         false,
-                        true,
+                        rawColumnarInitialWrite,
                     );
                 }
             }, void 0, {
@@ -818,7 +819,7 @@ async function warmFirstImport(source, rawPasses = 1) {
                 compactContentMetadata: true,
                 compactStorageTarget: true,
                 balancedStorageTarget: false,
-                rawColumnarInitialWrite: true,
+                rawColumnarInitialWrite,
                 mediaHintFastScan: mediaPass,
                 projectImagePaths: mediaPass,
                 deduplicateProjectedMedia: mediaPass,
@@ -829,6 +830,31 @@ async function warmFirstImport(source, rawPasses = 1) {
                 ...(zstdReady ? {compressLookupKeys: compressTermContentZstd, compressLookupKeyBatch: compressTermContentZstdSpansBatch} : {}),
             });
             consumeLastTermBankWasmParseProfile();
+        }
+        if (zstdReady) {
+            // Warm Zstd level 3 (`sortedFcColsZstdLevel = 3` on uniform VNDB chunks).
+            const warmupLevel3Sample = new Uint8Array(64 * 1024);
+            for (let i = 0; i < warmupLevel3Sample.byteLength; ++i) {
+                warmupLevel3Sample[i] = (i * 13 + (i >>> 5)) & 0x7f;
+            }
+            compressTermContentZstd(warmupLevel3Sample, null, 3);
+        }
+        if (lastWasm !== null) {
+            const devMem = typeof navigator !== 'undefined' && typeof Reflect.get(navigator, 'deviceMemory') === 'number' ?
+                Number(Reflect.get(navigator, 'deviceMemory')) :
+                null;
+            const lowMem = devMem !== null && devMem <= 4;
+            if (!lowMem) {
+                const targetHeapBytes = (devMem !== null && devMem >= 8) ? (64 * 1024 * 1024) : (48 * 1024 * 1024);
+                if (lastWasm.memory.buffer.byteLength < targetHeapBytes) {
+                    lastWasm.wasm_reset_heap();
+                    const touchBytes = targetHeapBytes - (1024 * 1024);
+                    const ptr = lastWasm.wasm_alloc(touchBytes);
+                    if (ptr > 0 && typeof lastWasm.wasm_zero === 'function') {
+                        lastWasm.wasm_zero(ptr, touchBytes);
+                    }
+                }
+            }
         }
     } finally {
         consumeLastTermBankWasmParseProfile();

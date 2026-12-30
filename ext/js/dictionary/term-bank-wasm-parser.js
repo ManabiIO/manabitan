@@ -4210,33 +4210,36 @@ null :
  */
 export async function createFirstImportWarmupSource() {
     if (typeof CompressionStream !== 'function') { return null; }
-    // Cover plain/empty-reading (JMnedict), content-first simple & multi-section
-    // SC with kana refs/backrefs/split-meta (JMdict), and spaced SC with
-    // div/ul/li/span/a/img (Jitendex/VNDB) with >= 256 KiB key bytes so
-    // SORTED_FC, compact_kana, and Zstd L2 tier up too, while staying < 512 KiB.
+    // Cover adjacent duplicate clusters with media hints (VNDB), content-first
+    // compact glossary lists with non-empty rules/termTags (JMdict), multi-section
+    // content-first SC with kana refs (JMdict), and plain string arrays with
+    // equal/empty readings (JMnedict). 4,800 rows (> 4,096 keys) reach
+    // term_lookup_sort_prefixes, reuse_format3_tail, parse_adjacent_variant,
+    // compact_kana, MBR6 termTags, media batch projection, and Zstd L2/L3.
     const defTags = ['n', 'v5', 'v1', 'adj-i', 'adj-na', 'adv', 'exp', 'n-t', 'vs', 'prt'];
     const ruleTags = ['', 'v5', 'v1', 'adj-i'];
-    const rows = Array.from({length: 1280}, (_, i) => {
-        const mod = i & 3;
+    const termTags = ['', 'news', 'ichi', 'P'];
+    const rows = Array.from({length: 4800}, (_, i) => {
         const dt = defTags[i % defTags.length];
         const rl = ruleTags[i & 3];
+        const tt = termTags[(i >>> 2) & 3];
         const g = i & 31;
-        if (mod === 0) {
-            return `["人名試験漢字表記語彙確認項目見出し標本語例漢字表記確認項目語彙見出し標${i}","","${dt}","${rl}",0,["N${i}"],${5000000 + i},""]`;
+        if (i < 1200) {
+            const cid = i >> 3;
+            return `["人名試験漢字表記語彙確認項目見出し標本語例漢字表記確認項目語彙見出し標${i}","じんめいしけんかんじひょうきごいかくにんこうもくみだしひょうほんごれい${i}","${dt}","${rl}",0,[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "glossary"}, "content": [{"tag": "ul", "content": [{"tag": "li", "content": [{"tag": "span", "lang": "en", "content": "character description text block with enough length to pass validated glossary reuse threshold ${cid}"}, {"tag": "img", "path": "img/cc${cid + 1}.webp"}]}]}]}]}],0,""]`;
         }
-        if (mod === 1) {
-            if ((i & 4) === 0) {
-                return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":[{"content":"g ${g}","tag":"li"},{"content":"h ${g}","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},""]`;
+        if (i < 2400) {
+            if ((i & 1) === 0) {
+                return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":[{"content":"g ${g}","tag":"li"},{"content":"h ${g}","tag":"li"}],"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},"${tt}"]`;
             }
-            return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":{"content":"single gloss text ${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},""]`;
+            return `["日本語の読み方確認表現標本見出し語例${i}","にほんごのよみかたかくにんひょうげんひょうほんみだしごれいけんさくよみがなあ${i}","${dt}","${rl}",42,[{"content":{"content":{"content":"single gloss text ${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},"type":"structured-content"}],${i},"${tt}"]`;
         }
-        if (mod === 2) {
-            return `["確認単語辞書見出し項目標本語彙表現語例${i}","かくにんたんごじしょみだしこうもくひょうほんごいひょうげんごれいけんさくあ${i}","${dt}","${rl}",100,[{"content":[{"content":{"content":"かな説明項目${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":{"content":["see: ",{"content":"かな見出","href":"?query=かな見出\\u0026wildcards=off","lang":"ja","tag":"a"}],"tag":"li"},"data":{"content":"references"},"lang":"en","style":{"listStyleType":"'➡️ '"},"tag":"ul"}],"type":"structured-content"}],${i},""]`;
+        if (i < 3600) {
+            return `["確認単語辞書見出し項目標本語彙表現語例${i}","かくにんたんごじしょみだしこうもくひょうほんごいひょうげんごれいけんさくあ${i}","${dt}","${rl}",100,[{"content":[{"content":{"content":"かな説明項目${g}","tag":"li"},"data":{"content":"glossary"},"lang":"en","style":{"listStyleType":"circle"},"tag":"ul"},{"content":{"content":["see: ",{"content":"かな見出","href":"?query=かな見出\\u0026wildcards=off","lang":"ja","tag":"a"}],"tag":"li"},"data":{"content":"references"},"lang":"en","style":{"listStyleType":"'➡️ '"},"tag":"ul"}],"type":"structured-content"}],${i},"${tt}"]`;
         }
-        const tail = (i % 32 === 3) ?
-            `, {"tag": "img", "path": "img/p${i}.webp"}` :
-            `, {"tag": "a", "href": "?query=q${i}", "content": "r"}`;
-        return `["語彙確認表現辞書見出し項目標本語例${i}","ごいかくにんひょうげんじしょみだしこうもくひょうほんごれいけんさくあ${i}","${dt}","${rl}",10,[{"type": "structured-content", "content": [{"tag": "div", "data": {"content": "glossary"}, "content": [{"tag": "ul", "content": [{"tag": "li", "content": [{"tag": "span", "lang": "en", "content": "x${g}"}${tail}]}]}]}]}],${i},""]`;
+        const expr = `人名固有名詞標本確認漢字項目語彙${i}`;
+        const read = (i & 1) === 0 ? expr : '';
+        return `["${expr}","${read}","${dt}","",0,["Name ${i}"],${5000000 + i},""]`;
     });
     const bank = new Blob(['[', rows.join(','), ']']);
     // Gzip supplies the CRC32 needed by the same checked raw DEFLATE path
@@ -4299,11 +4302,11 @@ class ParallelTermBankParserPool {
                 void createFirstImportWarmupSource().then((source) => {
                     if (source === null || this._activeRun !== null || this._resolvedWorkers !== workers ||
                     disposalGeneration !== this._disposalGeneration) { return; }
-                    // Workers share compiled WASM code. Warm up to 4 workers so
-                    // all 4-vCPU runners finish TurboFan tier-up before import.
-                    const warmTargets = workers.slice(0, Math.min(workers.length, 4));
+                    // Workers share compiled WASM code. Warm up to 8 workers so
+                    // 4- and 8-vCPU runners finish TurboFan tier-up before import.
+                    const warmTargets = workers.slice(0, Math.min(workers.length, 8));
                     for (const worker of warmTargets) {
-                        worker.postMessage({type: 'warm-first-import', source, passes: 2});
+                        worker.postMessage({type: 'warm-first-import', source, passes: 6});
                     }
                 }).catch(() => {});
             }
@@ -4964,6 +4967,19 @@ class ParallelTermBankPipelineRun {
                 }
                 if (this._nextWorkerGroupIndex >= this._groups.length) { break; }
                 const groupIndex = this._nextWorkerGroupIndex++;
+                if (
+                    !this._workersDrainingNotified &&
+                    this._onWorkersDraining !== null &&
+                    !this._failed &&
+                    this._groups.length - this._nextWorkerGroupIndex <= this._workerLoops.length * 2
+                ) {
+                    this._workersDrainingNotified = true;
+                    try {
+                        this._onWorkersDraining();
+                    } catch (_) {
+                        // Best-effort boost signal.
+                    }
+                }
                 if (this._pipelineShouldCancel()) { throw createParallelParserCancellationError(); }
                 await this._waitForLead(groupIndex);
                 const sourceGroup = this._groups[groupIndex];

@@ -10,6 +10,7 @@ import {
     computeGenerationMediaCrc,
     createGenerationMediaPathIndexWriter,
     createGenerationMediaV5IndexWriter,
+    createIncrementalGenerationMediaRestrictor,
     DictionaryGenerationMediaStore,
     encodeGenerationMediaDescriptor,
     isGenerationMediaDescriptor,
@@ -499,5 +500,64 @@ describe('Generation media v5 block template compaction', () => {
         } finally {
             Object.defineProperty(globalThis, 'navigator', {configurable: true, value: prevNav});
         }
+    });
+
+    test('createIncrementalGenerationMediaRestrictor matches restrictGenerationMediaIndex for v5 full, subset, duplicate, and invalid inputs', () => {
+        /** @type {string[]} */
+        const paths = [];
+        for (let id = 1; id <= 64; ++id) {
+            if (id !== 3) { paths.push(`img/cc${id}.webp`); }
+        }
+        paths.push('img/cc65.webp');
+        const writer = createGenerationMediaV5IndexWriter(paths.length, (i) => paths[i]);
+        expect(writer).not.toBeNull();
+        if (writer === null) { return; }
+        let off = 0;
+        for (let i = 0; i < paths.length; ++i) {
+            const raw = Uint8Array.from([i + 1, i + 2, i + 3, i + 4, i + 5]);
+            expect(writer.write(i, paths[i], off, raw.byteLength, raw.byteLength, 0, computeGenerationMediaCrc(raw), 0)).toBe(true);
+            off += raw.byteLength;
+        }
+        const plan = writer.finish(off);
+        expect(plan).not.toBeNull();
+        if (plan === null) { return; }
+        const geometry = writer.geometry();
+
+        // Full set (with sparse hole at ID 3): returns original index by reference.
+        const fullInc = createIncrementalGenerationMediaRestrictor(geometry, true);
+        expect(fullInc).not.toBeNull();
+        expect(fullInc?.addPaths(paths.slice(0, 30))).toBe(true);
+        expect(fullInc?.addPaths([...paths.slice(30), 'img/cc2.webp'])).toBe(true);
+        const fullResult = fullInc?.finalize(plan) ?? null;
+        const fullRef = restrictGenerationMediaIndex(plan, [...paths, 'img/cc2.webp'], true);
+        expect(fullResult).toEqual(fullRef);
+        expect(fullResult?.index).toBe(plan.index);
+
+        // Subset: bit-identical index bytes & descriptor (dropped slots + recomputed block CRCs).
+        const subPaths = ['img/cc1.webp', 'img/cc65.webp'];
+        const subInc = createIncrementalGenerationMediaRestrictor(geometry, false);
+        expect(subInc?.addPaths(['img/cc1.webp'])).toBe(true);
+        expect(subInc?.addPaths(['img/cc65.webp'])).toBe(true);
+        expect(subInc?.finalize(plan)).toEqual(restrictGenerationMediaIndex(plan, subPaths, false));
+
+        // Duplicate rejected when allowDuplicates=false.
+        const dupInc = createIncrementalGenerationMediaRestrictor(geometry, false);
+        expect(dupInc?.addPaths(['img/cc1.webp', 'img/cc1.webp'])).toBe(false);
+        expect(dupInc?.finalize(plan)).toBeNull();
+
+        // Missing/hole slot rejected at finalize time.
+        const holeInc = createIncrementalGenerationMediaRestrictor(geometry, true);
+        expect(holeInc?.addPaths(['img/cc1.webp', 'img/cc3.webp'])).toBe(true);
+        expect(holeInc?.finalize(plan)).toBeNull();
+
+        // Leading zero / out-of-range / wrong suffix rejected immediately.
+        for (const badPath of ['img/cc01.webp', 'img/cc0.webp', 'img/cc66.webp', 'img/cc1.png', 'other/cc1.webp']) {
+            const badInc = createIncrementalGenerationMediaRestrictor(geometry, true);
+            expect(badInc?.addPaths([badPath])).toBe(false);
+            expect(badInc?.finalize(plan)).toBeNull();
+        }
+
+        // Unsupported geometry version returns null.
+        expect(createIncrementalGenerationMediaRestrictor({version: 3, slotCount: 4, count: 4, indexBytes: 128}, true)).toBeNull();
     });
 });

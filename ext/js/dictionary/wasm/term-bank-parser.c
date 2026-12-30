@@ -6242,6 +6242,7 @@ static int parse_format3_row(
     uint32_t expression_non_ascii = 0u;
     uint32_t reading_escaped = 0u;
     uint32_t reading_non_ascii = 0u;
+    uint32_t reading_known_equal = 0u;
 
     if (!parse_string_span_with_flags(src, len, i, &end, &expression_escaped, &expression_non_ascii)) { return 0; }
     meta->expression_start = i;
@@ -6251,13 +6252,22 @@ static int parse_format3_row(
 
     if (i + 1u < len && src[i] == '"' && src[i + 1u] == '"') {
         end = i + 2u;
+        reading_known_equal = 1u;
+    } else if (
+        meta->expression_length <= len - i &&
+        short_bytes_equal(src + i, src + meta->expression_start, meta->expression_length)
+    ) {
+        end = i + meta->expression_length;
+        reading_escaped = expression_escaped;
+        reading_non_ascii = expression_non_ascii;
+        reading_known_equal = 1u;
     } else if (!parse_string_span_with_flags(src, len, i, &end, &reading_escaped, &reading_non_ascii)) {
         return 0;
     }
     meta->reading_start = i;
     meta->reading_length = end - i;
     if (key_escape_mask != 0) {
-        *key_escape_mask = expression_escaped | (reading_escaped << 1u) | (expression_non_ascii << 2u) | (reading_non_ascii << 3u);
+        *key_escape_mask = expression_escaped | (reading_escaped << 1u) | (expression_non_ascii << 2u) | (reading_non_ascii << 3u) | (reading_known_equal << 4u);
     }
     i = end;
     if (!next_format3_field(src, len, &i)) { return 0; }
@@ -6344,7 +6354,7 @@ static int parse_format3_row(
                     if (src[i + 2u] == '"' && src[i + 3u] == 'c' &&
                         consume_glossary_literal(src, len, &lp, "[{\"content\":", 12u) &&
                         (src[i + 12u] == '{' || src[i + 12u] == '[')) {
-                        if (parse_and_encode_compact_glossary_list(
+                        if (src[i + 12u] == '{' && parse_and_encode_compact_glossary_list(
                             src, len, i, &end, media_hints,
                             media_hints ? &meta->glossary_may_contain_media : 0,
                             pre_out + target_off, target_cap, &pre_len
@@ -12549,11 +12559,15 @@ static inline __attribute__((always_inline)) int32_t intern_fused_keys(
         parsed_row->reading_length,
     };
     uint32_t string_indexes[2] = {0u, 0u};
-    int reading_equals_expression = (
+    int reading_equals_expression = (key_escape_mask & 16u) != 0u;
+    if (
+        !reading_equals_expression &&
         token_lengths[1] == 2u &&
         src[token_starts[1]] == '"' &&
         src[token_starts[1] + 1u] == '"'
-    );
+    ) {
+        reading_equals_expression = 1;
+    }
     if (
         !reading_equals_expression &&
         token_lengths[0] == token_lengths[1] &&
@@ -13023,22 +13037,27 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             const TermRowMeta* const cur_row = &rows[row_count];
             const uint32_t rules_len_fast = cur_row->rules_length;
             const uint32_t def_len_fast = cur_row->definition_tags_length;
-            const uint32_t header_fast = 9u + rules_len_fast + def_len_fast;
+            const uint32_t term_len_fast = cur_row->term_tags_length;
+            const uint32_t header_assumed = 9u + rules_len_fast + def_len_fast;
+            const uint32_t header_actual = 7u + rules_len_fast + def_len_fast + term_len_fast;
             if (
                 reused_gloss_len > 0u &&
                 cur_row->glossary_length > 0u &&
                 cur_row->glossary_requires_text_normalization == 0u &&
                 rules_len_fast >= 2u &&
                 !is_null_token(src, cur_row->rules_start, rules_len_fast) &&
-                cur_row->term_tags_length == 2u &&
-                src[cur_row->term_tags_start] == '"' && src[cur_row->term_tags_start + 1u] == '"' &&
-                def_len_fast > 0u &&
+                term_len_fast >= 2u &&
+                !is_null_token(src, cur_row->term_tags_start, term_len_fast) &&
+                def_len_fast >= 2u &&
                 !is_null_token(src, cur_row->definition_tags_start, def_len_fast) &&
                 start <= out_capacity &&
-                header_fast <= out_capacity - start &&
-                reused_gloss_len <= out_capacity - start - header_fast &&
-                reused_gloss_off == start + header_fast
+                header_actual <= out_capacity - start &&
+                reused_gloss_len <= out_capacity - start - header_actual &&
+                reused_gloss_off == start + header_assumed
             ) {
+                if (term_len_fast != 2u) {
+                    __builtin_memmove(out + start + header_actual, out + reused_gloss_off, reused_gloss_len);
+                }
                 uint8_t* dst = out + start;
                 if (rules_len_fast == 2u && src[cur_row->rules_start] == '"' && src[cur_row->rules_start + 1u] == '"') {
                     __builtin_memcpy(dst, "MBR6\"\"\0", 7u);
@@ -13056,8 +13075,15 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                     copy_term_span(dst, src + cur_row->definition_tags_start, def_len_fast);
                 }
                 dst += def_len_fast;
-                __builtin_memcpy(dst, "\0\"\"\0", 4u);
-                cursor = start + header_fast + reused_gloss_len;
+                if (term_len_fast == 2u && src[cur_row->term_tags_start] == '"' && src[cur_row->term_tags_start + 1u] == '"') {
+                    __builtin_memcpy(dst, "\0\"\"\0", 4u);
+                } else {
+                    *dst++ = 0u;
+                    copy_term_span(dst, src + cur_row->term_tags_start, term_len_fast);
+                    dst += term_len_fast;
+                    *dst++ = 0u;
+                }
+                cursor = start + header_actual + reused_gloss_len;
                 hash_content_xxh32_pair(out + start, cursor - start, FNV1A_OFFSET, MIX_OFFSET, &hash1, &hash2);
                 if ((hash1 | hash2) == 0u) { hash1 = 1u; }
             } else {
