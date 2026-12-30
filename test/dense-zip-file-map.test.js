@@ -101,6 +101,36 @@ describe('compact dense ZIP file map', () => {
         expect(Reflect.get(map, '_metadata')).toHaveLength(0)
     })
 
+    test('preserves directory order after opening every entry in a different order', () => {
+        const map = fixture()
+        const third = map.get('third.png')
+        const first = map.get('first.png')
+        const second = map.get('second.png')
+        expect(map.getKeysMatchingFirstBytes(0x66, 0x74)).toEqual(['first.png', 'third.png'])
+        expect([...map.keys()]).toEqual(filenames)
+        expect([...map.values()]).toEqual([first, second, third])
+        expect(map.get('third.png')).toBe(third)
+        expect(Reflect.get(map, '_metadata')).toHaveLength(0)
+        expect(Reflect.get(map, '_getData')).toBeNull()
+    })
+
+    test('clear releases the partial key cache even before generic iteration', () => {
+        const map = fixture()
+        map.get('second.png')
+        map.clear()
+        expect(Reflect.get(map, '_materializedKeys')).toBeNull()
+        expect([...map.keys()]).toEqual([])
+    })
+
+    test('releases the archive reader when a directory has no file members', () => {
+        const map = new DenseZipFileMap(1, encoder.encode('dir/'), async () => null)
+        map.beginDirectoryIndex()
+        map.trimDirectoryBeforeFinish(0, 0)
+        expect(map.finishDirectory()).toBeNull()
+        expect(map.size).toBe(0)
+        expect(Reflect.get(map, '_getData')).toBeNull()
+    })
+
     test('preserves set, delete and reinsert order without decoding replaced entries', () => {
         const map = fixture()
         const replacement = owned('replacement.png')
@@ -229,6 +259,24 @@ describe('compact dense ZIP file map', () => {
         const cleared = fixture()
         cleared.clear()
         expect(cleared.exportCompactDirectory()).toBeNull()
+    })
+
+    test.each([false, true])('declines changed entries when exporting the media catalog (promoted %s)', (promote) => {
+        for (const field of ['rawFilename', 'filename', 'offset', 'signature', 'bytes']) {
+            const map = fixture()
+            const entry = map.get('second.png')
+            if (typeof entry === 'undefined' || !('rawFilename' in entry)) { throw new Error('Missing ZIP entry') }
+            if (promote) { expect([...map.keys()]).toEqual(filenames) }
+            expect(map.exportCompactDirectory()?.count).toBe(3)
+            switch (field) {
+                case 'rawFilename': entry.rawFilename[0] = 0x78; break
+                case 'filename': entry.filename = 'edited.png'; break
+                case 'bytes': Reflect.set(entry, field, new Uint8Array([1])); break
+                default: Reflect.set(entry, field, 12345); break
+            }
+            expect(map.exportCompactDirectory(), field).toBeNull()
+            expect(map.get('second.png')).toBe(entry)
+        }
     })
 
     test('filters first bytes and checks someKey without promoting or materializing entries', () => {

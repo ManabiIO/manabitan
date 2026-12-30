@@ -59,6 +59,8 @@ export class DenseZipFileMap {
         /** @type {Map<number, string>|null} */
         this._materializedKeys = null
         /** @type {boolean} */
+        this._openedOutOfOrder = false
+        /** @type {boolean} */
         this._promoted = false
         /** @type {boolean} */
         this._finished = false
@@ -79,17 +81,55 @@ export class DenseZipFileMap {
      */
     exportCompactDirectory() {
         if (
-            this._mutated ||
+            !this._finished || this._mutated ||
             this._totalCount <= 0 ||
             this._metadata.length !== this._totalCount * METADATA_WORDS
         ) {
             return null
+        }
+        // An opened entry can change without a Map mutation. Check only opened
+        // rows in the lazy catalog. After promotion the Map itself is in row order.
+        if (this._materializedKeys !== null) {
+            for (const [row, key] of this._materializedKeys) {
+                if (!this._matchesDirectoryRow(row, key, this._entries.get(key))) { return null }
+            }
+        } else if (this._promoted) {
+            let row = 0
+            for (const [key, entry] of this._entries) {
+                if (typeof entry !== 'number' && !this._matchesDirectoryRow(row, key, entry)) { return null }
+                ++row
+            }
         }
         return {
             count: this._totalCount,
             metadata: new Uint32Array(this._metadata),
             filenames: new Uint8Array(this._filenames),
         }
+    }
+
+    /**
+     * @param {number} row
+     * @param {string} key
+     * @param {import('dictionary-importer').ImportFileEntry|number|undefined} entry
+     * @returns {boolean}
+     */
+    _matchesDirectoryRow(row, key, entry) {
+        const base = row * METADATA_WORDS
+        const metadata = this._metadata
+        const start = metadata[base + 5]
+        if (
+            typeof entry !== 'object' || 'bytes' in entry || entry.filename !== key ||
+            entry.directory !== false || entry.encrypted !== false || entry.getData !== this._getData ||
+            entry.offset !== metadata[base] || entry.compressedSize !== metadata[base + 1] ||
+            entry.uncompressedSize !== metadata[base + 2] || entry.compressionMethod !== metadata[base + 3] ||
+            entry.signature !== metadata[base + 4] ||
+            !(entry.rawFilename instanceof Uint8Array) || entry.rawFilename.length !== key.length
+        ) { return false }
+        for (let i = 0; i < key.length; ++i) {
+            const code = key.charCodeAt(i)
+            if (this._filenames[start + i] !== code || entry.rawFilename[i] !== code) { return false }
+        }
+        return true
     }
 
     /** @returns {number} */
@@ -252,9 +292,7 @@ export class DenseZipFileMap {
     finishDirectory() {
         const count = this._pendingEntryCount
         if (count <= 0) {
-            this._hashSlots = EMPTY_UINT32
-            this._hashMask = 0
-            this._streamingIndexed = false
+            this._releaseCompactData()
             this._finished = true
             this._promoted = true
             return null
@@ -578,6 +616,7 @@ export class DenseZipFileMap {
         this._entries.set(key, entry)
         if (!this._promoted) {
             this._materializedKeys ??= new Map()
+            if (row !== this._materializedKeys.size) { this._openedOutOfOrder = true }
             this._materializedKeys.set(row, key)
         }
         this._releaseMaterializedEntry()
@@ -644,16 +683,17 @@ export class DenseZipFileMap {
     /** Drop the compact copy when fallback consumers have opened every member. */
     _releaseMaterializedEntry() {
         if (--this._pendingEntryCount === 0) {
-            if (!this._promoted) {
-                this._promoted = true
-                this._materializedKeys = null
-            }
+            // Lazy gets insert in access order. Restore directory order before
+            // dropping the row-to-key mapping, unless it already matches.
+            if (this._openedOutOfOrder) { this._promoteToMap() }
+            this._promoted = true
             this._releaseCompactData()
         }
     }
 
     /** */
     _releaseCompactData() {
+        this._materializedKeys = null
         this._metadata = new Uint32Array(0)
         this._filenames = new Uint8Array(0)
         this._hashSlots = EMPTY_UINT32
