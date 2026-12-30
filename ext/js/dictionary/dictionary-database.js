@@ -12488,6 +12488,7 @@ this._readTermContentSignature(
                 if (
                     chunk.contentDedupPlan !== null &&
                     typeof chunk.contentDedupPlan === 'object' &&
+                    chunk.contentDedupPlan.resolutionDeferred !== true &&
                     typeof chunk.contentDedupPlan.uniqueCount === 'number' &&
                     chunk.contentDedupPlan.resolvedOffsets.length < chunk.contentDedupPlan.uniqueCount
                 ) {

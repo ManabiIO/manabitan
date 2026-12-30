@@ -371,6 +371,53 @@ describe('Wave 8 WASM and pipeline invariants', () => {
         expect(policy.preparePrepacked(h1, h2, lens, lens)).toBeNull()
     })
 
+    test('deferred content plan does not pre-allocate resolvedOffsets before initializeTermContentPlanResolution', async () => {
+        const db = new DictionaryDatabase()
+        const plan = {
+            uniqueCount: 1,
+            sourceRowCount: 1,
+            uniqueRowIndexes: new Uint32Array([0]),
+            resolutionDeferred: true,
+            resolvedFlags: new Uint8Array(0),
+            resolvedOffsets: new Float64Array(0),
+            resolvedLengths: new Uint32Array(0),
+            resolvedDictNames: null,
+            resolvedUniformDictName: void 0,
+            pendingEpochs: null,
+            pendingIndexes: null,
+            nextEpoch: 1,
+            nextUnresolvedUniqueIndex: 0,
+            persistedLookupRequired: null,
+        }
+        const chunk = {
+            dictionary: 'test',
+            rowCount: 1,
+            contentRowStart: 0,
+            expressionBytesList: [new Uint8Array([0x61])],
+            readingBytesList: [new Uint8Array([0x61])],
+            readingEqualsExpressionList: new Uint8Array([1]),
+            scoreList: new Int32Array([0]),
+            sequenceList: new Int32Array([1]),
+            contentBytesList: [],
+            contentHash1List: new Uint32Array(0),
+            contentHash2List: new Uint32Array(0),
+            contentBytesBuffer: new Uint8Array(4),
+            contentBytesBaseOffset: 0,
+            contentMetaList: new Uint32Array([0, 4, 1, 2]),
+            contentUniqueIndexList: new Uint32Array([0]),
+            contentDedupPlan: plan,
+            contentDictNameList: null,
+            uniformContentDictName: 'raw-v6',
+            useResolvedContentReferences: true,
+        }
+        Reflect.set(db, '_bulkImportTransactionOpen', true)
+        Reflect.set(db, '_experimentalGroupLocalContentDedup', false)
+        const resolve = Reflect.get(db, '_resolveArtifactTermContentDedup').bind(db)
+        await expect(resolve(chunk, false, false, false)).resolves.toBeDefined()
+        expect(plan.resolutionDeferred).toBe(false)
+        expect(plan.resolvedOffsets.length).toBe(1)
+    })
+
     test('_publishArtifactTermContentMetadata validates distinct lengths and accepts validated identical lengths', () => {
         const db = new DictionaryDatabase()
         const publishMeta = Reflect.get(db, '_publishArtifactTermContentMetadata').bind(db)
