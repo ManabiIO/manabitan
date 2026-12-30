@@ -6126,7 +6126,13 @@ null :
             commitAttempted = true;
             db.exec('COMMIT');
             if (['completed', 'no-gain', 'failed'].includes(job.phase) && this._sqlite3?.capi.sqlite3_get_autocommit(db.pointer) === 1) {
-                try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) { /* Best-effort WAL compaction after terminal maintenance. */ }
+                try {
+                    const freelistPages = this._asNumber(db.selectValue('PRAGMA freelist_count'), 0);
+                    if (freelistPages >= 16) {
+                        db.exec('VACUUM');
+                    }
+                    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+                } catch (_) { /* Best-effort compaction after terminal maintenance. */ }
             }
             return version;
         } catch (error) {
