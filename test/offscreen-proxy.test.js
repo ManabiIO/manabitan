@@ -146,4 +146,47 @@ describe('TranslatorProxy', () => {
             params: {mode: 'group', text: 'limited', options, responseLimit: 32},
         });
     });
+
+    test('skips redundant cache clears while handling preexisting sessions and RPC failures', async () => {
+        const sendMessageViaPort = vi.fn(/** @type {(message: import('offscreen').McApiMessageAny, transfers: Transferable[]) => Promise<unknown>} */ (async () => ({dictionaryEntries: [], originalTextLength: 0})));
+        const sendMessagePromise = vi.fn(async () => void 0);
+        const options = /** @type {import('translation').FindTermsOptions} */ (/** @type {unknown} */ ({
+            enabledDictionaryMap: new Map(),
+            excludeDictionaryDefinitions: new Set(),
+            textReplacements: [],
+        }));
+
+        const freshProxy = new TranslatorProxy({
+            sendMessagePromise,
+            sendMessageViaPort,
+            isFreshRuntimeSession: () => true,
+        });
+        await freshProxy.clearDatabaseCaches();
+        expect(sendMessagePromise).not.toHaveBeenCalled();
+
+        await freshProxy.findTerms('group', '遠', options);
+        await freshProxy.clearDatabaseCaches();
+        expect(sendMessagePromise).toHaveBeenCalledTimes(1);
+        expect(sendMessagePromise).toHaveBeenLastCalledWith({action: 'clearDatabaseCachesOffscreen'});
+
+        await freshProxy.clearDatabaseCaches();
+        expect(sendMessagePromise).toHaveBeenCalledTimes(1);
+
+        sendMessagePromise.mockRejectedValueOnce(new Error('transport failed'));
+        await freshProxy.findTerms('group', '近', options);
+        await expect(freshProxy.clearDatabaseCaches()).rejects.toThrow('transport failed');
+        await freshProxy.clearDatabaseCaches();
+        expect(sendMessagePromise).toHaveBeenCalledTimes(3);
+
+        const reusedSend = vi.fn(async () => void 0);
+        const reusedProxy = new TranslatorProxy({
+            sendMessagePromise: reusedSend,
+            sendMessageViaPort,
+            isFreshRuntimeSession: () => false,
+        });
+        await reusedProxy.clearDatabaseCaches();
+        expect(reusedSend).toHaveBeenCalledTimes(1);
+        await reusedProxy.clearDatabaseCaches();
+        expect(reusedSend).toHaveBeenCalledTimes(1);
+    });
 });
