@@ -14135,185 +14135,6 @@ static int32_t compact_kana_encode_utf8(const uint8_t* src, uint32_t src_len, ui
     return (int32_t)out;
 }
 
-static int32_t compact_kana_encode_glossary_utf8(const uint8_t* src, uint32_t src_len, uint8_t* dst) {
-    uint32_t i = 0u;
-    uint32_t out = 0u;
-    while (i < src_len) {
-        const uint8_t b0 = src[i];
-        if (b0 < 0x80u) {
-#if defined(__wasm_simd128__)
-            while (i + 32u <= src_len) {
-                const v128_t v0 = wasm_v128_load(src + i);
-                const v128_t v1 = wasm_v128_load(src + i + 16u);
-                if (wasm_i8x16_bitmask(wasm_v128_or(v0, v1)) != 0) { break; }
-                wasm_v128_store(dst + out, v0);
-                wasm_v128_store(dst + out + 16u, v1);
-                i += 32u;
-                out += 32u;
-            }
-            while (i + 16u <= src_len) {
-                const v128_t v = wasm_v128_load(src + i);
-                if (wasm_i8x16_bitmask(v) != 0) { break; }
-                wasm_v128_store(dst + out, v);
-                i += 16u;
-                out += 16u;
-            }
-#endif
-            while (i + 8u <= src_len) {
-                uint64_t w;
-                __builtin_memcpy(&w, src + i, 8u);
-                if ((w & UINT64_C(0x8080808080808080)) != 0ull) { break; }
-                __builtin_memcpy(dst + out, &w, 8u);
-                i += 8u;
-                out += 8u;
-            }
-            while (i < src_len && src[i] < 0x80u) {
-                dst[out++] = src[i++];
-            }
-            continue;
-        }
-        if (b0 >= 0xe1u && b0 <= 0xefu && b0 != 0xedu) {
-#if defined(__wasm_simd128__)
-            if (b0 == 0xe3u && i + 12u <= src_len &&
-                src[i + 3u] == 0xe3u && src[i + 6u] == 0xe3u && src[i + 9u] == 0xe3u) {
-                const v128_t h_mask = wasm_u8x16_make(0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0xff, 0xff, 0xc0, 0, 0, 0, 0);
-                const v128_t h_expect = wasm_u8x16_make(0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0xe3, 0x81, 0x80, 0, 0, 0, 0);
-                const v128_t k_mask = wasm_u8x16_make(0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0xff, 0xfe, 0xc0, 0, 0, 0, 0);
-                const v128_t k_expect = wasm_u8x16_make(0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0xe3, 0x82, 0x80, 0, 0, 0, 0);
-                const v128_t k_add = wasm_u8x16_make(0, 0x3e, 0, 0, 0x3e, 0, 0, 0x3e, 0, 0, 0x3e, 0, 0, 0, 0, 0);
-                while (i + 12u <= src_len) {
-                    const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
-                    if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_and(v, h_mask), h_expect))) {
-                        const v128_t packed = wasm_i8x16_shuffle(v, v, 2, 5, 8, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-                        const uint32_t lane0 = wasm_u32x4_extract_lane(packed, 0);
-                        __builtin_memcpy(dst + out, &lane0, 4u);
-                        i += 12u;
-                        out += 4u;
-                        continue;
-                    }
-                    if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_and(v, k_mask), k_expect))) {
-                        const v128_t va = wasm_i8x16_add(v, k_add);
-                        const v128_t packed = wasm_i8x16_shuffle(va, va, 1, 2, 4, 5, 7, 8, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0);
-                        const uint64_t lane0 = wasm_u64x2_extract_lane(packed, 0);
-                        __builtin_memcpy(dst + out, &lane0, 8u);
-                        i += 12u;
-                        out += 8u;
-                        continue;
-                    }
-                    break;
-                }
-                if (i >= src_len) { break; }
-                const uint8_t nb0 = src[i];
-                if (nb0 != b0) { continue; }
-            } else if (b0 >= 0xe4u && b0 <= 0xecu && i + 12u <= src_len &&
-                (uint8_t)(src[i + 3u] - 0xe4u) <= 8u &&
-                (uint8_t)(src[i + 6u] - 0xe4u) <= 8u &&
-                (uint8_t)(src[i + 9u] - 0xe4u) <= 8u) {
-                const v128_t cjk_base = wasm_u8x16_make(0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0xe4, 0x80, 0x80, 0, 0, 0, 0);
-                const v128_t cjk_max = wasm_u8x16_make(8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 8, 0x3f, 0x3f, 0xff, 0xff, 0xff, 0xff);
-                int progressed = 0;
-                while (i + 12u <= src_len) {
-                    const v128_t v = wasm_v128_load32_lane(src + i + 8u, wasm_v128_load64_zero(src + i), 2);
-                    if (!wasm_i8x16_all_true(wasm_u8x16_le(wasm_i8x16_sub(v, cjk_base), cjk_max))) { break; }
-                    uint64_t lo;
-                    uint32_t hi;
-                    __builtin_memcpy(&lo, src + i, 8u);
-                    __builtin_memcpy(&hi, src + i + 8u, 4u);
-                    __builtin_memcpy(dst + out, &lo, 8u);
-                    __builtin_memcpy(dst + out + 8u, &hi, 4u);
-                    i += 12u;
-                    out += 12u;
-                    progressed = 1;
-                }
-                if (progressed) { continue; }
-            }
-#endif
-            if (i + 6u <= src_len) {
-                uint32_t w0;
-                uint16_t w1;
-                __builtin_memcpy(&w0, src + i, 4u);
-                __builtin_memcpy(&w1, src + i + 4u, 2u);
-                if ((w0 & 0xffc0ffffu) == 0xe38081e3u && (w1 & 0xc0ffu) == 0x8081u) {
-                    dst[out] = (uint8_t)(w0 >> 16u);
-                    dst[out + 1u] = (uint8_t)(w1 >> 8u);
-                    i += 6u;
-                    out += 2u;
-                    continue;
-                }
-                if ((w0 & 0xffc0feffu) == 0xe38082e3u && (w1 & 0xc0feu) == 0x8082u) {
-                    dst[out] = (uint8_t)(((w0 >> 8u) & 0xffu) + 0x3eu);
-                    dst[out + 1u] = (uint8_t)(w0 >> 16u);
-                    dst[out + 2u] = (uint8_t)((w1 & 0xffu) + 0x3eu);
-                    dst[out + 3u] = (uint8_t)(w1 >> 8u);
-                    i += 6u;
-                    out += 4u;
-                    continue;
-                }
-                if (
-                    (uint8_t)((w0 & 0xffu) - 0xe4u) <= 8u &&
-                    (uint8_t)((w0 >> 24u) - 0xe4u) <= 8u &&
-                    (w0 & 0x00c0c000u) == 0x00808000u &&
-                    (w1 & 0xc0c0u) == 0x8080u
-                ) {
-                    __builtin_memcpy(dst + out, &w0, 4u);
-                    __builtin_memcpy(dst + out + 4u, &w1, 2u);
-                    i += 6u;
-                    out += 6u;
-                    continue;
-                }
-            }
-            if (src_len - i < 3u) { return -1; }
-            const uint8_t b1 = src[i + 1u];
-            const uint8_t b2 = src[i + 2u];
-            if ((((b1 ^ 0x80u) | (b2 ^ 0x80u)) & 0xc0u) != 0u) { return -1; }
-            const int compact = (b0 == 0xe3u) & ((uint32_t)(b1 - 0x81u) < 3u);
-            dst[out] = b0;
-            out += !compact;
-            dst[out] = (uint8_t)(b1 + (compact ? 0x3eu : 0u));
-            out += !(compact & (b1 == 0x81u));
-            dst[out++] = b2;
-            i += 3u;
-            continue;
-        }
-        if (b0 == 0xe0u || b0 == 0xedu) {
-            if (src_len - i < 3u) { return -1; }
-            const uint8_t b1 = src[i + 1u];
-            const uint8_t b2 = src[i + 2u];
-            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u ||
-                (b0 == 0xe0u && b1 < 0xa0u) ||
-                (b0 == 0xedu && b1 > 0x9fu)) { return -1; }
-            dst[out++] = b0;
-            dst[out++] = b1;
-            dst[out++] = b2;
-            i += 3u;
-            continue;
-        }
-        if (b0 >= 0xc2u && b0 <= 0xdfu) {
-            if (src_len - i < 2u || (src[i + 1u] & 0xc0u) != 0x80u) { return -1; }
-            dst[out++] = b0;
-            dst[out++] = src[i + 1u];
-            i += 2u;
-            continue;
-        }
-        if (b0 >= 0xf0u && b0 <= 0xf4u) {
-            if (src_len - i < 4u) { return -1; }
-            const uint8_t b1 = src[i + 1u];
-            const uint8_t b2 = src[i + 2u];
-            const uint8_t b3 = src[i + 3u];
-            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u || (b3 & 0xc0u) != 0x80u ||
-                (b0 == 0xf0u && b1 < 0x90u) || (b0 == 0xf4u && b1 > 0x8fu)) { return -1; }
-            dst[out++] = b0;
-            dst[out++] = b1;
-            dst[out++] = b2;
-            dst[out++] = b3;
-            i += 4u;
-            continue;
-        }
-        return -1;
-    }
-    return (int32_t)out;
-}
-
 __attribute__((visibility("default")))
 int32_t build_term_lookup_lead_byte_mask(
     uint32_t strings_ptr,
@@ -15113,7 +14934,7 @@ int32_t pack_columnar_content_blocks(
                     if (use_gloss_backrefs == 0u) {
                         for (uint32_t e = e_base; e < e_end; ++e) {
                             const uint32_t glen = entry_gloss_lens[e];
-                            const int32_t enc_len = compact_kana_encode_glossary_utf8(src + entry_gloss_offs[e], glen, dst);
+                            const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
                             if (enc_len <= 0 || (uint32_t)enc_len > glen) {
                                 kana_ok = 0;
                                 break;
@@ -15135,7 +14956,7 @@ int32_t pack_columnar_content_blocks(
                                 g_rel += 2u + mbc5_leb128_size(delta);
                             } else {
                                 const uint32_t glen = entry_gloss_lens[e];
-                                const int32_t enc_len = compact_kana_encode_glossary_utf8(src + entry_gloss_offs[e], glen, dst);
+                                const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
                                 if (enc_len <= 0 || (uint32_t)enc_len > glen) {
                                     kana_ok = 0;
                                     break;
@@ -15320,7 +15141,7 @@ int32_t pack_columnar_content_blocks(
                 if (use_gloss_backrefs == 0u) {
                     for (uint32_t e = e_base; e < e_end; ++e) {
                         const uint32_t glen = entry_gloss_lens[e];
-                        const int32_t enc_len = compact_kana_encode_glossary_utf8(src + entry_gloss_offs[e], glen, dst);
+                        const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
                         if (enc_len <= 0 || (uint32_t)enc_len > glen) {
                             kana_ok = 0;
                             break;
@@ -15342,7 +15163,7 @@ int32_t pack_columnar_content_blocks(
                             g_rel += 2u + mbc5_leb128_size(delta);
                         } else {
                             const uint32_t glen = entry_gloss_lens[e];
-                            const int32_t enc_len = compact_kana_encode_glossary_utf8(src + entry_gloss_offs[e], glen, dst);
+                            const int32_t enc_len = compact_kana_encode_utf8(src + entry_gloss_offs[e], glen, dst);
                             if (enc_len <= 0 || (uint32_t)enc_len > glen) {
                                 kana_ok = 0;
                                 break;

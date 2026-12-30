@@ -204,6 +204,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * compactStorageTarget?: boolean,
  * balancedStorageTarget?: boolean,
  * rawColumnarInitialWrite?: boolean,
+ * rawColumnarMaxGroupSourceBytes?: number,
  * termContentBlockTargetBytes?: number,
  * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
@@ -218,6 +219,78 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
 /** @typedef {{stringLengths: Uint16Array, stringOffsets: Uint32Array, stringHashes: Uint32Array, stringsBuffer: Uint8Array, expressionIndexes: Uint32Array, readingIndexes: Uint32Array, readingEqualsExpressionList: Uint8Array, scoreList: Int32Array, sequenceList: Int32Array}} FusedTermStringPlan */
 /** @typedef {{experiments?: ReturnType<typeof snapshotTermBankExperiments>, fusedParseAttempts?: number, fusedParseFallbacks?: number, discardedFusedParseMs?: number, discardedFusedRows?: number, bankSpanCount?: number, escapedKeyDecodeCount?: number, validatedGlossaryReuseCount?: number, globalExactContentReuseCount?: number, fastGlossaryNormalizationCount?: number, fastGlossaryNormalizationFallbackCount?: number, fusedSingleBankGroups?: number, maxWasmHeapBytes?: number, compactContentMetadataGroups?: number, compactContentMetadataBytesAvoided?: number, mediaHintRowsSkipped?: number}} TermBankExperimentProfile */
 /** @typedef {TermBankExperimentProfile & {wasm: TermBankWasmExports|null, jsonPtr: number, jsonLength: number, metasPtr: number, contentMetasPtr: number, contentUniqueIndexesPtr: number, contentUniqueRowIndexesPtr?: number, contentUniqueSignatures?: Uint32Array, heap: Uint8Array, source: Uint8Array, metas: Uint32Array, contentMetas: Uint32Array, contentOutPtr: number, contentUniqueIndexes: Uint32Array, contentUniqueCount: number, rowCount: number, metaCapacity: number, encodedContentBytes: number, contentCapacity: number, initialContentBytesPerRow: number, allocationMs: number, copyJsonMs: number, parseBankMs: number, encodeContentMs: number, recentContentDedupHitCount?: number, mediaHintPresent?: boolean, mediaHintLateDuplicate?: boolean, fusedStringPlan?: FusedTermStringPlan, retiredLookupScratch?: Array<{pointer: number, byteLength: number}>}} ParsedTermBankWasmBuffers */
+/** @type {WeakMap<object, {uniqueIndexList: Uint32Array, uniqueIndexBuffer: ArrayBuffer, uniqueRowIndexes: Uint32Array, uniqueRowBuffer: ArrayBuffer, rowCount: number, uniqueCount: number}>} */
+const trustedWorkerContentDedupPlans = new WeakMap();
+
+/**
+ * Records a worker-produced canonical content-dedup mapping whose dense
+ * `0..uniqueCount-1` order and first-occurrence rows are guaranteed by the
+ * parser's native encoder.
+ * @param {TermBankColumnChunk} chunk
+ */
+function registerTrustedWorkerContentDedupPlan(chunk) {
+    /** @type {unknown} */
+    const rawPlan = chunk.contentDedupPlan;
+    if (rawPlan === null || typeof rawPlan !== 'object') { return; }
+    const plan = /** @type {object} */ (rawPlan);
+    const uniqueIndexList = chunk.contentUniqueIndexList;
+    const uniqueRowIndexes = /** @type {unknown} */ (Reflect.get(plan, 'uniqueRowIndexes'));
+    const sourceRowCount = /** @type {unknown} */ (Reflect.get(plan, 'sourceRowCount'));
+    const uniqueCount = /** @type {unknown} */ (Reflect.get(plan, 'uniqueCount'));
+    if (
+        !(uniqueIndexList instanceof Uint32Array) ||
+        !(uniqueIndexList.buffer instanceof ArrayBuffer) ||
+        Reflect.get(uniqueIndexList.buffer, 'resizable') === true ||
+        !(uniqueRowIndexes instanceof Uint32Array) ||
+        !(uniqueRowIndexes.buffer instanceof ArrayBuffer) ||
+        Reflect.get(uniqueRowIndexes.buffer, 'resizable') === true ||
+        !Number.isSafeInteger(chunk.rowCount) || chunk.rowCount <= 0 ||
+        sourceRowCount !== chunk.rowCount ||
+        typeof uniqueCount !== 'number' || !Number.isSafeInteger(uniqueCount) || uniqueCount <= 0 ||
+        uniqueCount > chunk.rowCount ||
+        uniqueIndexList.length !== chunk.rowCount ||
+        uniqueRowIndexes.length !== uniqueCount
+    ) {
+        return;
+    }
+    trustedWorkerContentDedupPlans.set(plan, {
+        uniqueIndexList,
+        uniqueIndexBuffer: uniqueIndexList.buffer,
+        uniqueRowIndexes,
+        uniqueRowBuffer: uniqueRowIndexes.buffer,
+        rowCount: chunk.rowCount,
+        uniqueCount,
+    });
+}
+
+/**
+ * Checks whether `chunk` carries an unmodified canonical content-dedup plan
+ * stamped upon arrival from the parallel term-bank parser worker.
+ * @param {{rowCount?: unknown, contentUniqueIndexList?: unknown, contentDedupPlan?: unknown}} chunk
+ * @returns {boolean}
+ */
+export function isTrustedWorkerContentDedupPlan(chunk) {
+    /** @type {unknown} */
+    const rawPlan = chunk?.contentDedupPlan;
+    if (rawPlan === null || typeof rawPlan !== 'object') { return false; }
+    const plan = /** @type {object} */ (rawPlan);
+    const witness = trustedWorkerContentDedupPlans.get(plan);
+    if (typeof witness === 'undefined') { return false; }
+    const uniqueIndexList = chunk.contentUniqueIndexList;
+    const uniqueRowIndexes = /** @type {unknown} */ (Reflect.get(plan, 'uniqueRowIndexes'));
+    return (
+        chunk.rowCount === witness.rowCount &&
+        Reflect.get(plan, 'sourceRowCount') === witness.rowCount &&
+        Reflect.get(plan, 'uniqueCount') === witness.uniqueCount &&
+        uniqueIndexList === witness.uniqueIndexList &&
+        uniqueIndexList instanceof Uint32Array &&
+        uniqueIndexList.buffer === witness.uniqueIndexBuffer &&
+        uniqueRowIndexes === witness.uniqueRowIndexes &&
+        uniqueRowIndexes instanceof Uint32Array &&
+        uniqueRowIndexes.buffer === witness.uniqueRowBuffer
+    );
+}
+
 const wasmCache = new RetryablePromiseCache();
 const wasmModuleCache = new RetryablePromiseCache();
 /** @type {WebAssembly.Module|null} */
@@ -4504,7 +4577,10 @@ class ParallelTermBankPipelineRun {
             ),
             rawColumnarInitialWrite: cloneableOptions.rawColumnarInitialWrite ?? (
                 totalBytes >= RAW_COLUMNAR_INITIAL_WRITE_MIN_SOURCE_BYTES &&
-                totalBytes < FULL_SINK_LEAD_MAX_SOURCE_BYTES
+                (totalBytes < FULL_SINK_LEAD_MAX_SOURCE_BYTES || cloneableOptions.mediaHintFastScan === true)
+            ),
+            rawColumnarMaxGroupSourceBytes: cloneableOptions.rawColumnarMaxGroupSourceBytes ?? (
+                totalBytes >= FULL_SINK_LEAD_MAX_SOURCE_BYTES ? 512 * 1024 : 0
             ),
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
@@ -4963,6 +5039,9 @@ class ParallelTermBankPipelineRun {
                     }
                     if (result.chunk !== null && result.chunk.rowCount !== result.rowCount) {
                         throw new Error('Parallel term-bank parser row count changed during result transfer');
+                    }
+                    if (result.chunk !== null) {
+                        registerTrustedWorkerContentDedupPlan(result.chunk);
                     }
                     if (pipelineDepth > 1 && result.borrowsWorkerMemory) {
                         throw new Error('Pipelined term-bank parser worker returned borrowed memory');

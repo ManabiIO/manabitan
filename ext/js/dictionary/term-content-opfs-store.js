@@ -53,7 +53,8 @@ const LARGE_IMPORT_EXPECTED_BYTES_THRESHOLD = 128 * 1024 * 1024;
 const DEFAULT_QUEUED_WRITE_BUDGET_BYTES = 64 * 1024 * 1024;
 const LOW_MEMORY_QUEUED_WRITE_BUDGET_BYTES = 24 * 1024 * 1024;
 const HIGH_MEMORY_QUEUED_WRITE_BUDGET_BYTES = 512 * 1024 * 1024;
-const MAX_POST_IMPORT_CONTENT_CACHE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_POST_IMPORT_CONTENT_CACHE_BYTES = 128 * 1024 * 1024;
+const LOW_MEMORY_POST_IMPORT_CONTENT_CACHE_BYTES = 32 * 1024 * 1024;
 
 /**
  * @param {number} offset
@@ -124,6 +125,8 @@ export class TermContentOpfsStore {
         this._queuedWriteBytes = 0;
         /** @type {number} */
         this._queuedWriteBudgetBytes = this._computeQueuedWriteBudgetBytes();
+        /** @type {number} */
+        this._maxPostImportContentCacheBytes = this._computeMaxPostImportContentCacheBytes();
         /** @type {number} */
         this._inFlightWriteBytes = 0;
         /** @type {number} */
@@ -1002,7 +1005,7 @@ export class TermContentOpfsStore {
                 this._committedRoot === null &&
                 segment.index === 0 &&
                 !this._stagedPostImportOverflowed &&
-                (this._stagedPostImportBytes + size <= MAX_POST_IMPORT_CONTENT_CACHE_BYTES)
+                (this._stagedPostImportBytes + size <= this._maxPostImportContentCacheBytes)
             );
             const writeChunks = this._prepareFirstLegacyOwnedWriteChunks(chunks, size, transferOwnedSingleChunk);
             /** @type {Uint8Array[]} */
@@ -1497,7 +1500,7 @@ export class TermContentOpfsStore {
                                 this._committedRoot === null &&
                                 segment.index === 0 &&
                                 !this._stagedPostImportOverflowed &&
-                                (this._stagedPostImportBytes + size <= MAX_POST_IMPORT_CONTENT_CACHE_BYTES)
+                                (this._stagedPostImportBytes + size <= this._maxPostImportContentCacheBytes)
                             );
                             const writeChunks = this._prepareFirstLegacyOwnedWriteChunks(chunks, size);
                             const writer = reservation.writer;
@@ -1608,7 +1611,7 @@ export class TermContentOpfsStore {
                     persistedLengthAfterClose === logicalLengthAfterClose &&
                     !this._stagedPostImportOverflowed &&
                     this._stagedPostImportChunks.length > 0 &&
-                    this._stagedPostImportBytes <= MAX_POST_IMPORT_CONTENT_CACHE_BYTES
+                    this._stagedPostImportBytes <= this._maxPostImportContentCacheBytes
                 ) {
                     this._postImportReadChunks = this._stagedPostImportChunks;
                     this._postImportReadOffsets = this._stagedPostImportOffsets;
@@ -3015,7 +3018,7 @@ export class TermContentOpfsStore {
             writeStartOffset < 0 ||
             !Number.isSafeInteger(expectedSize) ||
             expectedSize <= 0 ||
-            this._stagedPostImportBytes + expectedSize > MAX_POST_IMPORT_CONTENT_CACHE_BYTES ||
+            this._stagedPostImportBytes + expectedSize > this._maxPostImportContentCacheBytes ||
             !Array.isArray(returnedChunks) ||
             returnedChunks.length === 0
         ) {
@@ -4643,6 +4646,15 @@ export class TermContentOpfsStore {
         if (memoryGiB !== null && memoryGiB <= 4) { return LOW_MEMORY_QUEUED_WRITE_BUDGET_BYTES; }
         if (memoryGiB !== null && memoryGiB >= 8) { return HIGH_MEMORY_QUEUED_WRITE_BUDGET_BYTES; }
         return DEFAULT_QUEUED_WRITE_BUDGET_BYTES;
+    }
+
+    /**
+     * @returns {number}
+     */
+    _computeMaxPostImportContentCacheBytes() {
+        const memoryGiB = this._getDeviceMemoryGiB();
+        if (memoryGiB !== null && memoryGiB <= 4) { return LOW_MEMORY_POST_IMPORT_CONTENT_CACHE_BYTES; }
+        return DEFAULT_POST_IMPORT_CONTENT_CACHE_BYTES;
     }
 
     /**

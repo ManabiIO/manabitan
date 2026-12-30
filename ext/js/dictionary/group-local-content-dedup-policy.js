@@ -205,9 +205,9 @@ export class GroupLocalContentDedupPolicy {
             }
             ({rawBytes, possibleDuplicateBytes} = bloomAccelerator.probe(hash1s, hash2s, ownedLengths));
         } else if (words !== null && wordCount >= 2) {
-            // 64-bit single-cache-line blocked Bloom filter (k=4) keeps probe
-            // memory accesses inside one adjacent pair of 32-bit words.
-            const pairMask = (wordCount - 1) & ~1;
+            // Single-word 32-bit blocked Bloom filter (k=4) keeps every probe
+            // inside one 32-bit word for better L2 residency and lower memory traffic.
+            const wordMask = wordCount - 1;
             if (compactMetadata) {
                 for (let index = 0, meta = 0; index < count; ++index, meta += 4) {
                     const hash1 = metadata[meta + 2];
@@ -219,13 +219,10 @@ export class GroupLocalContentDedupPolicy {
                     rawBytes += length;
                     const first = hash1 ^ Math.imul(length, 0x9e3779b1);
                     const second = hash2 ^ Math.imul(length, 0x85ebca6b);
-                    const wordIndex = (first >>> 5) & pairMask;
-                    const mask0 = (1 << (first & 31)) | (1 << (second & 31));
-                    if ((words[wordIndex] & mask0) === mask0) {
-                        const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
-                        if ((words[wordIndex + 1] & mask1) === mask1) {
-                            possibleDuplicateBytes += length;
-                        }
+                    const wordIndex = (first >>> 5) & wordMask;
+                    const mask = (1 << (first & 31)) | (1 << (second & 31)) | (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                    if ((words[wordIndex] & mask) === mask) {
+                        possibleDuplicateBytes += length;
                     }
                 }
             } else {
@@ -241,13 +238,10 @@ export class GroupLocalContentDedupPolicy {
                     rawBytes += length;
                     const first = hash1 ^ Math.imul(length, 0x9e3779b1);
                     const second = hash2 ^ Math.imul(length, 0x85ebca6b);
-                    const wordIndex = (first >>> 5) & pairMask;
-                    const mask0 = (1 << (first & 31)) | (1 << (second & 31));
-                    if ((words[wordIndex] & mask0) === mask0) {
-                        const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
-                        if ((words[wordIndex + 1] & mask1) === mask1) {
-                            possibleDuplicateBytes += length;
-                        }
+                    const wordIndex = (first >>> 5) & wordMask;
+                    const mask = (1 << (first & 31)) | (1 << (second & 31)) | (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                    if ((words[wordIndex] & mask) === mask) {
+                        possibleDuplicateBytes += length;
                     }
                 }
             }
@@ -328,19 +322,16 @@ export class GroupLocalContentDedupPolicy {
             ({rawBytes, possibleDuplicateBytes} = this._bloomAccelerator.probe(hash1s, hash2s, bloomLengths));
         } else if (this._words !== null && wordCount >= 2) {
             const words = this._words;
-            const pairMask = (wordCount - 1) & ~1;
+            const wordMask = wordCount - 1;
             for (let index = 0; index < count; ++index) {
                 const length = bloomLengths[index];
                 rawBytes += length;
                 const first = hash1s[index] ^ Math.imul(length, 0x9e3779b1);
                 const second = hash2s[index] ^ Math.imul(length, 0x85ebca6b);
-                const wordIndex = (first >>> 5) & pairMask;
-                const mask0 = (1 << (first & 31)) | (1 << (second & 31));
-                if ((words[wordIndex] & mask0) === mask0) {
-                    const mask1 = (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
-                    if ((words[wordIndex + 1] & mask1) === mask1) {
-                        possibleDuplicateBytes += length;
-                    }
+                const wordIndex = (first >>> 5) & wordMask;
+                const mask = (1 << (first & 31)) | (1 << (second & 31)) | (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                if ((words[wordIndex] & mask) === mask) {
+                    possibleDuplicateBytes += length;
                 }
             }
         } else if (this._words !== null) {
@@ -505,14 +496,13 @@ export class GroupLocalContentDedupPolicy {
                 }
             } else {
                 const words = this._words ?? acquireBloomWords(wordCount);
-                const pairMask = (wordCount - 1) & ~1;
+                const wordMask = wordCount - 1;
                 for (let index = 0; index < count; ++index) {
                     const length = pBloomLengths[index];
                     const first = pHash1s[index] ^ Math.imul(length, 0x9e3779b1);
                     const second = pHash2s[index] ^ Math.imul(length, 0x85ebca6b);
-                    const wordIndex = (first >>> 5) & pairMask;
-                    words[wordIndex] |= (1 << (first & 31)) | (1 << (second & 31));
-                    words[wordIndex + 1] |= (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
+                    const wordIndex = (first >>> 5) & wordMask;
+                    words[wordIndex] |= (1 << (first & 31)) | (1 << (second & 31)) | (1 << ((second >>> 5) & 31)) | (1 << ((second >>> 10) & 31));
                 }
                 this._words = words;
             }

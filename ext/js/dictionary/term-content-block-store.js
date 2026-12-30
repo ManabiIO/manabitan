@@ -997,61 +997,6 @@ function extractColumnarContentBlockEntries(block, entryIndexes) {
     return out;
 }
 
-const COLUMNAR_WARMUP_BLOCK = new Uint8Array([
-    0x4d,
-    0x42,
-    0x43,
-    0x35, // magic MBC5
-    0x01,
-    0x00,
-    0x00,
-    0x00, // entryCount = 1
-    0x01,
-    0x00,
-    0x00,
-    0x00, // metaCount = 1
-    0x09,
-    0x00,
-    0x00,
-    0x00, // metaTableBytes = 9
-    0x01,
-    0x00,
-    0x00,
-    0x00, // metaIdsBytes = 1
-    0x00,
-    0x00,
-    0x00,
-    0x00, // checkpointStride = 0, flags = 0
-    0x22,
-    0x22,
-    0x00,
-    0x22,
-    0x22,
-    0x00,
-    0x22,
-    0x22,
-    0x00, // ""\0""\0""\0
-    0x00, // metaId = 0
-    0x5b,
-    0x22,
-    0x61,
-    0x22,
-    0x5d,
-    0x00, // ["a"]\0
-]);
-let columnarBlockDecodeWarmedUp = false;
-
-/**
- * Idempotently warms the MBC5 columnar block parser and single-entry extractor
- * outside timed lookup paths.
- * @returns {Uint8Array|null}
- */
-export function prewarmColumnarContentBlockDecode() {
-    const entry = extractColumnarContentBlockEntry(COLUMNAR_WARMUP_BLOCK, 0);
-    if (entry !== null) { columnarBlockDecodeWarmedUp = true; }
-    return columnarBlockDecodeWarmedUp ? entry : null;
-}
-
 /**
  * Losslessly unpacks decoded `MBC5` (`raw-block-v5`) blocks back into
  * contiguous canonical `MBR6` (`raw-v6`) entries for fallback materialization.
@@ -3763,7 +3708,7 @@ await readContext.resolveFrame(identity) :
         if (!force && !allowSmallInput && !columnarBlocks && uncompressedBytes < this._minInputBytes) {
             return null;
         }
-        const inlinePlan = planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, uniqueLengths);
+        const inlinePlan = planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, uniqueLengths, columnarBlocks);
         if (columnarBlocks && (inlinePlan === null || this._contentStore.getLogicalLength() >= 120 * 1024 * 1024 * 1024)) {
             return null;
         }
@@ -3872,6 +3817,7 @@ await readContext.resolveFrame(identity) :
                 blockUncompressedLengths,
                 uniqueLengths,
                 inlineHeaderBaseSlot,
+                columnarBlocks,
                 columnarBlocks,
             ) :
             (packedPlan !== null ?
@@ -4822,9 +4768,10 @@ function createTermContentReferenceOffsets(entryCount, slabOffsets, entriesPerSl
  * @param {Uint32Array} blockStartIndexes
  * @param {Uint32Array} blockUncompressedLengths
  * @param {Uint32Array} sourceLengths
+ * @param {boolean} [columnarBlocks]
  * @returns {{blockCount: number, maxDerivedBytes: number}|null}
  */
-function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sourceLengths) {
+function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sourceLengths, columnarBlocks = false) {
     const blockCount = blockUncompressedLengths.length;
     if (
         blockCount === 0 ||
@@ -4840,7 +4787,7 @@ function planInlineBlockHeaders(blockStartIndexes, blockUncompressedLengths, sou
         if (!Number.isInteger(start) || !Number.isInteger(end) || end <= start || end > sourceLengths.length || blockLen <= 0) {
             return null;
         }
-        if (blockLen > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET + 1) {
+        if (!columnarBlocks && blockLen > RAW_TERM_CONTENT_PACKED_BLOCK_MAX_ENTRY_OFFSET + 1) {
             let offset = 0;
             for (let i = start; i < end; ++i) {
                 const len = sourceLengths[i];
@@ -4900,6 +4847,7 @@ function createTermContentInlineBlockHeaderSlab(
  * @param {Uint32Array} sourceLengths
  * @param {number} headerBaseSlot
  * @param {boolean} [columnarBlocks]
+ * @param {boolean} [prevalidatedColumnar]
  * @returns {Float64Array}
  * @throws {RangeError} If the header slot or any entry offset is invalid.
  */
@@ -4910,6 +4858,7 @@ function createTermContentInlineBlockOffsets(
     sourceLengths,
     headerBaseSlot,
     columnarBlocks = false,
+    prevalidatedColumnar = false,
 ) {
     const blockCount = blockUncompressedLengths.length;
     if (
@@ -4920,6 +4869,17 @@ function createTermContentInlineBlockOffsets(
         throw new RangeError(`Invalid term content inline block header slot: ${headerBaseSlot}`);
     }
     const contentOffsets = new Float64Array(entryCount);
+    if (columnarBlocks && prevalidatedColumnar) {
+        for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
+            const blockStart = blockStartIndexes[blockIndex];
+            const blockEnd = blockStartIndexes[blockIndex + 1];
+            const blockBase = (headerBaseSlot + blockIndex) * RAW_TERM_CONTENT_INLINE_BLOCK_ENTRY_OFFSET_STRIDE;
+            for (let i = blockStart, local = 0; i < blockEnd; ++i, ++local) {
+                contentOffsets[i] = blockBase + local;
+            }
+        }
+        return contentOffsets;
+    }
     for (let blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
         const blockStart = blockStartIndexes[blockIndex];
         const blockEnd = blockStartIndexes[blockIndex + 1];

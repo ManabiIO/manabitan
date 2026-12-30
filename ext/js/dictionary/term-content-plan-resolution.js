@@ -22,9 +22,10 @@
  * Allocate the complete triple before publishing any field so an allocation
  * failure leaves the plan retryable, including its epoch and resolution cursor.
  * @param {import('./dictionary-database.js').ArtifactTermContentDedupPlan} plan
+ * @param {{omitOffsets?: boolean}} [options]
  * @throws {RangeError} If a deferred plan is not in its initial state.
  */
-export function initializeTermContentPlanResolution(plan) {
+export function initializeTermContentPlanResolution(plan, options = void 0) {
     if (plan.resolutionDeferred !== true) { return }
     const {uniqueCount, sourceRowCount} = plan
     if (
@@ -39,7 +40,7 @@ export function initializeTermContentPlanResolution(plan) {
         throw new RangeError('Deferred term content resolution metadata is invalid')
     }
     const flags = new Uint8Array(uniqueCount)
-    const offsets = new Float64Array(uniqueCount)
+    const offsets = options?.omitOffsets === true ? plan.resolvedOffsets : new Float64Array(uniqueCount)
     const lengths = new Uint32Array(uniqueCount)
     plan.resolvedFlags = flags
     plan.resolvedOffsets = offsets

@@ -3,8 +3,11 @@
 
 import {readFile} from 'node:fs/promises'
 import {describe, expect, test, vi} from 'vitest'
-import {prewarmColumnarContentBlockDecode} from '../ext/js/dictionary/term-content-block-store.js'
-import {TermRecordOpfsStore} from '../ext/js/dictionary/term-record-opfs-store.js'
+import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js'
+import {GroupLocalContentDedupPolicy} from '../ext/js/dictionary/group-local-content-dedup-policy.js'
+import {isTrustedWorkerContentDedupPlan} from '../ext/js/dictionary/term-bank-wasm-parser.js'
+import {TermContentOpfsStore} from '../ext/js/dictionary/term-content-opfs-store.js'
+import {initializeTermContentPlanResolution} from '../ext/js/dictionary/term-content-plan-resolution.js'
 
 const encoder = new TextEncoder()
 
@@ -275,15 +278,146 @@ describe('Wave 8 WASM and pipeline invariants', () => {
         }
     })
 
-    test('prewarmColumnarContentBlockDecode and prewarmLookupDecoder are idempotent', () => {
-        const first = prewarmColumnarContentBlockDecode()
-        const second = prewarmColumnarContentBlockDecode()
-        expect(first).not.toBeNull()
-        expect(new TextDecoder().decode(/** @type {Uint8Array} */ (first))).toBe('MBR6""\0""\0""\0["a"]')
-        expect(second).toStrictEqual(first)
+    test('initializeTermContentPlanResolution omitOffsets skips offset allocation and stays rollback-safe', () => {
+        const plan = {
+            uniqueCount: 3,
+            sourceRowCount: 4,
+            uniqueRowIndexes: new Uint32Array([0, 1, 3]),
+            resolutionDeferred: true,
+            resolvedFlags: new Uint8Array(0),
+            resolvedOffsets: new Float64Array(0),
+            resolvedLengths: new Uint32Array(0),
+            resolvedDictNames: null,
+            resolvedUniformDictName: void 0,
+            pendingEpochs: null,
+            pendingIndexes: null,
+            nextEpoch: 1,
+            nextUnresolvedUniqueIndex: 0,
+            persistedLookupRequired: null,
+        }
+        initializeTermContentPlanResolution(plan, {omitOffsets: true})
+        expect(plan.resolutionDeferred).toBe(false)
+        expect(plan.resolvedFlags.length).toBe(3)
+        expect(plan.resolvedLengths.length).toBe(3)
+        expect(plan.resolvedOffsets.length).toBe(0)
 
-        const store = new TermRecordOpfsStore()
-        expect(() => store.prewarmLookupDecoder()).not.toThrow()
-        expect(() => store.prewarmLookupDecoder()).not.toThrow()
+        const db = new DictionaryDatabase()
+        const rollback = Reflect.get(db, '_rollbackArtifactTermContentDedupPlan').bind(db)
+        expect(() => rollback({
+            plan,
+            start: 0,
+            indexes: new Uint32Array(0),
+            count: 3,
+            previousResolvedDictNames: null,
+            previousResolvedUniformDictName: void 0,
+        })).not.toThrow()
+
+        const publish = Reflect.get(db, '_publishResolvedArtifactTermContentPlan').bind(db)
+        publish(plan, 0, [], new Float64Array([10, 20, 30]), new Uint32Array([1, 1, 1]), 'raw-block-v5')
+        expect(plan.resolvedOffsets.length).toBe(3)
+        expect([...plan.resolvedOffsets]).toEqual([10, 20, 30])
+        expect([...plan.resolvedFlags]).toEqual([1, 1, 1])
+    })
+
+    test('isTrustedWorkerContentDedupPlan rejects unregistered or tampered chunks', () => {
+        const uniqueIndexList = new Uint32Array([0, 0, 1])
+        const uniqueRowIndexes = new Uint32Array([0, 2])
+        const forgedChunk = {
+            rowCount: 3,
+            contentUniqueIndexList: uniqueIndexList,
+            contentDedupPlan: {
+                sourceRowCount: 3,
+                uniqueCount: 2,
+                uniqueRowIndexes,
+            },
+        }
+        expect(isTrustedWorkerContentDedupPlan(forgedChunk)).toBe(false)
+        expect(isTrustedWorkerContentDedupPlan({})).toBe(false)
+    })
+
+    test('GroupLocalContentDedupPolicy single-word 32-bit Bloom has no false negatives and enforces limits', () => {
+        const policy = new GroupLocalContentDedupPolicy({bloomBits: 1 << 22, duplicateMaxBytes: 500000, duplicateRatioDenominator: 3})
+        const count = 2048
+        const h1 = new Uint32Array(count)
+        const h2 = new Uint32Array(count)
+        const lens = new Uint32Array(count)
+        for (let i = 0; i < count; ++i) {
+            h1[i] = Math.imul(i + 1, 0x9e3779b1) >>> 0
+            h2[i] = Math.imul(i + 7, 0x85ebca6b) >>> 0
+            lens[i] = 1
+        }
+        const token = policy.preparePrepacked(h1, h2, lens, lens)
+        expect(token).not.toBeNull()
+        policy.commit(/** @type {object} */ (token), Float64Array.from(lens, (_v, i) => i), lens, 'raw-block-v5')
+
+        const extra = 8192
+        const ph1 = new Uint32Array(count + extra)
+        const ph2 = new Uint32Array(count + extra)
+        const plens = new Uint32Array(count + extra)
+        ph1.set(h1)
+        ph2.set(h2)
+        plens.set(lens)
+        for (let i = 0; i < extra; ++i) {
+            ph1[count + i] = Math.imul(count + i + 10001, 0x9e3779b1) >>> 0
+            ph2[count + i] = Math.imul(count + i + 20003, 0x85ebca6b) >>> 0
+            plens[count + i] = 1
+        }
+        const probeToken = policy.preparePrepacked(ph1, ph2, plens, plens)
+        expect(probeToken).not.toBeNull()
+        expect(policy.getPreparedMetrics(/** @type {object} */ (probeToken)).possibleDuplicateBytes).toBeGreaterThanOrEqual(count)
+        policy.discardPrepared(/** @type {object} */ (probeToken))
+
+        // Re-probing 100% duplicates exceeds the 25% ratio bound and must be rejected.
+        expect(policy.preparePrepacked(h1, h2, lens, lens)).toBeNull()
+    })
+
+    test('_publishArtifactTermContentMetadata validates distinct lengths and accepts validated identical lengths', () => {
+        const db = new DictionaryDatabase()
+        const publishMeta = Reflect.get(db, '_publishArtifactTermContentMetadata').bind(db)
+        const lengths = new Uint32Array([1, 1, 1])
+        const offsets = new Float64Array([10, 20, 30])
+        const baseState = {
+            count: 3,
+            contentOffsets: new Float64Array(0),
+            contentLengths: new Uint32Array(0),
+            resolvedContentDictNames: 'raw-block-v5',
+            pendingRowToUniqueIndex: null,
+            pendingContentBytes: [],
+            pendingContentHash1s: [],
+            pendingContentHash2s: [],
+            pendingOffsets: offsets,
+            pendingLengths: lengths,
+            pendingResolvedDictNames: 'raw-block-v5',
+            pendingContentSpans: {buffer: new Uint8Array(0), offsets: new Uint32Array(0), lengths},
+            contentDedupPlan: {uniqueCount: 3, resolvedFlags: new Uint8Array([1, 1, 1]), resolvedOffsets: offsets, resolvedLengths: lengths, resolvedDictNames: null, resolvedUniformDictName: 'raw-block-v5', pendingEpochs: null, pendingIndexes: null, nextEpoch: 1},
+            contentUniqueIndexList: new Uint32Array([0, 1, 2]),
+            metadataValidated: true,
+            useResolvedContentReferences: true,
+            publishGlobalMetadata: false,
+        }
+        expect(publishMeta(baseState)).toBe('raw-block-v5')
+        expect(() => publishMeta({
+            ...baseState,
+            pendingContentSpans: {buffer: new Uint8Array(0), offsets: new Uint32Array(0), lengths: new Uint32Array([1, 2, 1])},
+        })).toThrow('Invalid staged term content metadata length')
+    })
+
+    test('TermContentOpfsStore post-import content cache limit respects deviceMemory', () => {
+        const origDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, 'deviceMemory')
+        try {
+            Object.defineProperty(globalThis.navigator, 'deviceMemory', {value: 4, configurable: true})
+            const lowStore = new TermContentOpfsStore()
+            expect(Reflect.get(lowStore, '_maxPostImportContentCacheBytes')).toBe(32 * 1024 * 1024)
+
+            Object.defineProperty(globalThis.navigator, 'deviceMemory', {value: 8, configurable: true})
+            const highStore = new TermContentOpfsStore()
+            expect(Reflect.get(highStore, '_maxPostImportContentCacheBytes')).toBe(128 * 1024 * 1024)
+        } finally {
+            if (typeof origDescriptor !== 'undefined') {
+                Object.defineProperty(globalThis.navigator, 'deviceMemory', origDescriptor)
+            } else {
+                Reflect.deleteProperty(globalThis.navigator, 'deviceMemory')
+            }
+        }
     })
 })
