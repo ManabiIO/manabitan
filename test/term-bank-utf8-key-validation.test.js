@@ -118,6 +118,23 @@ const malformed = [
     ...Array.from({length: 11}, (_, i) => /** @type {[string, number[]]} */ ([`invalid lead ${String(0xf5 + i)}`, [0xf5 + i, 0x80, 0x80, 0x80]])),
 ]
 
+test.each([0, 1])('rechecks malformed UTF-8 in adjacent variant field %i', async (field) => {
+    const rows = Array.from({length: 8}, (_, i) => ['語'.repeat(i + 5), 'ご'.repeat(i + 5), '名', '', 2, ['長'.repeat(60)], 0, ''])
+    const valid = encoder.encode(JSON.stringify(rows))
+    const body = encoder.encode(JSON.stringify(rows.slice(0, -1))).length + 2
+    const start = body + (field === 0 ? 0 : 12 * 3 + 3)
+    for (const offset of [0, 1, 2, 14, 15, 16, 17, 29, 30, 31, 32, 35]) {
+        const bytes = new Uint8Array(valid)
+        expect(bytes[start + offset]).toBeGreaterThanOrEqual(0x80)
+        bytes[start + offset] = 0xff
+        const sources = [bytes, encoder.encode('[]')]
+        const oracle = await snapshot(sources, 'javascript')
+        const actual = await snapshot(sources, 'fused')
+        expect(actual.result).toStrictEqual(oracle.result)
+        expect(actual.profile?.fusedParseFallbacks).toBe(1)
+    }
+})
+
 describe.each(/** @type {const} */ (['native', 'fused']))('native key UTF-8 validation (%s)', (mode) => {
     test.each([0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff])('accepts Unicode boundary U+%i', async (codePoint) => {
         const key = String.fromCodePoint(codePoint)

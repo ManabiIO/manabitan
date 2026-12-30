@@ -90,6 +90,37 @@ describe.each([false, true])('strict format-3 row grammar, columns=%s', (columns
         }
     })
 
+    test.each(['', ' '])('resumes the grammar after adjacent variants with spacing %j', async (space) => {
+        const glossary = [{type: 'structured-content', content: [{tag: 'img', path: 'image.webp'}, '語'.repeat(90)]}]
+        const tail = ['名', '', -3, glossary, null, 'tag']
+        const variants = Array.from({length: 18}, (_, i) => ['語'.repeat(i + 1), 'ご'.repeat(i + 1), ...tail])
+        const rows = [
+            ...variants,
+            ['同', '同', ...tail],
+            ['空', '', ...tail],
+            ['引用"符', 'よみ', ...tail],
+            ['𠮷', 'よし', ...tail],
+            ['別', 'べつ', '名', '', 8, glossary, 111, 'end'],
+            ...variants,
+            ['末', 'すえ', '名', '', -3, glossary, null, 'tAg'],
+        ]
+        const source = `[${rows.map((row) => `[${row.map((field) => JSON.stringify(field)).join(`,${space}`)}]`).join(`,${space}`)}]`
+        const actual = await parse(source, true, columns)
+        expect(actual.rows).toStrictEqual((await parse(source, false, columns)).rows)
+        if (columns) {
+            expect(actual.profile?.fusedParseFallbacks).toBe(0)
+            expect(actual.profile?.validatedGlossaryReuseCount).toBeGreaterThanOrEqual(34)
+        }
+        for (const broken of [
+            source.replace('"末"', '"末",'),
+            source.replace('"すえ"', '"すえ'),
+            source.replace('"tAg"', '"tAg",'),
+            source.slice(0, -2),
+        ]) {
+            await expect(parse(broken, true, columns)).rejects.toThrow()
+        }
+    })
+
     test('preserves compact list bytes, media hints and changed list structures', async () => {
         const item = (/** @type {string} */ text) => ({content: text, tag: 'li'})
         const leafSets = [

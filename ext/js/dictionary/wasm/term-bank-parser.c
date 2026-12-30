@@ -6114,6 +6114,80 @@ static inline __attribute__((always_inline)) int equal_variant_tail(
     return content_bytes_equal_between(a, 0u, b, 0u, size);
 }
 
+// Reuse only the exact bytes from definition tags through the closing
+// bracket. The previous row may be in an earlier bank. Rebase every span.
+static inline __attribute__((always_inline)) uint32_t reuse_format3_tail(
+    const uint8_t* src, uint32_t len, uint32_t i, const TermRowMeta* prev, TermRowMeta* meta
+) {
+    const uint32_t start = prev->definition_tags_start;
+    const uint32_t close = prev->term_tags_start + prev->term_tags_length;
+    const uint32_t size = close - start + 1u;
+    if (src[close] == ']' && size <= len - i &&
+        equal_variant_tail(src + i, src + start, size)) {
+        const uint32_t delta = i - start;
+        meta->definition_tags_start = i;
+        meta->definition_tags_length = prev->definition_tags_length;
+        meta->rules_start = prev->rules_start + delta;
+        meta->rules_length = prev->rules_length;
+        meta->score_start = prev->score_start + delta;
+        meta->glossary_start = prev->glossary_start + delta;
+        meta->glossary_length = prev->glossary_length;
+        meta->sequence_start = prev->sequence_start == 0xffffffffu ? 0xffffffffu : prev->sequence_start + delta;
+        meta->term_tags_start = prev->term_tags_start + delta;
+        meta->term_tags_length = prev->term_tags_length;
+        meta->glossary_may_contain_media = prev->glossary_may_contain_media;
+        meta->glossary_requires_normalization = prev->glossary_requires_normalization;
+        meta->glossary_requires_text_normalization = prev->glossary_requires_text_normalization;
+        return i + size;
+    }
+    return 0u;
+}
+
+#if defined(__wasm_simd128__) && RECENT_CONTENT_DEDUP_WINDOW > 0
+// Five complete UTF-8 triples per vector. E1..EC followed by two 80..BF
+// bytes is always a scalar, never a JSON escape or delimiter. Any other
+// encoding or a partial triple goes back to the ordinary string parser.
+static inline __attribute__((always_inline)) uint32_t variant_key_end(
+    const uint8_t* src, uint32_t len, uint32_t start
+) {
+    if (start >= len || src[start] != '"') { return 0u; }
+    const v128_t base = wasm_u8x16_make(
+        0xe1, 128, 128, 0xe1, 128, 128, 0xe1, 128, 128, 0xe1, 128, 128, 0xe1, 128, 128, 0);
+    const v128_t limit = wasm_u8x16_make(
+        11, 63, 63, 11, 63, 63, 11, 63, 63, 11, 63, 63, 11, 63, 63, 0);
+    for (uint32_t i = start + 1u; len - i >= 16u; i += 15u) {
+        const v128_t delta = wasm_i8x16_sub(wasm_v128_load(src + i), base);
+        const uint32_t mask = wasm_i8x16_bitmask(wasm_u8x16_gt(delta, limit)) & 0x7fffu;
+        if (mask == 0u) { continue; }
+        const uint32_t n = (uint32_t)__builtin_ctz(mask);
+        return n % 3u == 0u && src[i + n] == '"' ? i + n + 1u : 0u;
+    }
+    return 0u;
+}
+
+static inline __attribute__((always_inline)) uint32_t parse_adjacent_variant(
+    const uint8_t* src, uint32_t len, uint32_t start, TermRowMeta* meta
+) {
+    if (start >= len || src[start] != '[') { return 0u; }
+    const uint32_t expression = start + 1u;
+    const uint32_t expression_end = variant_key_end(src, len, expression);
+    if (!expression_end || expression_end >= len || src[expression_end] != ',') { return 0u; }
+    uint32_t reading = expression_end + 1u;
+    if (reading < len && src[reading] == ' ') { ++reading; }
+    const uint32_t reading_end = variant_key_end(src, len, reading);
+    if (!reading_end || reading_end >= len || src[reading_end] != ',') { return 0u; }
+    uint32_t tail = reading_end + 1u;
+    if (tail < len && src[tail] == ' ') { ++tail; }
+    const uint32_t next = reuse_format3_tail(src, len, tail, meta - 1, meta);
+    if (next == 0u) { return 0u; }
+    meta->expression_start = expression;
+    meta->expression_length = expression_end - expression;
+    meta->reading_start = reading;
+    meta->reading_length = reading_end - reading;
+    return next;
+}
+#endif
+
 static int parse_format3_row(
     const uint8_t* src,
     uint32_t len,
@@ -6173,27 +6247,10 @@ static int parse_format3_row(
         // an exact match through the closing bracket of a validated row,
         // bounded by this bank even if the previous row was in another bank.
         if (glossary_witness != 0 && prev->glossary_length >= VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES) {
-            const uint32_t start = prev->definition_tags_start;
-            const uint32_t close = prev->term_tags_start + prev->term_tags_length;
-            const uint32_t size = close - start + 1u;
-            if (src[close] == ']' && size <= len - i &&
-                equal_variant_tail(src + i, src + start, size)) {
-                const uint32_t delta = i - start;
-                meta->definition_tags_start = i;
-                meta->definition_tags_length = prev->definition_tags_length;
-                meta->rules_start = prev->rules_start + delta;
-                meta->rules_length = prev->rules_length;
-                meta->score_start = prev->score_start + delta;
-                meta->glossary_start = prev->glossary_start + delta;
-                meta->glossary_length = prev->glossary_length;
-                meta->sequence_start = prev->sequence_start == 0xffffffffu ? 0xffffffffu : prev->sequence_start + delta;
-                meta->term_tags_start = prev->term_tags_start + delta;
-                meta->term_tags_length = prev->term_tags_length;
-                meta->glossary_may_contain_media = prev->glossary_may_contain_media;
-                meta->glossary_requires_normalization = prev->glossary_requires_normalization;
-                meta->glossary_requires_text_normalization = prev->glossary_requires_text_normalization;
+            const uint32_t next = reuse_format3_tail(src, len, i, prev, meta);
+            if (next != 0u) {
                 *glossary_witness = prior_count - 1u;
-                *out_next = i + size;
+                *out_next = next;
                 return FORMAT3_REUSED_TAIL;
             }
         }
@@ -12447,6 +12504,154 @@ int32_t encode_term_content_token_binary_dedup(
     return (int32_t)cursor;
 }
 
+// Both paths share one interner. A variant already has validated literal
+// keys and a tagged table, so the compiler can drop decoding and the extra
+// previous-row comparison for these mostly distinct spelling pairs.
+static inline __attribute__((always_inline)) int32_t intern_fused_keys(
+    const uint8_t* src, const TermRowMeta* rows, uint32_t row_count, uint32_t metas_capacity,
+    uint32_t key_escape_mask, uint32_t experiment_mask, uint32_t* experiment_stats,
+    uint8_t* strings, uint32_t strings_capacity, uint16_t* string_lengths, uint32_t* string_offsets,
+    uint32_t* string_hashes, uint32_t* string_hash_table, uint32_t string_hash_table_size,
+    uint32_t* expression_indexes, uint32_t* reading_indexes, uint8_t* reading_equals,
+    uint32_t* cursor_ptr, uint32_t* count_ptr, uint32_t row_count_ptr, int variant
+) {
+    const uint32_t string_table_mask = string_hash_table_size - 1u;
+    const TermRowMeta* parsed_row = &rows[row_count];
+    uint32_t strings_cursor = *cursor_ptr;
+    uint32_t string_unique_count = *count_ptr;
+    const uint32_t token_starts[2] = {
+        parsed_row->expression_start,
+        parsed_row->reading_start,
+    };
+    const uint32_t token_lengths[2] = {
+        parsed_row->expression_length,
+        parsed_row->reading_length,
+    };
+    uint32_t string_indexes[2] = {0u, 0u};
+    int reading_equals_expression = (
+        token_lengths[1] == 2u &&
+        src[token_starts[1]] == '"' &&
+        src[token_starts[1] + 1u] == '"'
+    );
+    if (
+        !reading_equals_expression &&
+        token_lengths[0] == token_lengths[1] &&
+        short_bytes_equal(src + token_starts[0], src + token_starts[1], token_lengths[0])
+    ) {
+        reading_equals_expression = 1;
+    }
+    const int use_tagged_string_table = variant || metas_capacity <= 0x7ffffu;
+    for (uint32_t field = 0u; field < 2u; ++field) {
+        if (field == 1u && reading_equals_expression) {
+            string_indexes[1] = string_indexes[0];
+            continue;
+        }
+        const uint32_t token_start = token_starts[field];
+        const uint32_t token_length = token_lengths[field];
+        // Cap the extra equality scan at 32 raw token-body bytes.
+        if (!variant && row_count > 0u && token_length >= 2u && token_length <= 34u) {
+            const TermRowMeta* previous_row = &rows[row_count - 1u];
+            const uint32_t previous_start = field == 0u ?
+                previous_row->expression_start : previous_row->reading_start;
+            const uint32_t previous_length = field == 0u ?
+                previous_row->expression_length : previous_row->reading_length;
+            // Reuse only a validated adjacent raw key, keeping reading equality independent.
+            if (token_length == previous_length && short_bytes_equal(
+                    src + token_start + 1u, src + previous_start + 1u, token_length - 2u)) {
+                string_indexes[field] = field == 0u ?
+                    expression_indexes[row_count - 1u] : reading_indexes[row_count - 1u];
+                continue;
+            }
+        }
+        if (token_length < 2u) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
+        const uint8_t* value_source = src;
+        uint32_t value_start = token_start + 1u;
+        uint32_t value_length = token_length - 2u;
+        if ((key_escape_mask & (1u << field)) != 0u) {
+            if ((experiment_mask & EXPERIMENT_NATIVE_ESCAPED_KEYS) == 0u) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
+            const int32_t decoded_length = decode_escaped_key(
+                src + token_start, token_length, strings + strings_cursor, strings_capacity - strings_cursor
+            );
+            if (decoded_length < 0) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
+            value_source = strings;
+            value_start = strings_cursor;
+            value_length = (uint32_t)decoded_length;
+            if (experiment_stats != 0) { ++experiment_stats[0]; }
+        }
+        if (value_length > MAX_INTERNED_KEY_BYTES) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
+        const uint32_t string_hash = hash_short_xxh32_inline(value_source + value_start, value_length, FNV1A_OFFSET);
+        uint32_t string_slot = mix_string_hash(string_hash, value_length) & string_table_mask;
+        uint32_t matched_index = 0xffffffffu;
+        const uint32_t slot_tag = use_tagged_string_table ? (string_hash & 0xfff00000u) : 0u;
+        for (uint32_t probes = 0u; probes < string_hash_table_size; ++probes) {
+            const uint32_t stored = string_hash_table[string_slot];
+            if (stored == 0u) { break; }
+            if (use_tagged_string_table && (stored & 0xfff00000u) != slot_tag) {
+                string_slot = (string_slot + 1u) & string_table_mask;
+                continue;
+            }
+            const uint32_t candidate = (use_tagged_string_table ? (stored & 0x000fffffu) : stored) - 1u;
+            if (candidate >= string_unique_count) { return -3; }
+            if (
+                string_hashes[candidate] == string_hash &&
+                string_lengths[candidate] == value_length &&
+                short_bytes_equal(
+                    strings + string_offsets[candidate],
+                    value_source + value_start,
+                    value_length
+                )
+            ) {
+                matched_index = candidate;
+                break;
+            }
+            string_slot = (string_slot + 1u) & string_table_mask;
+        }
+        if (matched_index != 0xffffffffu) {
+            string_indexes[field] = matched_index;
+            continue;
+        }
+        if (
+            string_unique_count >= metas_capacity * 2u ||
+            string_hash_table[string_slot] != 0u ||
+            strings_cursor + value_length > strings_capacity
+        ) {
+            *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
+        }
+        if (value_source != strings) {
+            // Fast-path proven UTF-8 literals directly; otherwise validate UTF-8
+            // in the same pass that copies into the arena (with inline CJK 3-byte fast path).
+            if ((key_escape_mask & (4u << field)) == 0u) {
+                copy_term_span(strings + strings_cursor, value_source + value_start, value_length);
+            } else {
+                const uint8_t* const vsrc = value_source + value_start;
+                uint8_t* const vdst = strings + strings_cursor;
+                if (value_length >= 3u && vsrc[0] >= 0xe1u && vsrc[0] <= 0xefu && vsrc[0] != 0xedu) {
+                    const int consumed = copy_valid_utf8_cjk_fast(vdst, vsrc, value_length);
+                    if (consumed < 0) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
+                    if ((uint32_t)consumed != value_length && !copy_valid_utf8(vdst + consumed, vsrc + consumed, value_length - (uint32_t)consumed)) {
+                        *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
+                    }
+                } else if (!copy_valid_utf8(vdst, vsrc, value_length)) {
+                    *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
+                }
+            }
+        }
+        string_lengths[string_unique_count] = (uint16_t)value_length;
+        string_offsets[string_unique_count] = strings_cursor;
+        string_hashes[string_unique_count] = string_hash;
+        string_hash_table[string_slot] = slot_tag | (string_unique_count + 1u);
+        string_indexes[field] = string_unique_count;
+        strings_cursor += value_length;
+        ++string_unique_count;
+    }
+    expression_indexes[row_count] = string_indexes[0];
+    reading_indexes[row_count] = string_indexes[1];
+    reading_equals[row_count] = reading_equals_expression ? 1u : 0u;
+    *cursor_ptr = strings_cursor;
+    *count_ptr = string_unique_count;
+    return 0;
+}
+
 __attribute__((visibility("default")))
 int32_t parse_and_encode_term_bank_token_binary_dedup(
     uint32_t json_ptr,
@@ -12548,6 +12753,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     uint32_t recent_content_hits = 0u;
     // Without hint detection, absence has not been established.
     uint32_t media_hint_present = media_hints == 0u ? 1u : 0u;
+    const int use_tagged_string_table = metas_capacity <= 0x7ffffu;
     const int validated_glossary_reuse_enabled = (experiment_mask & EXPERIMENT_VALIDATED_GLOSSARY_REUSE) != 0u;
     uint32_t glossary_reuse_probe_budget = 0u;
     uint32_t recent_content_match_streak = 0u;
@@ -12558,7 +12764,6 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
 #endif
     const uint32_t table_mask = hash_table_size - 1u;
     const uint32_t raw_content_table_mask = raw_content_hash_table_size > 0u ? raw_content_hash_table_size - 1u : 0u;
-    const uint32_t string_table_mask = string_hash_table_size - 1u;
     last_parse_capacity = metas_capacity;
     last_content_capacity = out_capacity;
 
@@ -12633,134 +12838,12 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
 
         const TermRowMeta* parsed_row = &rows[row_count];
         media_hint_present |= parsed_row->glossary_may_contain_media;
-        const uint32_t token_starts[2] = {
-            parsed_row->expression_start,
-            parsed_row->reading_start,
-        };
-        const uint32_t token_lengths[2] = {
-            parsed_row->expression_length,
-            parsed_row->reading_length,
-        };
-        uint32_t string_indexes[2] = {0u, 0u};
-        int reading_equals_expression = (
-            token_lengths[1] == 2u &&
-            src[token_starts[1]] == '"' &&
-            src[token_starts[1] + 1u] == '"'
-        );
-        if (
-            !reading_equals_expression &&
-            token_lengths[0] == token_lengths[1] &&
-            short_bytes_equal(src + token_starts[0], src + token_starts[1], token_lengths[0])
-        ) {
-            reading_equals_expression = 1;
-        }
-        const int use_tagged_string_table = metas_capacity <= 0x7ffffu;
-        for (uint32_t field = 0u; field < 2u; ++field) {
-            if (field == 1u && reading_equals_expression) {
-                string_indexes[1] = string_indexes[0];
-                continue;
-            }
-            const uint32_t token_start = token_starts[field];
-            const uint32_t token_length = token_lengths[field];
-            // Cap the extra equality scan at 32 raw token-body bytes.
-            if (row_count > 0u && token_length >= 2u && token_length <= 34u) {
-                const TermRowMeta* previous_row = &rows[row_count - 1u];
-                const uint32_t previous_start = field == 0u ?
-                    previous_row->expression_start : previous_row->reading_start;
-                const uint32_t previous_length = field == 0u ?
-                    previous_row->expression_length : previous_row->reading_length;
-                // Reuse only a validated adjacent raw key, keeping reading equality independent.
-                if (token_length == previous_length && short_bytes_equal(
-                        src + token_start + 1u, src + previous_start + 1u, token_length - 2u)) {
-                    string_indexes[field] = field == 0u ?
-                        expression_indexes[row_count - 1u] : reading_indexes[row_count - 1u];
-                    continue;
-                }
-            }
-            if (token_length < 2u) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
-            const uint8_t* value_source = src;
-            uint32_t value_start = token_start + 1u;
-            uint32_t value_length = token_length - 2u;
-            if ((key_escape_mask & (1u << field)) != 0u) {
-                if ((experiment_mask & EXPERIMENT_NATIVE_ESCAPED_KEYS) == 0u) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
-                const int32_t decoded_length = decode_escaped_key(
-                    src + token_start, token_length, strings + strings_cursor, strings_capacity - strings_cursor
-                );
-                if (decoded_length < 0) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
-                value_source = strings;
-                value_start = strings_cursor;
-                value_length = (uint32_t)decoded_length;
-                if (experiment_stats != 0) { ++experiment_stats[0]; }
-            }
-            if (value_length > MAX_INTERNED_KEY_BYTES) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
-            const uint32_t string_hash = hash_short_xxh32_inline(value_source + value_start, value_length, FNV1A_OFFSET);
-            uint32_t string_slot = mix_string_hash(string_hash, value_length) & string_table_mask;
-            uint32_t matched_index = 0xffffffffu;
-            const uint32_t slot_tag = use_tagged_string_table ? (string_hash & 0xfff00000u) : 0u;
-            for (uint32_t probes = 0u; probes < string_hash_table_size; ++probes) {
-                const uint32_t stored = string_hash_table[string_slot];
-                if (stored == 0u) { break; }
-                if (use_tagged_string_table && (stored & 0xfff00000u) != slot_tag) {
-                    string_slot = (string_slot + 1u) & string_table_mask;
-                    continue;
-                }
-                const uint32_t candidate = (use_tagged_string_table ? (stored & 0x000fffffu) : stored) - 1u;
-                if (candidate >= string_unique_count) { return -3; }
-                if (
-                    string_hashes[candidate] == string_hash &&
-                    string_lengths[candidate] == value_length &&
-                    short_bytes_equal(
-                        strings + string_offsets[candidate],
-                        value_source + value_start,
-                        value_length
-                    )
-                ) {
-                    matched_index = candidate;
-                    break;
-                }
-                string_slot = (string_slot + 1u) & string_table_mask;
-            }
-            if (matched_index != 0xffffffffu) {
-                string_indexes[field] = matched_index;
-                continue;
-            }
-            if (
-                string_unique_count >= metas_capacity * 2u ||
-                string_hash_table[string_slot] != 0u ||
-                strings_cursor + value_length > strings_capacity
-            ) {
-                *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
-            }
-            if (value_source != strings) {
-                // Fast-path proven ASCII literals directly; otherwise validate UTF-8
-                // in the same pass that copies into the arena (with inline CJK 3-byte fast path).
-                if ((key_escape_mask & (4u << field)) == 0u) {
-                    copy_term_span(strings + strings_cursor, value_source + value_start, value_length);
-                } else {
-                    const uint8_t* const vsrc = value_source + value_start;
-                    uint8_t* const vdst = strings + strings_cursor;
-                    if (value_length >= 3u && vsrc[0] >= 0xe1u && vsrc[0] <= 0xefu && vsrc[0] != 0xedu) {
-                        const int consumed = copy_valid_utf8_cjk_fast(vdst, vsrc, value_length);
-                        if (consumed < 0) { *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5; }
-                        if ((uint32_t)consumed != value_length && !copy_valid_utf8(vdst + consumed, vsrc + consumed, value_length - (uint32_t)consumed)) {
-                            *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
-                        }
-                    } else if (!copy_valid_utf8(vdst, vsrc, value_length)) {
-                        *(uint32_t*)(uintptr_t)row_count_ptr = row_count; return -5;
-                    }
-                }
-            }
-            string_lengths[string_unique_count] = (uint16_t)value_length;
-            string_offsets[string_unique_count] = strings_cursor;
-            string_hashes[string_unique_count] = string_hash;
-            string_hash_table[string_slot] = slot_tag | (string_unique_count + 1u);
-            string_indexes[field] = string_unique_count;
-            strings_cursor += value_length;
-            ++string_unique_count;
-        }
-        expression_indexes[row_count] = string_indexes[0];
-        reading_indexes[row_count] = string_indexes[1];
-        reading_equals[row_count] = reading_equals_expression ? 1u : 0u;
+        const int32_t key_status = intern_fused_keys(
+            src, rows, row_count, metas_capacity, key_escape_mask, experiment_mask, experiment_stats,
+            strings, strings_capacity, string_lengths, string_offsets, string_hashes,
+            string_hash_table, string_hash_table_size, expression_indexes, reading_indexes,
+            reading_equals, &strings_cursor, &string_unique_count, row_count_ptr, 0);
+        if (key_status != 0) { return key_status; }
         // The row parser already validated the JSON grammar of both numbers.
         int32_t score = score_fast_value;
         if (!score_fast_valid) {
@@ -13022,6 +13105,40 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
 
         ++row_count;
         status = next_term_row(&source, row_end);
+#if defined(__wasm_simd128__) && RECENT_CONTENT_DEDUP_WINDOW > 0
+        // Once repeated content has opened the lookback window, consume
+        // adjacent spelling variants without re-entering the full grammar.
+        // A miss leaves the cursor untouched for the ordinary parser.
+        if (validate_glossary_types && validated_glossary_reuse_enabled &&
+            recent_content_match_streak >= VALIDATED_GLOSSARY_REUSE_ADMISSION_MATCHES &&
+            metas_capacity <= 0x7ffffu && (experiment_mask & EXPERIMENT_GLOBAL_EXACT_CONTENT_REUSE) == 0u &&
+            parsed_row->glossary_length >= VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES) {
+            while (status > 0 && row_count < metas_capacity) {
+                row_end = parse_adjacent_variant(src, source.end, source.position, &rows[row_count]);
+                if (row_end == 0u) { break; }
+                const int32_t variant_status = intern_fused_keys(
+                    src, rows, row_count, metas_capacity, 0u, experiment_mask, experiment_stats,
+                    strings, strings_capacity, string_lengths, string_offsets, string_hashes,
+                    string_hash_table, string_hash_table_size, expression_indexes, reading_indexes,
+                    reading_equals, &strings_cursor, &string_unique_count, row_count_ptr, 1);
+                if (variant_status != 0) { return variant_status; }
+                const uint32_t previous = row_count - 1u;
+                if (glossary_witnesses != 0) { glossary_witnesses[row_count] = previous; }
+                ++total_witness_hits;
+                if (experiment_stats != 0) { ++experiment_stats[1]; }
+                glossary_reuse_probe_budget = VALIDATED_GLOSSARY_REUSE_PROBE_BUDGET;
+                scores[row_count] = scores[previous];
+                sequences[row_count] = sequences[previous];
+                recent_content_signatures[row_count % RECENT_CONTENT_DEDUP_WINDOW] =
+                    recent_content_signatures[previous % RECENT_CONTENT_DEDUP_WINDOW];
+                __builtin_memcpy(row_meta + row_count * 4u, row_meta + previous * 4u, 16u);
+                unique_indexes[row_count] = unique_indexes[previous];
+                ++recent_content_hits;
+                ++row_count;
+                status = next_term_row(&source, row_end);
+            }
+        }
+#endif
     }
     if (status < 0) { return -1; }
     *(uint32_t*)(uintptr_t)unique_count_ptr = unique_count;
