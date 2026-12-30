@@ -130,6 +130,7 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
         port.start?.();
     }
     worker.onmessage = (event) => {
+        if (settled) { return; }
         const data = /** @type {unknown} */ (event.data);
         if (data === null || typeof data !== 'object') {
             finish(null);
@@ -221,7 +222,7 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
             return;
         }
         const value = /** @type {SpeculativeGenerationSourceMedia|null} */ (message.type === 'result' ? message.value : data);
-        const valid = value !== null && (value.blob === null || value.blob instanceof Blob) && value.plan?.index instanceof Uint8Array &&
+        const valid = value !== null && typeof value === 'object' && (value.blob === null || value.blob instanceof Blob) && value.plan?.index instanceof Uint8Array &&
         isGenerationMediaDescriptor(value.plan.descriptor) &&
         (value.blob === null || value.plan.descriptor.dataBytes === value.blob.size) &&
         typeof value.metrics === 'object' && value.metrics !== null;
@@ -319,7 +320,8 @@ export function startSourceZipMediaPreparation(archive, isCancelled, onPayloadRa
  */
 export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isCancelled) {
     if (typeof Worker !== 'function' || entries.length === 0) { return null; }
-    const sorted = [...entries].sort((a, b) => a.offset - b.offset);
+    // Keep the request metadata after transferring the typed arrays to the worker.
+    const sorted = entries.map((entry) => ({...entry})).sort((a, b) => a.offset - b.offset);
     const count = sorted.length;
     const encoder = new TextEncoder();
     /** @type {Uint8Array[]} */
@@ -377,6 +379,7 @@ export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isC
     const result = new Promise((resolve) => { resolveResult = resolve; });
     /** @type {Array<{offset: number, bytes: Uint8Array|null, blob: Blob|null}>} */
     const collectedRanges = [];
+    let assembling = false;
     let settled = false;
     const timeout = setTimeout(() => finish(null), TIMEOUT_MS);
     const cancelCheck = setInterval(() => {
@@ -396,6 +399,7 @@ export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isC
         resolveResult(value);
     }
     worker.onmessage = (event) => {
+        if (settled || assembling) { return; }
         const data = /** @type {unknown} */ (event.data);
         if (data === null || typeof data !== 'object') {
             finish(null);
@@ -407,21 +411,25 @@ export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isC
                 finish(null);
                 return;
             }
-            if (message.bytes instanceof Uint8Array) {
-                collectedRanges.push({offset: message.offset, bytes: message.bytes, blob: null});
-            } else if (message.blob instanceof Blob) {
-                collectedRanges.push({offset: message.offset, bytes: null, blob: message.blob});
+            const bytes = message.bytes instanceof Uint8Array ? message.bytes : null;
+            const blob = message.blob instanceof Blob ? message.blob : null;
+            const length = bytes?.byteLength ?? blob?.size ?? 0;
+            if (length <= 0 || length > compactTotalBytes - message.offset) {
+                finish(null);
+                return;
             }
+            collectedRanges.push({offset: message.offset, bytes, blob});
             return;
         }
         if (message.type === 'slice-result') {
             const raw = /** @type {import('./source-zip-media-slice-validator.js').PackedSourceZipMediaSliceResult|null} */ (message.value);
             if (
-                raw === null ||
+                raw === null || typeof raw !== 'object' ||
                 !(raw.packedOffsets instanceof Float64Array) ||
                 !(raw.packedLengths instanceof Uint32Array) ||
                 !(raw.uncompressedLengths instanceof Uint32Array) ||
                 !(raw.compressionMethods instanceof Uint8Array) ||
+                !(raw.signatures instanceof Uint32Array) || raw.signatures.length !== count ||
                 raw.packedOffsets.length !== count ||
                 raw.packedLengths.length !== count ||
                 raw.uncompressedLengths.length !== count ||
@@ -430,6 +438,24 @@ export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isC
                 finish(null);
                 return;
             }
+            // Compact slices are in archive order and retain DEFLATE only
+            // when it is smaller. Never slice the payload using stale offsets.
+            let cursor = 0;
+            for (let i = 0; i < count; ++i) {
+                const entry = sorted[i];
+                const deflated = entry.compressionMethod === 8 && entry.compressedSize < entry.uncompressedSize;
+                const length = deflated ? entry.compressedSize : entry.uncompressedSize;
+                if (
+                    raw.packedOffsets[i] !== cursor || raw.packedLengths[i] !== length ||
+                    raw.uncompressedLengths[i] !== entry.uncompressedSize ||
+                    raw.compressionMethods[i] !== (deflated ? 8 : 0) || raw.signatures[i] !== (entry.signature >>> 0)
+                ) {
+                    finish(null);
+                    return;
+                }
+                cursor += length;
+            }
+            assembling = true;
             void (async () => {
                 try {
                     /** @type {Uint8Array} */
@@ -443,10 +469,17 @@ export function startSmallSourceZipMediaWorker(archive, entries, wasmModule, isC
                         payloadBytes = collectedRanges[0].bytes;
                     } else {
                         payloadBytes = new Uint8Array(compactTotalBytes);
+                        // The sum alone cannot distinguish an overlap from a hole.
+                        collectedRanges.sort((a, b) => a.offset - b.offset);
                         let written = 0;
                         for (let i = 0; i < collectedRanges.length; ++i) {
                             const r = collectedRanges[i];
+                            if (r.offset !== written) {
+                                finish(null);
+                                return;
+                            }
                             const chunk = r.bytes ?? (r.blob !== null ? new Uint8Array(await r.blob.arrayBuffer()) : null);
+                            if (settled) { return; }
                             if (chunk === null || r.offset + chunk.byteLength > compactTotalBytes) {
                                 finish(null);
                                 return;

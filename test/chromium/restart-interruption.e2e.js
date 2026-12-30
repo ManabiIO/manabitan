@@ -367,8 +367,19 @@ async function readImportJournal(page) {
     return await withTimeout(page.evaluate(async () => {
         const root = await navigator.storage.getDirectory();
         try {
-            const handle = await root.getFileHandle('manabitan-dictionary-import-journal.json');
-            const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+            // During an update the writer can invalidate a File snapshot
+            // between getFile() and arrayBuffer(). Reopen only for that race.
+            let bytes;
+            for (let attempt = 1; ; ++attempt) {
+                try {
+                    const handle = await root.getFileHandle('manabitan-dictionary-import-journal.json');
+                    bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+                    break;
+                } catch (error) {
+                    if (error?.name !== 'NotReadableError' || attempt >= 3) { throw error; }
+                    await new Promise((resolve) => { setTimeout(resolve, 10); });
+                }
+            }
             if (bytes.byteLength >= 4 && bytes[0] === 0x4d && bytes[1] === 0x42 && bytes[2] === 0x4a && bytes[3] === 0x31) {
                 if (bytes.byteLength < 16) { return null; }
                 const headerView = new DataView(bytes.buffer, bytes.byteOffset, 16);
