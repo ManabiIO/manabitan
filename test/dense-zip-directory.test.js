@@ -9,7 +9,7 @@ import {describe, expect, test} from 'vitest';
 import {TextWriter, Uint8ArrayWriter} from '../ext/lib/zip.js';
 import {readDenseZipDirectory, readDenseZipFileMap} from '../ext/js/dictionary/dense-zip-directory.js';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
-import {setTermBankWasmModule} from '../ext/js/dictionary/term-bank-wasm-parser.js';
+import {getCompiledTermBankWasmModule, setTermBankWasmModule} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-loader.js';
 
 const count = 8192;
@@ -428,6 +428,37 @@ describe('compact dense ZIP catalog', () => {
         malformedLate.directory.copyWithin(54 + 46, 46, 46 + filenameLength)
         new DataView(malformedLate.directory.buffer).setUint32((count - 1) * 54 + 42, 0xffffffff, true)
         expect(await readDenseZipFileMap(malformedLate, getData)).toBeNull()
+    })
+
+    test('WASM strict central directory parser matches JS output and handles duplicates and rejections', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url))
+        const module = await WebAssembly.compile(wasmBytes)
+        const instance = await WebAssembly.instantiate(module, {})
+        const w = /** @type {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, parse_dense_zip_cd_strict: (...args: number[]) => number}} */ (/** @type {unknown} */ (instance.exports))
+        expect(typeof w.parse_dense_zip_cd_strict).toBe('function')
+
+        const previousModule = getCompiledTermBankWasmModule()
+        setTermBankWasmModule(module)
+        try {
+            const archive = new SparseZipDirectory()
+            setSparseZipNames(archive, (i) => (i === 0 ? 'img/character_portrait_000000.webp' : undefined))
+            const fileMap = await readDenseZipFileMap(archive, getData, () => {}, {compileWasmModule: async () => module})
+            expect(fileMap?.size).toBe(count)
+            expect(fileMap?.has('img/character_portrait_000000.webp')).toBe(true)
+            expect(fileMap?.has('8191.png')).toBe(true)
+
+            const dupArchive = new SparseZipDirectory()
+            dupArchive.directory.copyWithin(54 + 46, 46, 46 + filenameLength)
+            await expect(readDenseZipFileMap(dupArchive, getData, () => {}, {compileWasmModule: async () => module})).rejects.toThrow("Duplicate archive filename: '0000.png'")
+
+            // Invalid/non-contiguous offsets must fall back cleanly instead of throwing.
+            const bad = new SparseZipDirectory({corrupt: 'overlap'})
+            expect(await readDenseZipFileMap(bad, getData, () => {}, {compileWasmModule: async () => module})).toBeNull()
+        } finally {
+            if (previousModule !== null) {
+                setTermBankWasmModule(previousModule)
+            }
+        }
     })
 })
 /* eslint-enable @stylistic/semi */

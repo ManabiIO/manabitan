@@ -5257,6 +5257,128 @@ describe('term bank wide sequence parity', () => {
         expect(tryCollectStrictGlossaryImagePaths(JSON.stringify([{type: 'image', path: 'img/a.png'}, []]))).toBeNull();
     });
 
+    test('captures Pass-1 single-image spaced SC paths and packs unescaped spans in WASM', async () => {
+        const wasmBytes = await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url));
+        const instance = await WebAssembly.instantiate(await WebAssembly.compile(wasmBytes), {});
+        const w = /** @type {import('../ext/js/dictionary/term-bank-wasm-parser.js').TermBankWasmExports} */ (/** @type {unknown} */ (instance.exports));
+        expect(typeof w.pack_media_batch_unescaped_paths).toBe('function');
+
+        const makeImg = (/** @type {string} */ p) => `{"tag": "img", "path": "${p}", "width": 80, "height": 100, "sizeUnits": "px", "collapsible": false, "collapsed": false, "background": false}`;
+        const makeRow = (/** @type {string} */ gloss, /** @type {number} */ seq) => `["t${seq}","r${seq}","n","",1,${gloss},${seq},""]`;
+        const source = textEncoder.encode('[' + [
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/cc1.webp')}]}]`, 1),
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/cc1.webp')}]}]`, 2), // reuse
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/a.webp')}, ${makeImg('img/b.webp')}]}]`, 3), // multi-img
+            makeRow(`[{"type": "structured-content", "content": [{"tag": "div", "content": [${makeImg('img/nested.webp')}]}]}]`, 4), // non-root
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/t.webp')}, "img"]}]`, 5), // "img" string
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/e.webp')}, "\\u0069mg"]}]`, 6), // escaped
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/x.webp')}]}, "extra"]`, 7), // extra outer item
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/esc\\\\.webp')}]}]`, 8), // escaped path
+        ].join(',') + ']');
+
+        w.wasm_reset_heap();
+        const jsonPtr = w.wasm_alloc(source.byteLength + 16);
+        const spansPtr = w.wasm_alloc(8);
+        new Uint8Array(w.memory.buffer, jsonPtr, source.byteLength).set(source);
+        new Uint32Array(w.memory.buffer, spansPtr, 2).set([0, source.byteLength]);
+        const cap = 16;
+        const metasPtr = w.wasm_alloc(cap * 17 * 4);
+        const outPtr = w.wasm_alloc(64 * 1024);
+        const rowMetaPtr = w.wasm_alloc(cap * 16);
+        const htPtr = w.wasm_alloc(64 * 4);
+        const uniqIdxPtr = w.wasm_alloc(cap * 4);
+        const uniqCntPtr = w.wasm_alloc(4);
+        const rowCntPtr = w.wasm_alloc(4);
+        const strPtr = w.wasm_alloc(4096);
+        const strLenPtr = w.wasm_alloc(cap * 2);
+        const strOffPtr = w.wasm_alloc(cap * 4);
+        const strHashPtr = w.wasm_alloc(cap * 4);
+        const exprIdxPtr = w.wasm_alloc(cap * 4);
+        const readIdxPtr = w.wasm_alloc(cap * 4);
+        const strHtPtr = w.wasm_alloc(64 * 4);
+        const strUniqCntPtr = w.wasm_alloc(4);
+        const strBytesCntPtr = w.wasm_alloc(4);
+        const readEqPtr = w.wasm_alloc(cap);
+        const scoresPtr = w.wasm_alloc(cap * 4);
+        const seqsPtr = w.wasm_alloc(cap * 4);
+        const recentPtr = w.wasm_alloc(4);
+        const mediaPresPtr = w.wasm_alloc(4);
+        const uniqRowIdxPtr = w.wasm_alloc(cap * 4);
+        new Uint32Array(w.memory.buffer, htPtr, 64).fill(0);
+        new Uint32Array(w.memory.buffer, strHtPtr, 64).fill(0);
+        new Uint32Array(w.memory.buffer, uniqRowIdxPtr, 1)[0] = 0xffffffff;
+        const encLen = w.parse_and_encode_term_bank_token_binary_dedup(jsonPtr, source.byteLength, metasPtr, cap, outPtr, 64 * 1024, rowMetaPtr, htPtr, 64, uniqIdxPtr, uniqCntPtr, 0, rowCntPtr, strPtr, 4096, strLenPtr, strOffPtr, strHashPtr, exprIdxPtr, readIdxPtr, strHtPtr, 64, strUniqCntPtr, strBytesCntPtr, readEqPtr, scoresPtr, seqsPtr, recentPtr, 1, 1 | 2 | 4 | 16, spansPtr, 1, 0, 0, 0, 0, 1, 0, mediaPresPtr, 0, 0, uniqRowIdxPtr);
+        expect(encLen).toBeGreaterThan(0);
+        const rc = new Uint32Array(w.memory.buffer, rowCntPtr, 1)[0];
+        expect(rc).toBe(8);
+        expect(new Uint32Array(w.memory.buffer, mediaPresPtr, 1)[0]).toBe(1);
+        const metas = new Uint32Array(w.memory.buffer, metasPtr, rc * 17);
+        // Rows 0 and 1 (reuse) carry Pass-1 single-image bit; complex/unsafe rows fall back cleanly.
+        expect((metas[0 * 17 + 14] & 2)).toBe(2);
+        expect((metas[1 * 17 + 14] & 2)).toBe(2);
+        for (let r = 2; r < 8; ++r) {
+            expect((metas[r * 17 + 14] & 2)).toBe(0);
+        }
+        const rowsPtr = /** @type {() => number} */ (w.get_media_batch_rows_ptr)();
+        const outSpansPtr = /** @type {() => number} */ (w.get_media_batch_spans_ptr)();
+        new Uint32Array(w.memory.buffer, rowsPtr, 8).set([0, 1, 2, 3, 4, 5, 6, 7]);
+        const batchProject = /** @type {NonNullable<typeof w.project_glossary_image_paths_batch>} */ (w.project_glossary_image_paths_batch);
+        expect(batchProject(jsonPtr, source.byteLength, metasPtr, rc, rowsPtr, 8, outSpansPtr)).toBe(1);
+        const packOutPtr = w.wasm_alloc(1024);
+        const packFn = /** @type {NonNullable<typeof w.pack_media_batch_unescaped_paths>} */ (w.pack_media_batch_unescaped_paths);
+        const packedLen = packFn(jsonPtr, source.byteLength, outSpansPtr, 8, packOutPtr, 1024);
+        expect(packedLen).toBeGreaterThan(0);
+        const decoded = new TextDecoder().decode(new Uint8Array(w.memory.buffer, packOutPtr, packedLen - 1)).split('\0');
+        expect(decoded).toEqual(['img/cc1.webp', 'img/cc1.webp', 'img/nested.webp', 'img/t.webp', 'img/e.webp', 'img/x.webp']);
+        // Overflow guard returns -2.
+        expect(packFn(jsonPtr, source.byteLength, outSpansPtr, 8, packOutPtr, 4)).toBe(-2);
+
+        // End-to-end batchProjectFusedMedia check on a spaced SC single-image bank
+        // (guards SharedArrayBuffer-safe TextDecoder handling).
+        const spacedSource = textEncoder.encode('[' + [
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/sab1.webp')}]}]`, 1),
+            makeRow(`[{"type": "structured-content", "content": [${makeImg('img/sab2.webp')}]}]`, 2),
+        ].join(',') + ']');
+        const plainSource = textEncoder.encode('[["p","","","",0,["plain"],3,""]]');
+        /** @type {string[]} */
+        const e2ePaths = [];
+        const origDecode = TextDecoder.prototype.decode;
+        const sabSpy = vi.spyOn(TextDecoder.prototype, 'decode').mockImplementation(
+            /**
+             * @this {TextDecoder}
+             * @param {AllowSharedBufferSource} [input]
+             * @param {TextDecodeOptions} [options]
+             * @returns {string}
+             */
+            function mockDecode(input, options) {
+                if (typeof SharedArrayBuffer === 'function' && input instanceof Uint8Array && input.buffer instanceof SharedArrayBuffer) {
+                    throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided ArrayBufferView value must not be shared.");
+                }
+                return origDecode.call(this, input, options);
+            },
+        );
+        try {
+            await parseTermBankWithWasmColumnChunks([spacedSource, plainSource], 3, (chunk) => {
+                if (typeof chunk.batchProjectedMedia !== 'undefined') {
+                    e2ePaths.push(...chunk.batchProjectedMedia.paths);
+                }
+            }, 16, {
+                singleChunk: true,
+                emitTermByteLists: false,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                mediaHintFastScan: true,
+                projectImagePaths: true,
+                deduplicateProjectedMedia: true,
+                batchProjectFusedMedia: true,
+                prepareLookupIndexes: true,
+            });
+        } finally {
+            sabSpy.mockRestore();
+        }
+        expect(e2ePaths).toEqual(['img/sab1.webp', 'img/sab2.webp']);
+    });
+
     test('pre-encodes bit-identical MRF5_FLAG_REF_RUNS in native WASM and JS for high-dedup chunks', async () => {
         const testDir = path.dirname(fileURLToPath(import.meta.url));
         const wasmBytes = await readFile(path.join(testDir, '..', 'ext', 'lib', 'term-bank-parser.wasm'));

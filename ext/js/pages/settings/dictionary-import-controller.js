@@ -2457,7 +2457,8 @@ export class DictionaryImportController {
             // Overlap backend import-mode exit with options read-back and
             // UI completion once database-updated notification has settled.
             earlyImportModeExitPromise = Promise.resolve()
-                .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true));
+                .then(() => this._settingsController.application.api.setDictionaryImportMode(false, importOwnerId, true))
+                .then(() => {});
             earlyImportModeExitPromise.catch(() => {
                 // Handled when awaited below in the import-mode exit block.
             });
@@ -2472,21 +2473,26 @@ export class DictionaryImportController {
             this._setModifying(true);
             this._hideErrors();
             importModeEnabled = true;
-            const [, [wildcardSetting]] = await Promise.all([
-                this._settingsController.application.api.setDictionaryImportMode(true, importOwnerId),
-                this._settingsController.getGlobalSettings([
-                    {path: 'global.database.prefixWildcardsSupported'},
-                ]),
-            ]);
+            const importModeResult = await this._settingsController.application.api.setDictionaryImportMode(true, importOwnerId);
             assertCurrentRun();
 
             for (const progress of [...progressContainers, ...recommendedProgressContainers]) { progress.hidden = false; }
-            if (typeof wildcardSetting?.error !== 'undefined') {
-                throw ExtensionError.deserialize(wildcardSetting.error);
-            }
-            const prefixWildcardsSupported = wildcardSetting?.result;
-            if (typeof prefixWildcardsSupported !== 'boolean') {
-                throw new Error('Dictionary prefix wildcard setting is unavailable');
+            let prefixWildcardsSupported = typeof importModeResult?.prefixWildcardsSupported === 'boolean' ?
+                importModeResult.prefixWildcardsSupported :
+                null;
+            if (prefixWildcardsSupported === null) {
+                const [wildcardSetting] = await this._settingsController.getGlobalSettings([
+                    {path: 'global.database.prefixWildcardsSupported'},
+                ]);
+                assertCurrentRun();
+                if (typeof wildcardSetting?.error !== 'undefined') {
+                    throw ExtensionError.deserialize(wildcardSetting.error);
+                }
+                const settingValue = wildcardSetting?.result;
+                if (typeof settingValue !== 'boolean') {
+                    throw new Error('Dictionary prefix wildcard setting is unavailable');
+                }
+                prefixWildcardsSupported = settingValue;
             }
             const {
                 skipImageMetadata,

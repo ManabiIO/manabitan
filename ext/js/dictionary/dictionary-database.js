@@ -16108,7 +16108,7 @@ null :
                 (recordsById.size >= 2 || singleCachedInlineBlock) &&
                 typeof this._readTermEntryContentBytesDetailedBatch === 'function'
             );
-            if (releaseDirectReadSession === null && groupSchedule === null && !canBatchReadDirectly && typeof warmSlices === 'function') {
+            if (releaseDirectReadSession === null && groupSchedule === null && !canBatchReadDirectly && !postImportCoversAll && typeof warmSlices === 'function') {
                 try {
                     await /** @type {(spans: Iterable<{offset: number, length: number}>) => Promise<void>} */ (warmSlices).call(
                         this._termContentStore,
