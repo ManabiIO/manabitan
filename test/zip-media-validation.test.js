@@ -8,7 +8,6 @@ import {readFile} from 'node:fs/promises'
 import {constants, crc32, deflateRawSync} from 'node:zlib'
 import {beforeAll, describe, expect, test} from 'vitest'
 import {inflateCompressedZipMediaBatchWasm, setTermBankWasmModule, validateCompressedZipMediaBatchWasm} from '../ext/js/dictionary/term-bank-wasm-parser.js'
-import {prewarmZipMediaWasm} from '../ext/js/dictionary/zip-media-wasm-validator.js'
 
 /** @typedef {{memory: WebAssembly.Memory, wasm_reset_heap: () => void, wasm_alloc: (size: number) => number, inflate_zip_media_batch: (...args: number[]) => number}} MediaWasm */
 /** @typedef {Parameters<typeof validateCompressedZipMediaBatchWasm>[0][number]} Source */
@@ -218,7 +217,5 @@ describe('ZIP media validation scratch', () => {
         await expect(validateCompressedZipMediaBatchWasm([{...empty, compressedSize: 1}])).rejects.toThrow('metadata is invalid')
         const one = source(payload(1024 * 1024 + 1), 8)
         await expect(validateCompressedZipMediaBatchWasm(Array.from({length: 8}, () => one))).rejects.toThrow('memory budget')
-        const module = await WebAssembly.compile(await readFile(new URL('../dev/data/dictionary-wasm/term-bank-parser.wasm', import.meta.url)))
-        await expect(prewarmZipMediaWasm(module)).resolves.toBeUndefined()
     })
 })

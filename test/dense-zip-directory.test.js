@@ -7,7 +7,7 @@ import {readFile} from 'node:fs/promises';
 import {crc32} from 'node:zlib';
 import {describe, expect, test} from 'vitest';
 import {TextWriter, Uint8ArrayWriter} from '../ext/lib/zip.js';
-import {prewarmDenseZipCdWasm, readDenseZipDirectory, readDenseZipFileMap} from '../ext/js/dictionary/dense-zip-directory.js';
+import {readDenseZipDirectory, readDenseZipFileMap} from '../ext/js/dictionary/dense-zip-directory.js';
 import {DictionaryImporter} from '../ext/js/dictionary/dictionary-importer.js';
 import {getCompiledTermBankWasmModule, setTermBankWasmModule} from '../ext/js/dictionary/term-bank-wasm-parser.js';
 import {DictionaryImporterMediaLoader} from './mocks/dictionary-importer-media-loader.js';
@@ -454,8 +454,6 @@ describe('compact dense ZIP catalog', () => {
             // Invalid/non-contiguous offsets must fall back cleanly instead of throwing.
             const bad = new SparseZipDirectory({corrupt: 'overlap'})
             expect(await readDenseZipFileMap(bad, getData, () => {}, {compileWasmModule: async () => module})).toBeNull()
-            await expect(prewarmDenseZipCdWasm(async () => module)).resolves.toBeUndefined()
-            await expect(prewarmDenseZipCdWasm(async () => null)).resolves.toBeUndefined()
         } finally {
             if (previousModule !== null) {
                 setTermBankWasmModule(previousModule)
