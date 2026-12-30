@@ -2099,6 +2099,20 @@ static inline void fc_copy_bytes(uint8_t* dst, const uint8_t* src, uint32_t len)
     }
 }
 
+// Only the current key length is live in the scratch buffer. Future keys
+// can reuse at most that prefix. A fixed copy avoids per-byte branches on
+// short suffixes, provided both the input and scratch have a full vector.
+static inline void fc_copy_key_suffix(
+    uint8_t* dst, uint32_t dst_remaining,
+    const uint8_t* src, uint32_t src_remaining, uint32_t length
+) {
+    if (length <= 16u && src_remaining >= 16u && dst_remaining >= 16u) {
+        __builtin_memcpy(dst, src, 16u);
+    } else {
+        fc_copy_bytes(dst, src, length);
+    }
+}
+
 static inline int fc_compare_bytes(
     const uint8_t* a,
     uint32_t a_len,
@@ -2538,7 +2552,7 @@ int32_t querySortedFcBucketExact(const QuerySortedFcBucketExactRequest* req) {
                 if (!ok) { return -1; }
             }
             if (suffix_len > 0u) {
-                fc_copy_bytes(prev_key + shared, fc + fc_pos, suffix_len);
+                fc_copy_key_suffix(prev_key + shared, prev_key_cap - shared, fc + fc_pos, fc_len - fc_pos, suffix_len);
                 fc_pos += suffix_len;
             }
             prev_len = key_len;
@@ -2560,7 +2574,7 @@ int32_t querySortedFcBucketExact(const QuerySortedFcBucketExactRequest* req) {
             if (!ok) { return -1; }
         }
         if (suffix_len > 0u) {
-            fc_copy_bytes(prev_key + shared, fc + fc_pos, suffix_len);
+            fc_copy_key_suffix(prev_key + shared, prev_key_cap - shared, fc + fc_pos, fc_len - fc_pos, suffix_len);
             fc_pos += suffix_len;
         }
         prev_len = key_len;
@@ -2721,7 +2735,7 @@ int32_t extractSortedFcKeysByLocalIds(const ExtractSortedFcKeysRequest* req) {
                 }
             }
             if (suffix_len > 0u) {
-                fc_copy_bytes(prev_key + shared, fc + fc_pos, suffix_len);
+                fc_copy_key_suffix(prev_key + shared, prev_key_cap - shared, fc + fc_pos, fc_len - fc_pos, suffix_len);
                 fc_pos += suffix_len;
             }
             prev_len = key_len;

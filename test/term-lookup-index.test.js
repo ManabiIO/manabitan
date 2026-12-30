@@ -1733,6 +1733,38 @@ describe('compact v9 persisted term lookup index', () => {
         }
     });
 
+    test('streams short front-coded suffixes across scratch and bucket boundaries', async () => {
+        const {readFile} = await import('node:fs/promises');
+        const {createNativeSortedFcBucketExactQuerier, createNativeSortedFcBucketKeyExtractor} = await import('../ext/js/dictionary/term-lookup-native-validation.js');
+        const wasm = await readFile(new URL('../dev/data/dictionary-wasm/term-lookup-compact-validator.wasm', import.meta.url));
+        const {instance} = await WebAssembly.instantiate(wasm, {});
+        const query = createNativeSortedFcBucketExactQuerier(instance);
+        const extract = createNativeSortedFcBucketKeyExtractor(instance);
+        const enc = new TextEncoder();
+        const keys = ['a', 'ab', 'abc', 'abd', 'abe12345678901234', 'abe12345678901235', 'ac', 'b', 'c'.repeat(16), 'd'.repeat(17), 'e', 'ef'].map((key) => enc.encode(key));
+        /** @type {number[]} */
+        const bytes = [];
+        for (let i = 0; i < keys.length; ++i) {
+            let shared = 0;
+            while (i > 0 && shared < keys[i - 1].length && keys[i - 1][shared] === keys[i][shared]) { ++shared; }
+            bytes.push(shared, keys[i].length - shared, ...keys[i].subarray(shared));
+        }
+        const fc = Uint8Array.from(bytes);
+        for (const maxKeyLen of [17, 18, 255]) {
+            for (const skipValidation of [false, true]) {
+                const params = {fc, bucketKeyCount: keys.length, maxKeyLen, expectedFirstKey: keys[0], nextFirstKey: enc.encode('g'), skipValidation};
+                const sortedLocalIds = keys.map((_, i) => i);
+                const result = query?.({...params, sortedQueries: keys});
+                expect([...(result?.localIds ?? [])]).toStrictEqual(sortedLocalIds);
+                const extracted = extract?.({...params, sortedLocalIds});
+                expect(sortedLocalIds.map((i) => extracted?.keyBytes.slice(extracted.offsets[i], extracted.offsets[i + 1]))).toStrictEqual(keys);
+                const truncated = {...params, fc: fc.subarray(0, -1)};
+                expect(query?.({...truncated, sortedQueries: [keys[keys.length - 1]]})).toBeNull();
+                expect(extract?.({...truncated, sortedLocalIds})).toBeNull();
+            }
+        }
+    });
+
     test('round-trips V9_FLAG_COMPACT_KANA_KEYS via decodeCompactKanaLookupKeys and native querySortedFcBucketExact', async () => {
         const {readFile} = await import('node:fs/promises');
         const {decodeCompactKanaLookupKeys, registerNativeLookupIndexAccelerators, V9_FLAG_COMPACT_KANA_KEYS} = await import('../ext/js/dictionary/term-lookup-index.js');
