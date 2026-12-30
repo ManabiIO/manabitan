@@ -204,7 +204,6 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * compactStorageTarget?: boolean,
  * balancedStorageTarget?: boolean,
  * rawColumnarInitialWrite?: boolean,
- * rawColumnarMaxGroupSourceBytes?: number,
  * termContentBlockTargetBytes?: number,
  * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
@@ -4577,10 +4576,7 @@ class ParallelTermBankPipelineRun {
             ),
             rawColumnarInitialWrite: cloneableOptions.rawColumnarInitialWrite ?? (
                 totalBytes >= RAW_COLUMNAR_INITIAL_WRITE_MIN_SOURCE_BYTES &&
-                (totalBytes < FULL_SINK_LEAD_MAX_SOURCE_BYTES || cloneableOptions.mediaHintFastScan === true)
-            ),
-            rawColumnarMaxGroupSourceBytes: cloneableOptions.rawColumnarMaxGroupSourceBytes ?? (
-                totalBytes >= FULL_SINK_LEAD_MAX_SOURCE_BYTES ? 512 * 1024 : 0
+                totalBytes < FULL_SINK_LEAD_MAX_SOURCE_BYTES
             ),
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
