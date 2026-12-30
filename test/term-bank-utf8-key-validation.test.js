@@ -135,6 +135,24 @@ test.each([0, 1])('rechecks malformed UTF-8 in adjacent variant field %i', async
     }
 })
 
+test.each([0, 1])('requires complete UTF-8 scalars around spaces in variant field %i', async (field) => {
+    const rows = Array.from({length: 7}, (_, i) => [`姓 名${'語'.repeat(i)}`, `せい めい${'ご'.repeat(i)}`, '名', '', 2, ['長'.repeat(60)], 0, ''])
+    const valid = encoder.encode(JSON.stringify(rows))
+    const lastRow = encoder.encode(JSON.stringify(rows.slice(0, -1))).length
+    const firstSpace = valid.indexOf(0x20, lastRow)
+    const space = field === 0 ? firstSpace : valid.indexOf(0x20, firstSpace + 1)
+    expect(space).toBeGreaterThan(lastRow)
+    for (const offset of [-2, -1, 1, 2, 3]) {
+        const bytes = new Uint8Array(valid)
+        bytes[space + offset] = offset === 1 ? 0xff : 0x20
+        const sources = [bytes, encoder.encode('[]')]
+        const oracle = await snapshot(sources, 'javascript')
+        const actual = await snapshot(sources, 'fused')
+        expect(actual.result).toStrictEqual(oracle.result)
+        expect(actual.profile?.fusedParseFallbacks).toBe(1)
+    }
+})
+
 describe.each(/** @type {const} */ (['native', 'fused']))('native key UTF-8 validation (%s)', (mode) => {
     test.each([0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff])('accepts Unicode boundary U+%i', async (codePoint) => {
         const key = String.fromCodePoint(codePoint)

@@ -4,7 +4,7 @@
         "compilerVersion": "21.1.8",
         "linkerVersion": "21.1.8"
     },
-    "sourceDigest": "45264cecc9e07c0e485a7c003a89f3bbd87e5e5010e3c34637ebc789ce779040",
+    "sourceDigest": "590bed11efa763666a2fd06a0004447bcc66579be3f0dc1628046dc7b85ed145",
     "sourceFileCount": 15,
     "targets": [
         {
@@ -95,7 +95,7 @@
                 "-Wl,--export=encode_term_content_token_binary_dedup",
                 "-Wl,--strip-all"
             ],
-            "sha256": "cc99694eaa4636b879f756452e5b073499dfdef375bad8248123a31e64095769"
+            "sha256": "7551ce9919dceca15203d540e71a719ab856d073eb1c018dabb0751483936863"
         },
         {
             "name": "term-lookup-compact-validator.wasm",
