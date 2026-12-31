@@ -10,6 +10,9 @@
 import {readFile} from 'node:fs/promises';
 import {beforeAll, describe, expect, test} from 'vitest';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
+import {wrapCompressedTermContentBlock} from '../ext/js/dictionary/term-content-block-envelope.js';
+import {createTermContentOptimizationCheckpoint} from '../ext/js/dictionary/term-content-optimization-controller.js';
+import {TermContentOptimizationReplacement} from '../ext/js/dictionary/term-content-optimization-replacement.js';
 import {
     decodeRawTermContentTokenBinary,
     decodeRawTermContentTokenGlossaryJson,
@@ -335,5 +338,126 @@ describe('SQLite freelist reclamation after terminal maintenance', () => {
         });
         expect(executed).not.toContain('VACUUM');
         expect(executed).toContain('PRAGMA wal_checkpoint(TRUNCATE)');
+    });
+});
+
+describe('WTY v2 extra tokens (0x07, etymology 0x6a..0x74, closings 0x75..0x77)', () => {
+    test('roundtrips 0x07, etymology newline-language prefixes, and extended closings', async () => {
+        const etym =
+            'Etymology tree\\n' +
+            'Latin x\\n' +
+            'Proto-Indo-European *bher-\\n' +
+            'Proto-Italic *fero\\n' +
+            'Latin fero\\n' +
+            'Proto-Germanic *berana\\n' +
+            'Proto-West Germanic *beran\\n' +
+            'Proto-Hellenic *phero\\n' +
+            'Ancient Greek phero\\n' +
+            'Old French ber\\n' +
+            'Old English beran\\n' +
+            'Middle English beren\\n' +
+            'English bear';
+        const gloss = JSON.parse(
+            `${GRAMMAR_ROOT}bear (plural bears)"}]},` +
+            '{"tag":"details","data":{"content":"details-entry-Etymology"},"content":[{"tag":"summary","data":{"content":"summary-entry"},"content":"Etymology"},{"tag":"div","data":{"content":"Etymology-content"},"content":"' +
+            `${etym}"}]}]},` +
+            '{"tag":"ol","data":{"content":"glosses"},"lang":"en","content":[{"tag":"li","content":[{"tag":"div","content":[{"tag":"span","data":{"content":"bold-text"},"content":"lead"}," following text"]}]}]}]},' +
+            buildBacklink('bear'),
+        );
+        const OL_OPEN = '[{"type":"structured-content","content":[{"tag":"ol","data":{"content":"glosses"},"lang":"en","content":[';
+        const closing75 = JSON.parse(`${OL_OPEN}{"tag":"li","content":[{"tag":"div","content":[{"tag":"div","content":{"tag":"div","content":[{"tag":"span","content":"ex"}]}}]}]},{"tag":"li","content":"n"}]},${buildBacklink('bear')}`);
+        const closing76 = JSON.parse(`${OL_OPEN}{"tag":"li","content":[{"tag":"div","content":[{"tag":"div","content":[{"tag":"div","content":{"tag":"div","content":[{"tag":"div","content":[{"tag":"span","content":"ex"}]}]}}]}]}]},{"tag":"li","content":"n"}]},${buildBacklink('bear')}`);
+        const closing77 = JSON.parse(`${OL_OPEN}{"tag":"li","content":{"tag":"div","content":[{"tag":"div","content":[{"tag":"span","content":"x"}]}]}},{"tag":"li","content":"n"}]},${buildBacklink('bear')}`);
+        const rows = [
+            ['bear', '', '', '', 0, gloss, 0, ''],
+            ['bear2', '', '', '', 0, closing75, 0, ''],
+            ['bear3', '', '', '', 0, closing76, 0, ''],
+            ['bear4', '', '', '', 0, closing77, 0, ''],
+        ];
+        const records = await encodeRows(rows);
+        for (let i = 0; i < records.length; ++i) {
+            expect(decodeRawTermContentTokenBinary(records[i], textDecoder)?.glossaryJson).toBe(JSON.stringify(rows[i][5]));
+        }
+        const h0 = /** @type {NonNullable<ReturnType<typeof decodeRawTermContentTokenHeader>>} */ (decodeRawTermContentTokenHeader(records[0], textDecoder));
+        const g0 = records[0].subarray(h0.glossaryJsonOffset, h0.glossaryJsonOffset + h0.glossaryJsonLength);
+        expect(g0[0]).toBe(0x08);
+        expect(g0.includes(0x07)).toBe(true); // '"},\"'
+        for (let code = 0x6a; code <= 0x74; ++code) {
+            expect(hasExtByte(g0, code)).toBe(true);
+        }
+        const h1 = /** @type {NonNullable<ReturnType<typeof decodeRawTermContentTokenHeader>>} */ (decodeRawTermContentTokenHeader(records[1], textDecoder));
+        const g1 = records[1].subarray(h1.glossaryJsonOffset, h1.glossaryJsonOffset + h1.glossaryJsonLength);
+        const h2 = /** @type {NonNullable<ReturnType<typeof decodeRawTermContentTokenHeader>>} */ (decodeRawTermContentTokenHeader(records[2], textDecoder));
+        const g2 = records[2].subarray(h2.glossaryJsonOffset, h2.glossaryJsonOffset + h2.glossaryJsonLength);
+        const h3 = /** @type {NonNullable<ReturnType<typeof decodeRawTermContentTokenHeader>>} */ (decodeRawTermContentTokenHeader(records[3], textDecoder));
+        const g3 = records[3].subarray(h3.glossaryJsonOffset, h3.glossaryJsonOffset + h3.glossaryJsonLength);
+        expect(hasExtByte(g1, 0x75)).toBe(true);
+        expect(hasExtByte(g2, 0x76)).toBe(true);
+        expect(hasExtByte(g3, 0x77)).toBe(true);
+    });
+});
+
+describe('TermContentOptimizationReplacement adaptive level', () => {
+    /**
+     * Runs recompress with mocked codec/reader and returns the requested compression level.
+     * @param {number} frameBytes
+     * @param {number} dictBytes
+     * @returns {Promise<number>}
+     */
+    async function captureLevel(frameBytes, dictBytes) {
+        const canonical = new Uint8Array(frameBytes).fill(65);
+        const dictionary = new Uint8Array(dictBytes).fill(7);
+        const staged = wrapCompressedTermContentBlock(new Uint8Array([1, 2, 3, 4]));
+        /** @type {Array<{level?: number}>} */
+        const requests = [];
+        const replacement = new TermContentOptimizationReplacement({
+            reader: {readFrame: async () => canonical},
+            createCodec: () => ({
+                run: async (req) => {
+                    requests.push(req);
+                    return staged;
+                },
+                close: () => {},
+            }),
+        });
+        const job = {
+            jobId: 'job',
+            dictionaryTitle: 'Dictionary',
+            dictionaryGeneration: 'gen',
+            strategyVersion: 'v1',
+            phase: /** @type {const} */ ('recompress'),
+            checkpointVersion: 0,
+            retryAfter: null,
+            checkpoint: createTermContentOptimizationCheckpoint('gen:v1', {dictionaryCapacity: 16384, strategy: 2, level: 3}),
+        };
+        const source = {
+            identity: {
+                kind: /** @type {const} */ ('block'),
+                logicalOffset: 0,
+                recordLength: 64,
+                sourceStoredLength: 64,
+                originalCodecId: null,
+                expectedDecodedLength: canonical.byteLength,
+                originalEnvelope: /** @type {const} */ ('mbc2'),
+            },
+            physicalKey: 'src',
+            storedLength: 64,
+            codecId: null,
+            envelope: /** @type {const} */ ('mbc2'),
+            decodedLength: canonical.byteLength,
+            decodedDigest: null,
+        };
+        await replacement.recompress(job, source, dictionary, {fileId: 'pack', physicalOffset: 0}, new AbortController().signal);
+        return /** @type {number} */ (requests[0].level);
+    }
+
+    test('preserves level 3 for standard <= 1 MiB frames and <= 32 KiB dicts', async () => {
+        expect(await captureLevel(1024, 16384)).toBe(3);
+        expect(await captureLevel(1024 * 1024, 32768)).toBe(3);
+    });
+
+    test('upgrades to level 15 for > 1 MiB frames or > 32 KiB dictionaries', async () => {
+        expect(await captureLevel(1024 * 1024 + 1, 16384)).toBe(15);
+        expect(await captureLevel(1024, 65536)).toBe(15);
     });
 });

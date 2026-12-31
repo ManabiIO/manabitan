@@ -105,7 +105,7 @@ async function handleMessage(event) {
             throw typedError('TermContentCodecInputError', 'Term-content frame envelope mode is invalid');
         }
         const level = typeof data.level === 'undefined' ? 1 : data.level;
-        if (typeof level !== 'number' || !Number.isInteger(level) || level < 1 || level > 3) {
+        if (typeof level !== 'number' || !Number.isInteger(level) || level < 1 || level > 19) {
             throw typedError('TermContentCodecInputError', 'Term-content background compression level is unsupported');
         }
         const compressedValue = /** @type {unknown} */ (dictionary === null ? compress(bytes, level) : compressUsingDict(cctx, bytes, dictionary, level));

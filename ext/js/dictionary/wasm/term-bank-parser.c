@@ -6100,7 +6100,7 @@ static int parse_and_encode_spaced_sc_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint, uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
 );
-static int parse_and_encode_inflection_glossary(
+static __attribute__((noinline)) int parse_and_encode_inflection_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint,
     uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
@@ -6109,6 +6109,17 @@ static int parse_and_encode_wty_sc_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint,
     uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+static __attribute__((noinline)) int try_parse_and_encode_wty_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint,
+    uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+static __attribute__((noinline)) uint32_t try_encode_wty_sc_glossary_row(
+    const uint8_t* glossary_src, uint32_t glossary_len, uint8_t* dst
+);
+static __attribute__((noinline)) uint32_t try_encode_inflection_glossary_row(
+    const uint8_t* glossary_src, uint32_t glossary_len, uint8_t* dst
 );
 static int parse_and_encode_content_first_sc_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
@@ -6358,9 +6369,9 @@ static int parse_format3_row(
         if (assumed_hdr < pre_out_capacity && pre_out_cursor < pre_out_capacity - assumed_hdr) {
             const uint32_t target_off = pre_out_cursor + assumed_hdr;
             const uint32_t target_cap = pre_out_capacity - target_off;
-            if (target_cap >= 16u) {
+            if (target_cap >= 64u) {
                 uint32_t pre_len = 0u;
-                if (glossary_second == '"' && target_cap >= 64u) {
+                if (glossary_second == '"') {
                     if (parse_and_copy_compact_plain_string_array(
                         src, len, i, &end, media_hints ? &meta->glossary_may_contain_media : 0,
                         pre_out + target_off, target_cap, &pre_len
@@ -6369,17 +6380,7 @@ static int parse_format3_row(
                         *out_pre_gloss_len = pre_len;
                         glossary_parsed = 1;
                     }
-                } else if (glossary_second == '[' && i + 2u < len && src[i + 2u] == '"') {
-                    if (parse_and_encode_inflection_glossary(
-                        src, len, i, &end, media_hints,
-                        media_hints ? &meta->glossary_may_contain_media : 0,
-                        pre_out + target_off, target_cap, &pre_len
-                    )) {
-                        *out_pre_gloss_off = target_off;
-                        *out_pre_gloss_len = pre_len;
-                        glossary_parsed = 1;
-                    }
-                } else if (glossary_second == '{' && target_cap >= 64u && len - i >= 64u) {
+                } else if (glossary_second == '{' && len - i >= 64u) {
                     uint32_t lp = i;
                     if (src[i + 2u] == '"' && src[i + 3u] == 'c' &&
                         consume_glossary_literal(src, len, &lp, "[{\"content\":", 12u) &&
@@ -6414,20 +6415,17 @@ static int parse_format3_row(
                             *out_pre_gloss_len = end - i >= 64u ? pre_len : 0u;
                             glossary_parsed = 1;
                         }
-                    } else if (src[i + 2u] == '"' && src[i + 3u] == 't' &&
-                        len - i >= 105u &&
-                        ((lp = i, consume_glossary_literal(src, len, &lp, "[{\"type\":\"structured-content\",\"content\":[{\"tag\":\"div\",\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"preamble\"", 106u)) ||
-                         (lp = i, consume_glossary_literal(src, len, &lp, "[{\"type\":\"structured-content\",\"content\":[{\"tag\":\"ol\",\"data\":{\"content\":\"glosses\"},\"lang\":\"en\",\"content\":[", 105u)))) {
-                        if (parse_and_encode_wty_sc_glossary(
-                            src, len, i, &end, media_hints,
-                            media_hints ? &meta->glossary_may_contain_media : 0,
-                            pre_out + target_off, target_cap, &pre_len
-                        )) {
-                            *out_pre_gloss_off = target_off;
-                            *out_pre_gloss_len = pre_len;
-                            glossary_parsed = 1;
-                        }
                     }
+                }
+                if (!glossary_parsed && (glossary_second == '[' || glossary_second == '{') &&
+                    try_parse_and_encode_wty_glossary(
+                        src, len, i, &end, media_hints,
+                        media_hints ? &meta->glossary_may_contain_media : 0,
+                        pre_out + target_off, target_cap, &pre_len
+                    )) {
+                    *out_pre_gloss_off = target_off;
+                    *out_pre_gloss_len = pre_len;
+                    glossary_parsed = 1;
                 }
             }
         }
@@ -8266,6 +8264,10 @@ static uint32_t encode_structured_content_glossary_tokens(
     if (glossary_len < 64u || g[0] != '[' || g[1] != '{') {
         return 0u;
     }
+    if (glossary_len >= 105u && g[2] == '"' && g[3] == 't' && g[9] == '"') {
+        const uint32_t wty_len = try_encode_wty_sc_glossary_row(g, glossary_len, out_start);
+        if (wty_len > 0u) { return wty_len; }
+    }
     int mode = 0; /* 0 = compact type-first, 1 = spaced type-first, 2 = compact content-first ext */
     uint32_t i = 0u;
     uint8_t* dst = out_start;
@@ -9437,7 +9439,24 @@ static int parse_and_encode_spaced_sc_glossary(
     return 0;
 }
 
-static int match_inflection_form_code(const uint8_t* p, uint32_t rem, uint32_t* out_len, uint8_t* out_code) {
+static __attribute__((noinline)) int wty_bytes_eq(const uint8_t* a, const char* b, uint32_t n) {
+    uint32_t k = 0u;
+    while (k + 8u <= n) {
+        uint64_t va;
+        uint64_t vb;
+        __builtin_memcpy(&va, a + k, 8u);
+        __builtin_memcpy(&vb, b + k, 8u);
+        if (va != vb) { return 0; }
+        k += 8u;
+    }
+    while (k < n) {
+        if (a[k] != (uint8_t)b[k]) { return 0; }
+        ++k;
+    }
+    return 1;
+}
+
+static __attribute__((noinline)) int match_inflection_form_code(const uint8_t* p, uint32_t rem, uint32_t* out_len, uint8_t* out_code) {
     if (rem < 6u || p[0] != '[' || p[1] != '"') { return 0; }
     static const char* const k_forms[63] = {
         /* 0x20 */ "[\"plural\"]",
@@ -9616,6 +9635,25 @@ static int scan_inflection_json_string_body(
     uint32_t* out_end, int media_hints, uint32_t* media_hint
 ) {
     uint32_t i = start;
+#if defined(__wasm_simd128__)
+    const v128_t v_quote = wasm_i8x16_splat('"');
+    const v128_t v_bslash = wasm_i8x16_splat('\\');
+    const v128_t v_space = wasm_i8x16_splat(0x20);
+    while (i + 16u <= len) {
+        const v128_t v = wasm_v128_load(src + i);
+        const v128_t spec = wasm_v128_or(
+            wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
+            wasm_u8x16_lt(v, v_space)
+        );
+        const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(spec);
+        if (mask == 0u) {
+            i += 16u;
+            continue;
+        }
+        i += (uint32_t)__builtin_ctz(mask);
+        break;
+    }
+#endif
     while (i < len) {
         const uint8_t c = src[i];
         if (c == '"') { break; }
@@ -9648,7 +9686,7 @@ static int scan_inflection_json_string_body(
     return 1;
 }
 
-static int parse_and_encode_inflection_glossary(
+static __attribute__((noinline)) int parse_and_encode_inflection_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint,
     uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
@@ -9898,7 +9936,7 @@ static inline int is_wty_ascii_safe(const uint8_t* p, uint32_t n) {
     return 1;
 }
 
-static uint32_t match_wty_v2_closing(
+static __attribute__((noinline)) uint32_t match_wty_v2_closing(
     const uint8_t* p, uint32_t rem, uint8_t* out_code1, uint8_t* out_code2, const char** out_seq
 ) {
     if (rem < 3u) { return 0u; }
@@ -9915,9 +9953,12 @@ static uint32_t match_wty_v2_closing(
     }
     if (b0 == '}' && b1 == ']') {
         if (rem >= 13u && bytes_equal_lit(p, "}]}}]}]}]}]},", 13u))  { *out_code1 = 0x1Fu; *out_code2 = 0x4Bu; *out_seq = "}]}}]}]}]}]},";  return 13u; }
+        if (rem >= 13u && bytes_equal_lit(p, "}]}]}}]}]}]},", 13u))  { *out_code1 = 0x1Fu; *out_code2 = 0x76u; *out_seq = "}]}]}}]}]}]},";  return 13u; }
         if (rem >= 11u && bytes_equal_lit(p, "}]}}]}]}]},", 11u))    { *out_code1 = 0x1Fu; *out_code2 = 0x4Du; *out_seq = "}]}}]}]}]},";    return 11u; }
+        if (rem >= 9u  && bytes_equal_lit(p, "}]}}]}]},", 9u))       { *out_code1 = 0x1Fu; *out_code2 = 0x75u; *out_seq = "}]}}]}]},";       return 9u; }
         if (rem >= 8u  && bytes_equal_lit(p, "}]}]}]},", 8u))        { *out_code1 = 0x1Bu; *out_code2 = 0u;    *out_seq = "}]}]}]},";        return 8u; }
         if (rem >= 7u  && bytes_equal_lit(p, "}]}}]},", 7u))         { *out_code1 = 0x1Fu; *out_code2 = 0x4Fu; *out_seq = "}]}}]},";         return 7u; }
+        if (rem >= 7u  && bytes_equal_lit(p, "}]}]}},", 7u))         { *out_code1 = 0x1Fu; *out_code2 = 0x77u; *out_seq = "}]}]}},";         return 7u; }
         if (rem >= 5u  && bytes_equal_lit(p, "}]}},", 5u))           { *out_code1 = 0x1Fu; *out_code2 = 0x51u; *out_seq = "}]}},";           return 5u; }
         if (rem >= 4u  && bytes_equal_lit(p, "}]},", 4u))            { *out_code1 = 0x1Du; *out_code2 = 0u;    *out_seq = "}]},";            return 4u; }
         return 0u;
@@ -9925,7 +9966,7 @@ static uint32_t match_wty_v2_closing(
     return 0u;
 }
 
-static inline uint32_t match_wty_gram_template(const uint8_t* p, uint32_t rem, uint8_t* out_code) {
+static __attribute__((noinline)) uint32_t match_wty_gram_template(const uint8_t* p, uint32_t rem, uint8_t* out_code) {
     const uint8_t c0 = p[0];
     if (c0 == ' ') {
         if (rem < 9u || p[1] != '(') { return 0u; }
@@ -9957,7 +9998,7 @@ static inline uint32_t match_wty_gram_template(const uint8_t* p, uint32_t rem, u
     return 0u;
 }
 
-static inline uint32_t match_wty_etym_template(const uint8_t* p, uint32_t rem, uint8_t* out_code) {
+static __attribute__((noinline)) uint32_t match_wty_etym_template(const uint8_t* p, uint32_t rem, uint8_t* out_code) {
     const uint8_t c0 = p[0];
     if (c0 == 'F') {
         if (rem >= 20u && bytes_equal_lit(p, "From Middle English ", 20u)) { *out_code = 0x5Cu; return 20u; }
@@ -9970,6 +10011,30 @@ static inline uint32_t match_wty_etym_template(const uint8_t* p, uint32_t rem, u
         if (rem >= 16u && bytes_equal_lit(p, "from Old French ", 16u)) { *out_code = 0x62u; return 16u; }
     } else if (c0 == 'E') {
         if (rem >= 16u && bytes_equal_lit(p, "Etymology tree\\n", 16u)) { *out_code = 0x63u; return 16u; }
+    }
+    return 0u;
+}
+
+static __attribute__((noinline)) uint32_t match_wty_etym_nl_lang(const uint8_t* p, uint32_t rem, uint8_t* out_code) {
+    if (rem < 6u) { return 0u; }
+    const uint8_t c0 = p[0];
+    if (c0 == 'P') {
+        if (rem >= 20u && bytes_equal_lit(p, "Proto-Indo-European ", 20u)) { *out_code = 0x6Au; return 20u; }
+        if (rem >= 20u && bytes_equal_lit(p, "Proto-West Germanic ", 20u)) { *out_code = 0x71u; return 20u; }
+        if (rem >= 15u && bytes_equal_lit(p, "Proto-Germanic ", 15u)) { *out_code = 0x70u; return 15u; }
+        if (rem >= 15u && bytes_equal_lit(p, "Proto-Hellenic ", 15u)) { *out_code = 0x72u; return 15u; }
+        if (rem >= 13u && bytes_equal_lit(p, "Proto-Italic ", 13u)) { *out_code = 0x6Eu; return 13u; }
+    } else if (c0 == 'E') {
+        if (rem >= 8u && bytes_equal_lit(p, "English ", 8u)) { *out_code = 0x6Bu; return 8u; }
+    } else if (c0 == 'A') {
+        if (rem >= 14u && bytes_equal_lit(p, "Ancient Greek ", 14u)) { *out_code = 0x6Cu; return 14u; }
+    } else if (c0 == 'M') {
+        if (rem >= 15u && bytes_equal_lit(p, "Middle English ", 15u)) { *out_code = 0x6Du; return 15u; }
+    } else if (c0 == 'L') {
+        if (rem >= 6u && bytes_equal_lit(p, "Latin ", 6u)) { *out_code = 0x6Fu; return 6u; }
+    } else if (c0 == 'O') {
+        if (rem >= 12u && bytes_equal_lit(p, "Old English ", 12u)) { *out_code = 0x74u; return 12u; }
+        if (rem >= 11u && bytes_equal_lit(p, "Old French ", 11u)) { *out_code = 0x73u; return 11u; }
     }
     return 0u;
 }
@@ -10031,85 +10096,144 @@ static int parse_and_copy_wty_v2_string_body(
     const v128_t v_quote = wasm_i8x16_splat('"');
     const v128_t v_bslash = wasm_i8x16_splat('\\');
     const v128_t v_space = wasm_i8x16_splat(0x20);
-    const v128_t v_w0 = wasm_i8x16_splat((int8_t)(can_echo ? word_ptr[0] : '"'));
-    const uint8_t ef0 = string_kind == 1 ? ' ' : (string_kind == 2 ? 'F' : '"');
-    const uint8_t ef1 = string_kind == 1 ? ',' : (string_kind == 2 ? 'f' : '"');
-    const uint8_t ef2 = string_kind == 2 ? 'E' : ef0;
-    const v128_t v_t0 = wasm_i8x16_splat((int8_t)ef0);
-    const v128_t v_t1 = wasm_i8x16_splat((int8_t)ef1);
-    const v128_t v_t2 = wasm_i8x16_splat((int8_t)ef2);
-    while (i + 16u <= len && (uint32_t)(dst_end - dst) >= 16u) {
-        const v128_t v = wasm_v128_load(src + i);
-        v128_t spec = wasm_v128_or(
-            wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
-            wasm_u8x16_lt(v, v_space)
-        );
-        if (can_echo) {
-            spec = wasm_v128_or(spec, wasm_i8x16_eq(v, v_w0));
-        }
-        if (string_kind == 1) {
-            spec = wasm_v128_or(spec, wasm_v128_or(wasm_i8x16_eq(v, v_t0), wasm_i8x16_eq(v, v_t1)));
-        } else if (string_kind == 2) {
-            spec = wasm_v128_or(spec, wasm_v128_or(wasm_i8x16_eq(v, v_t0), wasm_v128_or(wasm_i8x16_eq(v, v_t1), wasm_i8x16_eq(v, v_t2))));
-        }
-        const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(spec);
-        if (mask == 0u) {
+    if (!can_echo && string_kind != 1 && string_kind != 2) {
+        while (i + 16u <= len && (uint32_t)(dst_end - dst) >= 16u) {
+            const v128_t v = wasm_v128_load(src + i);
+            const v128_t spec = wasm_v128_or(
+                wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
+                wasm_u8x16_lt(v, v_space)
+            );
+            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(spec);
+            if (mask == 0u) {
+                wasm_v128_store(dst, v);
+                i += 16u;
+                dst += 16u;
+                continue;
+            }
+            const uint32_t bit = (uint32_t)__builtin_ctz(mask);
             wasm_v128_store(dst, v);
-            i += 16u;
-            dst += 16u;
-            continue;
+            i += bit;
+            dst += bit;
+            if (src[i] == '"') {
+                *dst++ = '"';
+                *io_p = i + 1u;
+                *io_dst = dst;
+                return 1;
+            }
+            break;
         }
-        const uint32_t bit = (uint32_t)__builtin_ctz(mask);
-        wasm_v128_store(dst, v);
-        i += bit;
-        dst += bit;
-        const uint8_t ch = src[i];
-        if (ch == '"') {
-            *dst++ = '"';
-            *io_p = i + 1u;
-            *io_dst = dst;
-            return 1;
-        }
-        if (can_echo && ch == word_ptr[0]) {
-            if (len - i >= word_len && bytes_equal_lit(src + i, (const char*)word_ptr, word_len)) {
-                *dst++ = 0x18u;
-                i += word_len;
+    } else {
+        const v128_t v_w0 = wasm_i8x16_splat((int8_t)(can_echo ? word_ptr[0] : '"'));
+        const v128_t v_w1 = wasm_i8x16_splat((int8_t)(can_echo ? word_ptr[1] : '"'));
+        const v128_t v_sp = wasm_i8x16_splat(' ');
+        const v128_t v_lp = wasm_i8x16_splat('(');
+        const v128_t v_cm = wasm_i8x16_splat(',');
+        const v128_t v_F = wasm_i8x16_splat('F');
+        const v128_t v_f = wasm_i8x16_splat('f');
+        const v128_t v_r = wasm_i8x16_splat('r');
+        const v128_t v_E = wasm_i8x16_splat('E');
+        const v128_t v_t = wasm_i8x16_splat('t');
+        while (i + 17u <= len && (uint32_t)(dst_end - dst) >= 16u) {
+            const v128_t v = wasm_v128_load(src + i);
+            const v128_t v_next = wasm_v128_load(src + i + 1u);
+            v128_t spec = wasm_v128_or(
+                wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
+                wasm_u8x16_lt(v, v_space)
+            );
+            if (can_echo) {
+                spec = wasm_v128_or(spec, wasm_v128_and(wasm_i8x16_eq(v, v_w0), wasm_i8x16_eq(v_next, v_w1)));
+            }
+            if (string_kind == 1) {
+                spec = wasm_v128_or(
+                    spec,
+                    wasm_v128_or(
+                        wasm_v128_and(wasm_i8x16_eq(v, v_sp), wasm_i8x16_eq(v_next, v_lp)),
+                        wasm_v128_and(wasm_i8x16_eq(v, v_cm), wasm_i8x16_eq(v_next, v_sp))
+                    )
+                );
+            } else if (string_kind == 2) {
+                spec = wasm_v128_or(
+                    spec,
+                    wasm_v128_or(
+                        wasm_v128_and(wasm_i8x16_eq(v, v_F), wasm_i8x16_eq(v_next, v_r)),
+                        wasm_v128_or(
+                            wasm_v128_and(wasm_i8x16_eq(v, v_f), wasm_i8x16_eq(v_next, v_r)),
+                            wasm_v128_and(wasm_i8x16_eq(v, v_E), wasm_i8x16_eq(v_next, v_t))
+                        )
+                    )
+                );
+            }
+            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(spec);
+            if (mask == 0u) {
+                wasm_v128_store(dst, v);
+                i += 16u;
+                dst += 16u;
                 continue;
             }
-            if (word_len >= 5u && len - i >= word_len - 1u && bytes_equal_lit(src + i, (const char*)word_ptr, word_len - 1u)) {
-                *dst++ = 0x19u;
-                i += word_len - 1u;
+            const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+            wasm_v128_store(dst, v);
+            i += bit;
+            dst += bit;
+            const uint8_t ch = src[i];
+            if (ch == '"') {
+                *dst++ = '"';
+                *io_p = i + 1u;
+                *io_dst = dst;
+                return 1;
+            }
+            if (ch == '\\') {
+                if (string_kind == 2 && i + 2u < len && src[i + 1u] == 'n') {
+                    uint8_t lcode = 0u;
+                    const uint32_t llen = match_wty_etym_nl_lang(src + i + 2u, len - (i + 2u), &lcode);
+                    if (llen != 0u) {
+                        if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                        dst[0] = 0x1Fu; dst[1] = lcode; dst += 2u; i += 2u + llen;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (can_echo && ch == word_ptr[0] && src[i + 1u] == word_ptr[1]) {
+                if (len - i >= word_len && bytes_equal_lit(src + i, (const char*)word_ptr, word_len)) {
+                    *dst++ = 0x18u;
+                    i += word_len;
+                    continue;
+                }
+                if (word_len >= 5u && len - i >= word_len - 1u && bytes_equal_lit(src + i, (const char*)word_ptr, word_len - 1u)) {
+                    *dst++ = 0x19u;
+                    i += word_len - 1u;
+                    continue;
+                }
+                *dst++ = ch;
+                ++i;
                 continue;
             }
-            *dst++ = ch;
-            ++i;
-            continue;
-        }
-        if (string_kind == 1 && (ch == ' ' || ch == ',')) {
-            uint8_t tcode = 0u;
-            const uint32_t tlen = match_wty_gram_template(src + i, len - i, &tcode);
-            if (tlen != 0u) {
-                if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
-                dst[0] = 0x1Fu; dst[1] = tcode; dst += 2u; i += tlen;
+            if (string_kind == 1 && (ch == ' ' || ch == ',')) {
+                uint8_t tcode = 0u;
+                const uint32_t tlen = match_wty_gram_template(src + i, len - i, &tcode);
+                if (tlen != 0u) {
+                    if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                    dst[0] = 0x1Fu; dst[1] = tcode; dst += 2u; i += tlen;
+                    continue;
+                }
+                *dst++ = ch;
+                ++i;
                 continue;
             }
-            *dst++ = ch;
-            ++i;
-            continue;
-        }
-        if (string_kind == 2 && (ch == 'F' || ch == 'f' || ch == 'E')) {
-            uint8_t tcode = 0u;
-            const uint32_t tlen = match_wty_etym_template(src + i, len - i, &tcode);
-            if (tlen != 0u) {
-                if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
-                dst[0] = 0x1Fu; dst[1] = tcode; dst += 2u; i += tlen;
+            if (string_kind == 2 && (ch == 'F' || ch == 'f' || ch == 'E')) {
+                uint8_t tcode = 0u;
+                const uint32_t tlen = match_wty_etym_template(src + i, len - i, &tcode);
+                if (tlen != 0u) {
+                    if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                    dst[0] = 0x1Fu; dst[1] = tcode; dst += 2u; i += tlen;
+                    continue;
+                }
+                *dst++ = ch;
+                ++i;
                 continue;
             }
-            *dst++ = ch;
-            ++i;
-            continue;
+            break;
         }
-        break;
     }
 #endif
     while (i < len) {
@@ -10124,6 +10248,15 @@ static int parse_and_copy_wty_v2_string_body(
         if (c == '\\') {
             if (i + 1u >= len) { return 0; }
             const uint8_t esc = src[i + 1u];
+            if (esc == 'n' && string_kind == 2 && i + 2u < len) {
+                uint8_t lcode = 0u;
+                const uint32_t llen = match_wty_etym_nl_lang(src + i + 2u, len - (i + 2u), &lcode);
+                if (llen != 0u) {
+                    if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                    dst[0] = 0x1Fu; dst[1] = lcode; dst += 2u; i += 2u + llen;
+                    continue;
+                }
+            }
             if (esc == 'u') {
                 if (i + 6u > len || (uint32_t)(dst_end - dst) < 6u) { return 0; }
                 for (uint32_t j = i + 2u; j < i + 6u; ++j) {
@@ -10178,7 +10311,7 @@ static int parse_and_copy_wty_v2_string_body(
     return 0;
 }
 
-static int try_match_wty_v2_backlink_auto(
+static __attribute__((noinline)) int try_match_wty_v2_backlink_auto(
     const uint8_t* src, uint32_t len, uint32_t p,
     const uint8_t* word_ptr, uint32_t word_len,
     uint32_t* out_end
@@ -10219,7 +10352,7 @@ static int try_match_wty_v2_backlink_auto(
     return 1;
 }
 
-static int try_match_wty_v2_backlink_slug(
+static __attribute__((noinline)) int try_match_wty_v2_backlink_slug(
     const uint8_t* src, uint32_t len, uint32_t slug_start,
     uint8_t** io_dst, uint8_t* const dst_end, uint32_t* out_end
 ) {
@@ -10271,7 +10404,7 @@ static int try_match_wty_v2_backlink_slug(
     return 1;
 }
 
-static int parse_and_encode_wty_sc_glossary(
+static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint,
     uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
@@ -10612,6 +10745,20 @@ static int parse_and_encode_wty_sc_glossary(
             }
             continue;
         }
+        if (c == '}' && last_was_string_close && dst > dst_start && dst[-1] == '"' &&
+            state == OBJECT_AFTER_VALUE && depth > 2u &&
+            len - p >= 3u && src[p + 1u] == ',' && src[p + 2u] == '"' &&
+            parents[depth - 2u] == ARRAY_AFTER_VALUE) {
+            dst[-1] = 0x07u;
+            p += 3u;
+            --depth;
+            const uint32_t s_open = p - 1u;
+            if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, 3, 0, 0)) { return 0; }
+            if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
+            state = ARRAY_AFTER_VALUE;
+            last_was_string_close = 1;
+            continue;
+        }
         if (c == ']' || c == '}') {
             if (last_was_string_close && dst > dst_start && dst[-1] == '"' &&
                 (state == OBJECT_AFTER_VALUE || state == ARRAY_AFTER_VALUE)) {
@@ -10726,6 +10873,17 @@ static int parse_and_encode_wty_sc_glossary(
     return 0;
 }
 
+static __attribute__((noinline)) int try_parse_and_encode_wty_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint,
+    uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+);
+static __attribute__((noinline)) uint32_t try_encode_wty_sc_glossary_row(
+    const uint8_t* glossary_src, uint32_t glossary_len, uint8_t* dst
+);
+static __attribute__((noinline)) uint32_t try_encode_inflection_glossary_row(
+    const uint8_t* glossary_src, uint32_t glossary_len, uint8_t* dst
+);
 static int parse_and_encode_content_first_sc_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint, uint32_t* norm_hint,
@@ -11038,6 +11196,56 @@ static int parse_and_encode_content_first_sc_glossary(
     return 0;
 }
 
+static __attribute__((noinline)) int try_parse_and_encode_wty_glossary(
+    const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
+    int media_hints, uint32_t* media_hint,
+    uint8_t* dst_start, uint32_t dst_cap, uint32_t* out_gloss_len
+) {
+    if (start + 1u >= len) { return 0; }
+    const uint8_t second = src[start + 1u];
+    if (second == '[') {
+        if (len - start >= 10u && src[start + 2u] == '"') {
+            return parse_and_encode_inflection_glossary(
+                src, len, start, out_end, media_hints, media_hint, dst_start, dst_cap, out_gloss_len
+            );
+        }
+        return 0;
+    }
+    if (second == '{' && len - start >= 105u) {
+        const uint8_t* const p = src + start;
+        if (p[2] == '"' && p[3] == 't' && p[9] == '"' &&
+            ((len - start >= 106u && wty_bytes_eq(p, "[{\"type\":\"structured-content\",\"content\":[{\"tag\":\"div\",\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"preamble\"", 106u)) ||
+             wty_bytes_eq(p, "[{\"type\":\"structured-content\",\"content\":[{\"tag\":\"ol\",\"data\":{\"content\":\"glosses\"},\"lang\":\"en\",\"content\":[", 105u))) {
+            return parse_and_encode_wty_sc_glossary(
+                src, len, start, out_end, media_hints, media_hint, dst_start, dst_cap, out_gloss_len
+            );
+        }
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) uint32_t try_encode_wty_sc_glossary_row(
+    const uint8_t* glossary_src, uint32_t glossary_len, uint8_t* dst
+) {
+    uint32_t wty_end = 0u;
+    uint32_t wty_len = 0u;
+    if (try_parse_and_encode_wty_glossary(glossary_src, glossary_len, 0u, &wty_end, 0, 0, dst, glossary_len, &wty_len) && wty_end == glossary_len) {
+        return wty_len;
+    }
+    return 0u;
+}
+
+static __attribute__((noinline)) uint32_t try_encode_inflection_glossary_row(
+    const uint8_t* glossary_src, uint32_t glossary_len, uint8_t* dst
+) {
+    uint32_t inf_end = 0u;
+    uint32_t inf_len = 0u;
+    if (parse_and_encode_inflection_glossary(glossary_src, glossary_len, 0u, &inf_end, 0, 0, dst, glossary_len, &inf_len) && inf_end == glossary_len) {
+        return inf_len;
+    }
+    return 0u;
+}
+
 static int encode_term_content_token_binary_row(
     const uint8_t* src,
     const TermRowMeta* row,
@@ -11117,30 +11325,9 @@ static int encode_term_content_token_binary_row(
         } else {
             const uint8_t* const glossary_src = src + row->glossary_start;
             uint32_t encoded_glossary_len = 0u;
-            if (glossary_len >= 10u && glossary_src[0] == '[' && glossary_src[1] == '[' && glossary_src[2] == '"') {
-                uint32_t inf_end = 0u;
-                uint32_t inf_len = 0u;
-                const uint32_t available_glossary = available - header_len - rules_len - def_len - term_len;
-                const uint32_t cap = available_glossary < glossary_len ? available_glossary : glossary_len;
-                if (parse_and_encode_inflection_glossary(glossary_src, glossary_len, 0u, &inf_end, 0, 0, dst, cap, &inf_len) && inf_end == glossary_len) {
-                    encoded_glossary_len = inf_len;
-                }
-            } else if (glossary_len >= 64u && glossary_src[0] == '[') {
+            if (glossary_len >= 64u && glossary_src[0] == '[') {
                 if (glossary_src[1] == '{') {
-                    if (glossary_len >= 105u &&
-                        ((glossary_len >= 106u && bytes_equal_lit(glossary_src, "[{\"type\":\"structured-content\",\"content\":[{\"tag\":\"div\",\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"preamble\"", 106u)) ||
-                         bytes_equal_lit(glossary_src, "[{\"type\":\"structured-content\",\"content\":[{\"tag\":\"ol\",\"data\":{\"content\":\"glosses\"},\"lang\":\"en\",\"content\":[", 105u))) {
-                        uint32_t wty_end = 0u;
-                        uint32_t wty_len = 0u;
-                        const uint32_t available_glossary = available - header_len - rules_len - def_len - term_len;
-                        const uint32_t cap = available_glossary < glossary_len ? available_glossary : glossary_len;
-                        if (parse_and_encode_wty_sc_glossary(glossary_src, glossary_len, 0u, &wty_end, 0, 0, dst, cap, &wty_len) && wty_end == glossary_len) {
-                            encoded_glossary_len = wty_len;
-                        }
-                    }
-                    if (encoded_glossary_len == 0u) {
-                        encoded_glossary_len = encode_structured_content_glossary_tokens(glossary_src, glossary_len, dst);
-                    }
+                    encoded_glossary_len = encode_structured_content_glossary_tokens(glossary_src, glossary_len, dst);
                 } else if (is_ws(glossary_src[1])) {
                     const uint32_t available_glossary = available - header_len - rules_len - def_len - term_len;
                     int has_ctrl = 0;
@@ -11176,6 +11363,9 @@ static int encode_term_content_token_binary_row(
                         }
                     }
                 }
+            }
+            if (encoded_glossary_len == 0u && glossary_len >= 10u && glossary_src[0] == '[' && glossary_src[1] == '[' && glossary_src[2] == '"') {
+                encoded_glossary_len = try_encode_inflection_glossary_row(glossary_src, glossary_len, dst);
             }
             if (encoded_glossary_len > 0u) {
                 *cursor = row_start + header_len + rules_len + def_len + term_len + encoded_glossary_len;
