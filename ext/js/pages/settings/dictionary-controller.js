@@ -51,6 +51,15 @@ export class DictionaryImportTimeoutError extends Error {
 }
 
 /**
+ * @param {string} title
+ * @param {unknown} cause
+ * @returns {Error}
+ */
+function dictionaryTaskError(title, cause) {
+    return new Error(`${title} — ${toError(cause).message}`, {cause});
+}
+
+/**
  * @param {unknown} downloadUrl
  * @returns {string|undefined}
  */
@@ -109,6 +118,8 @@ function groupEntriesByTitle(entries) {
     }
     return groups;
 }
+
+/** @typedef {Map<string, {generationId: string, update: import('dictionary-importer').MdxUpdate}>} CheckedUpdates */
 
 class DictionaryEntry {
     /**
@@ -310,9 +321,10 @@ class DictionaryEntry {
 
     /**
      * @param {DictionaryEntry[]} [aliases] Other rows from the same render and installation.
+     * @param {CheckedUpdates} [checkedUpdates]
      * @returns {Promise<boolean>}
      */
-    async checkForUpdate(aliases = []) {
+    async checkForUpdate(aliases = [], checkedUpdates) {
         this._cancelUpdateCheck();
         const generation = this._updateCheckGeneration;
         const abortController = new AbortController();
@@ -371,6 +383,12 @@ class DictionaryEntry {
             const downloadUrl = latestDownloadUrl ?? currentDownloadUrl;
 
             if (!isDictionaryUpdateUrl(downloadUrl)) { throw new Error('Invalid dictionary download URL'); }
+            const {indexUrl: latestIndexUrl} = validIndex;
+            const nextIndexUrl = typeof latestIndexUrl === 'string' && isDictionaryUpdateUrl(latestIndexUrl) ? latestIndexUrl : indexUrl;
+            checkedUpdates?.set(this.dictionaryTitle, {
+                generationId: this.generationId,
+                update: {indexUrl: nextIndexUrl, downloadUrl, revision: latestRevision},
+            });
             for (const row of rows) { row.setUpdateDownloadUrl(downloadUrl); }
             return true;
         };
@@ -903,6 +921,8 @@ export class DictionaryController {
         this._dictionaryReorderToken = null;
         /** @type {boolean} */
         this._checkingUpdates = false;
+        /** @type {CheckedUpdates} */
+        this._checkedUpdates = new Map();
         /** @type {boolean} */
         this._checkingIntegrity = false;
         /** @type {?HTMLButtonElement} */
@@ -1737,29 +1757,28 @@ export class DictionaryController {
         if (this._dictionaries === null || this._checkingIntegrity || this._checkingUpdates || this._isTaskQueueRunning) { return; }
         const entries = this._dictionaryEntries;
         const entriesUpdateToken = this._entriesUpdateToken;
+        /** @type {Error[]} */
+        const failures = [];
         try {
             this._checkingUpdates = true;
             this._clearMutationErrors();
             this._setButtonsEnabled(false);
 
-            const groups = groupEntriesByTitle(entries);
-            const updateChecks = Array.from(groups.values(), ([entry, ...aliases]) => entry.checkForUpdate(aliases));
+            const groups = [...groupEntriesByTitle(entries).values()];
+            this._checkedUpdates = new Map();
+            const updateChecks = groups.map(([entry, ...aliases]) => entry.checkForUpdate(aliases, this._checkedUpdates));
             const results = await Promise.allSettled(updateChecks);
             if (this._dictionaryEntries !== entries || this._entriesUpdateToken !== entriesUpdateToken) {
                 return;
             }
             const updateCount = results.reduce((sum, result) => (sum + (result.status === 'fulfilled' && result.value ? 1 : 0)), 0);
-            const failures = results
-                .filter((result) => result.status === 'rejected')
-                .map((result) => /** @type {unknown} */ (/** @type {PromiseRejectedResult} */ (result).reason));
-            const hadFailures = (failures.length > 0);
+            for (const [index, result] of results.entries()) {
+                if (result.status !== 'rejected') { continue; }
+                failures.push(dictionaryTaskError(groups[index][0].dictionaryTitle, result.reason));
+            }
+            const hadFailures = failures.length > 0;
             if (hadFailures) {
-                reportDiagnostics('dictionary-update-check-failed', {
-                    failedCount: failures.length,
-                    totalCount: results.length,
-                });
-                const [firstFailure] = failures;
-                this._showMutationError(toError(firstFailure));
+                reportDiagnostics('dictionary-update-check-failed', {failedCount: failures.length, totalCount: results.length});
             }
             if (this._checkUpdatesButton !== null) {
                 this._checkUpdatesButton.textContent = updateCount > 0 ?
@@ -1767,9 +1786,8 @@ export class DictionaryController {
                     (hadFailures ? 'Check failed' : 'No updates');
             }
         } finally {
-            this._setButtonsEnabled(true);
             this._checkingUpdates = false;
-            if (this._dictionaryTaskQueue.length > 0) { void this._runTaskQueue(); }
+            this._finishDictionaryCheck(failures);
         }
     }
 
@@ -1781,6 +1799,8 @@ export class DictionaryController {
         const entries = this._dictionaryEntries;
         const entriesToken = this._entriesUpdateToken;
         const databaseToken = this._databaseStateToken;
+        /** @type {Error[]} */
+        const failures = [];
         const isCurrent = () => this._databaseStateToken === databaseToken && this._entriesUpdateToken === entriesToken && this._dictionaryEntries === entries;
         try {
             this._checkingIntegrity = true;
@@ -1802,11 +1822,22 @@ export class DictionaryController {
             }
             this._setCounts(counts, total);
         } catch (error) {
-            if (isCurrent()) { this._showMutationError(toError(error)); }
+            if (isCurrent()) { failures.push(toError(error)); }
         } finally {
-            this._setButtonsEnabled(true);
             this._checkingIntegrity = false;
-            if (this._dictionaryTaskQueue.length > 0) { void this._runTaskQueue(); }
+            this._finishDictionaryCheck(failures);
+        }
+    }
+
+    /** @param {Error[]} failures */
+    _finishDictionaryCheck(failures) {
+        this._setButtonsEnabled(true);
+        // Confirmations can arrive while the check owns the controls. Those
+        // replacements will clear the shared panel, so pass failures along.
+        if (this._dictionaryTaskQueue.length > 0) {
+            void this._runTaskQueue(failures);
+        } else {
+            for (const error of failures) { this._showMutationError(error); }
         }
     }
 
@@ -1902,8 +1933,8 @@ export class DictionaryController {
     }
 
 
-    /** */
-    async _runTaskQueue() {
+    /** @param {Error[]} [failures] */
+    async _runTaskQueue(failures = []) {
         // A confirmation or file picker can finish while a check owns the
         // controls. Leave the task queued until that check releases them.
         if (this._isTaskQueueRunning || this._checkingIntegrity || this._checkingUpdates) { return; }
@@ -1936,14 +1967,14 @@ export class DictionaryController {
                     }
                 } catch (error) {
                     taskFailed = true;
-                    const normalizedError = error instanceof Error ? error : new Error(String(error));
+                    const normalizedError = toError(error);
                     reportDiagnostics('dictionary-task-queue-failed', {
                         taskType: task.type,
                         dictionaryTitle: task.dictionaryTitle,
                         message: normalizedError.message,
                     });
                     log.error(normalizedError);
-                    this._showMutationError(normalizedError);
+                    failures.push(dictionaryTaskError(task.dictionaryTitle, normalizedError));
                 } finally {
                     void this._dictionaryTaskQueue.shift();
                     if (taskFailed && (task.type === 'update' || task.type === 'delete')) {
@@ -1953,6 +1984,10 @@ export class DictionaryController {
             }
         } finally {
             this._isTaskQueueRunning = false;
+            if (failures.length > 0) {
+                this._clearMutationErrors();
+                for (const error of failures) { this._showMutationError(error); }
+            }
         }
     }
 
@@ -2034,6 +2069,25 @@ export class DictionaryController {
     }
 
     /**
+     * MDX has no provider index of its own. Retain only the metadata for the
+     * checked installation, or its current revision for "Download again".
+     * @param {import('dictionary-importer').Summary} dictionaryInfo
+     * @param {string|File[]} source
+     * @returns {import('dictionary-importer').MdxUpdate|undefined}
+     */
+    _getMdxUpdate(dictionaryInfo, source) {
+        const {title, isUpdatable, indexUrl, downloadUrl, revision} = dictionaryInfo;
+        if (!isUpdatable || typeof source !== 'string' || typeof indexUrl !== 'string' || !isDictionaryUpdateUrl(indexUrl) || !isDictionaryUpdateUrl(source)) {
+            return void 0;
+        }
+        const checked = this._checkedUpdates?.get(title);
+        if (checked?.generationId === getInstalledGeneration(dictionaryInfo) && checked.update.downloadUrl === source) {
+            return checked.update;
+        }
+        return source === downloadUrl ? {indexUrl, downloadUrl, revision} : void 0;
+    }
+
+    /**
      * @param {import('dictionary-importer').Summary} dictionaryInfo
      * @param {string|File[]} source
      * @throws {Error} If a replacement fails or its publication cannot be verified.
@@ -2047,16 +2101,19 @@ export class DictionaryController {
 
         const importToken = this._createUpdateImportToken();
         const stagedDictionaryTitle = `${dictionaryTitle} [update-staging ${importToken}]`;
-        const importResult = await this._importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle, expectedGenerationId);
+        const mdxUpdate = this._getMdxUpdate(dictionaryInfo, source);
+        const importResult = await this._importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle, expectedGenerationId, mdxUpdate);
         if (!importResult.ok) {
+            const messages = importResult.errorMessages ?? importResult.errors.map((error) => error.message);
+            const message = [...new Set(messages)].join(' ') || 'Dictionary replacement failed.';
             if (importResult.errors.some((error) => error instanceof DictionaryImportTimeoutError)) {
-                const recovered = await this._recoverTimedOutUpdateState(dictionaryTitle, importToken, stagedDictionaryTitle);
-                if (recovered) { return; }
+                try {
+                    if (await this._recoverTimedOutUpdateState(dictionaryTitle, importToken, stagedDictionaryTitle)) { return; }
+                } catch (error) {
+                    throw new Error(`${message} Could not verify the replacement. ${toError(error).message}`, {cause: error});
+                }
             }
-            throw new Error(
-                `Replacement dictionary import failed for ${dictionaryTitle}: ` +
-                importResult.errors.map((error) => error.message).join('; '),
-            );
+            throw new Error(message);
         }
         await this._validateUpdatedDictionaryState(dictionaryTitle, importToken, stagedDictionaryTitle, importResult.importedTitles);
     }
@@ -2143,10 +2200,12 @@ export class DictionaryController {
      * @param {string} importToken
      * @param {string} stagedDictionaryTitle
      * @param {string} [expectedGenerationId]
+     * @param {import('dictionary-importer').MdxUpdate} [mdxUpdate]
      * @returns {Promise<import('settings-controller').ImportDictionaryDoneResult>}
      */
-    async _importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle, expectedGenerationId) {
+    async _importReplacementDictionary(dictionaryTitle, source, profilesDictionarySettings, importToken, stagedDictionaryTitle, expectedGenerationId, mdxUpdate) {
         const details = {
+            ...(mdxUpdate ? {mdxUpdate} : {}),
             dictionaryTitleOverride: stagedDictionaryTitle,
             expectedGenerationId,
             replacementDictionaryTitle: dictionaryTitle,

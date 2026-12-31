@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Manabitan authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 import {describe, expect, vi} from 'vitest';
+import {DictionaryImportTimeoutError} from '../ext/js/pages/settings/dictionary-controller.js';
 import {createDomTest} from './fixtures/dom-test.js';
 import {createDictionarySettingsHarness, dictionaryRow} from './fixtures/dictionary-settings-harness.js';
 
@@ -276,6 +277,88 @@ describe('dictionary provider update check deadline', () => {
         }
     });
 
+    domTest('uses the advertised revision only for the checked installation and download', async ({window}) => {
+        const {harness, dictionary, entries} = await setup(window);
+        try {
+            const info = entries[0]._dictionaryInfo;
+            const downloadUrl = 'https://example.test/new.mdx';
+            const response = indexResponse('A');
+            response.json = async () => ({title: 'A', revision: '2', format: 3, downloadUrl});
+            vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+            await dictionary._checkForUpdates();
+            dictionary._updateCurrentEntries(await harness.settings.getOptions());
+            expect(dictionary._getMdxUpdate(info, downloadUrl)).toEqual({revision: '2', indexUrl: info.indexUrl, downloadUrl});
+            expect(dictionary._getMdxUpdate(info, [new File(['x'], 'new.mdx')])).toBeUndefined();
+            expect(dictionary._getMdxUpdate({...info, storageGenerationId: 'replacement'}, downloadUrl)).toBeUndefined();
+            expect(dictionary._getMdxUpdate(info, 'https://example.test/other.mdx')).toBeUndefined();
+            const installed = {...info, downloadUrl: 'https://example.test/old.mdx'};
+            expect(dictionary._getMdxUpdate(installed, installed.downloadUrl)).toEqual({revision: '1', indexUrl: info.indexUrl, downloadUrl: installed.downloadUrl});
+            for (const indexUrl of ['https://example.test/moved.json', 'file:///untrusted.json']) {
+                response.json = async () => ({title: 'A', revision: '3', format: 3, downloadUrl, indexUrl});
+                await dictionary._checkForUpdates();
+                expect(dictionary._getMdxUpdate(info, downloadUrl)?.indexUrl).toBe(indexUrl.startsWith('https:') ? indexUrl : info.indexUrl);
+            }
+            vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, {status: 404})));
+            await dictionary._checkForUpdates();
+            expect(dictionary._getMdxUpdate(info, downloadUrl)).toBeUndefined();
+        } finally {
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('a confirmed update waiting on another provider preserves its failure after the queue drains', async ({window}) => {
+        const {harness, dictionary, entries} = await setup(window);
+        try {
+            const slow = Promise.withResolvers();
+            vi.stubGlobal('fetch', vi.fn(async (url) => (url.includes('/A/') ? slow.promise : indexResponse('B'))));
+            const replace = vi.spyOn(harness.settings, 'importDictionaryFromUrl').mockResolvedValue({ok: true, errors: [], importedTitles: ['B']});
+            vi.spyOn(dictionary, '_validateUpdatedDictionaryState').mockResolvedValue(void 0);
+            const checking = dictionary._checkForUpdates();
+            await vi.waitFor(() => expect(entries[1]._updatesAvailable.hidden).toBe(false));
+            dictionary._enqueueTask({type: 'update', dictionaryTitle: 'B', downloadUrl: 'https://example.test/B.zip'});
+            expect(replace).not.toHaveBeenCalled();
+            slow.resolve(new Response(null, {status: 503}));
+            await checking;
+            await vi.waitFor(() => expect(dictionary._dictionaryTaskQueue).toHaveLength(0));
+            expect(replace).toHaveBeenCalledOnce();
+            const errors = window.document.querySelectorAll('#dictionary-error p');
+            expect(errors).toHaveLength(1);
+            expect(errors[0].textContent).toMatch(/^A.*503/u);
+        } finally {
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('keeps timeout and recovery errors alongside other queued failures until an independent retry', async ({window}) => {
+        const {harness, dictionary} = await setup(window);
+        try {
+            const timeout = new DictionaryImportTimeoutError('Import timed out.');
+            vi.spyOn(harness.settings, 'importDictionaryFromUrl')
+                .mockResolvedValueOnce({ok: false, errors: [timeout], importedTitles: []})
+                .mockResolvedValueOnce({ok: false, errors: [new Error('Storage full')], errorMessages: ['Free up space.'], importedTitles: []})
+                .mockResolvedValue({ok: true, errors: [], importedTitles: ['A']});
+            vi.spyOn(dictionary, '_recoverTimedOutUpdateState').mockRejectedValue(new Error('Catalog unavailable.'));
+            vi.spyOn(dictionary, '_validateUpdatedDictionaryState').mockResolvedValue(void 0);
+            const retry = () => dictionary._enqueueTask({type: 'update', dictionaryTitle: 'A', downloadUrl: 'https://example.test/A.zip'});
+            retry();
+            dictionary._enqueueTask({type: 'update', dictionaryTitle: 'B', downloadUrl: 'https://example.test/B.zip'});
+            await vi.waitFor(() => expect(dictionary._dictionaryTaskQueue).toHaveLength(0));
+            const errors = /** @type {HTMLElement} */ (window.document.querySelector('#dictionary-error'));
+            expect([...errors.children].map(({textContent}) => textContent)).toEqual([
+                expect.stringMatching(/^A.*Import timed out.*Catalog unavailable/u), expect.stringMatching(/^B.*Free up space/u),
+            ]);
+            retry();
+            await vi.waitFor(() => expect(dictionary._dictionaryTaskQueue).toHaveLength(0));
+            expect(errors.hidden).toBe(true);
+            expect(errors.childElementCount).toBe(0);
+        } finally {
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
     domTest('rejects unusable provider download URLs before advertising an update', async ({window}) => {
         const {harness, entries} = await setup(window);
         try {
@@ -326,6 +409,30 @@ describe('dictionary provider update check deadline', () => {
             expect(checkButton.disabled).toBe(false);
         } finally {
             vi.useRealTimers();
+            harness.cleanup();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    domTest('names every failed provider once across aliases and clears the messages after a successful retry', async ({window}) => {
+        const {harness, dictionary} = await setup(window);
+        try {
+            const options = await dictionary._settingsController.getOptions();
+            options.dictionaries.push({...options.dictionaries[0], alias: 'Second A'});
+            dictionary._updateCurrentEntries(options);
+            vi.stubGlobal('fetch', vi.fn(async (url) => new Response(null, {status: url.includes('/A/') ? 404 : 503})));
+            const errors = /** @type {HTMLElement} */ (window.document.querySelector('#dictionary-error'));
+            await dictionary._checkForUpdates();
+            expect(errors.hidden).toBe(false);
+            expect([...errors.children].map(({textContent}) => textContent)).toEqual([
+                expect.stringMatching(/^A\b.*404/u), expect.stringMatching(/^B\b.*503/u),
+            ]);
+
+            vi.stubGlobal('fetch', vi.fn(async (url) => indexResponse(url.includes('/A/') ? 'A' : 'B')));
+            await dictionary._checkForUpdates();
+            expect(errors.hidden).toBe(true);
+            expect(errors.childElementCount).toBe(0);
+        } finally {
             harness.cleanup();
             vi.unstubAllGlobals();
         }

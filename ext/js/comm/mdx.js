@@ -33,11 +33,7 @@ const CONVERSION_TIMEOUT_MS = 180_000;
  */
 
 /**
- * @typedef {{titleOverride: string, descriptionOverride: string, revision: string, enableAudio: boolean, includeAssets: boolean, termBankSize: number}} MdxWorkerConvertOptions
- */
-
-/**
- * @typedef {{mdxFileName: string, mdxBytes: ArrayBuffer, mddFiles: MdxWorkerInputFile[], options: MdxWorkerConvertOptions}} MdxWorkerConvertParams
+ * @typedef {{mdxFileName: string, mdxBytes: ArrayBuffer, mddFiles: MdxWorkerInputFile[], options: import('dictionary-importer').MdxImportOptions}} MdxWorkerConvertParams
  */
 
 /**
@@ -193,7 +189,7 @@ export class Mdx {
     }
 
     /**
-     * @param {{mdxFile: File, mddFiles?: File[], titleOverride?: string, descriptionOverride?: string, revision?: string, enableAudio?: boolean, includeAssets?: boolean, termBankSize?: number}} details
+     * @param {{mdxFile: File, mddFiles?: File[]} & import('dictionary-importer').MdxImportOptions} details
      * @param {?(details: {stage: 'upload'|'convert'|'download', completed: number, total: number}) => void} onProgress
      * @returns {Promise<{archiveContent: ArrayBuffer, archiveFileName: string, phaseTimings: MdxPhaseTiming[]}>}
      */
@@ -204,6 +200,7 @@ export class Mdx {
             titleOverride = '',
             descriptionOverride = '',
             revision = '',
+            update,
             enableAudio = false,
             includeAssets = true,
             termBankSize = 10000,
@@ -369,7 +366,7 @@ export class Mdx {
                     mdxFileName: mdxFile.name,
                     mdxBytes,
                     mddFiles: mddInputs,
-                    options: {titleOverride, descriptionOverride, revision, enableAudio, includeAssets, termBankSize},
+                    options: {titleOverride, descriptionOverride, revision, update, enableAudio, includeAssets, termBankSize},
                 };
                 /** @type {Transferable[]} */
                 const transferables = [mdxBytes, ...mddInputs.map(({bytes}) => bytes)];

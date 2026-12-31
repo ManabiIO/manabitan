@@ -91,6 +91,7 @@ export type ImportDetails = ImportExperiments & {
     finalizeImportSession?: boolean;
     dictionaryTitleOverride?: string;
     replacementDictionaryTitle?: string;
+    mdxUpdate?: MdxUpdate;
     expectedGenerationId?: string;
     forceMemoryOnly?: boolean;
     skipImageMetadata?: boolean;
@@ -294,7 +295,14 @@ export type MdxInputFile = {
     bytes: Uint8Array;
 };
 
+export type MdxUpdate = {
+    revision: string;
+    indexUrl: string;
+    downloadUrl: string;
+};
+
 export type MdxImportOptions = {
+    update?: MdxUpdate;
     titleOverride?: string;
     descriptionOverride?: string;
     revision?: string;
