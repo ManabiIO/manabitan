@@ -1177,27 +1177,41 @@ export class TermContentOpfsStore {
                                 periodicFlush: true,
                                 periodicFlushBytes: 4 * 1024 * 1024,
                             });
-                        })
-                        .catch(() => null);
-                    const [onlyPrimarySegment, workerWriter] = await Promise.all([entryScanPromise, reserveWorkerPromise]);
-                    if (onlyPrimarySegment && workerWriter !== null) {
-                        this._firstLegacySyncWriter = {
-                            access: null,
-                            writer: workerWriter,
-                            fileHandle: state.fileHandle,
-                            active: false,
-                            released: false,
-                            releaseError: null,
-                        };
-                        return {segments: [{fileName: FILE_NAME, fileLength: 0}]};
+                        });
+                    // The worker may acquire an exclusive handle even after enumeration
+                    // fails. Keep ownership until it is adopted or explicitly released.
+                    const [scan, reservation] = await Promise.allSettled([entryScanPromise, reserveWorkerPromise]);
+                    if (reservation.status === 'rejected') {
+                        // A failed open may also have failed to close its handle.
+                        // Retire the dedicated worker before ordinary inventory.
+                        this._disposeImportIoWorker();
                     }
+                    const workerWriter = reservation.status === 'fulfilled' ? reservation.value : null;
                     if (workerWriter !== null) {
+                        if (scan.status === 'fulfilled' && scan.value) {
+                            this._firstLegacySyncWriter = {
+                                access: null,
+                                writer: workerWriter,
+                                fileHandle: state.fileHandle,
+                                active: false,
+                                released: false,
+                                releaseError: null,
+                            };
+                            return {segments: [{fileName: FILE_NAME, fileLength: 0}]};
+                        }
                         try {
                             await workerWriter.abort();
-                        } catch (_) {
-                            // Fall back to standard checkpoint inventory below.
+                        } catch (error) {
+                            if (!workerWriter.handleReleased) {
+                                this._disposeImportIoWorker();
+                                if (scan.status === 'rejected') {
+                                    throw new AggregateError([scan.reason, error], 'Failed to scan and release the first content segment');
+                                }
+                                throw error;
+                            }
                         }
                     }
+                    if (scan.status === 'rejected') { throw scan.reason; }
                 }
             }
             const states = await this._loadSegmentStates(root);

@@ -31,7 +31,7 @@ import {parseJson} from '../core/json.js';
 import {parseTransientUpdateTitleInfo} from '../data/dictionary-replacement.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
-import {stringReverse} from '../core/utilities.js';
+import {joinPromises, stringReverse} from '../core/utilities.js';
 import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getFontMediaTypeFromFileName, getImageMediaTypeFromFileName, getVideoMediaTypeFromFileName} from '../media/media-util.js';
 import {
     decodeRawTermContentBinary,
@@ -207,22 +207,6 @@ const UTF8_ARCHIVE_FILENAME_DECODER = new TextDecoder('utf-8', {fatal: true, ign
 // A leading U+FEFF is data inside a term or asset path, not a document BOM.
 const UTF8_FIELD_TEXT_DECODER = new TextDecoder('utf-8', {ignoreBOM: true});
 Object.freeze(EMPTY_TERM_GLOSSARY);
-
-/**
- * Keep the archive alive until every admitted read settles, including when
- * one read fails early. Preserve Promise.all's first rejection and tuple types.
- * @template {unknown[]|[]} T
- * @param {T} reads
- * @returns {Promise<{[K in keyof T]: Awaited<T[K]>}>}
- */
-async function joinArchiveReads(reads) {
-    try {
-        return await Promise.all(reads);
-    } catch (error) {
-        await Promise.allSettled(reads);
-        throw error;
-    }
-}
 
 /**
  * Compares non-negative decimal integers without converting them to Number.
@@ -1384,7 +1368,7 @@ export class DictionaryImporter {
         );
         if (useParallelPackedArtifactPreload) {
             const tParallelPackedArtifactReadStart = Date.now();
-            const [parallelPackedTermArtifactBytes, parallelPackedMediaArtifact] = await joinArchiveReads([
+            const [parallelPackedTermArtifactBytes, parallelPackedMediaArtifact] = await joinPromises([
                 this._getData(/** @type {import('@zip.js/zip.js').Entry} */ (packedTermArtifactEntry), new Uint8ArrayWriter()),
                 this._skipImageMetadata ?
                     this._getData(/** @type {import('@zip.js/zip.js').Entry} */ (packedMediaArtifactEntry), new BlobWriter()) :
@@ -6263,7 +6247,7 @@ export class DictionaryImporter {
         const results = new Map();
         for (let i = 0; i < termArtifactFiles.length; i += TERM_ARTIFACT_PRELOAD_CONCURRENCY) {
             const batch = termArtifactFiles.slice(i, i + TERM_ARTIFACT_PRELOAD_CONCURRENCY);
-            const batchResults = await joinArchiveReads(batch.map(async (termFile) => {
+            const batchResults = await joinPromises(batch.map(async (termFile) => {
                 const bytes = await this._getData(termFile, new Uint8ArrayWriter());
                 return [termFile.filename, bytes];
             }));
