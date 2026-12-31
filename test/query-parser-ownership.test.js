@@ -133,14 +133,45 @@ test('stale parse rejection is ignored without poisoning the newer successful re
     expect(parser._parseResults).toStrictEqual(results('new'));
 });
 
-test('default parser selection renders immediately without waiting for persisted settings', async ({window}) => {
+test('default parser selection renders without broadcasting a settings change', async ({window}) => {
     const {parser, api} = setup(window);
-    parser._selectedParser = null;
+    parser.setOptions(options({selectedParser: null}));
     api.parseText.mockResolvedValueOnce(results('current'));
     await parser.setText('current');
-    expect(parser._selectedParser).toBe('scanner');
+    expect(parser._queryParserModeSelect.value).toBe('scanner');
     expect(parser._queryParser.textContent).toBe('current');
-    expect(api.modifySettings).toHaveBeenCalledTimes(1);
+    expect(api.modifySettings).not.toHaveBeenCalled();
+});
+
+test('a temporary fallback preserves the preferred parser for the next query', async ({window}) => {
+    const {parser, api} = setup(window);
+    parser.setOptions(options({selectedParser: 'mecab', useMecabParser: true}));
+    api.parseText.mockResolvedValueOnce(results('first').slice(0, 1)).mockResolvedValueOnce(results('next'));
+    await parser.setText('first');
+    expect(parser._queryParser.textContent).toBe('first');
+    await parser.setText('next');
+    expect(parser._queryParser.textContent).toBe('next-mecab');
+    expect(parser._queryParserModeSelect.value).toBe('mecab');
+    expect(api.modifySettings).not.toHaveBeenCalled();
+});
+
+test('MeCab follows the profile language without losing the Japanese selection', async ({window}) => {
+    const {parser, api} = setup(window);
+    const preferences = {selectedParser: 'mecab', useMecabParser: true};
+    parser.setOptions(options({...preferences, language: 'en', useInternalParser: false}));
+    await parser.setText('word');
+    expect(api.parseText).not.toHaveBeenCalled();
+    expect(parser._queryParser.textContent).toBe('word');
+    parser.setOptions(options({...preferences, language: 'en'}));
+    api.parseText.mockResolvedValueOnce(results('word').slice(0, 1));
+    await parser.setText('word');
+    expect(api.parseText).toHaveBeenLastCalledWith('word', expect.anything(), parser._scanLength, true, false, false);
+    parser.setOptions(options({...preferences, language: 'ja'}));
+    api.parseText.mockResolvedValueOnce(results('猫'));
+    await parser.setText('猫');
+    expect(api.parseText).toHaveBeenLastCalledWith('猫', expect.anything(), parser._scanLength, true, true, false);
+    expect(parser._queryParser.textContent).toBe('猫-mecab');
+    expect(api.modifySettings).not.toHaveBeenCalled();
 });
 
 test('a parser-select change updates content locally before settings acknowledgement', async ({window}) => {
@@ -304,7 +335,7 @@ test('an unavailable selected parser uses the current default without blanking t
     api.parseText.mockResolvedValueOnce(results('same'));
     await parser.setText('same');
     parser.setOptions(options({selectedParser: 'no-longer-installed'}));
-    expect(parser._selectedParser).toBe('scanner');
+    expect(parser._queryParserModeSelect.value).toBe('scanner');
     expect(parser._queryParser.textContent).toBe('same');
     expect(api.modifySettings).not.toHaveBeenCalled();
 });
@@ -317,7 +348,7 @@ test('repeated unavailable-parser settings notifications cannot create a setting
     for (let i = 0; i < 5; ++i) {
         parser.setOptions(options({selectedParser: 'no-longer-installed'}));
         await Promise.resolve();
-        expect(parser._selectedParser).toBe('scanner');
+        expect(parser._queryParserModeSelect.value).toBe('scanner');
         expect(parser._queryParser.textContent).toBe('same');
         expect(parser._queryParser.dataset.parsed).toBe('true');
     }
