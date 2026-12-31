@@ -1715,6 +1715,21 @@ function stripCssCommentsOutsideStrings(value) {
 }
 
 /**
+ * @param {string} styleText
+ * @yields {[string, string]} Property and value in declaration order.
+ */
+function *inlineDeclarations(styleText) {
+    for (const rawDeclaration of splitInlineCssDeclarations(styleText)) {
+        const declaration = stripCssCommentsOutsideStrings(rawDeclaration);
+        const separator = declaration.indexOf(':');
+        if (separator < 0) { continue; }
+        const property = trimCssWhitespace(declaration.slice(0, separator)).toLowerCase();
+        const value = trimCssWhitespace(declaration.slice(separator + 1));
+        if (property && value) { yield [property, value]; }
+    }
+}
+
+/**
  * @param {string|null|undefined} styleText
  * @param {string} assetPrefix
  * @param {Set<string>} assetReferences
@@ -1724,13 +1739,8 @@ function convertInlineStyle(styleText, assetPrefix, assetReferences) {
     if (typeof styleText !== 'string' || trimCssWhitespace(styleText).length === 0) { return null; }
     /** @type {Record<string, string|string[]>} */
     const style = {};
-    for (const rawDeclaration of splitInlineCssDeclarations(styleText)) {
-        const declaration = stripCssCommentsOutsideStrings(rawDeclaration);
-        const separator = declaration.indexOf(':');
-        if (separator < 0) { continue; }
-        const propertyName = trimCssWhitespace(declaration.slice(0, separator)).toLowerCase();
-        let value = trimCssWhitespace(declaration.slice(separator + 1));
-        if (propertyName.length === 0 || value.length === 0) { continue; }
+    for (const [propertyName, rawValue] of inlineDeclarations(styleText)) {
+        let value = rawValue;
         if (propertyName === 'text-decoration' || propertyName === 'text-decoration-line') {
             const parts = value.split(/[\t\n\f\r ]+/u).filter((part) => ['underline', 'overline', 'line-through', 'none'].includes(part));
             if (parts.length === 0) { continue; }
@@ -1797,6 +1807,44 @@ function convertLinkHref(href, {assetPrefix, assetResolver, enableAudio, embedde
 }
 
 /**
+ * Structured images share one size unit. Keep an explicit CSS dimension
+ * over an incompatible HTML hint and let the intrinsic ratio supply the other.
+ * @param {Record<string, unknown>} image
+ * @param {string} styleText
+ */
+function applyImageStyle(image, styleText) {
+    const important = new Set();
+    /** @type {{width?: string, height?: string}} */
+    const units = {};
+    for (const [property, rawValue] of inlineDeclarations(styleText)) {
+        if (property !== 'width' && property !== 'height' && property !== 'vertical-align') { continue; }
+        const priority = /![\t\n\f\r ]*important$/iu.exec(rawValue);
+        if (!priority && important.has(property)) { continue; }
+        const value = trimCssWhitespace(rawValue.slice(0, priority?.index)).toLowerCase();
+        if (property === 'vertical-align') {
+            if (!['baseline', 'sub', 'super', 'text-top', 'text-bottom', 'middle', 'top', 'bottom'].includes(value)) { continue; }
+            image.verticalAlign = value;
+        } else if (value === 'auto') {
+            delete image[property];
+            delete units[property];
+        } else {
+            const match = /^\+?(\d+(?:\.\d+)?|\.\d+)(px|em)$/u.exec(value);
+            if (!match) { continue; }
+            const size = Number(match[1]);
+            if (!Number.isFinite(size)) { continue; }
+            image[property] = size;
+            units[property] = match[2];
+        }
+        if (priority) { important.add(property); }
+    }
+    const unit = units.width ?? units.height;
+    if (!unit) { return; }
+    image.sizeUnits = unit;
+    if ((units.width ?? 'px') !== unit) { delete image.width; }
+    if ((units.height ?? 'px') !== unit) { delete image.height; }
+}
+
+/**
  * @param {Record<string, string>} attrs
  * @param {{assetPrefix: string, assetResolver: MddAssetResolver|null, embeddedAssets: EmbeddedAssetCollector, assetReferences: Set<string>}} details
  * @returns {Record<string, unknown>|null}
@@ -1822,6 +1870,7 @@ function createStructuredImage(attrs, {assetPrefix, assetResolver, embeddedAsset
     const height = typeof attrs.height === 'string' && /^\d+$/u.test(attrs.height) ? Number.parseInt(attrs.height, 10) : Number.NaN;
     if (Number.isFinite(width)) { image.width = width; }
     if (Number.isFinite(height)) { image.height = height; }
+    if (attrs.style) { applyImageStyle(image, attrs.style); }
     if (typeof attrs.title === 'string' && attrs.title.length > 0) { image.title = attrs.title; }
     if (typeof attrs.alt === 'string' && attrs.alt.length > 0) { image.alt = attrs.alt; }
     return image;

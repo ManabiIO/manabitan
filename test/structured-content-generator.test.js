@@ -166,6 +166,12 @@ describe('StructuredContentGenerator MDX rendering compatibility', () => {
             ], 'Test');
             const images = node.querySelectorAll('canvas');
             expect(images).toHaveLength(4);
+            expect(node.querySelectorAll('.gloss-image-link[tabindex]')).toHaveLength(1);
+            const standalone = /** @type {HTMLElement} */ (images[3].closest('.gloss-image-link'));
+            expect(standalone.tabIndex).toBe(0);
+            expect(standalone.getAttribute('role')).toBe('link');
+            standalone.dispatchEvent(new window.KeyboardEvent('keydown', {key: 'Enter', repeat: true}));
+            expect(open).not.toHaveBeenCalled();
             expect(manager.loadMediaRequests.map(({path}) => path)).toEqual(new Array(4).fill('icon.png'));
             expect(images[0].getAttribute('aria-label')).toBe('Listen');
             images[0].click();
@@ -178,6 +184,7 @@ describe('StructuredContentGenerator MDX rendering compatibility', () => {
             expect(node.querySelector('a a')).toBeNull();
             manager.unloadAll();
             images[0].click();
+            standalone.dispatchEvent(new window.KeyboardEvent('keydown', {key: 'Enter'}));
             images[3].click();
             expect(open).toHaveBeenCalledTimes(2);
         } finally {

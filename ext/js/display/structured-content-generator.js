@@ -147,6 +147,16 @@ export class StructuredContentGenerator {
         node.appendChild(linkText);
 
         if (!insideLink && this._contentManager instanceof DisplayContentManager) {
+            // The tab URL is created on demand. Give the canvas link keyboard
+            // behavior without pointing its context menu at the search page.
+            node.tabIndex = 0;
+            node.setAttribute('role', 'link');
+            if (!alt) { node.setAttribute('aria-label', title || 'Image'); }
+            node.addEventListener('keydown', (event) => {
+                if (event.key !== 'Enter' || event.defaultPrevented || event.repeat) { return; }
+                event.preventDefault();
+                node.click();
+            });
             this._contentManager.prepareMediaLink(node, path, dictionary, this._window);
         }
 

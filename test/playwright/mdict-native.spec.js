@@ -368,6 +368,67 @@ test('MDX folder drop reserves Settings through the last MDD read and imports th
     expect(JSON.stringify(await lookup(page, '辞書'))).toContain('paired illustration');
 });
 
+test('MDX compact illustrations keep their dimensions and keyboard destinations', async ({page, context, extensionId}) => {
+    const title = 'MDict keyboard images';
+    const base = 'chrome-extension://' + extensionId;
+    const mdx = makeMdictFixture([
+        {
+            key: '猫',
+            value: [
+                '<a href="entry://犬"><img src="icon.png" alt="Dog" style="width:2em;height:1em"></a>',
+                '<img src="icon.png" alt="Diagram" width="640" height="480" style="width:32px;height:16px;vertical-align:middle">',
+            ].join(' '),
+        },
+        {key: '犬', value: 'linked definition'},
+    ], {title});
+    const png = makeFixturePng([38, 119, 184, 255]);
+    const mdd = makeMdictFixture([{key: 'icon.png', value: png}], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'Icons.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'Icons.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await api(page, 'modifySettings', {
+        targets: [{
+            action: 'set',
+            scope: 'profile',
+            path: 'general.glossaryLayoutMode',
+            value: 'compact',
+            optionsContext: {depth: 0, url: base + '/search.html'},
+        }],
+        source: 'compact-images-test',
+    });
+    await page.goto(base + '/search.html?query=猫');
+    const entries = page.locator('#dictionary-entries');
+    const link = entries.locator('a.gloss-link');
+    const image = entries.locator('a.gloss-image-link');
+    const linkedCanvas = link.locator('canvas');
+    const canvas = image.locator('canvas');
+    await expect(link).toBeVisible();
+    await expect(linkedCanvas).toBeHidden();
+    await expect(link).toHaveAccessibleName('Dog');
+    await link.focus();
+    await expect(linkedCanvas).toBeVisible();
+    await expect(link.locator('.gloss-image-link')).toHaveAttribute('data-size-units', 'em');
+    await page.keyboard.press('Tab');
+    await expect(canvas).toHaveAttribute('width', '32');
+    await expect(canvas).toHaveAttribute('height', '16');
+    await expect(image).toBeFocused();
+    await expect(image).toHaveAttribute('data-vertical-align', 'middle');
+    await expect(image).toHaveAccessibleName('Diagram');
+    await expect(canvas).toBeVisible();
+    await expect(linkedCanvas).toBeHidden();
+    const opened = context.waitForEvent('page');
+    await page.keyboard.press('Enter');
+    const tab = await opened;
+    await tab.waitForURL(/^blob:/u);
+    expect(await tab.evaluate(async () => [...new Uint8Array(await (await fetch(location.href)).arrayBuffer())])).toEqual([...png]);
+    await tab.close();
+    await link.press('Enter');
+    await expect(entries).toContainText('linked definition');
+    await page.evaluate(() => history.back());
+    await expect(image).toBeVisible();
+});
+
 test('MDX audio-only resources survive import, reopening and a real media-link click', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict audio regression';
