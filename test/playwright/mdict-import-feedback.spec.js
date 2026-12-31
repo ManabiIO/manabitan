@@ -96,7 +96,15 @@ test('MDX numeric sets retain resource precedence and show conversion notes sepa
     }));
     expect(media).toHaveLength(1);
     expect(Buffer.from(media[0].content, 'base64')).toStrictEqual(Buffer.from(red));
-    // A clean new session clears conversion notes without deleting the first dictionary.
+    // Rejected selections never reach the worker but still start a new attempt.
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-file-input').setInputFiles([
+        {name: 'Unpaired.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(base.bytes)},
+    ]);
+    await expect(page.locator('#dictionary-error')).toContainText('Unpaired.mdd');
+    await expect(page.locator('.mdict-import-warnings')).toHaveText(['', '']);
+    await expect(page.locator('.mdict-import-warnings:not([hidden])')).toHaveCount(0);
+    // A clean new session clears errors without deleting the first dictionary.
     const cleanTitle = 'Clean MDict integration';
     const clean = makeMdictFixture([{key: 'dog', value: 'A dog'}], {title: cleanTitle});
     await page.locator('#dictionary-import-button').click();
@@ -110,4 +118,40 @@ test('MDX numeric sets retain resource precedence and show conversion notes sepa
     await expect(notes).toBeHidden();
     await expect(notes).toHaveText('');
     await expect(page.locator('#dictionary-error')).toBeHidden();
+});
+
+test('MDX conversion errors identify each bad file and keep valid dictionaries in the same batch', async ({page, context, extensionId}) => {
+    test.setTimeout(120_000);
+    const title = 'Valid middle dictionary';
+    const valid = makeMdictFixture([{key: '犬', value: 'middle dictionary definition'}], {title});
+    const broken = Buffer.from(valid.bytes.slice(0, 8));
+    const base = 'chrome-extension://' + extensionId;
+    const search = await context.newPage();
+    await search.goto(base + '/search.html');
+    const warning = search.locator('#no-dictionaries');
+    await expect(warning).toBeVisible({timeout: 30_000});
+    await page.goto(base + '/settings.html');
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-file-input').setInputFiles([
+        {name: 'First.mdx', mimeType: 'application/octet-stream', buffer: broken},
+        {name: 'Middle.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(valid.bytes)},
+        {name: 'Last.mdx', mimeType: 'application/octet-stream', buffer: broken},
+    ]);
+    const errors = page.locator('#dictionary-error');
+    await expect(errors).toBeVisible({timeout: 30_000});
+    await expect(errors).toContainText('First.mdx');
+    await expect(errors).toContainText('Last.mdx');
+    await expect(page.locator('#dictionary-import-button')).toBeEnabled();
+    await expect(page.locator('#dictionaries')).toContainText('1 installed, 1 enabled');
+    await expect(warning).toBeHidden();
+    // An open Search page must follow Settings even before the first query.
+    for (const enabled of [false, true]) {
+        await page.locator('#dictionary-list .dictionary-enabled').evaluate((/** @type {HTMLInputElement} */ input) => input.click());
+        await expect(page.locator('#dictionary-enabled-count')).toHaveText(enabled ? '1' : '0');
+        await expect(warning).toBeVisible({visible: !enabled});
+    }
+    await search.locator('#search-textbox').fill('犬');
+    await expect(search.locator('#dictionary-entries')).toContainText('middle dictionary definition');
 });

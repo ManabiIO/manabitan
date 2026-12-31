@@ -352,6 +352,16 @@ export class Display extends EventDispatcher {
         return this._history;
     }
 
+    /** @type {import('display').PageType} */
+    get contentType() {
+        return this._contentType;
+    }
+
+    /** @type {?import('core').TokenObject} */
+    get contentToken() {
+        return this._setContentToken;
+    }
+
     /** @type {string} */
     get query() {
         return this._query;
@@ -2804,11 +2814,7 @@ export class Display extends EventDispatcher {
             await this._refreshDictionaryInfo();
             if (token !== this._setContentToken) { return; }
             if (this._pageType === 'search' && this._contentType === 'clear') {
-                await this.updateOptions();
-                if (this._contentType !== 'clear') { return; }
-                const hasEnabledDictionaries = this._options ? this._options.dictionaries.some(({enabled}) => enabled) : false;
-                this._setNoContentVisible(false);
-                this._setNoDictionariesVisible(!hasEnabledDictionaries);
+                await this._refreshSearchEmptyStateAfterOptionsUpdate();
             } else if (this._pageType !== 'search' && this._contentType !== 'clear' && this._contentType !== 'unloaded') {
                 await this._refreshAfterOptionsUpdate();
             }
