@@ -37,10 +37,11 @@ const IMAGE_BEARING_PROPERTIES = [
  * @param {HTMLElement} container
  * @param {Array<{name: string, enabled: boolean, styles?: string}>} dictionaries
  * @param {string} baseUrl
- * @param {Map<string, Set<string>>} [activeFamilies]
- * @returns {{targets: Array<{dictionary: string, path: string}>, activeBlobUrls: Set<string>, inlineStyleElements: Array<{element: HTMLElement, dictionary: string}>}}
+ * @returns {{activeStyles: Map<string, Set<string>>, targets: Array<{dictionary: string, path: string}>, activeBlobUrls: Set<string>, inlineStyleElements: Array<{element: HTMLElement, dictionary: string}>}}
  */
-export function collectDictionaryCssMediaTargets(container, dictionaries, baseUrl, activeFamilies) {
+export function collectDictionaryCssMediaTargets(container, dictionaries, baseUrl) {
+    /** @type {Map<string, Set<string>>} */
+    const activeStyles = new Map();
     /** @type {Map<string, {styles: string, pseudoElements: Array<string|null>, families?: Set<string>}>} */
     const dictionariesWithMediaStyles = new Map();
     for (const {name, enabled, styles = ''} of dictionaries) {
@@ -52,8 +53,7 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
         if (/:first-letter\b/iu.test(styles)) { pseudoElements.push('::first-letter'); }
         if (/:first-line\b/iu.test(styles)) { pseudoElements.push('::first-line'); }
         /** @type {Set<string>|undefined} */
-        const families = activeFamilies && /@font-face\b/iu.test(styles) ? new Set() : void 0;
-        if (families) { activeFamilies?.set(name, families); }
+        const families = /@font-face\b/iu.test(styles) ? new Set() : void 0;
         dictionariesWithMediaStyles.set(name, {styles, pseudoElements, families});
     }
     /** @type {Map<string, Map<string, string[]>>} */
@@ -75,17 +75,21 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
         targetKeys.add(key);
         targets.push({dictionary, path});
     };
-    for (const element of /** @type {NodeListOf<HTMLElement>} */ (container.querySelectorAll('[data-sc-tag], [data-sc-id], [data-sc-class], [style*="mdict-media/"]'))) {
+    for (const element of /** @type {NodeListOf<HTMLElement>} */ (container.querySelectorAll('[data-sc-tag], [data-sc-id], [data-sc-class], [style*="mdict-media/"], [style*="blob:"]'))) {
         const dictionaryContainer = /** @type {HTMLElement|null} */ (element.closest('[data-dictionary]'));
         const dictionary = dictionaryContainer?.dataset.dictionary;
         if (typeof dictionary !== 'string' || dictionary.length === 0) { continue; }
         const inlineCss = element.style.cssText;
-        if (inlineCss.includes('mdict-media/')) {
-            inlineStyleElements.push({element, dictionary});
-            for (const path of getMdictMediaPathsFromCss(inlineCss)) { addTarget(dictionary, path); }
+        // Inline declarations are rewritten in place. Keep their blobs alive
+        // even while a media rule temporarily overrides the computed value.
+        if (inlineCss.includes('mdict-media/') || inlineCss.includes('blob:')) {
+            const paths = getMdictMediaPathsFromCss(inlineCss, activeBlobUrls);
+            if (paths.length > 0) { inlineStyleElements.push({element, dictionary}); }
+            for (const path of paths) { addTarget(dictionary, path); }
         }
         const mediaStyles = dictionariesWithMediaStyles.get(dictionary);
         if (typeof mediaStyles === 'undefined') { continue; }
+        if (!activeStyles.has(dictionary)) { activeStyles.set(dictionary, mediaStyles.families ?? new Set()); }
         for (const pseudoElement of mediaStyles.pseudoElements) {
             const style = getComputedStyle(element, pseudoElement);
             if (mediaStyles.families && style.fontFamily) { mediaStyles.families.add(style.fontFamily); }
@@ -102,5 +106,5 @@ export function collectDictionaryCssMediaTargets(container, dictionaries, baseUr
             }
         }
     }
-    return {targets, activeBlobUrls, inlineStyleElements};
+    return {targets, activeBlobUrls, inlineStyleElements, activeStyles};
 }

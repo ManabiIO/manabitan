@@ -60,7 +60,14 @@ function setup(/** @type {EventTarget|null} */ mediaQuery = null, secondFace = f
             if (secondFace) { this.cssRules.push(new FaceRule('80%')); }
         }
 
-        replaceSync() {}
+        /** @param {string} source */
+        replaceSync(source) {
+            if (!source.includes('@font-face')) {
+                for (const rule of this.cssRules) {
+                    if (rule instanceof MediaRule) { rule.cssRules = []; }
+                }
+            }
+        }
     });
     vi.stubGlobal('CSSFontFaceRule', FaceRule);
     vi.stubGlobal('CSSGroupingRule', GroupRule);
@@ -92,7 +99,7 @@ function setup(/** @type {EventTarget|null} */ mediaQuery = null, secondFace = f
      * @param {string} name
      * @returns {string}
      */
-    const family = (name) => resolver.fonts.getStyles(name, styles).split(',')[0];
+    const family = (name) => resolver.stylesheets.getStyles(name, styles).split(',')[0];
     const active = new Map(dictionaries.map(({name}) => [name, new Set([family(name) + ', sans-serif'])]));
     return {resolver, fonts, active, family, getMedia, load};
 }
@@ -102,15 +109,15 @@ afterEach(() => { vi.unstubAllGlobals(); });
 test('equal family names resolve separately, reuse loaded fonts and retire only inactive dictionaries', async () => {
     const {resolver, fonts, active, family, getMedia} = setup();
     expect(family('A')).not.toBe(family('B'));
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect(getMedia.mock.calls).toEqual([[[{dictionary: 'A', path}]], [[{dictionary: 'B', path}]]]);
     expect([...fonts]).toMatchObject([{family: family('A')}, {family: family('B')}]);
     resolver.prune(dictionaries);
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect(getMedia).toHaveBeenCalledTimes(2);
     resolver.prune([dictionaries[1]]);
     expect([...fonts]).toMatchObject([{family: family('B')}]);
-    await resolver.fonts.resolve(new Map());
+    await resolver.stylesheets.resolve(new Map());
     expect(fonts.size).toBe(0);
 });
 
@@ -120,25 +127,40 @@ test('inactive faces skip reads and media listeners retire on replacement, disab
     active.delete('B');
     const previous = vi.fn();
     const current = vi.fn();
-    await resolver.fonts.resolve(active, previous);
-    await resolver.fonts.resolve(active, current);
+    await resolver.stylesheets.resolve(active, previous);
+    await resolver.stylesheets.resolve(active, current);
     expect(getMedia).not.toHaveBeenCalled();
     query.matches = true;
     query.dispatchEvent(new Event('change'));
     expect(previous).not.toHaveBeenCalled();
     expect(current).toHaveBeenCalledOnce();
-    await resolver.fonts.resolve(active, current);
+    await resolver.stylesheets.resolve(active, current);
     expect(fonts.size).toBe(1);
     resolver.prune([dictionaries[1]]);
     query.dispatchEvent(new Event('change'));
     expect(current).toHaveBeenCalledOnce();
     expect(fonts.size).toBe(0);
     resolver.prune(dictionaries);
-    await resolver.fonts.resolve(active, current);
+    await resolver.stylesheets.resolve(active, current);
     resolver.clear();
     query.dispatchEvent(new Event('change'));
     expect(current).toHaveBeenCalledOnce();
     expect(fonts.size).toBe(0);
+});
+
+test('an image-only result listens for media changes until it leaves the display', async () => {
+    const query = Object.assign(new EventTarget(), {matches: false});
+    const {resolver, getMedia} = setup(query);
+    const onChange = vi.fn();
+    const imageStyles = '@media screen { .art { background: url(mdict-media/art.png) } }';
+    resolver.prune([{name: 'A', enabled: true, styles: imageStyles}]);
+    await resolver.stylesheets.resolve(new Map([['A', new Set()]]), onChange);
+    query.dispatchEvent(new Event('change'));
+    expect(onChange).toHaveBeenCalledOnce();
+    await resolver.stylesheets.resolve(new Map(), onChange);
+    query.dispatchEvent(new Event('change'));
+    expect(onChange).toHaveBeenCalledOnce();
+    expect(getMedia).not.toHaveBeenCalled();
 });
 
 test('competing faces keep stylesheet order when the first nested face finishes last', async () => {
@@ -147,17 +169,17 @@ test('competing faces keep stylesheet order when the first nested face finishes 
     active.delete('B');
     const delayed = Promise.withResolvers();
     load.mockReturnValueOnce(delayed.promise);
-    const loading = resolver.fonts.resolve(active);
+    const loading = resolver.stylesheets.resolve(active);
     await Promise.resolve();
     expect(load).toHaveBeenCalledTimes(2);
     delayed.resolve(void 0);
     await loading;
     expect([...fonts]).toMatchObject([{sizeAdjust: '50%'}, {sizeAdjust: '80%'}]);
     query.matches = false;
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect([...fonts]).toMatchObject([{sizeAdjust: '80%'}]);
     query.matches = true;
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect([...fonts]).toMatchObject([{sizeAdjust: '50%'}, {sizeAdjust: '80%'}]);
     expect(getMedia).toHaveBeenCalledTimes(3);
 });
@@ -172,11 +194,11 @@ test.each(['retrieval', 'decode'])('late %s cannot publish after the same face i
     } else {
         load.mockReturnValueOnce(stale.promise);
     }
-    const obsolete = resolver.fonts.resolve(active);
+    const obsolete = resolver.stylesheets.resolve(active);
     await Promise.resolve();
     if (stage === 'decode') { expect(load).toHaveBeenCalledOnce(); }
     resolver.clear();
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     const current = [...fonts];
     expect(current).toHaveLength(1);
     stale.resolve([media('A')]);
@@ -191,11 +213,11 @@ test('a mismatched response and a failed font can be retried without affecting o
     active.delete('B');
     getMedia.mockResolvedValueOnce([media('B')]);
     load.mockRejectedValueOnce(new Error('Invalid font'));
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect(load).not.toHaveBeenCalled();
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect(fonts.size).toBe(0);
-    await resolver.fonts.resolve(active);
+    await resolver.stylesheets.resolve(active);
     expect(fonts.size).toBe(1);
     resolver.prune([{...dictionaries[0], styles: ''}]);
     expect(fonts.size).toBe(0);

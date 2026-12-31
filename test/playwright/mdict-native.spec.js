@@ -762,6 +762,65 @@ test('MDX CSS releases unused images and restores them on Back without dropping 
     await expect.poll(() => available(restored)).toEqual([false]);
 });
 
+test('MDX image-only styles follow viewport changes without losing temporarily hidden inline images', async ({page, extensionId}) => {
+    const title = 'MDict responsive images';
+    const base = 'chrome-extension://' + extensionId;
+    const mdx = makeMdictFixture([{
+        key: '猫',
+        value: '<span class="art">art</span><span class="icon" style="background:url(icon.png)">icon</span>',
+    }], {title});
+    const theme = [
+        '.art{background:url(wide.png)}',
+        '@supports (display:grid) { @media (max-width:600px) {',
+        '.art{background:url(narrow.png)} .icon{background:none !important}',
+        '} }',
+    ].join('\n');
+    const wide = makeFixturePng([193, 43, 25, 255]);
+    const narrow = makeFixturePng([32, 174, 69, 255]);
+    const icon = makeFixturePng([59, 79, 229, 255]);
+    const mdd = makeMdictFixture([
+        {key: 'theme.css', value: theme},
+        {key: 'wide.png', value: wide},
+        {key: 'narrow.png', value: narrow},
+        {key: 'icon.png', value: icon},
+    ], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'Art.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'Art.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.setViewportSize({width: 900, height: 800});
+    await page.goto(base + '/search.html?query=猫');
+    /**
+     * @param {string} name
+     * @returns {Promise<number[]|null>}
+     */
+    const readImage = (name) => page.locator(`#dictionary-entries [data-sc-class~="${name}"]`).evaluate(async (node) => {
+        const match = /^url\("(blob:[^"]+)"\)$/u.exec(getComputedStyle(node).backgroundImage);
+        if (!match) { return null; }
+        return [...new Uint8Array(await (await fetch(match[1])).arrayBuffer())];
+    });
+    await expect.poll(() => readImage('art')).toEqual([...wide]);
+    await expect.poll(() => readImage('icon')).toEqual([...icon]);
+    await page.setViewportSize({width: 500, height: 800});
+    await expect.poll(() => readImage('art')).toEqual([...narrow]);
+    expect(await readImage('icon')).toBeNull();
+    await page.setViewportSize({width: 900, height: 800});
+    await expect.poll(() => readImage('art')).toEqual([...wide]);
+    await expect.poll(() => readImage('icon')).toEqual([...icon]);
+    const iconUrl = await page.locator('#dictionary-entries [data-sc-class~="icon"]').evaluate((node) => (
+        /^url\("(blob:[^"]+)"\)$/u.exec(getComputedStyle(node).backgroundImage)?.[1] ?? ''
+    ));
+    expect(iconUrl).toMatch(/^blob:/u);
+    await page.locator('#clear-button').click();
+    await expect.poll(() => page.evaluate(async (url) => {
+        try {
+            return (await fetch(url)).ok;
+        } catch {
+            return false;
+        }
+    }, iconUrl)).toBe(false);
+});
+
 test('MDX bare tags and ID-only elements retain stylesheet rules and CSS media after reopening', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict bare tag regression';
