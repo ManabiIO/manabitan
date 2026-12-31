@@ -580,7 +580,9 @@ test('MDX fonts render private glyphs from active local faces and retire them on
         {key: '犬', value: 'plain entry'},
     ], {title});
     const css = [
-        '@font-face {font-family:"Glyphs"; src:url("../fonts/missing.woff2"),url("../fonts/字.woff") format("woff"); font-weight:700}',
+        // The earlier face becomes active after the later face has already loaded.
+        '@media (max-width: 600px) { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:700; size-adjust:50%} }',
+        '@font-face {font-family:"Glyphs"; src:url("../fonts/missing.woff2"),url("../fonts/字.woff") format("woff"); font-weight:700; size-adjust:80%}',
         '@media print { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:300} }',
         '@supports (display: unknown-value) { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:400} }',
         '@media screen { @supports (display: grid) { @media (max-width: 600px) { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:500} } } }',
@@ -601,12 +603,16 @@ test('MDX fonts render private glyphs from active local faces and retire them on
     await page.goto(base + '/search.html?query=猫');
     await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
     const glyphs = page.locator('#dictionary-entries [data-sc-class="glyph"], #dictionary-entries [data-sc-class="inline"]');
-    await expect.poll(() => glyphs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().width))).toEqual([30, 30]);
+    const widths = () => glyphs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().width));
+    // Linux Chromium can round the scaled 24px advance up by 1/64px.
+    const scaledWidth = expect.closeTo(24, 1);
+    await expect.poll(widths).toEqual([scaledWidth, scaledWidth]);
     const family = await glyphs.first().evaluate((node) => getComputedStyle(node).fontFamily.split(',')[0].trim().replaceAll('"', ''));
     expect(family).not.toBe('Glyphs');
     const weights = () => page.evaluate((name) => [...document.fonts].filter((face) => face.family === name).map((face) => face.weight).sort(), family);
     await page.setViewportSize({width: 500, height: 800});
-    await expect.poll(weights).toEqual(['500', '700']);
+    await expect.poll(weights).toEqual(['500', '700', '700']);
+    await expect.poll(widths).toEqual([scaledWidth, scaledWidth]);
     await page.setViewportSize({width: 900, height: 800});
     await expect.poll(weights).toEqual(['700']);
     await page.locator('#search-textbox').fill('犬');
@@ -859,7 +865,7 @@ test('a ZIP URL redirected to MDX imports text notes and opens them as plain tex
         key: '注釈',
         value: [
             '<a href="data:text/plain;charset=utf-8,Reading%20%E7%8C%AB">inline note</a>',
-            '<a href="data:text/plain;charset=Shift_JIS;base64,lEw=">legacy note</a>',
+            '<a href="data:text/plain;name=&quot;a;charset=windows-1252;b&quot;;charset=Shift_JIS;base64,lEw=">legacy note</a>',
             '<a href="notes.TXT">file note</a>',
         ].join(''),
     }], {title});

@@ -366,6 +366,20 @@ test('inline text notes honor their declared charset without altering binary or 
     ]);
 });
 
+test('quoted note metadata cannot override the charset or select base64 decoding', async () => {
+    const mdx = makeMdictFixture([{
+        key: 'word',
+        value: [
+            '<a href=\'data:text/plain;name="a;charset=windows-1252;b";charset=UTF-8,%E7%8C%AB\'>first</a>',
+            '<a href=\'data:text/plain;name="a;base64;b";charset=Shift_JIS,%94%4C\'>second</a>',
+        ].join(''),
+    }]);
+    const {files} = await createMdxImportData('notes.mdx', {}, mdx.bytes, []);
+    for (const file of ['000001.txt', '000002.txt']) {
+        expect(files.get('mdict-media/embedded/text/' + file)).toEqual(new TextEncoder().encode('猫'));
+    }
+});
+
 test('media fallbacks select compatible, storable data and retain their MIME types through import', async () => {
     const mdx = makeMdictFixture([{key: 'word',
         value: [
