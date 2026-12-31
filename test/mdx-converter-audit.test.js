@@ -340,6 +340,32 @@ test('embedded and MDD plain text links keep their bytes through import', async 
     expect(paths.map((path) => stored.get(path))).toEqual(['Reading 猫', 'Brief note', '猫の読み']);
 });
 
+test('inline text notes honor their declared charset without altering binary or undecodable data', async () => {
+    const mdx = makeMdictFixture([{
+        key: 'word',
+        value: [
+            'text/plain;charset=Shift_JIS,%94%4C',
+            ';CHARSET=windows-1252;base64,Y2Fm6Q==',
+            'text/plain;charset=&quot;UTF-16LE&quot;,%2B%73',
+            'text/plain;charset=UTF-16,%FE%FF%73%2B',
+            'text/plain;charset=x-unknown,%94%4C',
+            'text/plain;charset=shift_jis,%94',
+            'application/octet-stream;charset=shift_jis,%94%4C',
+        ].map((data) => `<a href="data:${data}">note</a>`).join(''),
+    }]);
+    const {files} = await createMdxImportData('notes.mdx', {}, mdx.bytes, []);
+    const encoder = new TextEncoder();
+    expect([...files].filter(([path]) => path.startsWith('mdict-media/')).map(([, bytes]) => bytes)).toEqual([
+        encoder.encode('猫'),
+        encoder.encode('café'),
+        encoder.encode('猫'),
+        encoder.encode('猫'),
+        Uint8Array.of(0x94, 0x4c),
+        Uint8Array.of(0x94),
+        Uint8Array.of(0x94, 0x4c),
+    ]);
+});
+
 test('media fallbacks select compatible, storable data and retain their MIME types through import', async () => {
     const mdx = makeMdictFixture([{key: 'word',
         value: [

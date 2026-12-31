@@ -653,27 +653,52 @@ function decodeDataUrl(value) {
     const mediaType = (parts.shift() || 'text/plain').toLowerCase();
     const isBase64 = parts.some((part) => part.toLowerCase() === 'base64');
     try {
-        if (isBase64) {
-            return {mediaType, data: new Uint8Array(base64ToArrayBuffer(decodeURIComponent(payload)))};
-        }
-        // Percent escapes describe bytes, not necessarily valid UTF-8 text.
-        const encoded = new TextEncoder().encode(payload);
-        const data = new Uint8Array(encoded.length);
-        let count = 0;
-        for (let i = 0; i < encoded.length; i += 1) {
-            if (encoded[i] === 0x25 && i + 2 < encoded.length) {
-                const hex = String.fromCharCode(encoded[i + 1], encoded[i + 2]);
-                if (/^[\da-f]{2}$/iu.test(hex)) {
-                    data[count++] = Number.parseInt(hex, 16);
-                    i += 2;
-                    continue;
-                }
-            }
-            data[count++] = encoded[i];
-        }
-        return {mediaType, data: data.subarray(0, count)};
+        const data = isBase64 ? new Uint8Array(base64ToArrayBuffer(decodeURIComponent(payload))) : decodeDataBytes(payload);
+        return {mediaType, data: mediaType === 'text/plain' ? normalizeTextNote(data, parts) : data};
     } catch (_error) {
         return null;
+    }
+}
+
+/**
+ * @param {string} payload
+ * @returns {Uint8Array}
+ */
+function decodeDataBytes(payload) {
+    // Percent escapes describe bytes, not necessarily valid UTF-8 text.
+    const encoded = new TextEncoder().encode(payload);
+    const data = new Uint8Array(encoded.length);
+    let count = 0;
+    for (let i = 0; i < encoded.length; i += 1) {
+        if (encoded[i] === 0x25 && i + 2 < encoded.length) {
+            const hex = String.fromCharCode(encoded[i + 1], encoded[i + 2]);
+            if (/^[\da-f]{2}$/iu.test(hex)) {
+                data[count++] = Number.parseInt(hex, 16);
+                i += 2;
+                continue;
+            }
+        }
+        data[count++] = encoded[i];
+    }
+    return data.subarray(0, count);
+}
+
+/**
+ * The archive stores notes as UTF-8 .txt files without the data URL header.
+ * Preserve the original bytes when the declared encoding cannot be decoded.
+ * @param {Uint8Array} data
+ * @param {string[]} parameters
+ * @returns {Uint8Array}
+ */
+function normalizeTextNote(data, parameters) {
+    const charset = parameters.find((part) => /^charset\s*=/iu.test(part));
+    if (!charset) { return data; }
+    const encoding = getBomEncoding(data) ?? charset.slice(charset.indexOf('=') + 1).trim().replace(/^"(.*)"$/u, '$1');
+    try {
+        const decoder = new TextDecoder(encoding, {fatal: true});
+        return decoder.encoding === 'utf-8' ? data : new TextEncoder().encode(decoder.decode(data));
+    } catch {
+        return data;
     }
 }
 
@@ -726,7 +751,7 @@ function getDeclaredStylesheetEncoding(bytes) {
  * @param {Uint8Array} bytes
  * @returns {string|null}
  */
-function getBomStylesheetEncoding(bytes) {
+function getBomEncoding(bytes) {
     if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
         return 'utf-8';
     }
@@ -782,7 +807,7 @@ function decodeStylesheetWithEncoding(bytes, encoding) {
  * @returns {string|null}
  */
 function decodeStylesheetAsset(bytes) {
-    const bomEncoding = getBomStylesheetEncoding(bytes);
+    const bomEncoding = getBomEncoding(bytes);
     if (bomEncoding !== null) {
         return decodeStylesheetWithEncoding(bytes, bomEncoding);
     }
