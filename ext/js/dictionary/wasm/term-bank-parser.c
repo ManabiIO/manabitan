@@ -9780,26 +9780,20 @@ static __attribute__((noinline)) int parse_and_encode_inflection_glossary(
 
 /* ---------- WTY v2 (0x08) single-pass structured-content encoder ---------- */
 
-#define MATCH_WV1(c1, lit) \
+/* The first eight bytes are {"tag":" for every tag token. Match the suffix
+ * once and defer the extension escape (0x1f) to the writer. */
+#define MATCH_WTY_TAG(code, lit) \
     do { \
-        if (rem >= (sizeof(lit) - 1u) && bytes_equal_lit(p + 8u, (lit) + 8u, sizeof(lit) - 9u)) { \
-            *out_code1 = (c1); \
-            *out_code2 = 0u; \
-            return (uint32_t)(sizeof(lit) - 1u); \
-        } \
-    } while (0)
-#define MATCH_WV2(c2, lit) \
-    do { \
-        if (rem >= (sizeof(lit) - 1u) && bytes_equal_lit(p + 8u, (lit) + 8u, sizeof(lit) - 9u)) { \
-            *out_code1 = 0x1Fu; \
-            *out_code2 = (c2); \
+        if (rem >= sizeof(lit) - 1u && bytes_equal_lit(p + 8u, (lit) + 8u, sizeof(lit) - 9u)) { \
+            *out_code = (code); \
             return (uint32_t)(sizeof(lit) - 1u); \
         } \
     } while (0)
 
-static inline uint32_t match_wty_v2_tag_slow(
-    const uint8_t* const p, const uint32_t rem, uint8_t* const out_code1, uint8_t* const out_code2
-) {
+static inline uint32_t match_wty_v2_tag(const uint8_t* p, uint32_t rem, uint8_t* out_code) {
+    if (rem < 8u || load_u64_unaligned(p) != 0x223a22676174227bULL) { return 0u; }
+    *out_code = 0x15u;
+    if (rem < 19u) { return 8u; }
     const uint8_t t = p[8];
     if (t == 'd') {
         const uint8_t t1 = p[9];
@@ -9809,123 +9803,122 @@ static inline uint32_t match_wty_v2_tag_slow(
                 if (rem >= 32u && p[23] == 'o') {
                     const uint8_t c0 = rem > 32u ? p[32] : 0u;
                     if (c0 == 'e') {
-                        MATCH_WV1(0x03u, "{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
-                        MATCH_WV1(0x0Eu, "{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
-                        MATCH_WV2(0x26u, "{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[");
-                        MATCH_WV2(0x27u, "{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-c\"},\"lang\":\"en\",\"content\":\"");
-                        MATCH_WV2(0x28u, "{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":\"");
+                        MATCH_WTY_TAG(0x03u, "{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
+                        MATCH_WTY_TAG(0x0Eu, "{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
+                        MATCH_WTY_TAG(0x26u, "{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[");
+                        MATCH_WTY_TAG(0x27u, "{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-c\"},\"lang\":\"en\",\"content\":\"");
+                        MATCH_WTY_TAG(0x28u, "{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":\"");
                     } else if (c0 == 'p') {
-                        MATCH_WV2(0x29u, "{\"tag\":\"div\",\"data\":{\"content\":\"preamble\"},\"content\":[");
+                        MATCH_WTY_TAG(0x29u, "{\"tag\":\"div\",\"data\":{\"content\":\"preamble\"},\"content\":[");
                     } else if (c0 == 't') {
-                        MATCH_WV1(0x08u, "{\"tag\":\"div\",\"data\":{\"content\":\"tags\"},\"content\":[");
+                        MATCH_WTY_TAG(0x08u, "{\"tag\":\"div\",\"data\":{\"content\":\"tags\"},\"content\":[");
                     } else if (c0 == 'r') {
-                        MATCH_WV2(0x2Bu, "{\"tag\":\"div\",\"data\":{\"content\":\"related-words\"},\"lang\":\"en\",\"content\":[");
+                        MATCH_WTY_TAG(0x2Bu, "{\"tag\":\"div\",\"data\":{\"content\":\"related-words\"},\"lang\":\"en\",\"content\":[");
                     } else if (c0 == 's') {
-                        MATCH_WV2(0x2Cu, "{\"tag\":\"div\",\"data\":{\"content\":\"synonyms\"},\"content\":{\"tag\":\"ul\",\"data\":{\"content\":\"synonyms-list\"},\"content\":[");
+                        MATCH_WTY_TAG(0x2Cu, "{\"tag\":\"div\",\"data\":{\"content\":\"synonyms\"},\"content\":{\"tag\":\"ul\",\"data\":{\"content\":\"synonyms-list\"},\"content\":[");
                     } else if (c0 == 'a') {
-                        MATCH_WV2(0x2Du, "{\"tag\":\"div\",\"data\":{\"content\":\"antonyms\"},\"content\":{\"tag\":\"ul\",\"data\":{\"content\":\"antonyms-list\"},\"content\":[");
+                        MATCH_WTY_TAG(0x2Du, "{\"tag\":\"div\",\"data\":{\"content\":\"antonyms\"},\"content\":{\"tag\":\"ul\",\"data\":{\"content\":\"antonyms-list\"},\"content\":[");
                     } else if (c0 == 'b') {
-                        MATCH_WV1(0x0Cu, "{\"tag\":\"div\",\"data\":{\"content\":\"backlink\"},\"content\":[{\"tag\":\"a\",\"href\":\"https://en.wiktionary.org/wiki/");
+                        MATCH_WTY_TAG(0x0Cu, "{\"tag\":\"div\",\"data\":{\"content\":\"backlink\"},\"content\":[{\"tag\":\"a\",\"href\":\"https://en.wiktionary.org/wiki/");
                     }
-                    MATCH_WV1(0x13u, "{\"tag\":\"div\",\"data\":{\"content\":\"");
+                    MATCH_WTY_TAG(0x13u, "{\"tag\":\"div\",\"data\":{\"content\":\"");
                 } else if (rem >= 30u && p[23] == 'l') {
-                    MATCH_WV2(0x3Du, "{\"tag\":\"div\",\"data\":{\"class\":\"");
+                    MATCH_WTY_TAG(0x3Du, "{\"tag\":\"div\",\"data\":{\"class\":\"");
                 }
             } else if (k == 'c') {
-                MATCH_WV2(0x2Au, "{\"tag\":\"div\",\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"tags\"},\"content\":[");
-                MATCH_WV1(0x11u, "{\"tag\":\"div\",\"content\":[");
+                MATCH_WTY_TAG(0x2Au, "{\"tag\":\"div\",\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"tags\"},\"content\":[");
+                MATCH_WTY_TAG(0x11u, "{\"tag\":\"div\",\"content\":[");
             } else if (k == 's') {
-                MATCH_WV2(0x3Cu, "{\"tag\":\"div\",\"style\":{");
+                MATCH_WTY_TAG(0x3Cu, "{\"tag\":\"div\",\"style\":{");
             } else if (k == 'l') {
-                MATCH_WV2(0x3Bu, "{\"tag\":\"div\",\"lang\":\"");
+                MATCH_WTY_TAG(0x3Bu, "{\"tag\":\"div\",\"lang\":\"");
             }
         } else if (t1 == 'e') {
             if (rem >= 50u && p[49] == '-') {
                 const uint8_t d0 = rem > 50u ? p[50] : 0u;
                 if (d0 == 'e') {
-                    MATCH_WV1(0x05u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"1 example\"},{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
-                    MATCH_WV2(0x20u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"2 examples\"},{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
-                    MATCH_WV2(0x21u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"3 examples\"},{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
-                    MATCH_WV2(0x23u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"");
+                    MATCH_WTY_TAG(0x05u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"1 example\"},{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
+                    MATCH_WTY_TAG(0x20u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"2 examples\"},{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
+                    MATCH_WTY_TAG(0x21u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"3 examples\"},{\"tag\":\"div\",\"data\":{\"content\":\"extra-info\"},\"content\":{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence\"},\"content\":[{\"tag\":\"div\",\"data\":{\"content\":\"example-sentence-a\"},\"lang\":\"en\",\"content\":[");
+                    MATCH_WTY_TAG(0x23u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-examples\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"");
                 } else if (d0 == 'E') {
-                    MATCH_WV1(0x04u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-Etymology\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"Etymology\"},{\"tag\":\"div\",\"data\":{\"content\":\"Etymology-content\"},\"content\":\"");
+                    MATCH_WTY_TAG(0x04u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-Etymology\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"Etymology\"},{\"tag\":\"div\",\"data\":{\"content\":\"Etymology-content\"},\"content\":\"");
                 } else if (d0 == 'G') {
-                    MATCH_WV2(0x22u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-Grammar\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"Grammar\"},{\"tag\":\"div\",\"data\":{\"content\":\"Grammar-content\"},\"content\":\"");
+                    MATCH_WTY_TAG(0x22u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-Grammar\"},\"content\":[{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"Grammar\"},{\"tag\":\"div\",\"data\":{\"content\":\"Grammar-content\"},\"content\":\"");
                 }
             }
-            MATCH_WV2(0x24u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-");
+            MATCH_WTY_TAG(0x24u, "{\"tag\":\"details\",\"data\":{\"content\":\"details-entry-");
         }
     } else if (t == 's') {
         const uint8_t t1 = p[9];
         if (t1 == 'p') {
             const uint8_t k = p[15];
             if (k == 't') {
-                MATCH_WV1(0x10u, "{\"tag\":\"span\",\"title\":\"");
+                MATCH_WTY_TAG(0x10u, "{\"tag\":\"span\",\"title\":\"");
             } else if (k == 'd') {
-                MATCH_WV1(0x0Fu, "{\"tag\":\"span\",\"data\":{\"content\":\"bold-text\"},\"content\":\"");
-                MATCH_WV1(0x14u, "{\"tag\":\"span\",\"data\":{\"content\":\"");
+                MATCH_WTY_TAG(0x0Fu, "{\"tag\":\"span\",\"data\":{\"content\":\"bold-text\"},\"content\":\"");
+                MATCH_WTY_TAG(0x14u, "{\"tag\":\"span\",\"data\":{\"content\":\"");
             } else if (k == 's') {
-                MATCH_WV2(0x35u, "{\"tag\":\"span\",\"style\":{");
+                MATCH_WTY_TAG(0x35u, "{\"tag\":\"span\",\"style\":{");
             } else if (k == 'l') {
-                MATCH_WV2(0x36u, "{\"tag\":\"span\",\"lang\":\"");
+                MATCH_WTY_TAG(0x36u, "{\"tag\":\"span\",\"lang\":\"");
             } else if (k == 'c') {
-                MATCH_WV2(0x37u, "{\"tag\":\"span\",\"content\":");
+                MATCH_WTY_TAG(0x37u, "{\"tag\":\"span\",\"content\":");
             }
         } else if (t1 == 'u') {
-            MATCH_WV2(0x25u, "{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"");
+            MATCH_WTY_TAG(0x25u, "{\"tag\":\"summary\",\"data\":{\"content\":\"summary-entry\"},\"content\":\"");
         }
     } else if (t == 'l') {
         const uint8_t k = p[13];
         if (k == 'c') {
-            MATCH_WV1(0x06u, "{\"tag\":\"li\",\"content\":[{\"tag\":\"div\",\"content\":[");
-            MATCH_WV1(0x12u, "{\"tag\":\"li\",\"content\":[");
-            MATCH_WV2(0x34u, "{\"tag\":\"li\",\"content\":\"");
+            MATCH_WTY_TAG(0x06u, "{\"tag\":\"li\",\"content\":[{\"tag\":\"div\",\"content\":[");
+            MATCH_WTY_TAG(0x12u, "{\"tag\":\"li\",\"content\":[");
+            MATCH_WTY_TAG(0x34u, "{\"tag\":\"li\",\"content\":\"");
         } else if (k == 'd') {
-            MATCH_WV2(0x2Eu, "{\"tag\":\"li\",\"data\":{\"content\":\"synonym-item\"},\"content\":\"");
-            MATCH_WV2(0x2Fu, "{\"tag\":\"li\",\"data\":{\"content\":\"antonym-item\"},\"content\":\"");
+            MATCH_WTY_TAG(0x2Eu, "{\"tag\":\"li\",\"data\":{\"content\":\"synonym-item\"},\"content\":\"");
+            MATCH_WTY_TAG(0x2Fu, "{\"tag\":\"li\",\"data\":{\"content\":\"antonym-item\"},\"content\":\"");
         }
     } else if (t == 'o') {
-        MATCH_WV1(0x0Bu, "{\"tag\":\"ol\",\"data\":{\"content\":\"glosses\"},\"lang\":\"en\",\"content\":[");
+        MATCH_WTY_TAG(0x0Bu, "{\"tag\":\"ol\",\"data\":{\"content\":\"glosses\"},\"lang\":\"en\",\"content\":[");
     } else if (t == 'a') {
-        MATCH_WV2(0x3Eu, "{\"tag\":\"a\",\"href\":\"https://kaikki.org/dictionary/English/meaning/");
-        MATCH_WV2(0x30u, "{\"tag\":\"a\",\"href\":\"https://en.wiktionary.org/wiki/");
-        MATCH_WV2(0x33u, "{\"tag\":\"a\",\"href\":\"");
+        MATCH_WTY_TAG(0x3Eu, "{\"tag\":\"a\",\"href\":\"https://kaikki.org/dictionary/English/meaning/");
+        MATCH_WTY_TAG(0x30u, "{\"tag\":\"a\",\"href\":\"https://en.wiktionary.org/wiki/");
+        MATCH_WTY_TAG(0x33u, "{\"tag\":\"a\",\"href\":\"");
     } else if (t == 'u') {
-        MATCH_WV2(0x31u, "{\"tag\":\"ul\",\"content\":[");
-        MATCH_WV2(0x32u, "{\"tag\":\"ul\",\"data\":{\"content\":\"");
+        MATCH_WTY_TAG(0x31u, "{\"tag\":\"ul\",\"content\":[");
+        MATCH_WTY_TAG(0x32u, "{\"tag\":\"ul\",\"data\":{\"content\":\"");
     }
-    *out_code1 = 0x15u;
-    *out_code2 = 0u;
     return 8u;
 }
 
-static inline __attribute__((always_inline)) uint32_t match_wty_v2_sc_token(
-    const uint8_t ch, const uint8_t* const p, const uint32_t rem,
-    uint8_t* const out_code1, uint8_t* const out_code2
-) {
-    if (ch == '{') {
-        if (rem >= 8u && load_u64_unaligned(p) == 0x223a22676174227bULL) {
-            if (rem >= 19u) {
-                return match_wty_v2_tag_slow(p, rem, out_code1, out_code2);
-            }
-            *out_code1 = 0x15u;
-            *out_code2 = 0u;
-            return 8u;
-        }
-        return 0u;
-    }
-    if (rem >= 12u && load_u64_unaligned(p) == 0x65746e6f63222c7dULL && load_u32_unaligned(p + 8u) == 0x3a22746eU) {
-        *out_code1 = 0x1Fu;
-        if (rem >= 13u && p[12] == '"') { *out_code2 = 0x38u; return 13u; }
-        if (rem >= 13u && p[12] == '[') { *out_code2 = 0x39u; return 13u; }
-        *out_code2 = 0x3Au;
-        return 12u;
-    }
-    return 0u;
-}
+#undef MATCH_WTY_TAG
 
-#undef MATCH_WV1
-#undef MATCH_WV2
+/* A recognized category consumes the following content prefix too. Otherwise
+ * leave the cursor inside the category string and the data object open. */
+static inline uint8_t match_wty_v2_category(const uint8_t* src, uint32_t len, uint32_t* pos) {
+    const uint32_t rem = len - *pos;
+    if (rem == 0u) { return 0x47u; }
+    const uint8_t* p = src + *pos;
+#define MATCH_CATEGORY(name, code) \
+    do { \
+        static const char prefix[] = name "\"},\"content\":\""; \
+        const uint32_t size = (uint32_t)(sizeof(prefix) - 1u); \
+        if (p[0] == prefix[0] && rem >= size && bytes_equal_lit(p, prefix, size)) { \
+            *pos += size; \
+            return (code); \
+        } \
+    } while (0)
+    MATCH_CATEGORY("topic", 0x3Fu);
+    MATCH_CATEGORY("partOfSpeech", 0x40u);
+    MATCH_CATEGORY("grammar", 0x41u);
+    MATCH_CATEGORY("register", 0x42u);
+    MATCH_CATEGORY("archaism", 0x43u);
+    MATCH_CATEGORY("variety", 0x44u);
+    MATCH_CATEGORY("usage", 0x45u);
+    MATCH_CATEGORY("morphology", 0x46u);
+#undef MATCH_CATEGORY
+    return 0x47u;
+}
 
 static inline int is_wty_ascii_safe(const uint8_t* p, uint32_t n) {
     if (n == 0u) { return 0; }
@@ -10657,216 +10650,138 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
         if (c == '{' && (state == ARRAY_FIRST || state == ARRAY_VALUE || state == OBJECT_VALUE)) {
             last_was_string_close = 0;
             if (depth == 1u) { return 0; }
-            if (word_ascii_safe && word_len >= 1u && word_len <= 128u &&
-                depth == 3u && (state == ARRAY_FIRST || state == ARRAY_VALUE) &&
-                parents[0] == ARRAY_AFTER_VALUE && parents[1] == OBJECT_AFTER_VALUE) {
-                uint32_t bl_end = 0u;
-                if (try_match_wty_v2_backlink_auto(src, len, p, word_ptr, word_len, &bl_end)) {
-                    *dst++ = 0x16u;
-                    if (media_hint != 0 && local_media != 0u) { *media_hint = MEDIA_HINT_BIT; }
-                    *out_end = bl_end;
-                    *out_gloss_len = (uint32_t)(dst - dst_start);
-                    return 1;
-                }
+            const int at_content_root = depth == 3u && (state == ARRAY_FIRST || state == ARRAY_VALUE) &&
+                parents[0] == ARRAY_AFTER_VALUE && parents[1] == OBJECT_AFTER_VALUE;
+            if (at_content_root && word_ascii_safe && word_len >= 1u && word_len <= 128u &&
+                try_match_wty_v2_backlink_auto(src, len, p, word_ptr, word_len, &p)) {
+                *dst++ = 0x16u;
+                goto complete;
             }
+
+            uint8_t token;
+            const uint32_t consumed = match_wty_v2_tag(src + p, len - p, &token);
             const uint8_t next_state = state == OBJECT_VALUE ? OBJECT_AFTER_VALUE : ARRAY_AFTER_VALUE;
-            uint8_t code1 = 0u, code2 = 0u;
-            const uint32_t consumed = match_wty_v2_sc_token('{', src + p, len - p, &code1, &code2);
-            if (consumed != 0u) {
-                if (depth + 10u >= MAX_JSON_NESTING) { return 0; }
-                *dst++ = code1;
-                if (code2 != 0u) { *dst++ = code2; }
-                p += consumed;
-                note_wty_media_marker(src, len, p, media_hints, &local_media);
-                if (code1 == 0x0Cu) {
-                    if (depth == 3u && (state == ARRAY_FIRST || state == ARRAY_VALUE) &&
-                        parents[0] == ARRAY_AFTER_VALUE && parents[1] == OBJECT_AFTER_VALUE) {
-                        uint32_t bl_end = 0u;
-                        if (try_match_wty_v2_backlink_slug(src, len, p, &dst, dst_end, &bl_end)) {
-                            if (media_hint != 0 && local_media != 0u) { *media_hint = MEDIA_HINT_BIT; }
-                            *out_end = bl_end;
-                            *out_gloss_len = (uint32_t)(dst - dst_start);
-                            return 1;
-                        }
-                    }
-                    parents[depth - 1u] = next_state;
+            if (consumed == 0u) {
+                if (depth >= MAX_JSON_NESTING) { return 0; }
+                parents[depth - 1u] = next_state;
+                ++depth;
+                state = OBJECT_FIRST;
+                *dst++ = '{';
+                ++p;
+                continue;
+            }
+            if (depth + 10u >= MAX_JSON_NESTING) { return 0; }
+            if (token >= 0x20u) { *dst++ = 0x1Fu; }
+            *dst++ = token;
+            p += consumed;
+            note_wty_media_marker(src, len, p, media_hints, &local_media);
+            if (token == 0x0Cu && at_content_root &&
+                try_match_wty_v2_backlink_slug(src, len, p, &dst, dst_end, &p)) {
+                goto complete;
+            }
+
+            /* A token opens at least one object. Save the enclosing state once,
+             * then push only the additional containers encoded in its prefix.
+             * Container cases resume the loop; string cases share the tail. */
+            parents[depth - 1u] = next_state;
+            int allow_echo = 0;
+            switch (token) {
+                case 0x03u: /* Example sentence */
                     parents[depth] = OBJECT_AFTER_VALUE;
-                    parents[depth + 1u] = ARRAY_AFTER_VALUE;
-                    depth += 3u;
-                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
-                    last_was_string_close = 1;
-                    state = OBJECT_AFTER_VALUE;
-                    continue;
-                }
-                if (code1 == 0x10u) {
-                    const uint32_t t_start = p;
-                    const uint32_t t_limit = len - p > 64u ? p + 64u : len;
-                    uint32_t q = p;
-                    while (q < t_limit) {
-                        const uint8_t ch = src[q];
-                        if (ch < 0x20u || ch == '\\' || ch == '"') { break; }
-                        ++q;
-                    }
-                    static const char k_tag_cat[] = "\",\"data\":{\"content\":\"tag\",\"category\":\"";
-                    const uint32_t plen = (uint32_t)(sizeof(k_tag_cat) - 1u);
-                    if (q < t_limit && src[q] == '"' && len - q >= plen && bytes_equal_lit(src + q, k_tag_cat, plen)) {
-                        const uint32_t tlen = q - t_start;
-                        if ((uint32_t)(dst_end - dst) < tlen + 4u) { return 0; }
-                        if (tlen > 0u) { __builtin_memcpy(dst, src + t_start, tlen); dst += tlen; }
-                        q += plen;
-                        const uint32_t rem = len - q;
-                        uint8_t ext_code = 0x47u;
-                        if (rem >= 19u) {
-                            const uint8_t cc = src[q];
-                            if (cc == 't' && rem >= 19u && bytes_equal_lit(src + q, "topic\"},\"content\":\"", 19u)) { ext_code = 0x3Fu; q += 19u; }
-                            else if (cc == 'p' && rem >= 26u && bytes_equal_lit(src + q, "partOfSpeech\"},\"content\":\"", 26u)) { ext_code = 0x40u; q += 26u; }
-                            else if (cc == 'g' && rem >= 21u && bytes_equal_lit(src + q, "grammar\"},\"content\":\"", 21u)) { ext_code = 0x41u; q += 21u; }
-                            else if (cc == 'r' && rem >= 22u && bytes_equal_lit(src + q, "register\"},\"content\":\"", 22u)) { ext_code = 0x42u; q += 22u; }
-                            else if (cc == 'a' && rem >= 22u && bytes_equal_lit(src + q, "archaism\"},\"content\":\"", 22u)) { ext_code = 0x43u; q += 22u; }
-                            else if (cc == 'v' && rem >= 21u && bytes_equal_lit(src + q, "variety\"},\"content\":\"", 21u)) { ext_code = 0x44u; q += 21u; }
-                            else if (cc == 'u' && rem >= 19u && bytes_equal_lit(src + q, "usage\"},\"content\":\"", 19u)) { ext_code = 0x45u; q += 19u; }
-                            else if (cc == 'm' && rem >= 24u && bytes_equal_lit(src + q, "morphology\"},\"content\":\"", 24u)) { ext_code = 0x46u; q += 24u; }
-                        }
-                        dst[0] = 0x1Fu; dst[1] = ext_code; dst += 2u;
-                        p = q;
-                        note_wty_media_marker(src, len, p, media_hints, &local_media);
-                        if (ext_code == 0x47u) {
-                            parents[depth - 1u] = next_state;
-                            parents[depth] = OBJECT_AFTER_VALUE;
-                            depth += 2u;
-                        } else {
-                            parents[depth - 1u] = next_state;
-                            ++depth;
-                        }
-                        if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
-                        last_was_string_close = 1;
-                        state = OBJECT_AFTER_VALUE;
-                        continue;
-                    }
-                    parents[depth - 1u] = next_state;
-                    ++depth;
-                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
-                    last_was_string_close = 1;
-                    state = OBJECT_AFTER_VALUE;
-                    continue;
-                }
-                if (code1 == 0x03u || code1 == 0x05u || (code1 == 0x1Fu && (code2 == 0x20u || code2 == 0x21u))) {
-                    if (code1 == 0x03u) {
-                        /* OOAOA: depth += 5 */
-                        parents[depth - 1u] = next_state;
-                        parents[depth] = OBJECT_AFTER_VALUE;
-                        parents[depth + 1u] = OBJECT_AFTER_VALUE;
-                        parents[depth + 2u] = ARRAY_AFTER_VALUE;
-                        parents[depth + 3u] = OBJECT_AFTER_VALUE;
-                        depth += 5u;
-                    } else {
-                        /* OAOOAOA: depth += 7 */
-                        parents[depth - 1u] = next_state;
-                        parents[depth] = OBJECT_AFTER_VALUE;
-                        parents[depth + 1u] = ARRAY_AFTER_VALUE;
-                        parents[depth + 2u] = OBJECT_AFTER_VALUE;
-                        parents[depth + 3u] = OBJECT_AFTER_VALUE;
-                        parents[depth + 4u] = ARRAY_AFTER_VALUE;
-                        parents[depth + 5u] = OBJECT_AFTER_VALUE;
-                        depth += 7u;
-                    }
+                    parents[depth + 1u] = OBJECT_AFTER_VALUE;
+                    parents[depth + 2u] = ARRAY_AFTER_VALUE;
+                    parents[depth + 3u] = OBJECT_AFTER_VALUE;
+                    depth += 5u;
                     state = ARRAY_FIRST;
                     continue;
-                }
-                if (code1 == 0x04u || (code1 == 0x1Fu && code2 == 0x22u)) {
-                    /* OAO: depth += 3 */
-                    const int skind = code1 == 0x04u ? 2 : 1;
-                    parents[depth - 1u] = next_state;
+                case 0x05u: case 0x20u: case 0x21u: /* One, two or three examples */
                     parents[depth] = OBJECT_AFTER_VALUE;
                     parents[depth + 1u] = ARRAY_AFTER_VALUE;
-                    depth += 3u;
-                    if (!parse_and_copy_wty_v2_rich_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, skind, 0, 0)) { return 0; }
-                    last_was_string_close = 1;
-                    state = OBJECT_AFTER_VALUE;
+                    parents[depth + 2u] = OBJECT_AFTER_VALUE;
+                    parents[depth + 3u] = OBJECT_AFTER_VALUE;
+                    parents[depth + 4u] = ARRAY_AFTER_VALUE;
+                    parents[depth + 5u] = OBJECT_AFTER_VALUE;
+                    depth += 7u;
+                    state = ARRAY_FIRST;
                     continue;
-                }
-                if (code1 == 0x06u || (code1 == 0x1Fu && code2 == 0x2Au)) {
-                    /* OAOA: depth += 4 */
-                    parents[depth - 1u] = next_state;
+                case 0x06u: case 0x2Au: /* Nested content arrays */
                     parents[depth] = OBJECT_AFTER_VALUE;
                     parents[depth + 1u] = ARRAY_AFTER_VALUE;
                     parents[depth + 2u] = OBJECT_AFTER_VALUE;
                     depth += 4u;
                     state = ARRAY_FIRST;
                     continue;
-                }
-                if (code1 == 0x1Fu && (code2 == 0x26u || code2 == 0x2Cu || code2 == 0x2Du)) {
-                    /* OOA: depth += 3 */
-                    parents[depth - 1u] = next_state;
+                case 0x26u: case 0x2Cu: case 0x2Du: /* Nested object with a list */
                     parents[depth] = OBJECT_AFTER_VALUE;
                     parents[depth + 1u] = OBJECT_AFTER_VALUE;
                     depth += 3u;
                     state = ARRAY_FIRST;
                     continue;
-                }
-                if (code1 == 0x08u || code1 == 0x0Bu || code1 == 0x0Eu || code1 == 0x11u || code1 == 0x12u ||
-                    (code1 == 0x1Fu && (code2 == 0x29u || code2 == 0x2Bu || code2 == 0x31u))) {
-                    /* OA: depth += 2 */
-                    parents[depth - 1u] = next_state;
+                case 0x08u: case 0x0Bu: case 0x0Eu: case 0x11u: case 0x12u:
+                case 0x29u: case 0x2Bu: case 0x31u: /* Content array */
                     parents[depth] = OBJECT_AFTER_VALUE;
                     depth += 2u;
                     state = ARRAY_FIRST;
                     continue;
-                }
-                if (code1 == 0x0Fu || (code1 == 0x1Fu && (code2 == 0x25u || code2 == 0x27u || code2 == 0x28u || code2 == 0x2Eu || code2 == 0x2Fu || code2 == 0x34u))) {
-                    /* O: depth += 1 */
-                    parents[depth - 1u] = next_state;
-                    depth += 1u;
-                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
-                    last_was_string_close = 1;
-                    state = OBJECT_AFTER_VALUE;
-                    continue;
-                }
-                if (code1 == 0x13u || code1 == 0x14u || (code1 == 0x1Fu && (code2 == 0x24u || code2 == 0x32u || code2 == 0x3Du))) {
-                    parents[depth - 1u] = next_state;
-                    parents[depth] = OBJECT_AFTER_VALUE;
-                    depth += 2u;
-                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
-                    last_was_string_close = 1;
-                    state = OBJECT_AFTER_VALUE;
-                    continue;
-                }
-                if (code1 == 0x1Fu && code2 == 0x23u) {
-                    parents[depth - 1u] = next_state;
-                    parents[depth] = OBJECT_AFTER_VALUE;
-                    parents[depth + 1u] = ARRAY_AFTER_VALUE;
-                    depth += 3u;
-                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
-                    last_was_string_close = 1;
-                    state = OBJECT_AFTER_VALUE;
-                    continue;
-                }
-                if (code1 == 0x1Fu && (code2 == 0x35u || code2 == 0x3Cu)) {
-                    parents[depth - 1u] = next_state;
+                case 0x35u: case 0x3Cu: /* Style object */
                     parents[depth] = OBJECT_AFTER_VALUE;
                     depth += 2u;
                     state = OBJECT_FIRST;
                     continue;
-                }
-                if (code1 == 0x1Fu && code2 == 0x37u) {
-                    parents[depth - 1u] = next_state;
+                case 0x37u: /* Span content of any type */
                     ++depth;
                     state = OBJECT_VALUE;
                     continue;
+                case 0x10u: { /* Span title with optional tag category */
+                    const uint32_t limit = len - p > 64u ? p + 64u : len;
+                    uint32_t q = p;
+                    while (q < limit && src[q] >= 0x20u && src[q] != '\\' && src[q] != '"') { ++q; }
+                    static const char prefix[] = "\",\"data\":{\"content\":\"tag\",\"category\":\"";
+                    const uint32_t size = (uint32_t)(sizeof(prefix) - 1u);
+                    ++depth;
+                    if (q == limit || len - q < size || !bytes_equal_lit(src + q, prefix, size)) { break; }
+                    const uint32_t title_len = q - p;
+                    if ((uint32_t)(dst_end - dst) < title_len + 4u) { return 0; }
+                    __builtin_memcpy(dst, src + p, title_len);
+                    dst += title_len;
+                    p = q + size;
+                    const uint8_t category = match_wty_v2_category(src, len, &p);
+                    *dst++ = 0x1Fu;
+                    *dst++ = category;
+                    note_wty_media_marker(src, len, p, media_hints, &local_media);
+                    if (category == 0x47u) {
+                        parents[depth - 1u] = OBJECT_AFTER_VALUE;
+                        ++depth;
+                    }
+                    break;
                 }
-                parents[depth - 1u] = next_state;
-                ++depth;
-                if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
-                last_was_string_close = 1;
-                state = OBJECT_AFTER_VALUE;
-                continue;
+                case 0x04u: case 0x22u: /* Etymology or grammar */
+                case 0x0Cu: case 0x23u: /* Backlink or example summary */
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    parents[depth + 1u] = ARRAY_AFTER_VALUE;
+                    depth += 3u;
+                    break;
+                case 0x13u: case 0x14u: case 0x24u: case 0x32u: case 0x3Du: /* Data attribute */
+                    parents[depth] = OBJECT_AFTER_VALUE;
+                    depth += 2u;
+                    break;
+                case 0x0Fu: case 0x25u: case 0x27u: case 0x28u:
+                case 0x2Eu: case 0x2Fu: case 0x34u: /* Text that can repeat the headword */
+                    allow_echo = word_ascii_safe;
+                    ++depth;
+                    break;
+                default: /* String directly inside the tag object */
+                    ++depth;
+                    break;
             }
-            if (depth >= MAX_JSON_NESTING) { return 0; }
-            parents[depth - 1u] = next_state;
-            ++depth;
-            state = OBJECT_FIRST;
-            *dst++ = '{';
-            ++p;
+            if (token == 0x04u || token == 0x22u) {
+                const int kind = token == 0x04u ? 2 : 1;
+                if (!parse_and_copy_wty_v2_rich_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, kind, 0, 0)) { return 0; }
+            } else if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, allow_echo)) {
+                return 0;
+            }
+            last_was_string_close = 1;
+            state = OBJECT_AFTER_VALUE;
             continue;
         }
         if (c == '}' && state == OBJECT_AFTER_VALUE && depth > 2u &&
@@ -10900,30 +10815,21 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
             continue;
         }
         if (c == '"') {
+            const uint32_t s_open = p++;
+            *dst++ = '"';
+            note_wty_media_marker(src, len, p, media_hints, &local_media);
             if (state == OBJECT_FIRST || state == OBJECT_KEY) {
-                *dst++ = '"';
-                ++p;
-                const uint32_t s_open = p - 1u;
                 if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                 if (depth == 2u) { return 0; }
                 if ((src[s_open + 1u] == 't' || src[s_open + 1u] == '\\') && type_text_pair_at(src, len, s_open, p)) { return 0; }
-                if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                 state = OBJECT_COLON;
                 last_was_string_close = 0;
             } else if (state == OBJECT_VALUE) {
-                *dst++ = '"';
-                ++p;
-                const uint32_t s_open = p - 1u;
                 if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
-                if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                 state = OBJECT_AFTER_VALUE;
                 last_was_string_close = 1;
             } else if (state == ARRAY_FIRST || state == ARRAY_VALUE) {
-                *dst++ = '"';
-                ++p;
-                const uint32_t s_open = p - 1u;
                 if (!parse_and_copy_wty_v2_array_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
-                if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                 state = ARRAY_AFTER_VALUE;
                 last_was_string_close = 1;
             } else {
@@ -10938,9 +10844,8 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
             dst[-1] = 0x07u;
             p += 3u;
             --depth;
-            const uint32_t s_open = p - 1u;
+            note_wty_media_marker(src, len, p, media_hints, &local_media);
             if (!parse_and_copy_wty_v2_array_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
-            if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
             state = ARRAY_AFTER_VALUE;
             last_was_string_close = 1;
             continue;
@@ -10988,12 +10893,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                 }
                 *dst++ = closer;
                 ++p;
-                if (--depth == 0u) {
-                    if (media_hint != 0 && local_media != 0u) { *media_hint = MEDIA_HINT_BIT; }
-                    *out_end = p;
-                    *out_gloss_len = (uint32_t)(dst - dst_start);
-                    return 1;
-                }
+                if (--depth == 0u) { goto complete; }
                 state = parents[depth - 1u];
                 if (p >= len || (uint32_t)(dst_end - dst) < 4u) { break; }
                 const uint8_t next_c = src[p];
@@ -11058,6 +10958,13 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
         p = s_end;
     }
     return 0;
+
+complete:
+    /* Backlink shortcuts and normal closure publish exactly the same outputs. */
+    if (media_hint != 0 && local_media != 0u) { *media_hint = MEDIA_HINT_BIT; }
+    *out_end = p;
+    *out_gloss_len = (uint32_t)(dst - dst_start);
+    return 1;
 }
 
 static __attribute__((noinline)) int try_parse_and_encode_wty_glossary(
