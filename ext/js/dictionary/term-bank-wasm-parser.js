@@ -5788,7 +5788,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         options.mediaHintFastScan !== true &&
         groups.length >= 32
     ) {
-        groups = pairLargePlainSingleBankGroups(groups);
+        groups = pairLargePlainSingleBankGroups(groups, options.precompressTermContentBlocks === true);
     }
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -6515,9 +6515,10 @@ function partitionSourceBanksBalanced(contentBytes, groupCount) {
  * two classes or enlarging the largest solo banks (`> 36 MiB`).
  * @template T
  * @param {T[][]} groups
+ * @param {boolean} [pairMediumBanks=true]
  * @returns {T[][]}
  */
-export function pairLargePlainSingleBankGroups(groups) {
+export function pairLargePlainSingleBankGroups(groups, pairMediumBanks = true) {
     /** @type {T[][]} */
     const merged = [];
     for (let g = 0; g < groups.length; ++g) {
@@ -6527,6 +6528,7 @@ export function pairLargePlainSingleBankGroups(groups) {
             const nextBytes = getPartitionSourceByteLength(groups[g + 1][0]);
             const pairSmallBanks = curBytes <= 4 * 1024 * 1024 && nextBytes <= 4 * 1024 * 1024;
             const pairMediumLemmaBanks = (
+                pairMediumBanks &&
                 curBytes > 4 * 1024 * 1024 &&
                 nextBytes > 4 * 1024 * 1024 &&
                 curBytes <= 36 * 1024 * 1024 &&

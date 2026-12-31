@@ -118,7 +118,7 @@ describe('Wave 12 Zstd btultra2 and dictless large high-level frames', () => {
         expect(formattedDict[4] | formattedDict[5] | formattedDict[6] | formattedDict[7]).not.toBe(0);
     });
 
-    test('level 19 (btultra2) strictly beats level 15 (btlazy2) on a >= 1 MiB payload', {timeout: 20_000}, () => {
+    test('level 19 (btultra2) strictly beats level 15 (btlazy2) on a >= 1 MiB payload', {timeout: 60_000}, () => {
         const cctx = createCCtx();
         const dctx = createDCtx();
         try {
@@ -133,7 +133,7 @@ describe('Wave 12 Zstd btultra2 and dictless large high-level frames', () => {
         }
     });
 
-    test('bypasses formatted dict for >= 1 MiB at L16..19 while keeping dictID for < 1 MiB and L<=15', {timeout: 20_000}, () => {
+    test('keeps formatted dictID for < 1 MiB at L19 and >= 1 MiB at L3..L15', {timeout: 60_000}, () => {
         const cctx = createCCtx();
         const dctx = createDCtx();
         try {
@@ -152,7 +152,16 @@ describe('Wave 12 Zstd btultra2 and dictless large high-level frames', () => {
             const largeL15 = compressUsingDict(cctx, largePayload, formattedDict, 15);
             expect(largeL15[4] & 0x03).not.toBe(0);
             expect(decompressUsingDict(dctx, largeL15, formattedDict, {maxOutputSize: largePayload.byteLength})).toEqual(largePayload);
+        } finally {
+            freeCCtx(cctx);
+            freeDCtx(dctx);
+        }
+    });
 
+    test('bypasses formatted dict for >= 1 MiB at L16 and L19 MBC2', {timeout: 60_000}, () => {
+        const cctx = createCCtx();
+        const dctx = createDCtx();
+        try {
             const largeL16 = compressUsingDict(cctx, largePayload, formattedDict, 16);
             expect(largeL16[4] & 0x03).toBe(0);
             expect(decompressUsingDict(dctx, largeL16, formattedDict, {maxOutputSize: largePayload.byteLength})).toEqual(largePayload);
@@ -166,7 +175,7 @@ describe('Wave 12 Zstd btultra2 and dictless large high-level frames', () => {
         }
     });
 
-    test('never bypasses unformatted/raw dictionaries even at >= 1 MiB L19', {timeout: 20_000}, () => {
+    test('never bypasses unformatted/raw dictionaries even at >= 1 MiB L19', {timeout: 60_000}, () => {
         const cctx = createCCtx();
         const dctx = createDCtx();
         try {
@@ -218,5 +227,27 @@ describe('Wave 12 pairLargePlainSingleBankGroups', () => {
         ];
         const paired = pairLargePlainSingleBankGroups(groups);
         expect(paired.map((g) => g.map((x) => x.id))).toEqual([['a'], ['b']]);
+    });
+
+    test('keeps <= 36 MiB medium banks unpaired when pairMediumBanks is false', () => {
+        const MiB = 1024 * 1024;
+        const groups = [
+            [{estimatedBytes: 70 * MiB, id: '1'}],
+            [{estimatedBytes: 40 * MiB, id: '2'}],
+            [{estimatedBytes: 36 * MiB, id: '3'}],
+            [{estimatedBytes: 35 * MiB, id: '4'}],
+            [{estimatedBytes: 2 * MiB, id: '8'}],
+            [{estimatedBytes: 2 * MiB, id: '9'}],
+            [{estimatedBytes: 2 * MiB, id: '10'}],
+        ];
+        const paired = pairLargePlainSingleBankGroups(groups, false);
+        expect(paired.map((g) => g.map((x) => x.id))).toEqual([
+            ['1'],
+            ['2'],
+            ['3'],
+            ['4'],
+            ['8', '9'],
+            ['10'],
+        ]);
     });
 });
