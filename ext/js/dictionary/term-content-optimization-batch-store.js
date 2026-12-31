@@ -34,7 +34,8 @@ import {iterateContentRepackCopyChunks, planContentRegionRepack} from './term-co
 /** @typedef {import('./term-content-region-repack-planner.js').ContentRepackWrite} PackWrite */
 /** @typedef {import('./term-content-region-repack-planner.js').ContentRepackCopyChunk} CopyChunk */
 /** @typedef {Pick<import('./term-content-immutable-file-store.js').TermContentImmutableFileStore, 'observe'|'write'|'readSlice'|'remove'>} FileStore */
-/** @typedef {Pick<import('./term-content-optimization-replacement.js').TermContentOptimizationReplacement, 'recompress'|'verify'>} Replacement */
+/** @typedef {import('./term-content-optimization-replacement.js').CodecOwner} CodecOwner */
+/** @typedef {Pick<import('./term-content-optimization-replacement.js').TermContentOptimizationReplacement, 'recompress'|'verify'> & {createBatchCodec?: () => CodecOwner}} Replacement */
 /** @typedef {{regions: Region[], window: Window, describe: (frame: SourceFrame) => Promise<SourceFrame>, read: (fileId: string, offset: number, length: number) => Promise<Uint8Array>, close: () => Promise<void>}} BatchSource */
 /** @typedef {{fileId: string, ownerJobId: string, state: 'intent'|'staged', byteLength: number, sha256: string|null}} BatchFileObservation */
 /** @typedef {{after: number|null, lastOffset: number, count: number, sourceLayouts: Region[]}} BatchToken */
@@ -58,7 +59,7 @@ const MAX_FRAMES = 255;
 const MAX_LAYOUT_ADDED_ROWS_PER_FRAME = 5;
 const MAX_LAYOUT_BATCH_OVERHEAD_ROWS = 8;
 const MAX_CODEC_BYTES = 16 * 1024 * 1024;
-// Canonical frames are decoded one at a time. The retained in-memory spool
+// At most four frames are decoded concurrently. The retained in-memory spool
 // consists only of compressed improvements, bounded by admitted stored bytes.
 const MAX_BATCH_CANONICAL_BYTES = 384 * 1024 * 1024;
 const MAX_SPOOL_BYTES = 64 * 1024 * 1024;
@@ -247,54 +248,57 @@ export class TermContentOptimizationBatchStore {
         const originalFrames = new Map();
         /** @type {Frame[]} */
         const replacements = [];
-        /** @type {Array<{original: SourceFrame, result: {frame: Frame, bytes: Uint8Array}}>} */
+        /** @type {Array<{original: SourceFrame, result: {frame: Frame, bytes: Uint8Array}}|undefined>} */
         const results = new Array(checkpoints.length);
-        /** @type {Replacement & {createBatchCodec?: () => import('./term-content-optimization-replacement.js').CodecOwner}} */
-        const batchReplacement = this._replacement;
-        if (checkpoints.length > 1 && typeof batchReplacement.createBatchCodec === 'function') {
-            const createBatchCodec = batchReplacement.createBatchCodec.bind(batchReplacement);
-            const concurrency = Math.min(4, checkpoints.length);
-            const codecs = Array.from({length: concurrency}, () => createBatchCodec());
-            let nextIndex = 0;
-            try {
-                const workers = codecs.map(async (codec) => {
-                    while (true) {
-                        const index = nextIndex++;
-                        if (index >= checkpoints.length) { return; }
-                        this._check(job, signal);
-                        const original = await refreshSourceFrame(source, checkpoints[index]);
-                        const result = await batchReplacement.recompress(
-                            job,
-                            original,
-                            dictionary,
-                            {fileId: spoolId, physicalOffset: 0},
-                            signal,
-                            {codec},
-                        );
-                        this._check(job, signal);
-                        if (result.frame.codecId !== codecId) { throw new TermContentOptimizationIntegrityError('Repack dictionary identity changed'); }
-                        results[index] = {original, result};
-                    }
-                });
-                await Promise.all(workers);
-            } finally {
-                for (const codec of codecs) {
-                    try { codec.close(); } catch { /* Best-effort codec worker teardown. */ }
-                }
-            }
-        } else {
-            for (let index = 0; index < checkpoints.length; ++index) {
-                this._check(job, signal);
+        const replacement = this._replacement;
+        const controller = new AbortController();
+        const cancel = () => controller.abort(signal.reason);
+        const batchSignal = controller.signal;
+        /** @type {CodecOwner[]} */
+        const codecs = [];
+        let nextIndex = 0;
+        /** @param {CodecOwner} [codec] */
+        const run = async (codec) => {
+            while (nextIndex < checkpoints.length) {
+                this._check(job, batchSignal);
+                const index = nextIndex++;
                 const original = await refreshSourceFrame(source, checkpoints[index]);
-                const result = await this._replacement.recompress(job, original, dictionary, {fileId: spoolId, physicalOffset: 0}, signal);
-                this._check(job, signal);
+                this._check(job, batchSignal);
+                const result = await replacement.recompress(job, original, dictionary, {fileId: spoolId, physicalOffset: 0}, batchSignal, {codec});
+                this._check(job, batchSignal);
                 if (result.frame.codecId !== codecId) { throw new TermContentOptimizationIntegrityError('Repack dictionary identity changed'); }
-                results[index] = {original, result};
+                if (result.bytes.byteLength < original.storedLength) { results[index] = {original, result}; }
+            }
+        };
+        signal.throwIfAborted();
+        signal.addEventListener('abort', cancel, {once: true});
+        try {
+            if (checkpoints.length > 1 && typeof replacement.createBatchCodec === 'function') {
+                const concurrency = Math.min(4, checkpoints.length);
+                for (let i = 0; i < concurrency; ++i) { codecs.push(replacement.createBatchCodec()); }
+                const workers = codecs.map((codec) => run(codec));
+                try {
+                    await Promise.all(workers);
+                } catch (error) {
+                    // Keep the source lease and codecs alive until every reader
+                    // and compressor has stopped, even if cancellation is slow.
+                    controller.abort(error);
+                    await Promise.allSettled(workers);
+                    throw error;
+                }
+            } else {
+                await run();
+            }
+        } finally {
+            signal.removeEventListener('abort', cancel);
+            for (const codec of codecs) {
+                try { codec.close(); } catch { /* Best-effort codec worker teardown. */ }
             }
         }
         let spoolLength = 0;
-        for (const {original, result} of results) {
-            if (result.bytes.byteLength >= original.storedLength) { continue; }
+        for (const entry of results) {
+            if (typeof entry === 'undefined') { continue; }
+            const {original, result} = entry;
             const offset = original.identity.logicalOffset;
             inMemory.set(offset, {offset: spoolLength, bytes: result.bytes});
             originalFrames.set(offset, original);
