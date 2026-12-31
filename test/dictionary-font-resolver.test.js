@@ -21,7 +21,7 @@ function media(dictionary) {
 
 // Exercise ownership independently from the browser's CSS and font parsers.
 // The extension test covers real CSSOM, WOFF decoding and glyph metrics.
-function setup() {
+function setup(/** @type {EventTarget|null} */ mediaQuery = null) {
     class FaceRule {
         constructor() {
             const properties = new Map([
@@ -42,12 +42,23 @@ function setup() {
 
         get cssText() { return this.style.fontFamily; }
     }
+    class GroupRule {}
+    class MediaRule extends GroupRule {
+        constructor() {
+            super();
+            this.conditionText = 'screen';
+            this.cssRules = [new FaceRule()];
+        }
+    }
+    vi.stubGlobal('window', {matchMedia: () => mediaQuery});
+    vi.stubGlobal('CSSMediaRule', MediaRule);
+    vi.stubGlobal('CSSSupportsRule', class extends GroupRule {});
     vi.stubGlobal('CSSStyleSheet', class {
-        constructor() { this.cssRules = [new StyleRule(), new FaceRule()]; }
+        constructor() { this.cssRules = [new StyleRule(), mediaQuery ? new MediaRule() : new FaceRule()]; }
         replaceSync() {}
     });
     vi.stubGlobal('CSSFontFaceRule', FaceRule);
-    vi.stubGlobal('CSSGroupingRule', class {});
+    vi.stubGlobal('CSSGroupingRule', GroupRule);
     vi.stubGlobal('CSSStyleRule', StyleRule);
     const load = vi.fn().mockResolvedValue(void 0);
     const fonts = new Set();
@@ -90,6 +101,33 @@ test('equal family names resolve separately, reuse loaded fonts and retire only 
     resolver.prune([dictionaries[1]]);
     expect([...fonts]).toMatchObject([{family: family('B')}]);
     await resolver.fonts.resolve(new Map());
+    expect(fonts.size).toBe(0);
+});
+
+test('inactive faces skip reads and media listeners retire on replacement, disable and clear', async () => {
+    const query = Object.assign(new EventTarget(), {matches: false});
+    const {resolver, active, getMedia, fonts} = setup(query);
+    active.delete('B');
+    const previous = vi.fn();
+    const current = vi.fn();
+    await resolver.fonts.resolve(active, previous);
+    await resolver.fonts.resolve(active, current);
+    expect(getMedia).not.toHaveBeenCalled();
+    query.matches = true;
+    query.dispatchEvent(new Event('change'));
+    expect(previous).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledOnce();
+    await resolver.fonts.resolve(active, current);
+    expect(fonts.size).toBe(1);
+    resolver.prune([dictionaries[1]]);
+    query.dispatchEvent(new Event('change'));
+    expect(current).toHaveBeenCalledOnce();
+    expect(fonts.size).toBe(0);
+    resolver.prune(dictionaries);
+    await resolver.fonts.resolve(active, current);
+    resolver.clear();
+    query.dispatchEvent(new Event('change'));
+    expect(current).toHaveBeenCalledOnce();
     expect(fonts.size).toBe(0);
 });
 
