@@ -129,7 +129,7 @@ test('display preserves distinct dictionary/path pairs before resolver batching'
     vi.stubGlobal('window', {location: {href: 'chrome-extension://example/search.html'}});
     try {
         await Display.prototype._resolveDictionaryCssMedia.call(display, token);
-        expect(querySelectorAll).toHaveBeenCalledExactlyOnceWith('[data-sc-tag], [data-sc-id], [data-sc-class], [style*="mdict-media/"]');
+        expect(querySelectorAll).toHaveBeenCalledExactlyOnceWith('[data-sc-tag], [data-sc-id], [data-sc-class], [style*="mdict-media/"], [style*="blob:"]');
         expect(resolve).toHaveBeenCalledExactlyOnceWith([first, second]);
     } finally {
         vi.unstubAllGlobals();

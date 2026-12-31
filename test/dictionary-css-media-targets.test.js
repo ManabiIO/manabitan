@@ -46,6 +46,30 @@ domTest('discovery combines inline and active pseudo-element resources without m
     }
 });
 
+domTest('only rendered dictionaries watch media queries and rewritten inline images survive overrides', ({window}) => {
+    const container = window.document.createElement('div');
+    container.dataset.dictionary = 'A';
+    const element = window.document.createElement('span');
+    element.style.backgroundImage = 'url("blob:icon")';
+    container.appendChild(element);
+    const styles = '@media (max-width:600px) { span { background:url(mdict-media/narrow.png) } }';
+    vi.stubGlobal('getComputedStyle', () => ({getPropertyValue: () => 'none'}));
+    try {
+        const dictionaries = ['A', 'B'].map((name) => ({name, enabled: true, styles}));
+        const result = collectDictionaryCssMediaTargets(container, dictionaries, 'chrome-extension://example/search.html');
+        expect(result.activeStyles).toStrictEqual(new Map([['A', new Set()]]));
+        expect(result.activeBlobUrls).toStrictEqual(new Set(['blob:icon']));
+        expect(result.targets).toEqual([]);
+        expect(result.inlineStyleElements).toEqual([]);
+        element.remove();
+        const next = collectDictionaryCssMediaTargets(container, dictionaries, 'chrome-extension://example/search.html');
+        expect(next.activeStyles.size).toBe(0);
+        expect(next.activeBlobUrls.size).toBe(0);
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
 domTest('list markers, first lines, first letters and mask borders resolve active dictionary images', ({window}) => {
     const container = window.document.createElement('div');
     container.dataset.dictionary = 'A';
@@ -91,7 +115,7 @@ domTest('discovery skips computed-style reads without enabled dictionary media C
     try {
         for (const styles of ['', '.sense{color:red}']) {
             const result = collectDictionaryCssMediaTargets(container, [{name: 'A', enabled: true, styles}], 'chrome-extension://example/search.html');
-            expect(result).toStrictEqual({targets: [], activeBlobUrls: new Set(), inlineStyleElements: []});
+            expect(result).toStrictEqual({activeStyles: new Map(), targets: [], activeBlobUrls: new Set(), inlineStyleElements: []});
         }
         expect(getStyle).not.toHaveBeenCalled();
     } finally {

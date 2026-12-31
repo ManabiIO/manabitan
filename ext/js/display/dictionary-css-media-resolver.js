@@ -18,16 +18,22 @@
 import {base64ToArrayBuffer} from '../data/array-buffer-util.js';
 import {getCssUrlTokens} from '../data/css-url.js';
 import {deferPromise} from '../core/utilities.js';
-import {DictionaryFontResolver} from './dictionary-font-resolver.js';
+import {DictionaryStylesheetResolver} from './dictionary-stylesheet-resolver.js';
 
 const MDICT_MEDIA_PREFIX = 'mdict-media/';
 
 /**
  * @param {string} css
+ * @param {Set<string>} [activeBlobUrls]
  * @returns {string[]}
  */
-export function getMdictMediaPathsFromCss(css) {
-    return getCssUrlTokens(css).map(({path}) => path).filter((path) => path.startsWith(MDICT_MEDIA_PREFIX));
+export function getMdictMediaPathsFromCss(css, activeBlobUrls) {
+    const paths = [];
+    for (const {path} of getCssUrlTokens(css)) {
+        if (path.startsWith(MDICT_MEDIA_PREFIX)) { paths.push(path); }
+        if (path.startsWith('blob:')) { activeBlobUrls?.add(path); }
+    }
+    return paths;
 }
 
 /**
@@ -126,8 +132,8 @@ export class DictionaryCssMediaResolver {
     constructor(api, urlApi = {}) {
         /** @type {{getMedia: (targets: Array<{dictionary: string, path: string}>) => Promise<Array<{dictionary: string, path: string, mediaType: string, content: string}>>}} */
         this._api = api;
-        /** @type {DictionaryFontResolver} */
-        this.fonts = new DictionaryFontResolver(api);
+        /** @type {DictionaryStylesheetResolver} */
+        this.stylesheets = new DictionaryStylesheetResolver(api);
         /** @type {typeof URL.createObjectURL} */
         this._createObjectURL = urlApi.createObjectURL ?? ((blob) => URL.createObjectURL(blob));
         /** @type {typeof URL.revokeObjectURL} */
@@ -142,7 +148,7 @@ export class DictionaryCssMediaResolver {
 
     /** @returns {boolean} Whether cached URLs were revoked. */
     clear() {
-        this.fonts.clear();
+        this.stylesheets.clear();
         return this._retain(() => false);
     }
 
@@ -166,7 +172,7 @@ export class DictionaryCssMediaResolver {
      * @param {Array<{name: string, enabled: boolean, styles?: string}>} dictionaries
      */
     prune(dictionaries) {
-        this.fonts.configure(dictionaries);
+        this.stylesheets.configure(dictionaries);
         const enabled = new Set(
             dictionaries
                 .filter(({enabled: value}) => value)
