@@ -458,8 +458,8 @@ describe('TermContentOptimizationReplacement adaptive level', () => {
         expect(await captureLevel(1024 * 1024, 32768)).toBe(3);
     });
 
-    test('upgrades to level 15 for > 1 MiB frames or > 32 KiB dictionaries', async () => {
+    test('upgrades to level 15 for > 1 MiB frames and level 19 for > 32 KiB dictionaries', async () => {
         expect(await captureLevel(1024 * 1024 + 1, 16384)).toBe(15);
-        expect(await captureLevel(1024, 65536)).toBe(15);
+        expect(await captureLevel(1024, 65536)).toBe(19);
     });
 });

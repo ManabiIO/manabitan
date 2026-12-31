@@ -89,9 +89,11 @@ export class TermContentOptimizationReplacement {
         if (original.decodedDigest !== null && original.decodedDigest !== decodedDigest) {
             throw new TermContentOptimizationIntegrityError('Original content digest disagrees with its checkpoint');
         }
-        const effectiveLevel = (canonical.byteLength > 1024 * 1024 || dictionary.byteLength > 32768) ?
-            Math.max(job.checkpoint.parameters.level, 15) :
-            job.checkpoint.parameters.level;
+        const effectiveLevel = dictionary.byteLength > 32768 ?
+            Math.max(job.checkpoint.parameters.level, 19) :
+            (canonical.byteLength > 1024 * 1024 ?
+                Math.max(job.checkpoint.parameters.level, 15) :
+                job.checkpoint.parameters.level);
         const bytes = await this._runCodec({id: 0,
             action: 'compress',
             bytes: canonical,

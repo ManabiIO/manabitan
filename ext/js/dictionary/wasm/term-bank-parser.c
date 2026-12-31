@@ -9797,7 +9797,7 @@ static __attribute__((noinline)) int parse_and_encode_inflection_glossary(
         } \
     } while (0)
 
-static __attribute__((noinline)) uint32_t match_wty_v2_tag_slow(
+static inline uint32_t match_wty_v2_tag_slow(
     const uint8_t* const p, const uint32_t rem, uint8_t* const out_code1, uint8_t* const out_code2
 ) {
     const uint8_t t = p[8];
@@ -9936,7 +9936,7 @@ static inline int is_wty_ascii_safe(const uint8_t* p, uint32_t n) {
     return 1;
 }
 
-static __attribute__((noinline)) uint32_t match_wty_v2_closing(
+static inline uint32_t match_wty_v2_closing(
     const uint8_t* p, uint32_t rem, uint8_t* out_code1, uint8_t* out_code2, const char** out_seq
 ) {
     if (rem < 3u) { return 0u; }
@@ -10039,7 +10039,178 @@ static __attribute__((noinline)) uint32_t match_wty_etym_nl_lang(const uint8_t* 
     return 0u;
 }
 
-static int parse_and_copy_wty_v2_string_body(
+static inline int parse_and_copy_wty_v2_plain_string(
+    const uint8_t* src, uint32_t len, uint32_t* io_p,
+    uint8_t** io_dst, uint8_t* const dst_end,
+    const uint8_t* word_ptr, uint32_t word_len, int word_ascii_safe
+) {
+    uint32_t i = *io_p;
+    uint8_t* dst = *io_dst;
+    const int can_echo = (word_ascii_safe && word_len >= 4u);
+
+#if defined(__wasm_simd128__)
+    const v128_t v_quote = wasm_i8x16_splat('"');
+    const v128_t v_bslash = wasm_i8x16_splat('\\');
+    const v128_t v_space = wasm_i8x16_splat(0x20);
+    if (!can_echo) {
+        while (i + 16u <= len && (uint32_t)(dst_end - dst) >= 16u) {
+            const v128_t v = wasm_v128_load(src + i);
+            const v128_t spec = wasm_v128_or(
+                wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
+                wasm_u8x16_lt(v, v_space)
+            );
+            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(spec);
+            if (mask == 0u) {
+                wasm_v128_store(dst, v);
+                i += 16u;
+                dst += 16u;
+                continue;
+            }
+            const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+            wasm_v128_store(dst, v);
+            i += bit;
+            dst += bit;
+            if (src[i] == '"') {
+                *dst++ = '"';
+                *io_p = i + 1u;
+                *io_dst = dst;
+                return 1;
+            }
+            break;
+        }
+    } else {
+        const v128_t v_w0 = wasm_i8x16_splat((int8_t)word_ptr[0]);
+        const v128_t v_w1 = wasm_i8x16_splat((int8_t)word_ptr[1]);
+        while (i + 17u <= len && (uint32_t)(dst_end - dst) >= 16u) {
+            const v128_t v = wasm_v128_load(src + i);
+            const v128_t v_next = wasm_v128_load(src + i + 1u);
+            const v128_t spec = wasm_v128_or(
+                wasm_v128_or(
+                    wasm_v128_or(wasm_i8x16_eq(v, v_quote), wasm_i8x16_eq(v, v_bslash)),
+                    wasm_u8x16_lt(v, v_space)
+                ),
+                wasm_v128_and(wasm_i8x16_eq(v, v_w0), wasm_i8x16_eq(v_next, v_w1))
+            );
+            const uint32_t mask = (uint32_t)wasm_i8x16_bitmask(spec);
+            if (mask == 0u) {
+                wasm_v128_store(dst, v);
+                i += 16u;
+                dst += 16u;
+                continue;
+            }
+            const uint32_t bit = (uint32_t)__builtin_ctz(mask);
+            wasm_v128_store(dst, v);
+            i += bit;
+            dst += bit;
+            const uint8_t ch = src[i];
+            if (ch == '"') {
+                *dst++ = '"';
+                *io_p = i + 1u;
+                *io_dst = dst;
+                return 1;
+            }
+            if (ch == word_ptr[0] && src[i + 1u] == word_ptr[1]) {
+                if (len - i >= word_len && bytes_equal_lit(src + i, (const char*)word_ptr, word_len)) {
+                    *dst++ = 0x18u;
+                    i += word_len;
+                    continue;
+                }
+                if (word_len >= 5u && len - i >= word_len - 1u && bytes_equal_lit(src + i, (const char*)word_ptr, word_len - 1u)) {
+                    *dst++ = 0x19u;
+                    i += word_len - 1u;
+                    continue;
+                }
+                *dst++ = ch;
+                ++i;
+                continue;
+            }
+            break;
+        }
+    }
+#endif
+    while (i < len) {
+        const uint8_t c = src[i];
+        if (c == '"') {
+            if (dst >= dst_end) { return 0; }
+            *dst++ = '"';
+            *io_p = i + 1u;
+            *io_dst = dst;
+            return 1;
+        }
+        if (c == '\\') {
+            if (i + 1u >= len) { return 0; }
+            const uint8_t esc = src[i + 1u];
+            if (esc == 'u') {
+                if (i + 6u > len || (uint32_t)(dst_end - dst) < 6u) { return 0; }
+                for (uint32_t j = i + 2u; j < i + 6u; ++j) {
+                    if (!is_hex_digit(src[j])) { return 0; }
+                }
+                __builtin_memcpy(dst, src + i, 6u);
+                dst += 6u;
+                i += 6u;
+                continue;
+            }
+            if (esc != '"' && esc != '\\' && esc != '/' && esc != 'b' && esc != 'f' && esc != 'n' && esc != 'r' && esc != 't') {
+                return 0;
+            }
+            if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+            dst[0] = '\\';
+            dst[1] = esc;
+            dst += 2u;
+            i += 2u;
+            continue;
+        }
+        if (c < 0x20u) { return 0; }
+        if (can_echo && c == word_ptr[0]) {
+            if (len - i >= word_len && bytes_equal_lit(src + i, (const char*)word_ptr, word_len)) {
+                if (dst >= dst_end) { return 0; }
+                *dst++ = 0x18u; i += word_len; continue;
+            }
+            if (word_len >= 5u && len - i >= word_len - 1u && bytes_equal_lit(src + i, (const char*)word_ptr, word_len - 1u)) {
+                if (dst >= dst_end) { return 0; }
+                *dst++ = 0x19u; i += word_len - 1u; continue;
+            }
+        }
+        if (dst >= dst_end) { return 0; }
+        *dst++ = c;
+        ++i;
+    }
+    return 0;
+}
+
+static inline int parse_and_copy_wty_v2_array_string(
+    const uint8_t* src, uint32_t len, uint32_t* io_p,
+    uint8_t** io_dst, uint8_t* const dst_end,
+    const uint8_t* word_ptr, uint32_t word_len, int word_ascii_safe
+) {
+    uint32_t i = *io_p;
+    uint8_t* dst = *io_dst;
+    if (len - i >= 14u) {
+        const uint8_t c0 = src[i];
+        if (c0 == 'A') {
+            if (len - i >= 20u && bytes_equal_lit(src + i, "Alternative form of ", 20u)) {
+                if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                dst[0] = 0x1Fu; dst[1] = 0x64u; dst += 2u; i += 20u;
+                *io_p = i; *io_dst = dst;
+            } else if (len - i >= 24u && bytes_equal_lit(src + i, "Alternative spelling of ", 24u)) {
+                if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                dst[0] = 0x1Fu; dst[1] = 0x65u; dst += 2u; i += 24u;
+                *io_p = i; *io_dst = dst;
+            } else if (len - i >= 15u && bytes_equal_lit(src + i, "A surname from ", 15u)) {
+                if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+                dst[0] = 0x1Fu; dst[1] = 0x66u; dst += 2u; i += 15u;
+                *io_p = i; *io_dst = dst;
+            }
+        } else if (c0 == 'P' && bytes_equal_lit(src + i, "Pertaining to ", 14u)) {
+            if ((uint32_t)(dst_end - dst) < 2u) { return 0; }
+            dst[0] = 0x1Fu; dst[1] = 0x67u; dst += 2u; i += 14u;
+            *io_p = i; *io_dst = dst;
+        }
+    }
+    return parse_and_copy_wty_v2_plain_string(src, len, io_p, io_dst, dst_end, word_ptr, word_len, word_ascii_safe);
+}
+
+static __attribute__((noinline)) int parse_and_copy_wty_v2_rich_string(
     const uint8_t* src, uint32_t len, uint32_t* io_p,
     uint8_t** io_dst, uint8_t* const dst_end,
     const uint8_t* word_ptr, uint32_t word_len, int word_ascii_safe,
@@ -10448,7 +10619,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
         depth = 10u;
         const uint32_t w_start = p;
         uint32_t w_len = 0u;
-        if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 1, 1, &w_len)) {
+        if (!parse_and_copy_wty_v2_rich_string(src, len, &p, &dst, dst_end, 0, 0u, 0, 1, 1, &w_len)) {
             return 0;
         }
         if (w_len > 0u) {
@@ -10509,7 +10680,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                     parents[depth] = OBJECT_AFTER_VALUE;
                     parents[depth + 1u] = ARRAY_AFTER_VALUE;
                     depth += 3u;
-                    if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                     last_was_string_close = 1;
                     state = OBJECT_AFTER_VALUE;
                     continue;
@@ -10553,14 +10724,14 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                             parents[depth - 1u] = next_state;
                             ++depth;
                         }
-                        if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                        if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                         last_was_string_close = 1;
                         state = OBJECT_AFTER_VALUE;
                         continue;
                     }
                     parents[depth - 1u] = next_state;
                     ++depth;
-                    if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                     last_was_string_close = 1;
                     state = OBJECT_AFTER_VALUE;
                     continue;
@@ -10595,7 +10766,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                     parents[depth] = OBJECT_AFTER_VALUE;
                     parents[depth + 1u] = ARRAY_AFTER_VALUE;
                     depth += 3u;
-                    if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, skind, 0, 0)) { return 0; }
+                    if (!parse_and_copy_wty_v2_rich_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, skind, 0, 0)) { return 0; }
                     last_was_string_close = 1;
                     state = OBJECT_AFTER_VALUE;
                     continue;
@@ -10632,7 +10803,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                     /* O: depth += 1 */
                     parents[depth - 1u] = next_state;
                     depth += 1u;
-                    if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, 0, 0, 0)) { return 0; }
+                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
                     last_was_string_close = 1;
                     state = OBJECT_AFTER_VALUE;
                     continue;
@@ -10641,7 +10812,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                     parents[depth - 1u] = next_state;
                     parents[depth] = OBJECT_AFTER_VALUE;
                     depth += 2u;
-                    if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                     last_was_string_close = 1;
                     state = OBJECT_AFTER_VALUE;
                     continue;
@@ -10651,7 +10822,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                     parents[depth] = OBJECT_AFTER_VALUE;
                     parents[depth + 1u] = ARRAY_AFTER_VALUE;
                     depth += 3u;
-                    if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                    if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                     last_was_string_close = 1;
                     state = OBJECT_AFTER_VALUE;
                     continue;
@@ -10671,7 +10842,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                 }
                 parents[depth - 1u] = next_state;
                 ++depth;
-                if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                 last_was_string_close = 1;
                 state = OBJECT_AFTER_VALUE;
                 continue;
@@ -10694,7 +10865,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
             if (p + 12u < len && src[p + 12u] == '"') {
                 dst[0] = 0x1Fu; dst[1] = 0x38u; dst += 2u;
                 p += 13u;
-                if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, 0, 0, 0)) { return 0; }
+                if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
                 last_was_string_close = 1;
                 state = OBJECT_AFTER_VALUE;
                 continue;
@@ -10718,7 +10889,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                 *dst++ = '"';
                 ++p;
                 const uint32_t s_open = p - 1u;
-                if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, 0, 0u, 0, 0, 0, 0)) { return 0; }
+                if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, 0, 0u, 0)) { return 0; }
                 if (depth == 2u) { return 0; }
                 if ((src[s_open + 1u] == 't' || src[s_open + 1u] == '\\') && type_text_pair_at(src, len, s_open, p)) { return 0; }
                 if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
@@ -10728,7 +10899,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                 *dst++ = '"';
                 ++p;
                 const uint32_t s_open = p - 1u;
-                if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, 0, 0, 0)) { return 0; }
+                if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
                 if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                 state = OBJECT_AFTER_VALUE;
                 last_was_string_close = 1;
@@ -10736,7 +10907,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                 *dst++ = '"';
                 ++p;
                 const uint32_t s_open = p - 1u;
-                if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, 3, 0, 0)) { return 0; }
+                if (!parse_and_copy_wty_v2_array_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
                 if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
                 state = ARRAY_AFTER_VALUE;
                 last_was_string_close = 1;
@@ -10753,7 +10924,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
             p += 3u;
             --depth;
             const uint32_t s_open = p - 1u;
-            if (!parse_and_copy_wty_v2_string_body(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe, 3, 0, 0)) { return 0; }
+            if (!parse_and_copy_wty_v2_array_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
             if (media_hints && (src[s_open + 1u] == 'i' || src[s_open + 1u] == '\\') && is_media_marker_at(src, p, s_open)) { local_media = 1u; }
             state = ARRAY_AFTER_VALUE;
             last_was_string_close = 1;
@@ -10761,6 +10932,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
         }
         if (c == ']' || c == '}') {
             if (last_was_string_close && dst > dst_start && dst[-1] == '"' &&
+                len - p >= 3u && ((c == ']' && src[p + 1u] == '}') || (c == '}' && src[p + 1u] == ']')) &&
                 (state == OBJECT_AFTER_VALUE || state == ARRAY_AFTER_VALUE)) {
                 uint8_t cc1 = 0u, cc2 = 0u;
                 const char* seq = 0;
@@ -13970,6 +14142,197 @@ int32_t prepare_sorted_fc_term_lookup_keys(
     info[13] = 0u;
     info[14] = 0u;
     info[15] = 0u;
+    return 1;
+}
+
+/**
+ * Stably sorts rows in a uniform-sequence, no-reading fused chunk by sorted
+ * expression key (preserving original relative order for identical expressions)
+ * and renumbers content unique indexes monotonically in sorted row order.
+ * Returns 1 if sorted, 0 if ineligible or scratch insufficient (no mutation),
+ * -1 on invalid input.
+ */
+__attribute__((visibility("default"), noinline))
+int32_t sort_fused_chunk_rows_by_expression(
+    uint32_t strings_ptr,
+    uint32_t strings_length,
+    uint32_t string_lengths_ptr,
+    uint32_t string_offsets_ptr,
+    uint32_t key_count,
+    uint32_t expression_indexes_ptr,
+    uint32_t reading_indexes_ptr,
+    uint32_t reading_equals_ptr,
+    uint32_t sequences_ptr,
+    uint32_t scores_ptr,
+    uint32_t content_metas_ptr,
+    uint32_t content_unique_indexes_ptr,
+    uint32_t unique_row_indexes_ptr,
+    uint32_t unique_count,
+    uint32_t row_count,
+    uint32_t scratch_ptr,
+    uint32_t scratch_capacity
+) {
+    if (
+        strings_ptr == 0u || string_lengths_ptr == 0u || string_offsets_ptr == 0u ||
+        expression_indexes_ptr == 0u || reading_indexes_ptr == 0u ||
+        reading_equals_ptr == 0u || sequences_ptr == 0u || scores_ptr == 0u ||
+        content_metas_ptr == 0u || content_unique_indexes_ptr == 0u ||
+        unique_row_indexes_ptr == 0u || scratch_ptr == 0u ||
+        row_count < 512u || row_count >= TERM_LOOKUP_U16_NULL ||
+        key_count < 64u || key_count >= TERM_LOOKUP_U16_NULL ||
+        unique_count == 0u || unique_count > row_count
+    ) {
+        return 0;
+    }
+    const uint8_t* const strings = (const uint8_t*)(uintptr_t)strings_ptr;
+    const uint16_t* const string_lengths = (const uint16_t*)(uintptr_t)string_lengths_ptr;
+    const uint32_t* const string_offsets = (const uint32_t*)(uintptr_t)string_offsets_ptr;
+    uint32_t* const expression_indexes = (uint32_t*)(uintptr_t)expression_indexes_ptr;
+    uint32_t* const reading_indexes = (uint32_t*)(uintptr_t)reading_indexes_ptr;
+    const uint8_t* const reading_equals = (const uint8_t*)(uintptr_t)reading_equals_ptr;
+    const int32_t* const sequences = (const int32_t*)(uintptr_t)sequences_ptr;
+    int32_t* const scores = (int32_t*)(uintptr_t)scores_ptr;
+    uint32_t* const content_metas = (uint32_t*)(uintptr_t)content_metas_ptr;
+    uint32_t* const content_unique_indexes = (uint32_t*)(uintptr_t)content_unique_indexes_ptr;
+    uint32_t* const unique_row_indexes = (uint32_t*)(uintptr_t)unique_row_indexes_ptr;
+
+    const uint64_t remap_area = (((uint64_t)key_count * 2ull) + 7ull) & ~7ull;
+    const uint64_t phase1_tail =
+        (((uint64_t)key_count * 8ull) + 7ull) +
+        (((uint64_t)key_count * 8ull) + 7ull) +
+        (((uint64_t)key_count * 2ull) + 7ull);
+    const uint64_t counts_bytes = (((uint64_t)(key_count + 1u) * 4ull) + 7ull) & ~7ull;
+    const uint64_t perm_bytes = (((uint64_t)row_count * 4ull) + 7ull) & ~7ull;
+    const uint64_t tmp_bytes = (uint64_t)row_count * 16ull;
+    const uint64_t phase2_tail = counts_bytes + perm_bytes + tmp_bytes;
+    const uint64_t max_needed = remap_area + (phase1_tail > phase2_tail ? phase1_tail : phase2_tail) + 8ull;
+    if ((uint64_t)scratch_capacity < max_needed) {
+        return 0;
+    }
+
+    for (uint32_t k = 0u; k < key_count; ++k) {
+        const uint32_t len = string_lengths[k];
+        const uint32_t off = string_offsets[k];
+        if (len == 0u || off > strings_length || len > strings_length - off) {
+            return 0;
+        }
+    }
+    const int32_t seq0 = sequences[0];
+    for (uint32_t r = 0u; r < row_count; ++r) {
+        const uint32_t ek = expression_indexes[r];
+        if (
+            reading_equals[r] != 1u ||
+            ek >= key_count ||
+            reading_indexes[r] != ek ||
+            sequences[r] != seq0 ||
+            content_unique_indexes[r] >= unique_count
+        ) {
+            return 0;
+        }
+    }
+
+    const uintptr_t aligned_base = ((uintptr_t)scratch_ptr + (uintptr_t)7u) & ~(uintptr_t)7u;
+    uint16_t* const remap = (uint16_t*)aligned_base;
+    uintptr_t p1 = aligned_base + (uintptr_t)remap_area;
+    uint64_t* const packed = (uint64_t*)p1;
+    p1 += (uintptr_t)((uint64_t)key_count * 8ull);
+    uint64_t* const sort_scratch = (uint64_t*)p1;
+    p1 += (uintptr_t)((uint64_t)key_count * 8ull);
+    uint16_t* const order = (uint16_t*)p1;
+
+    term_lookup_sort_keys(order, packed, key_count, strings, strings_length, string_offsets, string_lengths, sort_scratch, key_count);
+    for (uint32_t i = 0u; i < key_count; ++i) {
+        remap[order[i]] = (uint16_t)i;
+    }
+
+    uintptr_t p2 = aligned_base + (uintptr_t)remap_area;
+    uint32_t* const counts = (uint32_t*)p2;
+    p2 += (uintptr_t)counts_bytes;
+    uint32_t* const perm = (uint32_t*)p2;
+    p2 += (uintptr_t)perm_bytes;
+    uint8_t* const tmp_buf = (uint8_t*)p2;
+
+    memset(counts, 0, (uint32_t)(key_count + 1u) * sizeof(uint32_t));
+    for (uint32_t r = 0u; r < row_count; ++r) {
+        ++counts[(uint32_t)remap[expression_indexes[r]] + 1u];
+    }
+    for (uint32_t k = 1u; k <= key_count; ++k) {
+        counts[k] += counts[k - 1u];
+    }
+    for (uint32_t r = 0u; r < row_count; ++r) {
+        const uint32_t sk = remap[expression_indexes[r]];
+        perm[counts[sk]++] = r;
+    }
+
+    uint32_t* const old_to_new = (uint32_t*)tmp_buf;
+    uint32_t* const new_u_idx = old_to_new + unique_count;
+    memset(old_to_new, 0xff, (uint32_t)unique_count * sizeof(uint32_t));
+    uint32_t next_u = 0u;
+    int identity = 1;
+    int unique_unchanged = 1;
+    for (uint32_t new_r = 0u; new_r < row_count; ++new_r) {
+        const uint32_t old_r = perm[new_r];
+        if (old_r != new_r) { identity = 0; }
+        const uint32_t old_u = content_unique_indexes[old_r];
+        uint32_t mapped = old_to_new[old_u];
+        if (mapped == 0xffffffffu) {
+            if (next_u >= unique_count) { return 0; }
+            mapped = next_u++;
+            old_to_new[old_u] = mapped;
+        }
+        new_u_idx[new_r] = mapped;
+        if (mapped != content_unique_indexes[new_r]) { unique_unchanged = 0; }
+    }
+    if (next_u != unique_count) {
+        return 0;
+    }
+    if (identity && unique_unchanged) {
+        for (uint32_t u = 0u; u < unique_count; ++u) {
+            const uint32_t ur = unique_row_indexes[u];
+            if (ur >= row_count || content_unique_indexes[ur] != u) {
+                unique_unchanged = 0;
+                break;
+            }
+        }
+        if (unique_unchanged) {
+            return 1;
+        }
+    }
+
+    // Commit renumbered unique indexes and first-occurrence row indexes.
+    __builtin_memcpy(content_unique_indexes, new_u_idx, (uint32_t)row_count * sizeof(uint32_t));
+    uint32_t seen_u = 0u;
+    for (uint32_t new_r = 0u; new_r < row_count && seen_u < unique_count; ++new_r) {
+        if (content_unique_indexes[new_r] == seen_u) {
+            unique_row_indexes[seen_u++] = new_r;
+        }
+    }
+
+    if (!identity) {
+        uint32_t* const tmp_expr = (uint32_t*)tmp_buf;
+        for (uint32_t new_r = 0u; new_r < row_count; ++new_r) {
+            tmp_expr[new_r] = expression_indexes[perm[new_r]];
+        }
+        __builtin_memcpy(expression_indexes, tmp_expr, (uint32_t)row_count * sizeof(uint32_t));
+        __builtin_memcpy(reading_indexes, tmp_expr, (uint32_t)row_count * sizeof(uint32_t));
+
+        int32_t* const tmp_scores = (int32_t*)tmp_buf;
+        for (uint32_t new_r = 0u; new_r < row_count; ++new_r) {
+            tmp_scores[new_r] = scores[perm[new_r]];
+        }
+        __builtin_memcpy(scores, tmp_scores, (uint32_t)row_count * sizeof(int32_t));
+
+        uint32_t* const tmp_meta = (uint32_t*)tmp_buf;
+        for (uint32_t new_r = 0u; new_r < row_count; ++new_r) {
+            const uint32_t so = perm[new_r] * 4u;
+            const uint32_t doff = new_r * 4u;
+            tmp_meta[doff] = content_metas[so];
+            tmp_meta[doff + 1u] = content_metas[so + 1u];
+            tmp_meta[doff + 2u] = content_metas[so + 2u];
+            tmp_meta[doff + 3u] = content_metas[so + 3u];
+        }
+        __builtin_memcpy(content_metas, tmp_meta, (uint32_t)row_count * 4u * sizeof(uint32_t));
+    }
     return 1;
 }
 
