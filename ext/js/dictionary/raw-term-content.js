@@ -2009,7 +2009,7 @@ function isValidSharedGlossaryRange(offset, length) {
  * @param {TextDecoder} textDecoder
  * @returns {string}
  */
-function decodeRawTermBytes(bytes, textDecoder) {
+export function decodeRawTermBytes(bytes, textDecoder) {
     return textDecoder.decode(bytes.buffer instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes));
 }
 
