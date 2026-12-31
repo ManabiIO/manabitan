@@ -120,6 +120,14 @@ function isMdxDictionaryFileName(fileName) {
     return normalizeMdictImportPath(fileName).endsWith('.mdx');
 }
 
+/** */
+function clearMdictConversionWarnings() {
+    for (const root of document.querySelectorAll('.mdict-import-warnings')) {
+        root.textContent = '';
+        /** @type {HTMLElement} */ (root).hidden = true;
+    }
+}
+
 /**
  * Fragments never reach the HTTP server. Keep the original input for retries
  * and leave custom schemes alone, including inline dictionary identifiers.
@@ -1322,7 +1330,10 @@ export class DictionaryImportController {
                 }
             }
         } catch (error) {
-            if (this._isImportRunCurrent(generation)) { this._showErrors([toError(error)]); }
+            if (this._isImportRunCurrent(generation)) {
+                clearMdictConversionWarnings();
+                this._showErrors([toError(error)]);
+            }
             return;
         } finally {
             if (this._isImportRunCurrent(generation)) { this._setModifying(false); }
@@ -1568,6 +1579,7 @@ export class DictionaryImportController {
         const {sources, errors} = this._createImportSourcesFromFiles(files, dropPaths);
         if (sources.length === 0) {
             if (errors.length > 0) {
+                clearMdictConversionWarnings();
                 this._showErrors(errors);
             } else {
                 errors.push(new Error('Select a dictionary to import'));
@@ -2432,6 +2444,7 @@ export class DictionaryImportController {
             await this._rejectBusyImport(onImportDone);
             return;
         }
+        clearMdictConversionWarnings();
         // One replacement token owns exactly one complete source, including
         // any companion volumes. Ordinary batches may still import valid groups.
         if (importDetailsOverrides?.replacementDictionaryTitle && (initialErrors.length > 0 || importProgressTracker.dictionaryCount !== 1)) {
@@ -2458,10 +2471,6 @@ export class DictionaryImportController {
 
         const onProgress = importProgressTracker.onProgress.bind(importProgressTracker);
         Reflect.set(globalThis, '__manabitanImportStepTimingHistory', []);
-        for (const root of document.querySelectorAll('.mdict-import-warnings')) {
-            root.textContent = '';
-            /** @type {HTMLElement} */ (root).hidden = true;
-        }
 
         /** @type {Error[]} */
         let errors = [...initialErrors];
@@ -3094,11 +3103,10 @@ export class DictionaryImportController {
             throw new Error('An MDX conversion is already active');
         }
         this._activeMdx = mdx;
-        /** @type {File|null} */
-        let archiveFile = null;
+        let archive;
         const prepareStartTime = safePerformance.now();
         try {
-            const archive = await mdx.convertDictionary(
+            archive = await mdx.convertDictionary(
                 {
                     mdxFile: source.mdxFile,
                     mddFiles: source.mddFiles,
@@ -3107,23 +3115,25 @@ export class DictionaryImportController {
                 },
                 (details) => this._reportMdxConversionProgress(onProgress, details),
             );
-            if (!this._isImportRunCurrent(importRunGeneration)) {
-                throw new Error(`Ignored stale MDX conversion for ${dictionaryTitle}`);
-            }
-            localPhaseTimings.push(...archive.phaseTimings);
-            for (const root of document.querySelectorAll('.mdict-import-warnings')) {
-                appendMdictConversionWarnings(/** @type {HTMLElement} */ (root), dictionaryTitle, archive.phaseTimings);
-            }
-            archiveFile = new File([archive.archiveContent], archive.archiveFileName, {type: 'application/zip'});
+        } catch (error) {
+            if (!this._isImportRunCurrent(importRunGeneration) || this._activeMdx !== mdx) { throw error; }
+            // Conversion runs before storage, so an unreadable group can be
+            // skipped without abandoning unrelated dictionaries in the batch.
+            return {errors: [new Error(`Could not convert ${dictionaryTitle}. ${toError(error).message}`, {cause: error})], importedTitle: null};
         } finally {
             mdx.disconnect();
             if (this._activeMdx === mdx) {
                 this._activeMdx = null;
             }
         }
-        if (archiveFile === null) {
-            throw new Error(`MDX conversion did not return an archive for ${dictionaryTitle}`);
+        if (!this._isImportRunCurrent(importRunGeneration)) {
+            throw new Error(`Ignored stale MDX conversion for ${dictionaryTitle}`);
         }
+        localPhaseTimings.push(...archive.phaseTimings);
+        for (const root of document.querySelectorAll('.mdict-import-warnings')) {
+            appendMdictConversionWarnings(/** @type {HTMLElement} */ (root), dictionaryTitle, archive.phaseTimings);
+        }
+        const archiveFile = new File([archive.archiveContent], archive.archiveFileName, {type: 'application/zip'});
         const prepareEndTime = safePerformance.now();
         recordLocalPhase('prepare-mdx-archive', prepareStartTime, prepareEndTime, {
             mddCount: source.mddFiles.length,

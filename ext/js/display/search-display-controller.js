@@ -322,17 +322,19 @@ export class SearchDisplayController {
      * @returns {Promise<void>}
      */
     async _refreshAfterOptionsUpdate() {
-        const contentType = Reflect.get(this._display, '_contentType');
-        if (contentType === 'unloaded') { return; }
+        // Display refreshes the empty page itself. A second request here would
+        // supersede the one responsible for updating the dictionary warning.
+        const contentType = this._display.contentType;
+        if (contentType === 'clear' || contentType === 'unloaded') { return; }
         const request = this._refreshRequest = {};
-        const contentToken = Reflect.get(this._display, '_setContentToken');
+        const contentToken = this._display.contentToken;
         try {
             await this._display.updateOptions();
             // Never replay an old lookup after navigation, a new draft, or a
             // newer refresh. Long drafts may be waiting for explicit submit.
             if (this._refreshRequest !== request || this._searchDraftPending || this._composing) { return; }
-            if (Reflect.get(this._display, '_setContentToken') !== contentToken) { return; }
-            const currentType = Reflect.get(this._display, '_contentType');
+            if (this._display.contentToken !== contentToken) { return; }
+            const currentType = this._display.contentType;
             if (currentType === 'terms' || currentType === 'kanji') {
                 // A refresh can supersede navigation before the destination
                 // has ever populated the input. Preserve drafts only for an

@@ -17,6 +17,7 @@
 
 import {afterEach, expect, test, vi} from 'vitest';
 import {DictionaryImportController, ImportProgressTracker} from '../ext/js/pages/settings/dictionary-import-controller.js';
+import {Mdx} from '../ext/js/comm/mdx.js';
 import {deferPromise} from '../ext/js/core/utilities.js';
 
 afterEach(() => {
@@ -156,6 +157,51 @@ test('recovered imports do not start a later file when an older worker request s
     expect(importZip).toHaveBeenCalledOnce();
 });
 
+test.each([true, false])('a failed MDX conversion reports the source and continues to the next ZIP (session reuse %s)', async (useImportSession) => {
+    const {controller, mode, importZip, showErrors, completion} = setup();
+    const failure = new Error('Truncated input');
+    vi.spyOn(Mdx.prototype, 'convertDictionary').mockRejectedValueOnce(failure);
+    const done = vi.fn();
+    const next = new File(['zip'], 'Next.zip');
+    await controller.importFiles([new File(['x'], 'Broken.mdx'), next], null, done, {useImportSession});
+
+    expect(importZip).toHaveBeenCalledOnce();
+    expect(importZip.mock.calls[0][0]).toBe(next);
+    expect(importZip.mock.calls[0].slice(3, 5)).toEqual([useImportSession, useImportSession]);
+    const errors = [expect.objectContaining({message: expect.stringMatching(/Broken\.mdx.*Truncated input/u), cause: failure})];
+    expect(showErrors).toHaveBeenCalledExactlyOnceWith(errors);
+    expect(done).toHaveBeenCalledExactlyOnceWith({ok: false, errors, importedTitles: ['Test']});
+    expect(completion).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({importRunCurrent: true, errorCount: 1, importedTitles: ['Test']}));
+    const owner = mode.mock.calls[0][1];
+    expect(mode.mock.calls).toEqual([[true, owner], [false, owner, true], [false, owner]]);
+    expect(controller._activeMdx).toBeNull();
+    expect(controller._activeImportOwnerId).toBeUndefined();
+    expect(controller._modifying).toBe(false);
+});
+
+test('an obsolete MDX rejection cannot continue the batch or replace the current error', async () => {
+    const {controller, importZip, showErrors, completion} = setup();
+    const entered = barrier();
+    const resume = barrier();
+    vi.spyOn(Mdx.prototype, 'convertDictionary').mockImplementationOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        throw new Error('Late conversion failure');
+    });
+    const done = vi.fn();
+    const pending = controller.importFiles([new File(['x'], 'Old.mdx'), new File(['zip'], 'Next.zip')], null, done);
+    await entered.promise;
+    recover(controller);
+    showErrors.mockClear();
+    resume.resolve();
+    await pending;
+
+    expect(importZip).not.toHaveBeenCalled();
+    expect(showErrors).not.toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+    expect(completion).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({importRunCurrent: false}));
+});
+
 test('import remains mutation-owned until backend mode exit settles', async () => {
     const {controller, mode} = setup();
     const entered = barrier();
@@ -238,7 +284,9 @@ function delayedDrop() {
     const importMdx = vi.fn().mockResolvedValue({errors: [], importedTitle: 'Book'});
     const button = {disabled: false};
     const info = {textContent: 'Reading folder'};
+    const notes = {textContent: 'Old conversion notes', hidden: false};
     vi.stubGlobal('document', {querySelectorAll: (/** @type {string} */ selector) => {
+        if (selector === '.mdict-import-warnings') { return [notes]; }
         if (selector === '.dictionary-database-mutating-input') { return [button]; }
         return selector.endsWith(' .progress-info') ? [info] : [];
     }});
@@ -259,7 +307,7 @@ function delayedDrop() {
         }),
     }));
     const drop = controller._onFileDrop(/** @type {DragEvent} */ (/** @type {unknown} */ ({preventDefault: vi.fn(), dataTransfer: {items}})));
-    return {controller, mode, showErrors, importZip, importMdx, mdx, mdd, button, info, drop, entered, resume};
+    return {controller, mode, showErrors, importZip, importMdx, mdx, mdd, button, info, notes, drop, entered, resume};
 }
 
 test('a pending folder read reserves the import action and hands off one complete MDX group', async () => {
@@ -298,12 +346,13 @@ test('a cached page discards a delayed drop without releasing a subsequent impor
 
 test('a stalled file callback releases the import controls and cannot start a late import', async () => {
     vi.useFakeTimers();
-    const {controller, mode, showErrors, drop, entered, resume} = delayedDrop();
+    const {controller, mode, showErrors, notes, drop, entered, resume} = delayedDrop();
     try {
         await entered.promise;
         await vi.advanceTimersByTimeAsync(180_000);
         expect(controller._modifying).toBe(false);
         expect(showErrors).toHaveBeenCalledWith([expect.objectContaining({message: expect.stringMatching(/timed out/iu)})]);
+        expect(notes).toEqual({textContent: '', hidden: true});
     } finally {
         resume.resolve();
         await drop;

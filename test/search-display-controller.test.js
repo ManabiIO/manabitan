@@ -22,6 +22,8 @@ import {Backend} from '../ext/js/background/backend.js';
 import {API} from '../ext/js/comm/api.js';
 import {CrossFrameAPI} from '../ext/js/comm/cross-frame-api.js';
 import {ExtensionError} from '../ext/js/core/extension-error.js';
+import {JsonSchema} from '../ext/js/data/json-schema.js';
+import {OptionsUtil} from '../ext/js/data/options-util.js';
 import {DisplayAudio} from '../ext/js/display/display-audio.js';
 import {Display} from '../ext/js/display/display.js';
 import {SearchDisplayController} from '../ext/js/display/search-display-controller.js';
@@ -30,6 +32,7 @@ import {DocumentFocusController} from '../ext/js/dom/document-focus-controller.j
 import {querySelectorNotNull} from '../ext/js/dom/query-selector.js';
 import {WebExtension} from '../ext/js/extension/web-extension.js';
 import {HotkeyHandler} from '../ext/js/input/hotkey-handler.js';
+import {dictionaryRow} from './fixtures/dictionary-settings-harness.js';
 import {setupDomTest} from './fixtures/dom-test.js';
 
 const documentSearchDisplayControllerEnv = await setupDomTest('ext/search.html');
@@ -295,16 +298,51 @@ describe('Keyboard Event Handling', () => {
         expect(searchLastSpy).toHaveBeenCalledWith(false, true);
     });
 
-    test('options updates do not invent a rerun when no search results are currently shown', async () => {
+    test('enabling the first dictionary clears the empty Search warning with both options listeners active', async () => {
+        const app = new Application(api, crossFrameAPI);
+        const page = new Display(app, 'search', documentFocusController, new HotkeyHandler());
+        const controller = new SearchDisplayController(page, new DisplayAudio(page), new SearchPersistentStateController());
+        app.on('optionsUpdated', page._onOptionsUpdated.bind(page));
+        app.on('optionsUpdated', controller._onOptionsUpdated.bind(controller));
+        vi.spyOn(page, '_setTheme').mockImplementation(() => {});
+        vi.spyOn(page, '_updateNestedFrontend').mockResolvedValue();
+        vi.spyOn(page, '_updateContentTextScanner').mockImplementation(() => {});
+        const optionsUtil = new OptionsUtil();
+        optionsUtil._optionsSchema = new JsonSchema(JSON.parse(await readFile('ext/data/schemas/options-schema.json', 'utf8')));
+        const options = optionsUtil.getDefault().profiles[0].options;
+        options.dictionaries = [dictionaryRow('Test', {enabled: false})];
+        page._options = options;
+        page._clearContent();
+        /** @type {HTMLElement} */
+        const warning = querySelectorNotNull(document, '#no-dictionaries');
+        expect(warning.hidden).toBe(false);
+
+        const enabled = {profileId: 'test', options: {...options, dictionaries: [dictionaryRow('Test')]}};
+        const delayed = /** @type {PromiseWithResolvers<typeof enabled>} */ (Promise.withResolvers());
+        const getProfile = vi.spyOn(api, 'optionsGetProfile').mockResolvedValueOnce(enabled).mockReturnValue(delayed.promise);
+        const refresh = vi.spyOn(page, 'updateOptions');
+        app.trigger('optionsUpdated', {source: 'settings'});
+        // Deliver responses in request order, as separate extension messages.
+        await refresh.mock.results[0].value;
+        delayed.resolve(enabled);
+        await Promise.all(refresh.mock.results.map(({value}) => value));
+        expect(page.getOptions()?.dictionaries[0].enabled).toBe(true);
+        expect(warning.hidden).toBe(true);
+        expect(getProfile).toHaveBeenCalledOnce();
+    });
+
+    test('the empty Search page leaves options and database refreshes to Display and preserves drafts', async () => {
         const updateOptionsSpy = vi.spyOn(display, 'updateOptions').mockResolvedValue(void 0);
         const searchLastSpy = vi.spyOn(display, 'searchLast').mockImplementation(() => {});
         Reflect.set(display, '_contentType', 'clear');
         queryInput.value = 'unsent query';
 
         await searchDisplayController._refreshAfterOptionsUpdate();
+        await searchDisplayController._refreshAfterDictionaryDatabaseUpdate();
 
-        expect(updateOptionsSpy).toHaveBeenCalledTimes(1);
+        expect(updateOptionsSpy).not.toHaveBeenCalled();
         expect(searchLastSpy).not.toHaveBeenCalled();
+        expect(queryInput.value).toBe('unsent query');
     });
 
     test('options updates do not touch the dedicated search page while it is showing unloaded state', async () => {
@@ -335,6 +373,7 @@ describe('Keyboard Event Handling', () => {
     });
 
     test('dictionary database update refresh failures are logged instead of escaping', async () => {
+        Reflect.set(display, '_contentType', 'terms');
         const updateOptionsSpy = vi.spyOn(display, 'updateOptions').mockRejectedValue(new Error('refresh failed'));
         const searchLastSpy = vi.spyOn(display, 'searchLast').mockImplementation(() => {});
         const logErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
