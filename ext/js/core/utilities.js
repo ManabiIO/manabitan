@@ -253,6 +253,22 @@ export function generateId(length) {
 }
 
 /**
+ * Wait for all started operations before releasing shared resources, even if
+ * one fails early. Preserve Promise.all's first rejection and tuple types.
+ * @template {unknown[] | []} T
+ * @param {T} operations
+ * @returns {Promise<{[K in keyof T]: Awaited<T[K]>}>}
+ */
+export async function joinPromises(operations) {
+    try {
+        return await Promise.all(operations);
+    } catch (error) {
+        await Promise.allSettled(operations);
+        throw error;
+    }
+}
+
+/**
  * Creates an unresolved promise that can be resolved later, outside the promise's executor function.
  * @template [T=unknown]
  * @returns {import('core').DeferredPromiseDetails<T>} An object `{promise, resolve, reject}`, containing the promise and the resolve/reject functions.

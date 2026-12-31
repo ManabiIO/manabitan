@@ -8,6 +8,7 @@
  */
 
 import {describe, expect, test, vi} from 'vitest';
+import {deferPromise} from '../ext/js/core/utilities.js';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
 
 /** @typedef {{id: number, title: string, version: number, summaryJson: string}} DictionaryRow */
@@ -400,6 +401,35 @@ describe('DictionaryDatabase import cleanup', () => {
             .rejects.toThrow('cannot start a transaction within a transaction');
         await expect(Reflect.get(database, '_beginImmediateTransaction').call(database, db, true))
             .resolves.toBeUndefined();
+    });
+
+    test.each(['records', 'content'])('joins pending %s setup before rolling back either store', async (pending) => {
+        const database = new DictionaryDatabase();
+        const gate = deferPromise();
+        const failure = new Error('Store setup failed');
+        const rollback = vi.fn(resolveVoid);
+        const clear = vi.fn(resolveVoid);
+        Reflect.set(database, '_db', {exec: vi.fn()});
+        Reflect.set(database, '_importJournal', {write: vi.fn(resolveVoid), clear});
+        Reflect.set(database, '_applyRuntimePragmas', vi.fn());
+        for (const [name, key] of [['content', '_termContentStore'], ['records', '_termRecordStore']]) {
+            Reflect.set(database, key, {
+                createImportCheckpoint: async () => (name === 'content' ? {segments: []} : {shards: []}),
+                beginImportSession: async () => {
+                    if (name !== pending) { throw failure; }
+                    await gate.promise;
+                },
+                rollbackImportSession: rollback,
+            });
+        }
+        const result = database.startBulkImport().catch((error) => error);
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        const earlyRollback = rollback.mock.calls.length;
+        gate.resolve(void 0);
+        expect(await result).toBe(failure);
+        expect(earlyRollback).toBe(0);
+        expect(rollback).toHaveBeenCalledTimes(2);
+        expect(clear).toHaveBeenCalledOnce();
     });
 
     test('unwinds the first OPFS store when the second store fails to start', async () => {

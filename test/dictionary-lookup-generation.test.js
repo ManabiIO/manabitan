@@ -167,6 +167,50 @@ describe('database lookup generation ownership', () => {
 
 
 describe('parallel term hydration failure ownership', () => {
+    test.each(['records', 'content', 'indexes', 'manifests'])('waits for outstanding %s before reporting a peer failure', async (pending) => {
+        const database = new DictionaryDatabase();
+        const gate = barrier();
+        const failure = new Error('First read failed');
+        const blocked = async () => {
+            gate.entered.resolve();
+            await gate.resume.promise;
+            throw new Error('Late read failed');
+        };
+        const fail = async () => { throw failure; };
+        const records = Reflect.get(database, '_termRecordStore');
+        let request;
+        if (pending === 'indexes') {
+            vi.spyOn(records, 'ensureDictionariesLoaded').mockImplementationOnce(fail).mockImplementationOnce(blocked);
+            void database._ensureDirectTermIndexesLoaded(['first']).catch(() => {});
+            request = database._ensureDirectTermIndexesLoaded(['first', 'second']);
+        } else if (pending === 'manifests') {
+            const snapshot = {rootId: 'root', epoch: 1, logicalHighWater: 2};
+            const db = {changes: () => 1n};
+            const regions = [0, 1].map((logicalStart) => ({regionId: String(logicalStart), logicalStart, logicalLength: 1}));
+            Reflect.set(database, '_db', db);
+            Reflect.set(database, '_onlineContentParsedRootCache', {...snapshot, db, totalChanges: 1n, regions});
+            vi.spyOn(database, '_loadOnlineContentRegionManifest').mockImplementationOnce(fail).mockImplementationOnce(blocked);
+            request = database.getOnlineContentLayoutWindow(0, snapshot);
+        } else {
+            const contentStore = Reflect.get(database, '_termContentStore');
+            vi.spyOn(contentStore, 'hasPendingOrReadyFileSnapshots').mockReturnValue(true);
+            vi.spyOn(contentStore, 'ensureLoadedForRead').mockImplementation(pending === 'content' ? blocked : fail);
+            vi.spyOn(records, 'getByIdsAsync').mockImplementation(pending === 'records' ? blocked : fail);
+            request = database._fetchTermRowsByIds([1]);
+        }
+        let settled = false;
+        const result = request.catch((error) => {
+            settled = true;
+            return error;
+        });
+        await gate.entered.promise;
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        const early = settled;
+        gate.resume.resolve();
+        expect(await result).toBe(failure);
+        expect(early).toBe(false);
+    });
+
     test.each([false, true].flatMap((invalidate) => ['error', 'undefined'].map((rejection) => ({invalidate, rejection}))))(
         'joins active workers and stops new groups after failure (invalidate=$invalidate, rejection=$rejection)',
         async ({invalidate, rejection}) => {
