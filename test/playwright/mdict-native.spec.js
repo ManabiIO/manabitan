@@ -223,6 +223,25 @@ test('MDX live searches preserve the previous definition and submit only one his
     await page.goBack();
     await expect(input).toHaveValue('小鳥');
     await expect(results).toContainText('chick definition');
+
+    // Reloading at the link destination discards the in-memory history map.
+    // Going Back still revisits a complete lookup, not an editable draft.
+    await input.fill('犬');
+    await results.getByText('see cat').click();
+    await expect(results).toContainText('cat definition');
+    await page.reload();
+    await expect(results).toContainText('cat definition');
+    await page.goBack();
+    await expect(results).toContainText('see cat');
+    await input.fill('鳥');
+    await expect(results).toContainText('bird definition');
+    await input.press('Enter');
+    await expect(results).toContainText('bird definition');
+    await page.goBack();
+    await expect(input).toHaveValue('犬');
+    await expect(results).toContainText('see cat');
+    await page.goForward();
+    await expect(results).toContainText('bird definition');
 });
 
 test('MDX search keeps both navigation directions across dictionary toggles', async ({page, extensionId}) => {

@@ -92,12 +92,15 @@ test('one editable preview survives refresh and commits even when the last edit 
     vi.useFakeTimers();
     const input = controller._queryInput;
     display.history.replaceState({}, null, '?query=犬');
+    publish.mockImplementationOnce(async ({state, content}) => {
+        display.history.pushState(state, content, '?query=小');
+        return 'completed';
+    });
     input.value = '小';
     controller._scheduleLiveSearch();
     await vi.advanceTimersByTimeAsync(100);
     const first = publish.mock.calls[0][0];
-    expect(first).toMatchObject({historyMode: 'new', state: {cause: 'liveSearch'}});
-    display.history.pushState(first.state, first.content, '?query=小');
+    expect(first).toMatchObject({historyMode: 'new', params: {query: '小'}});
     display.history.replaceState({...first.state}, null, '?query=小&type=terms');
     input.value = '小鳥';
     controller._scheduleLiveSearch();
@@ -110,7 +113,6 @@ test('one editable preview survives refresh and commits even when the last edit 
     expect(publish).toHaveBeenCalledTimes(3);
     const submitted = publish.mock.calls[2][0];
     expect(submitted).toMatchObject({historyMode: 'overwrite', params: {query: '小鳥達'}});
-    expect(submitted.state).not.toHaveProperty('cause');
     display.history.replaceState(submitted.state, submitted.content, '?query=小鳥達');
     input.value = '猫';
     controller._scheduleLiveSearch();
@@ -121,7 +123,13 @@ test('one editable preview survives refresh and commits even when the last edit 
 
 test('a new live search after Back branches from the revisited preview', async ({window}) => {
     const {controller, display, publish} = await setup();
-    display.history.replaceState({cause: 'liveSearch'}, null, '?query=猫');
+    vi.useFakeTimers();
+    controller._queryInput.value = '猫';
+    controller._scheduleLiveSearch();
+    await vi.advanceTimersByTimeAsync(100);
+    display.history.replaceState({}, null, '?query=猫');
+    publish.mockClear();
+    vi.useRealTimers();
     display.history.pushState({}, null, '?query=犬');
     const visited = new Promise((resolve) => {
         window.addEventListener('popstate', resolve, {once: true});

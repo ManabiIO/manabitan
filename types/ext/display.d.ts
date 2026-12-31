@@ -84,7 +84,7 @@ export type HistoryParams = {
  */
 export type HistoryState = {
     /** What was the cause of the navigation. */
-    cause?: 'queryParser' | 'liveSearch';
+    cause?: 'queryParser';
     /** The sentence context. */
     sentence?: HistoryStateSentence;
     /** The index of the dictionary entry to focus. */
