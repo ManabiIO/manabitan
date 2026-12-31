@@ -48,10 +48,12 @@ earlier resource with the same archive path. Conflicting duplicate MDX or MDD
 paths exclude that dictionary group instead of choosing arbitrary bytes.
 
 URL directory discovery considers HTTP(S) links in the same origin and directory
-as the listing. Identical links are deduplicated; distinct URLs for the same MDD
-filename are treated as ambiguous. Cross-folder/CDN layouts should be downloaded
-locally and selected as a complete set. A generic server download name does not
-replace the validated MDX/MDD filename.
+as the listing. Both discovery and the pending import list ignore URL fragments
+such as `#download` when checking for duplicates. Different query strings still
+identify separate downloads. Distinct URLs for the same MDD filename are ambiguous.
+If an MDD link redirects to a different named dictionary or volume, Manabitan
+rejects that set. A generic download endpoint keeps the listed filename. For
+cross-folder layouts, download the matching files and select them together.
 
 Conversion notes distinguish skipped definition records, unresolved aliases,
 missing referenced resources, and failed resource reads. Missing-resource counts
