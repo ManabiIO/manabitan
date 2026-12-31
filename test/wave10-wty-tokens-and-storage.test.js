@@ -157,6 +157,33 @@ describe('WTY v2 (0x08) glossary token codec', () => {
         expect(g3.includes(0x17)).toBe(true);
     });
 
+    test('preserves category codes and resumes parsing siblings after title and category fallbacks', async () => {
+        const categories = ['topic', 'partOfSpeech', 'grammar', 'register', 'archaism', 'variety', 'usage', 'morphology', 'custom'];
+        const cases = [
+            ...categories.map((category, index) => ({category, title: 'tag', code: 0x3f + index})),
+            {category: 'topic', title: 'x'.repeat(63), code: 0x3f},
+            {category: 'topic', title: 'x'.repeat(64), code: null},
+            {category: 'topic', title: 'escaped "title"', code: null},
+        ];
+        const rows = cases.map(({category, title}, index) => {
+            const span = {tag: 'span', title, data: {content: 'tag', category}, content: 'label'};
+            const list = {tag: 'ol', data: {content: 'glosses'}, lang: 'en', content: [{tag: 'li', content: [span, {tag: 'img', path: 'next.png'}]}]};
+            return [`word${index}`, '', '', '', 0, [{type: 'structured-content', content: [list]}], index, ''];
+        });
+        const records = await encodeRows(rows);
+        expect(records).toHaveLength(cases.length);
+        for (const [index, record] of records.entries()) {
+            const header = decodeRawTermContentTokenHeader(record, textDecoder);
+            if (header === null) { throw new Error('Missing token header'); }
+            const bytes = record.subarray(header.glossaryJsonOffset, header.glossaryJsonOffset + header.glossaryJsonLength);
+            expect(bytes[0]).toBe(0x08);
+            const {code} = cases[index];
+            const codes = categories.map((_, i) => 0x3f + i).filter((value) => hasExtByte(bytes, value));
+            expect(codes).toEqual(code === null ? [] : [code]);
+            expect(decodeRawTermContentTokenBinary(record, textDecoder)?.glossaryJson).toBe(JSON.stringify(rows[index][5]));
+        }
+    });
+
     test('non-ASCII leading characters in backlink slug stay UTF-8 safe and roundtrip identically', async () => {
         const gloss = JSON.parse(`${SC_OPEN}{"tag":"ol","data":{"content":"glosses"},"lang":"en","content":[{"tag":"li","content":[{"tag":"div","content":["Emoji entry"]}]}]},${BACKLINK_OPEN}🔑${BACKLINK_MID}🔑/🔑/🔑${BACKLINK_END}`);
         const accented = JSON.parse(`${SC_OPEN}{"tag":"ol","data":{"content":"glosses"},"lang":"en","content":[{"tag":"li","content":[{"tag":"div","content":["Accented entry"]}]}]},${BACKLINK_OPEN}élan${BACKLINK_MID}é/él/élan${BACKLINK_END}`);
