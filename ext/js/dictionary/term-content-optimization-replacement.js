@@ -57,15 +57,24 @@ export class TermContentOptimizationReplacement {
     }
 
     /**
+     * Creates a reusable codec owner for batch compression.
+     * @returns {CodecOwner}
+     */
+    createBatchCodec() {
+        return this._createCodec();
+    }
+
+    /**
      * @param {Job} job
      * @param {SourceFrame} source
      * @param {Uint8Array} dictionary
      * @param {Destination} destination
      * @param {AbortSignal} signal
+     * @param {{codec?: CodecOwner}} [options]
      * @returns {Promise<{frame: ReplacementFrame, bytes: Uint8Array}>}
      * @throws {Error} If the frame or codec is unavailable, unsupported or invalid.
      */
-    async recompress(job, source, dictionary, destination, signal) {
+    async recompress(job, source, dictionary, destination, signal, options = {}) {
         signal.throwIfAborted();
         const original = admitSource(source);
         const {fileId, physicalOffset} = destination;
@@ -80,13 +89,16 @@ export class TermContentOptimizationReplacement {
         if (original.decodedDigest !== null && original.decodedDigest !== decodedDigest) {
             throw new TermContentOptimizationIntegrityError('Original content digest disagrees with its checkpoint');
         }
+        const effectiveLevel = (canonical.byteLength > 1024 * 1024 || dictionary.byteLength > 32768) ?
+            Math.max(job.checkpoint.parameters.level, 15) :
+            job.checkpoint.parameters.level;
         const bytes = await this._runCodec({id: 0,
             action: 'compress',
             bytes: canonical,
             codecId: codec.codecId,
             dictionary: codec.dictionary,
-            level: job.checkpoint.parameters.level,
-            wrap: true}, signal);
+            level: effectiveLevel,
+            wrap: true}, signal, options.codec);
         if (bytes.byteLength > MAX_CODEC_BYTES) {
             throw new TermContentOptimizationUnsupportedFrameError('Replacement frame requires the streaming codec adapter');
         }
@@ -180,12 +192,14 @@ export class TermContentOptimizationReplacement {
     /**
      * @param {CodecRequest} request
      * @param {AbortSignal} signal
+     * @param {CodecOwner} [sharedCodec]
      * @returns {Promise<Uint8Array>}
      * @throws {Error} If the codec failed or foreground work arrived.
      */
-    async _runCodec(request, signal) {
+    async _runCodec(request, signal, sharedCodec) {
         signal.throwIfAborted();
-        const codec = this._createCodec();
+        const ownedCodec = typeof sharedCodec === 'undefined';
+        const codec = ownedCodec ? this._createCodec() : sharedCodec;
         try {
             const bytes = await codec.run(request, {signal});
             signal.throwIfAborted();
@@ -200,7 +214,7 @@ export class TermContentOptimizationReplacement {
             }
             throw error;
         } finally {
-            codec.close();
+            if (ownedCodec) { codec.close(); }
         }
     }
 }

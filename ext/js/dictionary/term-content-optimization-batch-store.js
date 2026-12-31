@@ -247,18 +247,58 @@ export class TermContentOptimizationBatchStore {
         const originalFrames = new Map();
         /** @type {Frame[]} */
         const replacements = [];
+        /** @type {Array<{original: SourceFrame, result: {frame: Frame, bytes: Uint8Array}}>} */
+        const results = new Array(checkpoints.length);
+        /** @type {Replacement & {createBatchCodec?: () => import('./term-content-optimization-replacement.js').CodecOwner}} */
+        const batchReplacement = this._replacement;
+        if (checkpoints.length > 1 && typeof batchReplacement.createBatchCodec === 'function') {
+            const createBatchCodec = batchReplacement.createBatchCodec.bind(batchReplacement);
+            const concurrency = Math.min(4, checkpoints.length);
+            const codecs = Array.from({length: concurrency}, () => createBatchCodec());
+            let nextIndex = 0;
+            try {
+                const workers = codecs.map(async (codec) => {
+                    while (true) {
+                        const index = nextIndex++;
+                        if (index >= checkpoints.length) { return; }
+                        this._check(job, signal);
+                        const original = await refreshSourceFrame(source, checkpoints[index]);
+                        const result = await batchReplacement.recompress(
+                            job,
+                            original,
+                            dictionary,
+                            {fileId: spoolId, physicalOffset: 0},
+                            signal,
+                            {codec},
+                        );
+                        this._check(job, signal);
+                        if (result.frame.codecId !== codecId) { throw new TermContentOptimizationIntegrityError('Repack dictionary identity changed'); }
+                        results[index] = {original, result};
+                    }
+                });
+                await Promise.all(workers);
+            } finally {
+                for (const codec of codecs) {
+                    try { codec.close(); } catch { /* Best-effort codec worker teardown. */ }
+                }
+            }
+        } else {
+            for (let index = 0; index < checkpoints.length; ++index) {
+                this._check(job, signal);
+                const original = await refreshSourceFrame(source, checkpoints[index]);
+                const result = await this._replacement.recompress(job, original, dictionary, {fileId: spoolId, physicalOffset: 0}, signal);
+                this._check(job, signal);
+                if (result.frame.codecId !== codecId) { throw new TermContentOptimizationIntegrityError('Repack dictionary identity changed'); }
+                results[index] = {original, result};
+            }
+        }
         let spoolLength = 0;
-        for (const checkpoint of checkpoints) {
-            this._check(job, signal);
-            const original = await refreshSourceFrame(source, checkpoint);
-            const result = await this._replacement.recompress(job, original, dictionary, {fileId: spoolId, physicalOffset: spoolLength}, signal);
-            this._check(job, signal);
-            if (result.frame.codecId !== codecId) { throw new TermContentOptimizationIntegrityError('Repack dictionary identity changed'); }
+        for (const {original, result} of results) {
             if (result.bytes.byteLength >= original.storedLength) { continue; }
             const offset = original.identity.logicalOffset;
             inMemory.set(offset, {offset: spoolLength, bytes: result.bytes});
             originalFrames.set(offset, original);
-            replacements.push(result.frame);
+            replacements.push({...result.frame, physicalOffset: spoolLength});
             spoolLength += result.bytes.byteLength;
             if (spoolLength > MAX_SPOOL_BYTES) { throw new TermContentOptimizationUnsupportedFrameError('Repack buffer exceeds its byte admission'); }
         }

@@ -56,6 +56,7 @@ const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 256 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
 const COLUMNAR_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
+const COLUMNAR_LARGE_PLAIN_BALANCED_TARGET_BYTES = 2 * 1024 * 1024;
 // Large glossary groups can spend more time finding matches than parsing.
 // Let the initial write use a longer search stride. Background repacking
 // still decides independently whether it can save space.
@@ -141,9 +142,10 @@ function ensureZstdInitialized(zstdModule, zstdDictionary, allowFetchFallback) {
  * @param {boolean} [compactStorageTarget=true]
  * @param {boolean} [balancedStorageTarget=false]
  * @param {boolean} [rawColumnarInitialWrite=false]
+ * @param {boolean} [largePlainBalancedBlocks=false]
  * @returns {import('./zstd-term-content.js').PrecompressedTermContentBlocks|null}
  */
-function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false, rawColumnarInitialWrite = false) {
+function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false, rawColumnarInitialWrite = false, largePlainBalancedBlocks = false) {
     if (
         chunk.contentRowStart !== 0 ||
         chunk.rowCount <= 0 ||
@@ -194,9 +196,12 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
     // removing the 1 MiB byte-offset cap and eliminating MRF5 length columns.
     const useMediumColumnarGroup = compactStorageTarget && sourceByteLength >= COLUMNAR_MEDIUM_GROUP_MIN_BYTES && sourceByteLength <= COLUMNAR_MEDIUM_GROUP_MAX_BYTES;
     const useBalancedColumnarGroup = !compactStorageTarget && balancedStorageTarget;
+    const balancedTargetBytes = largePlainBalancedBlocks ?
+        COLUMNAR_LARGE_PLAIN_BALANCED_TARGET_BYTES :
+        COLUMNAR_BALANCED_GROUP_TARGET_BYTES;
     const columnarTargetBytes = useMediumColumnarGroup ?
         COLUMNAR_MEDIUM_GROUP_TARGET_BYTES :
-        (useBalancedColumnarGroup ? COLUMNAR_BALANCED_GROUP_TARGET_BYTES : Math.max(targetBytes, 1024 * 1024));
+        (useBalancedColumnarGroup ? balancedTargetBytes : Math.max(targetBytes, 1024 * 1024));
     /** @type {Uint8Array[]} */
     const blockBatches = [];
     /** @type {number[]} */
@@ -1044,6 +1049,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                         options.compactStorageTarget !== false,
                         options.balancedStorageTarget === true,
                         options.rawColumnarInitialWrite === true,
+                        options.largePlainBalancedBlocks === true,
                     ) :
                     null;
                 const deduplicateProjectedMedia = options.deduplicateProjectedMedia === true;

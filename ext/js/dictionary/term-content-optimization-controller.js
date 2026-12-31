@@ -936,12 +936,18 @@ nextPending === null && pending.done ? 'sample' : 'discover',
             sizes.setUint32(index * 4, input.byteLength, true);
             offset += input.byteLength;
         }
+        const effectiveDictionaryCapacity = (
+            state.sampler.summary.canonicalBytes >= 128 * 1024 * 1024 &&
+            bytes >= 2 * 1024 * 1024
+        ) ?
+            MAX_DICTIONARY_BYTES :
+            this._dictionaryCapacity;
         /** @type {{dictionary: Uint8Array}} */
         let result;
         try {
             result = await this._createTrainer().train({samples,
                 lengths,
-                dictionaryCapacity: this._dictionaryCapacity,
+                dictionaryCapacity: effectiveDictionaryCapacity,
                 strategy: this._strategy,
                 level: this._level}, {signal});
         } catch (error) {
@@ -955,7 +961,7 @@ nextPending === null && pending.done ? 'sample' : 'discover',
             throw error;
         }
         this._check(job, signal);
-        if (!(result.dictionary instanceof Uint8Array) || result.dictionary.byteLength < 8 || result.dictionary.byteLength > this._dictionaryCapacity) {
+        if (!(result.dictionary instanceof Uint8Array) || result.dictionary.byteLength < 8 || result.dictionary.byteLength > effectiveDictionaryCapacity) {
             throw new Error('Invalid trained dictionary output');
         }
         const file = await this._writeCheckedFile(job, state.pendingDictionary, new Uint8Array(result.dictionary), signal);

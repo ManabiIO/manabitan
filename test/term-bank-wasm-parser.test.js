@@ -859,7 +859,7 @@ describe('term-bank WASM parser', () => {
     });
 
     test.each([
-        [{hardwareConcurrency: 12, deviceMemory: 8}, 8],
+        [{hardwareConcurrency: 12, deviceMemory: 8}, 10],
         [{hardwareConcurrency: 12, deviceMemory: 4}, 2],
         [{hardwareConcurrency: 4, deviceMemory: 8}, 4],
         [{}, 2],
@@ -920,7 +920,7 @@ describe('term-bank WASM parser', () => {
                 prewarmParallelTermBankParser(),
             ])).resolves.toStrictEqual([true, true, true]);
             expect(constructionCount).toBe(workerCount);
-            await vi.waitFor(() => expect(warmups).toBe(Math.min(8, workerCount)));
+            await vi.waitFor(() => expect(warmups).toBe(Math.min(10, workerCount)));
             await disposeParallelTermBankParser();
             expect(terminateCount).toBe(workerCount);
         } finally {

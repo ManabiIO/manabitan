@@ -90,7 +90,7 @@ const OVERLAPPED_SOURCE_GROUP_COUNT = 1;
 const DEFAULT_PARALLEL_SOURCE_WORKER_COUNT = 2;
 const HIGH_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 5;
 const HIGH_CAPABILITY_MIN_HARDWARE_CONCURRENCY = 8;
-const VERY_HIGH_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 8;
+const VERY_HIGH_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 10;
 const VERY_HIGH_CAPABILITY_MIN_HARDWARE_CONCURRENCY = 10;
 const MID_CAPABILITY_MIN_HARDWARE_CONCURRENCY = 4;
 const MID_CAPABILITY_PARALLEL_SOURCE_WORKER_COUNT = 4;
@@ -204,6 +204,7 @@ const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
  * compactStorageTarget?: boolean,
  * balancedStorageTarget?: boolean,
  * rawColumnarInitialWrite?: boolean,
+ * largePlainBalancedBlocks?: boolean,
  * termContentBlockTargetBytes?: number,
  * termContentCompressionLevel?: number,
  * shouldPrecompressTermContent?: () => boolean,
@@ -4304,7 +4305,7 @@ class ParallelTermBankParserPool {
                     disposalGeneration !== this._disposalGeneration) { return; }
                     // Workers share compiled WASM code. Warm up to 8 workers so
                     // 4- and 8-vCPU runners finish TurboFan tier-up before import.
-                    const warmTargets = workers.slice(0, Math.min(workers.length, 8));
+                    const warmTargets = workers.slice(0, Math.min(workers.length, 10));
                     for (const worker of warmTargets) {
                         worker.postMessage({type: 'warm-first-import', source, passes: 6});
                     }
@@ -4580,6 +4581,10 @@ class ParallelTermBankPipelineRun {
             rawColumnarInitialWrite: cloneableOptions.rawColumnarInitialWrite ?? (
                 totalBytes >= RAW_COLUMNAR_INITIAL_WRITE_MIN_SOURCE_BYTES &&
                 totalBytes < FULL_SINK_LEAD_MAX_SOURCE_BYTES
+            ),
+            largePlainBalancedBlocks: cloneableOptions.largePlainBalancedBlocks ?? (
+                totalBytes >= 512 * 1024 * 1024 &&
+                cloneableOptions.mediaHintFastScan !== true
             ),
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
@@ -5599,7 +5604,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     ) ?
         Math.min(4, Math.floor(workerCount / 2)) :
         0;
-    const groups = useCompactPrecompressedWaves ?
+    let groups = useCompactPrecompressedWaves ?
         (options.mediaHintFastScan === true && precompressedTargetGroups > workerCount ?
             partitionSourceBanksFrontLoaded(sources, precompressedTargetGroups) :
             partitionSourceBanksBalanced(sources, precompressedTargetGroups)) :
@@ -5610,6 +5615,29 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
             overlapFirstCompressedGroup,
             splitTailGroups,
         );
+    if (
+        totalBytes >= 512 * 1024 * 1024 &&
+        options.mediaHintFastScan !== true &&
+        groups.length >= 32
+    ) {
+        const merged = [];
+        for (let g = 0; g < groups.length; ++g) {
+            const cur = groups[g];
+            if (
+                g + 1 < groups.length &&
+                cur.length === 1 &&
+                groups[g + 1].length === 1 &&
+                getPartitionSourceByteLength(cur[0]) <= 4 * 1024 * 1024 &&
+                getPartitionSourceByteLength(groups[g + 1][0]) <= 4 * 1024 * 1024
+            ) {
+                merged.push([cur[0], groups[g + 1][0]]);
+                ++g;
+            } else {
+                merged.push(cur);
+            }
+        }
+        groups = merged;
+    }
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
         return null;
