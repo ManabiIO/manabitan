@@ -21,10 +21,11 @@ function media(dictionary) {
 
 // Exercise ownership independently from the browser's CSS and font parsers.
 // The extension test covers real CSSOM, WOFF decoding and glyph metrics.
-function setup(/** @type {EventTarget|null} */ mediaQuery = null) {
+function setup(/** @type {EventTarget|null} */ mediaQuery = null, secondFace = false) {
     class FaceRule {
-        constructor() {
+        constructor(sizeAdjust = '50%') {
             const properties = new Map([
+                ['size-adjust', sizeAdjust],
                 ['font-family', '"Icons"'],
                 ['src', 'url("https://example.test/external.woff"),url("mdict-media/other.png"),url("' + path + '")'],
             ]);
@@ -54,7 +55,11 @@ function setup(/** @type {EventTarget|null} */ mediaQuery = null) {
     vi.stubGlobal('CSSMediaRule', MediaRule);
     vi.stubGlobal('CSSSupportsRule', class extends GroupRule {});
     vi.stubGlobal('CSSStyleSheet', class {
-        constructor() { this.cssRules = [new StyleRule(), mediaQuery ? new MediaRule() : new FaceRule()]; }
+        constructor() {
+            this.cssRules = [new StyleRule(), mediaQuery ? new MediaRule() : new FaceRule()];
+            if (secondFace) { this.cssRules.push(new FaceRule('80%')); }
+        }
+
         replaceSync() {}
     });
     vi.stubGlobal('CSSFontFaceRule', FaceRule);
@@ -64,9 +69,14 @@ function setup(/** @type {EventTarget|null} */ mediaQuery = null) {
     const fonts = new Set();
     vi.stubGlobal('document', {fonts});
     vi.stubGlobal('FontFace', class {
-        /** @param {string} name */
-        constructor(name) {
+        /**
+         * @param {string} name
+         * @param {ArrayBuffer} _source
+         * @param {{sizeAdjust: string}} descriptors
+         */
+        constructor(name, _source, descriptors) {
             this.family = name;
+            this.sizeAdjust = descriptors.sizeAdjust;
             this.load = load;
         }
     });
@@ -129,6 +139,27 @@ test('inactive faces skip reads and media listeners retire on replacement, disab
     query.dispatchEvent(new Event('change'));
     expect(current).toHaveBeenCalledOnce();
     expect(fonts.size).toBe(0);
+});
+
+test('competing faces keep stylesheet order when the first nested face finishes last', async () => {
+    const query = Object.assign(new EventTarget(), {matches: true});
+    const {resolver, active, getMedia, fonts, load} = setup(query, true);
+    active.delete('B');
+    const delayed = Promise.withResolvers();
+    load.mockReturnValueOnce(delayed.promise);
+    const loading = resolver.fonts.resolve(active);
+    await Promise.resolve();
+    expect(load).toHaveBeenCalledTimes(2);
+    delayed.resolve(void 0);
+    await loading;
+    expect([...fonts]).toMatchObject([{sizeAdjust: '50%'}, {sizeAdjust: '80%'}]);
+    query.matches = false;
+    await resolver.fonts.resolve(active);
+    expect([...fonts]).toMatchObject([{sizeAdjust: '80%'}]);
+    query.matches = true;
+    await resolver.fonts.resolve(active);
+    expect([...fonts]).toMatchObject([{sizeAdjust: '50%'}, {sizeAdjust: '80%'}]);
+    expect(getMedia).toHaveBeenCalledTimes(3);
 });
 
 test.each(['retrieval', 'decode'])('late %s cannot publish after the same face is reloaded', async (stage) => {

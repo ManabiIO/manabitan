@@ -25,7 +25,7 @@ import {getFontMediaTypeFromFileName} from '../media/media-util.js';
  * @typedef {{getMedia: (targets: Array<{dictionary: string, path: string}>) => Promise<FontMedia[]>}} FontApi
  */
 /** @typedef {{family: string, paths: string[], descriptors: FontFaceDescriptors, conditions: MediaQueryList[]}} Face */
-/** @typedef {{source: string, css: string, names: Map<string, string>, faces: Face[], queries: Map<string, MediaQueryList>, listener?: AbortController}} FontStyles */
+/** @typedef {{source: string, css: string, names: Map<string, string>, facesByFamily: Map<string, Face[]>, queries: Map<string, MediaQueryList>, listener?: AbortController}} FontStyles */
 
 /**
  * CSSOM serializes quoted names with double quotes. Keep commas inside names.
@@ -68,13 +68,18 @@ function compile(source) {
     sheet.replaceSync(source);
     /** @type {Map<string, string>} */
     const names = new Map();
-    /** @type {Face[]} */
-    const faces = [];
+    /** @type {Map<string, Face[]>} */
+    const facesByFamily = new Map();
+    /** @type {CSSStyleRule[]} */
+    const styleRules = [];
     /** @type {Map<string, MediaQueryList>} */
     const queries = new Map();
     /** @type {Array<{rule: CSSRule, conditions: MediaQueryList[]}>} */
-    const rules = [...sheet.cssRules].map((rule) => ({rule, conditions: []}));
-    for (const {rule, conditions} of rules) {
+    const rules = [...sheet.cssRules].reverse().map((rule) => ({rule, conditions: []}));
+    // Visit nested groups in place so faces keep stylesheet order.
+    for (let item = rules.pop(); item; item = rules.pop()) {
+        const {rule, conditions} = item;
+        if (rule instanceof CSSStyleRule) { styleRules.push(rule); }
         if (rule instanceof CSSGroupingRule) {
             if (rule instanceof CSSSupportsRule && !CSS.supports(rule.conditionText)) { continue; }
             let nested = conditions;
@@ -84,7 +89,9 @@ function compile(source) {
                 queries.set(conditionText, query);
                 nested = [...conditions, query];
             }
-            for (const child of rule.cssRules) { rules.push({rule: child, conditions: nested}); }
+            for (let i = rule.cssRules.length - 1; i >= 0; --i) {
+                rules.push({rule: rule.cssRules[i], conditions: nested});
+            }
         }
         if (!(rule instanceof CSSFontFaceRule)) { continue; }
         const {style} = rule;
@@ -100,14 +107,18 @@ function compile(source) {
             weight: style.getPropertyValue('font-weight') || 'normal',
             stretch: style.getPropertyValue('font-stretch') || 'normal',
             unicodeRange: style.getPropertyValue('unicode-range') || 'U+0-10FFFF',
+            sizeAdjust: style.getPropertyValue('size-adjust') || '100%',
+            ascentOverride: style.getPropertyValue('ascent-override') || 'normal',
+            descentOverride: style.getPropertyValue('descent-override') || 'normal',
+            lineGapOverride: style.getPropertyValue('line-gap-override') || 'normal',
         };
+        const faces = facesByFamily.get(family) ?? [];
         faces.push({family, paths, descriptors, conditions});
+        facesByFamily.set(family, faces);
     }
-    for (const {rule} of rules) {
-        if (rule instanceof CSSStyleRule) { scopeFamily(rule.style, names); }
-    }
+    for (const rule of styleRules) { scopeFamily(rule.style, names); }
     const css = names.size === 0 ? source : [...sheet.cssRules].map((rule) => rule.cssText).join('\n');
-    return {source, css, names, faces, queries};
+    return {source, css, names, facesByFamily, queries};
 }
 
 export class DictionaryFontResolver {
@@ -137,7 +148,9 @@ export class DictionaryFontResolver {
         for (const [name, styles] of previous) {
             if (this._styles.get(name) !== styles) {
                 styles.listener?.abort();
-                for (const face of styles.faces) { this._release(face); }
+                for (const faces of styles.facesByFamily.values()) {
+                    for (const face of faces) { this._release(face); }
+                }
             }
         }
     }
@@ -184,13 +197,20 @@ export class DictionaryFontResolver {
                     query.addEventListener('change', onMediaChange, {signal: styles.listener.signal});
                 }
             }
-            for (const face of styles.faces) {
-                if (!active.has(face.family) || !face.conditions.every((query) => query.matches)) {
-                    this._release(face);
-                } else if (!this._active.has(face)) {
-                    const owner = {};
-                    this._active.set(face, owner);
-                    pending.push(() => this._load(dictionary, face, owner));
+            for (const [family, faces] of styles.facesByFamily) {
+                let remaining = 0;
+                for (const face of faces) {
+                    if (!active.has(family) || !face.conditions.every((query) => query.matches)) {
+                        this._release(face);
+                    } else if (!this._active.has(face)) {
+                        const owner = {};
+                        this._active.set(face, owner);
+                        ++remaining;
+                        pending.push(async () => {
+                            await this._load(dictionary, face, owner);
+                            if (--remaining === 0) { this._publish(faces); }
+                        });
+                    }
                 }
             }
         }
@@ -207,6 +227,25 @@ export class DictionaryFontResolver {
     clear() {
         for (const styles of this._styles.values()) { styles.listener?.abort(); }
         for (const face of this._active.keys()) { this._release(face); }
+    }
+
+    /**
+     * The last matching face wins. Register decoded faces in source order,
+     * reinserting only the suffix after a newly active media rule.
+     * @param {Face[]} faces
+     */
+    _publish(faces) {
+        let inserting = false;
+        for (const face of faces) {
+            const font = this._active.get(face)?.font;
+            if (!font) { continue; }
+            if (document.fonts.has(font)) {
+                if (!inserting) { continue; }
+                document.fonts.delete(font);
+            }
+            document.fonts.add(font);
+            inserting = true;
+        }
     }
 
     /** @param {Face} face */
@@ -231,7 +270,6 @@ export class DictionaryFontResolver {
                 const font = new FontFace(face.family, base64ToArrayBuffer(media.content), face.descriptors);
                 await font.load();
                 if (this._active.get(face) !== owner) { return; }
-                document.fonts.add(font);
                 owner.font = font;
                 return;
             } catch {
