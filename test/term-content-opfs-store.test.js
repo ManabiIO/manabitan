@@ -201,6 +201,70 @@ afterEach(() => {
 });
 
 describe('TermContentOpfsStore', () => {
+    test.each([false, true])('releases the speculative writer if directory enumeration fails (late open=%s)', async (lateOpen) => {
+        const {store, checkpoint} = await createFirstSyncContentFixture();
+        const failure = new Error('Directory iteration failed');
+        const gate = deferPromise();
+        const abort = vi.fn(async () => {});
+        const openStrictEmpty = vi.fn(async () => {
+            if (lateOpen) { await gate.promise; }
+            return {abort};
+        });
+        Reflect.set(store, '_getImportIoWorkerClient', async () => ({openStrictEmpty}));
+        vi.spyOn(store, '_verifyOnlyEmptyPrimarySegmentName').mockImplementationOnce(async () => {
+            if (!lateOpen) { await gate.promise; }
+            throw failure;
+        });
+        let settled = false;
+        const result = store.createImportCheckpoint({reserveFirstLegacySyncWriter: true}).catch((error) => {
+            settled = true;
+            return error;
+        });
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        const settledEarly = settled;
+        gate.resolve(void 0);
+        expect(await result).toBe(failure);
+        expect(openStrictEmpty).toHaveBeenCalledOnce();
+        expect(abort).toHaveBeenCalledOnce();
+        expect(settledEarly).toBe(false);
+        expect(store.hasReservedFirstLegacySyncWriter()).toBe(false);
+        expect(await store.createImportCheckpoint()).toEqual(checkpoint);
+    });
+
+    test('disposes a failed speculative opener before retrying with the ordinary inventory', async () => {
+        const {store, checkpoint} = await createFirstSyncContentFixture();
+        const client = {openStrictEmpty: vi.fn().mockRejectedValue(new Error('Open failed')), dispose: vi.fn()};
+        Reflect.set(store, '_ioWorkerClient', client);
+        Reflect.set(store, '_ioWorkerClientPromise', Promise.resolve(client));
+        const inventory = vi.spyOn(store, '_loadSegmentStates');
+        expect(await store.createImportCheckpoint({reserveFirstLegacySyncWriter: true})).toEqual(checkpoint);
+        expect(client.dispose).toHaveBeenCalledBefore(inventory);
+        expect(store.hasReservedFirstLegacySyncWriter()).toBe(false);
+    });
+
+    test.each([false, true])('retires the worker when abort cannot release its lock (scan failed=%s)', async (scanFailed) => {
+        const {store} = await createFirstSyncContentFixture();
+        const failure = new Error('Failed to close sync handle');
+        const abort = vi.fn().mockRejectedValue(failure);
+        const client = {openStrictEmpty: async () => ({abort, handleReleased: false}), dispose: vi.fn()};
+        Reflect.set(store, '_ioWorkerClient', client);
+        Reflect.set(store, '_ioWorkerClientPromise', Promise.resolve(client));
+        const scanError = new Error('Scan failed');
+        const scan = vi.spyOn(store, '_verifyOnlyEmptyPrimarySegmentName');
+        if (scanFailed) {
+            scan.mockRejectedValueOnce(scanError);
+        } else {
+            scan.mockResolvedValueOnce(false);
+        }
+        const result = store.createImportCheckpoint({reserveFirstLegacySyncWriter: true});
+        await (scanFailed ?
+            expect(result).rejects.toMatchObject({errors: [scanError, failure]}) :
+            expect(result).rejects.toBe(failure));
+        expect(abort).toHaveBeenCalledOnce();
+        expect(client.dispose).toHaveBeenCalledOnce();
+        expect(store.hasReservedFirstLegacySyncWriter()).toBe(false);
+    });
+
     test('reserves without writing, appends short native writes at the writer cursor and reopens exact bytes', async () => {
         const {store, checkpoint, native, events, offsets, readBytes} = await createFirstSyncContentFixture();
         expect(await store.reserveFirstLegacySyncWriter(checkpoint)).toBe(true);

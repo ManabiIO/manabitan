@@ -32,7 +32,7 @@ import {log} from '../core/log.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
 import {WeightedLruMap} from '../core/weighted-lru-map.js';
-import {arrayBufferDigest, stringReverse} from '../core/utilities.js';
+import {arrayBufferDigest, joinPromises, stringReverse} from '../core/utilities.js';
 import {deleteOpfsDatabaseFiles, didLastOpenUseFallbackStorage, getLastOpenStorageDiagnostics, getSqlite3, openOpfsDatabase} from './sqlite-wasm.js';
 import {isZstdResourceError} from './zstd-resource-error.js';
 import * as zstdTermContent from './zstd-term-content.js';
@@ -1494,12 +1494,8 @@ export class DictionaryDatabase {
                 let contentCheckpoint;
                 let recordCheckpoint;
                 try {
-                    [contentCheckpoint, recordCheckpoint] = await Promise.all(checkpointReads);
+                    [contentCheckpoint, recordCheckpoint] = await joinPromises(checkpointReads);
                 } catch (error) {
-                    // Keep bulk-import ownership until both stores finish their checkpoint work.
-                    // A late checkpoint can close storage resources, so it must not overlap the
-                    // next import after its sibling fails early.
-                    await Promise.allSettled(checkpointReads);
                     if (
                         typeof this._termContentStore.hasReservedFirstLegacySyncWriter === 'function' &&
                         this._termContentStore.hasReservedFirstLegacySyncWriter()
@@ -1561,7 +1557,7 @@ export class DictionaryDatabase {
                 }
                 termContentSessionStartAttempted = true;
                 termRecordSessionStartAttempted = true;
-                await Promise.all([
+                await joinPromises([
                     this._termContentStore.beginImportSession(contentCheckpoint),
                     this._termRecordStore.beginImportSession(),
                 ]);
@@ -3510,7 +3506,7 @@ null;
                 },
             );
         }
-        await Promise.all(promises);
+        if (promises.length > 0) { await joinPromises(promises); }
     }
 
     /**
@@ -3524,7 +3520,7 @@ null;
         if (names.length === 0) { return; }
         await this._termContentStore.ensureLoadedForRead();
         await this._ensureDirectTermIndexesLoaded(names);
-        await Promise.all([
+        await joinPromises([
             this._warmSharedGlossaryArtifacts(names),
             this._warmLookupProbeTerms(names),
         ]);
@@ -6460,7 +6456,7 @@ null :
         const cached = windowCache.get(cacheKey);
         if (typeof cached !== 'undefined') { return cached; }
         const selected = regions.slice(selectedIndex, selectedIndex + 2);
-        const manifests = await Promise.all(selected.map((region) => this._loadOnlineContentRegionManifest(state.rootId, region, manifestCache)));
+        const manifests = await joinPromises(selected.map((region) => this._loadOnlineContentRegionManifest(state.rootId, region, manifestCache)));
         const firstOffset = selected[0].logicalStart;
         const lastRegion = selected[selected.length - 1];
         const lastOffset = lastRegion.logicalStart + lastRegion.logicalLength;
@@ -16118,7 +16114,7 @@ null :
                 recordsById = new Map();
             }
         } else if (recordsPromise !== null) {
-            [, recordsById] = await Promise.all([contentReadyPromise, recordsPromise]);
+            [, recordsById] = await joinPromises([contentReadyPromise, recordsPromise]);
         } else {
             await contentReadyPromise;
             recordsById = new Map();
