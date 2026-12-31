@@ -392,6 +392,50 @@ function installPhysicalFixture(connection, id, length, sha = null, path = 'mana
         bind: {$id: id, $path: path, $length: length, $sha: sha}});
 }
 
+test.each(['legacy', 'epoch', 'length', 'catalogued', 'unpublished'])('checks the %s rollback target against the committed content root', async (fault) => {
+    const {database, connection} = await createLayoutDatabase(4);
+    installPhysicalFixture(connection, 'live-file', 4, null, 'manabitan-term-content-arenas-v1/active/manabitan-term-content.bin');
+    installLayoutFixture({database, connection}, [{version: 1,
+        regionId: 'live-region',
+        logicalStart: 0,
+        logicalLength: 4,
+        extents: [{logicalOffset: 0, length: 4, fileId: 'live-file', physicalOffset: 0}],
+        blocks: [],
+        removed: []}]);
+    database.getOnlineContentStorageState();
+    const rollback = vi.spyOn(database._termContentStore, 'rollbackImportSession').mockResolvedValue();
+    const records = vi.spyOn(database._termRecordStore, 'rollbackImportSession').mockResolvedValue();
+    const media = vi.spyOn(database._generationMediaStore, 'remove').mockResolvedValue();
+    const clear = vi.spyOn(database._importJournal, 'clear').mockResolvedValue();
+    vi.spyOn(database._importJournal, 'read').mockResolvedValue({
+        version: 1,
+        sessionId: 'interrupted',
+        createdAt: 1,
+        contentCheckpoint: fault === 'legacy' ?
+{segments: []} :
+{
+    version: 2,
+    storageEpoch: fault === 'epoch' ? 2 : 1,
+    logicalHighWater: fault === 'length' ? 3 : 4,
+    arenaNamespace: fault === 'catalogued' ? 'active' : 'active-new',
+    segments: [],
+},
+        recordCheckpoint: {shards: []},
+    });
+    if (fault === 'unpublished') {
+        await database._recoverInterruptedImportSession();
+        expect(rollback).toHaveBeenCalledOnce();
+        expect(clear).toHaveBeenCalledOnce();
+    } else {
+        await expect(database._recoverInterruptedImportSession()).rejects.toThrow(/checkpoint/i);
+        expect(rollback).not.toHaveBeenCalled();
+        expect(records).not.toHaveBeenCalled();
+        expect(media).not.toHaveBeenCalled();
+        expect(clear).not.toHaveBeenCalled();
+        expect(database._importJournalRecoveryPending).toBe(true);
+    }
+});
+
 test('continuation-only windows retain the predecessor frame owner and preserve unrelated bytes', async () => {
     const f = await createLayoutDatabase(40);
     const digest = 'a'.repeat(64);
