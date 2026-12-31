@@ -41,6 +41,8 @@ import {iterateContentRepackCopyChunks, planContentRegionRepack} from './term-co
 /** @typedef {{after: number|null, lastOffset: number, count: number, sourceLayouts: Region[]}} BatchToken */
 /** @typedef {{layoutId: string, regionId: string, manifest: import('./term-content-layout.js').Manifest, manifestSha256: string}} StagedLayout */
 /** @typedef {{source: SourceFrame, frame: Frame}} VerifiedReplacement */
+/** @typedef {{original: SourceFrame, frame: Frame, bytes: Uint8Array}} RecompressedFrame */
+/** @typedef {{offset: number, bytes: Uint8Array, original: SourceFrame}} SpoolEntry */
 /** @typedef {{version: 1, batchId: string, sourceLayouts: Region[], layouts: StagedLayout[], files: PhysicalFile[], retiredCandidates: string[], codec: Codec|null, replacements: VerifiedReplacement[]}} PreparedContentOptimizationBatch */
 
 /**
@@ -59,8 +61,9 @@ const MAX_FRAMES = 255;
 const MAX_LAYOUT_ADDED_ROWS_PER_FRAME = 5;
 const MAX_LAYOUT_BATCH_OVERHEAD_ROWS = 8;
 const MAX_CODEC_BYTES = 16 * 1024 * 1024;
-// At most four frames are decoded concurrently. The retained in-memory spool
-// consists only of compressed improvements, bounded by admitted stored bytes.
+const MAX_BATCH_CODECS = 4;
+// The retained in-memory spool consists only of compressed improvements,
+// bounded by admitted stored bytes.
 const MAX_BATCH_CANONICAL_BYTES = 384 * 1024 * 1024;
 const MAX_SPOOL_BYTES = 64 * 1024 * 1024;
 const MAX_PLAN_BYTES = 4 * 1024 * 1024;
@@ -242,13 +245,87 @@ export class TermContentOptimizationBatchStore {
         }
         const codecId = 'manabitan-zstd-' + dictionaryFile.sha256;
         const spoolId = batch.id + '-buffer';
-        /** @type {Map<number, {offset: number, bytes: Uint8Array}>} */
-        const inMemory = new Map();
-        /** @type {Map<number, SourceFrame>} */
-        const originalFrames = new Map();
-        /** @type {Frame[]} */
-        const replacements = [];
-        /** @type {Array<{original: SourceFrame, result: {frame: Frame, bytes: Uint8Array}}|undefined>} */
+        const results = await this._recompressFrames(job, checkpoints, source, dictionary, codecId, spoolId, signal);
+        const {entries, replacements, byteLength} = buildReplacementSpool(results);
+        if (replacements.length === 0) { return prepared; }
+        const window = trimWindow(source.window, token.sourceLayouts.length);
+        const oldFiles = new Set(window.files.map((file) => file.fileId));
+        const codec = window.codecs.find((entry) => entry.codecId === codecId) ?? {
+            codecId,
+            fileId: dictionaryFile.fileId,
+            formatVersion: 1,
+            dictionaryBytes: dictionaryFile.byteLength,
+            dictionarySha256: dictionaryFile.sha256,
+        };
+        if (!oldFiles.has(codec.fileId)) {
+            const file = {fileId: codec.fileId, byteLength: codec.dictionaryBytes, sha256: codec.dictionarySha256};
+            window.files.push(file);
+            window.physicalFiles.push({...file});
+        }
+        if (!window.codecs.some((entry) => entry.codecId === codecId)) { window.codecs.push(codec); }
+        const spool = {fileId: spoolId, byteLength, sha256: null};
+        window.files.push(spool);
+        window.physicalFiles.push({...spool});
+        const repack = planContentRegionRepack({
+            source: window,
+            replacements,
+            packFiles: token.sourceLayouts.map(({regionId}, index) => ({regionId, fileId: packId(batch.id, index)})),
+            relocateFrames: true,
+        });
+        /**
+         * @param {CopyChunk} chunk
+         * @returns {Promise<Uint8Array>}
+         */
+        const readCopyBytes = async (chunk) => {
+            this._check(job, signal);
+            if (chunk.sourceFileId !== spoolId) { return await source.read(chunk.sourceFileId, chunk.sourceOffset, chunk.length); }
+            const entry = entries.get(chunk.logicalOffset);
+            if (!entry || chunk.sourceOffset < entry.offset || chunk.sourceOffset + chunk.length > entry.offset + entry.bytes.byteLength) {
+                throw new TermContentOptimizationIntegrityError('Repack copy escaped its replacement buffer');
+            }
+            const offset = chunk.sourceOffset - entry.offset;
+            return entry.bytes.subarray(offset, offset + chunk.length);
+        };
+
+        for (const write of repack.writes) {
+            await this._writeAndVerify(job, write, readCopyBytes, signal);
+            prepared.files.push({fileId: write.fileId, byteLength: write.byteLength, sha256: null});
+        }
+        for (let index = 0; index < repack.next.manifests.length; ++index) {
+            const manifest = repack.next.manifests[index];
+            const bytes = encoder.encode(JSON.stringify(manifest));
+            const manifestSha256 = await arrayBufferDigest('SHA-256', bytes.buffer);
+            this._check(job, signal);
+            prepared.layouts.push({layoutId: batch.id + '-layout-' + index, regionId: manifest.regionId, manifest, manifestSha256});
+            for (const frame of manifest.blocks) {
+                const logicalOffset = manifest.logicalStart + frame.logicalOffset;
+                const original = entries.get(logicalOffset)?.original;
+                if (original) { prepared.replacements.push({source: original, frame: {...frame, logicalOffset}}); }
+            }
+        }
+        if (prepared.replacements.length !== replacements.length) {
+            throw new TermContentOptimizationIntegrityError('Repack layouts lost a replacement frame');
+        }
+        prepared.retiredCandidates = repack.unreferencedInWindow.filter((fileId) => oldFiles.has(fileId));
+        prepared.codec = codec;
+        return prepared;
+    }
+
+    /**
+     * Own the codecs for the duration of this batch. Each worker fills its
+     * checkpoint slot so completion order cannot change physical offsets.
+     * @param {Job} job
+     * @param {SourceFrame[]} checkpoints
+     * @param {BatchSource} source
+     * @param {Uint8Array} dictionary
+     * @param {string} codecId
+     * @param {string} spoolId
+     * @param {AbortSignal} signal
+     * @returns {Promise<Array<RecompressedFrame|undefined>>}
+     * @throws {Error} If a frame cannot be recompressed with the expected dictionary.
+     */
+    async _recompressFrames(job, checkpoints, source, dictionary, codecId, spoolId, signal) {
+        /** @type {Array<RecompressedFrame|undefined>} */
         const results = new Array(checkpoints.length);
         const replacement = this._replacement;
         const controller = new AbortController();
@@ -267,14 +344,14 @@ export class TermContentOptimizationBatchStore {
                 const result = await replacement.recompress(job, original, dictionary, {fileId: spoolId, physicalOffset: 0}, batchSignal, {codec});
                 this._check(job, batchSignal);
                 if (result.frame.codecId !== codecId) { throw new TermContentOptimizationIntegrityError('Repack dictionary identity changed'); }
-                if (result.bytes.byteLength < original.storedLength) { results[index] = {original, result}; }
+                if (result.bytes.byteLength < original.storedLength) { results[index] = {original, frame: result.frame, bytes: result.bytes}; }
             }
         };
         signal.throwIfAborted();
         signal.addEventListener('abort', cancel, {once: true});
         try {
             if (checkpoints.length > 1 && typeof replacement.createBatchCodec === 'function') {
-                const concurrency = Math.min(4, checkpoints.length);
+                const concurrency = Math.min(MAX_BATCH_CODECS, checkpoints.length);
                 for (let i = 0; i < concurrency; ++i) { codecs.push(replacement.createBatchCodec()); }
                 const workers = codecs.map((codec) => run(codec));
                 try {
@@ -295,79 +372,7 @@ export class TermContentOptimizationBatchStore {
                 try { codec.close(); } catch { /* Best-effort codec worker teardown. */ }
             }
         }
-        let spoolLength = 0;
-        for (const entry of results) {
-            if (typeof entry === 'undefined') { continue; }
-            const {original, result} = entry;
-            const offset = original.identity.logicalOffset;
-            inMemory.set(offset, {offset: spoolLength, bytes: result.bytes});
-            originalFrames.set(offset, original);
-            replacements.push({...result.frame, physicalOffset: spoolLength});
-            spoolLength += result.bytes.byteLength;
-            if (spoolLength > MAX_SPOOL_BYTES) { throw new TermContentOptimizationUnsupportedFrameError('Repack buffer exceeds its byte admission'); }
-        }
-        if (replacements.length === 0) { return prepared; }
-        const window = trimWindow(source.window, token.sourceLayouts.length);
-        const oldFiles = new Set(window.files.map((file) => file.fileId));
-        const codec = window.codecs.find((entry) => entry.codecId === codecId) ?? {
-            codecId,
-            fileId: dictionaryFile.fileId,
-            formatVersion: 1,
-            dictionaryBytes: dictionaryFile.byteLength,
-            dictionarySha256: dictionaryFile.sha256,
-        };
-        if (!oldFiles.has(codec.fileId)) {
-            const file = {fileId: codec.fileId, byteLength: codec.dictionaryBytes, sha256: codec.dictionarySha256};
-            window.files.push(file);
-            window.physicalFiles.push({...file});
-        }
-        if (!window.codecs.some((entry) => entry.codecId === codecId)) { window.codecs.push(codec); }
-        const spool = {fileId: spoolId, byteLength: spoolLength, sha256: null};
-        window.files.push(spool);
-        window.physicalFiles.push({...spool});
-        const repack = planContentRegionRepack({
-            source: window,
-            replacements,
-            packFiles: token.sourceLayouts.map(({regionId}, index) => ({regionId, fileId: packId(batch.id, index)})),
-            relocateFrames: true,
-        });
-        /**
-         * @param {CopyChunk} chunk
-         * @returns {Promise<Uint8Array>}
-         */
-        const readCopyBytes = async (chunk) => {
-            this._check(job, signal);
-            if (chunk.sourceFileId !== spoolId) { return await source.read(chunk.sourceFileId, chunk.sourceOffset, chunk.length); }
-            const entry = inMemory.get(chunk.logicalOffset);
-            if (!entry || chunk.sourceOffset < entry.offset || chunk.sourceOffset + chunk.length > entry.offset + entry.bytes.byteLength) {
-                throw new TermContentOptimizationIntegrityError('Repack copy escaped its replacement buffer');
-            }
-            const offset = chunk.sourceOffset - entry.offset;
-            return entry.bytes.subarray(offset, offset + chunk.length);
-        };
-
-        for (const write of repack.writes) {
-            await this._writeAndVerify(job, write, readCopyBytes, signal);
-            prepared.files.push({fileId: write.fileId, byteLength: write.byteLength, sha256: null});
-        }
-        for (let index = 0; index < repack.next.manifests.length; ++index) {
-            const manifest = repack.next.manifests[index];
-            const bytes = encoder.encode(JSON.stringify(manifest));
-            const manifestSha256 = await arrayBufferDigest('SHA-256', bytes.buffer);
-            this._check(job, signal);
-            prepared.layouts.push({layoutId: batch.id + '-layout-' + index, regionId: manifest.regionId, manifest, manifestSha256});
-            for (const frame of manifest.blocks) {
-                const logicalOffset = manifest.logicalStart + frame.logicalOffset;
-                const original = originalFrames.get(logicalOffset);
-                if (original) { prepared.replacements.push({source: original, frame: {...frame, logicalOffset}}); }
-            }
-        }
-        if (prepared.replacements.length !== replacements.length) {
-            throw new TermContentOptimizationIntegrityError('Repack layouts lost a replacement frame');
-        }
-        prepared.retiredCandidates = repack.unreferencedInWindow.filter((fileId) => oldFiles.has(fileId));
-        prepared.codec = codec;
-        return prepared;
+        return results;
     }
 
     /**
@@ -596,6 +601,30 @@ async function refreshSourceFrame(source, checkpoint) {
     // Retained bytes may have moved in an earlier pack. The immutable logical
     // identity and canonical length remain the same.
     return {...observed, decodedLength: checkpoint.decodedLength};
+}
+
+/**
+ * Only smaller frames occupy spool space. Keep the source and replacement
+ * bytes together under the logical offset used by both copying and sealing.
+ * @param {Array<RecompressedFrame|undefined>} results
+ * @returns {{entries: Map<number, SpoolEntry>, replacements: Frame[], byteLength: number}}
+ * @throws {Error} If the replacements exceed the admitted byte budget.
+ */
+function buildReplacementSpool(results) {
+    /** @type {Map<number, SpoolEntry>} */
+    const entries = new Map();
+    /** @type {Frame[]} */
+    const replacements = [];
+    let byteLength = 0;
+    for (const result of results) {
+        if (typeof result === 'undefined') { continue; }
+        const {original, frame, bytes} = result;
+        entries.set(original.identity.logicalOffset, {offset: byteLength, bytes, original});
+        replacements.push({...frame, physicalOffset: byteLength});
+        byteLength += bytes.byteLength;
+        if (byteLength > MAX_SPOOL_BYTES) { throw new TermContentOptimizationUnsupportedFrameError('Repack buffer exceeds its byte admission'); }
+    }
+    return {entries, replacements, byteLength};
 }
 
 /**

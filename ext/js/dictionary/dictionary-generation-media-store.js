@@ -121,6 +121,7 @@ async function streamBlobSlices(blobData, isAborted, onChunk) {
 /** @typedef {import('dictionary-importer').GenerationMediaV5Descriptor} GenerationMediaV5Descriptor */
 /** @typedef {import('dictionary-importer').GenerationMediaDescriptor} GenerationMediaDescriptor */
 /** @typedef {import('dictionary-importer').GenerationMediaGeometry} GenerationMediaGeometry */
+/** @typedef {{content: ArrayBuffer, method: 0|8, outputLength: number, signature: number}} MediaPayload */
 /** @typedef {{path: string, packedOffset: number, packedLength: number, compressionMethod: number, uncompressedLength: number, signature: number}} SourceMediaRange */
 /** @typedef {{descriptor: GenerationMediaV2Descriptor, index: Uint8Array<ArrayBuffer>}} GenerationMediaV2Index */
 /** @typedef {{descriptor: GenerationMediaV3Descriptor, index: Uint8Array<ArrayBuffer>}} GenerationMediaV3Index */
@@ -1752,6 +1753,177 @@ function computeGenerationMediaV5BlockCrc(index, blockByteStart, blockFirstId, b
     return (~crc) >>> 0;
 }
 
+/**
+ * V2 and v3 differ in how they locate and authenticate a row. Both use the
+ * same first 16 bytes, with a one-based offset and zero reserved for holes.
+ * @param {File} file
+ * @param {GenerationMediaV2Descriptor|GenerationMediaV3Descriptor} descriptor
+ * @param {DataView} view
+ * @param {number} row
+ * @returns {Promise<MediaPayload|null>}
+ * @throws {Error} If the row or payload is inconsistent.
+ */
+async function readIndexedPayload(file, descriptor, view, row) {
+    const offset = view.getUint32(row, true);
+    const flagsAndLength = view.getUint32(row + 4, true);
+    const outputLength = view.getUint32(row + 8, true);
+    const signature = view.getUint32(row + 12, true);
+    if (offset === 0) {
+        if (flagsAndLength !== 0 || outputLength !== 0 || signature !== 0) {
+            throw new Error('Generation media empty slot has payload metadata');
+        }
+        return null;
+    }
+    const length = flagsAndLength & ~DEFLATE_FLAG;
+    const method = (flagsAndLength & DEFLATE_FLAG) === 0 ? 0 : 8;
+    if (!isMediaRange(offset - 1, length, outputLength, method, descriptor.dataBytes)) {
+        throw new Error('Generation media index points outside its data');
+    }
+    const start = HEADER_BYTES + getGenerationMediaIndexBytes(descriptor) + offset - 1;
+    const content = await file.slice(start, start + length).arrayBuffer();
+    if (content.byteLength !== length) { throw new Error('Generation media payload length mismatch'); }
+    return {content, method, outputLength, signature};
+}
+
+/**
+ * V5 adds an optional WebP template to the v4 block header. Even a raw
+ * entry or hole must belong to a valid block before it can be returned.
+ * @param {Uint8Array} block
+ * @param {number} flags
+ * @returns {number|null} Packed prefix length, or null for ordinary v4 framing.
+ * @throws {Error} If the template is inconsistent.
+ */
+function validateWebpTemplate(block, flags) {
+    const templateStart = V4_BLOCK_HEADER_BYTES;
+    const maskStart = templateStart + V5_HEADER_PREFIX_BYTES;
+    if (flags === 0) {
+        for (let j = 0; j < V5_TEMPLATE_BYTES; ++j) {
+            if (block[templateStart + j] !== 0) {
+                throw new Error('Generation media v5 unused template bytes are non-zero');
+            }
+        }
+        return null;
+    }
+    for (let j = 0; j < V5_HEADER_PREFIX_BYTES; ++j) {
+        if ((block[templateStart + j] & block[maskStart + j]) !== 0) {
+            throw new Error('Generation media v5 template fixed/variable masks overlap');
+        }
+    }
+    const packedPrefixBytes = (countTemplateVarBits(block, maskStart) + 7) >>> 3;
+    if (packedPrefixBytes >= V5_HEADER_PREFIX_BYTES) {
+        throw new Error('Generation media v5 template does not reduce header size');
+    }
+    return packedPrefixBytes;
+}
+
+/**
+ * @param {Uint8Array} src
+ * @param {number} mode
+ * @param {4|5} version
+ * @param {Uint8Array} block
+ * @param {number|null} packedPrefixBytes
+ * @returns {ArrayBuffer}
+ * @throws {Error} If the stored WebP frame is truncated.
+ */
+function restoreWebp(src, mode, version, block, packedPrefixBytes) {
+    if (packedPrefixBytes === null) {
+        if (src.length < 3) { throw new Error(`Generation media v${version} WebP payload is truncated`); }
+    } else if (src.length < packedPrefixBytes + 1) {
+        throw new Error('Generation media v5 templated WebP payload is truncated');
+    }
+    const pad = mode === V4_MODE_WEBP_VP8_ODD_PAD ? 1 : 0;
+    const prefixExpansion = packedPrefixBytes === null ? 0 : V5_HEADER_PREFIX_BYTES - packedPrefixBytes;
+    const vp8Length = src.length + prefixExpansion + 3;
+    const out = new Uint8Array(20 + vp8Length + pad);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, 0x46464952, true); // RIFF
+    view.setUint32(4, out.length - 8, true);
+    view.setUint32(8, 0x50424557, true); // WEBP
+    view.setUint32(12, 0x20385056, true); // VP8 chunk
+    view.setUint32(16, vp8Length, true);
+    // Restore the VP8 key frame start code after the three-byte frame tag.
+    out[23] = 0x9d;
+    out[24] = 0x01;
+    out[25] = 0x2a;
+    if (packedPrefixBytes === null) {
+        out.set(src.subarray(0, 3), 20);
+        out.set(src.subarray(3), 26);
+        return out.buffer;
+    }
+    const templateStart = V4_BLOCK_HEADER_BYTES;
+    const maskStart = templateStart + V5_HEADER_PREFIX_BYTES;
+    let inBit = 0;
+    for (let j = 0; j < V5_HEADER_PREFIX_BYTES; ++j) {
+        let value = block[templateStart + j];
+        let mask = block[maskStart + j];
+        while (mask !== 0) {
+            const lsb = mask & -mask;
+            if (((src[inBit >>> 3] >>> (inBit & 7)) & 1) !== 0) { value |= lsb; }
+            ++inBit;
+            mask ^= lsb;
+        }
+        out[j < 3 ? 20 + j : 23 + j] = value;
+    }
+    out.set(src.subarray(packedPrefixBytes), 23 + V5_HEADER_PREFIX_BYTES);
+    return out.buffer;
+}
+
+/**
+ * @param {File} file
+ * @param {GenerationMediaV4Descriptor|GenerationMediaV5Descriptor} descriptor
+ * @param {number} slot
+ * @returns {Promise<MediaPayload|null>}
+ * @throws {Error} If the block, slot or payload is inconsistent.
+ */
+async function readCompactMedia(file, descriptor, slot) {
+    const {version} = descriptor;
+    const headerBytes = version === 5 ? V5_BLOCK_HEADER_BYTES : V4_BLOCK_HEADER_BYTES;
+    const stride = version === 5 ? V5_BLOCK_STRIDE_BYTES : V4_BLOCK_STRIDE_BYTES;
+    const blockIndex = slot >>> 6;
+    const firstSlot = blockIndex * V4_SLOTS_PER_BLOCK;
+    const blockFirstId = descriptor.firstId + firstSlot;
+    const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, descriptor.slotCount - firstSlot);
+    const start = HEADER_BYTES + blockIndex * stride;
+    const length = headerBytes + blockSlots * V4_ROW_BYTES;
+    const buffer = await file.slice(start, start + length).arrayBuffer();
+    if (buffer.byteLength !== length) { throw new Error(`Generation media v${version} block length mismatch`); }
+    const block = new Uint8Array(buffer);
+    const view = new DataView(buffer);
+    const flags = view.getUint32(4, true);
+    const computeCrc = version === 5 ? computeGenerationMediaV5BlockCrc : computeGenerationMediaV4BlockCrc;
+    if (
+        (flags !== 0 && (version !== 5 || flags !== V5_TEMPLATE_FLAG_BITPACK)) ||
+        view.getUint32(8, true) !== computeCrc(block, 0, blockFirstId, blockSlots)
+    ) {
+        throw new Error(`Generation media v${version} block checksum mismatch`);
+    }
+    const packedPrefixBytes = version === 5 ? validateWebpTemplate(block, flags) : null;
+    let offset = view.getUint32(0, true);
+    const row = headerBytes + (slot - firstSlot) * V4_ROW_BYTES;
+    for (let pos = headerBytes; pos < row; pos += V4_ROW_BYTES) {
+        offset += view.getUint16(pos, true) & V4_LENGTH_MASK;
+    }
+    const modeAndLen = view.getUint16(row, true);
+    const signature = view.getUint32(row + 2, true);
+    const mode = modeAndLen >>> 14;
+    const storedLen = modeAndLen & V4_LENGTH_MASK;
+    if (storedLen === 0) {
+        if (mode !== V4_MODE_RAW || signature !== 0) {
+            throw new Error('Generation media empty slot has payload metadata');
+        }
+        return null;
+    }
+    if (mode === V4_MODE_DROPPED) { return null; }
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + storedLen > descriptor.dataBytes) {
+        throw new Error('Generation media index points outside its data');
+    }
+    const payloadStart = HEADER_BYTES + getGenerationMediaIndexBytes(descriptor) + offset;
+    const content = await file.slice(payloadStart, payloadStart + storedLen).arrayBuffer();
+    if (content.byteLength !== storedLen) { throw new Error('Generation media payload length mismatch'); }
+    const output = mode === V4_MODE_RAW ? content : restoreWebp(new Uint8Array(content), mode, version, block, packedPrefixBytes);
+    return {content: output, method: 0, outputLength: output.byteLength, signature};
+}
+
 /** Media data and its fixed-width path index are immutable after publication. */
 export class DictionaryGenerationMediaStore {
     constructor() {
@@ -2613,304 +2785,59 @@ export class DictionaryGenerationMediaStore {
      * @param {string} generationId
      * @param {GenerationMediaDescriptor} descriptor
      * @param {string} path
-     * @returns {Promise<{content: ArrayBuffer, method: 0|8, outputLength: number, signature: number}|null>}
+     * @returns {Promise<MediaPayload|null>}
      */
     async read(generationId, descriptor, path) {
         if (!GENERATION_ID.test(generationId)) { return null; }
+        // Reject paths outside this namespace before touching OPFS.
+        let slot = 0;
         if (descriptor.version === 3) {
             if (typeof path !== 'string' || path.length === 0 || path.length > MAX_V3_PATH_BYTES || !isPrintableAscii(path)) {
                 return null;
             }
-            const filePromise = this._getFile(generationId, descriptor);
-            try {
-                const file = await filePromise;
+        } else {
+            const id = getPathId(path, descriptor.prefix, descriptor.suffix);
+            if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
+            slot = id - descriptor.firstId;
+        }
+        const filePromise = this._getFile(generationId, descriptor);
+        try {
+            const file = await filePromise;
+            if (descriptor.version === 3) {
                 const index = await this._getV3Index(generationId, descriptor, file, filePromise);
                 const view = new DataView(index.buffer, index.byteOffset, index.byteLength);
                 const pathTableStart = descriptor.slotCount * V3_ROW_BYTES;
                 const pathTableBytes = descriptor.indexBytes - pathTableStart;
-                const slot = findV3PathSlot(index, view, descriptor.slotCount, pathTableStart, pathTableBytes, path, true);
-                if (slot === -2) { throw new Error('Generation media path index entry is out of bounds'); }
-                if (slot === -3) { throw new Error('Generation media index row identity mismatch'); }
-                if (slot === -1) { return null; }
-                const row = slot * V3_ROW_BYTES;
-                const offset = view.getUint32(row, true);
-                const flagsAndLength = view.getUint32(row + 4, true);
-                const outputLength = view.getUint32(row + 8, true);
-                const signature = view.getUint32(row + 12, true);
-                if (offset === 0) {
-                    if (flagsAndLength !== 0 || outputLength !== 0 || signature !== 0) {
-                        throw new Error('Generation media empty slot has payload metadata');
-                    }
-                    return null;
-                }
-                const length = flagsAndLength & ~DEFLATE_FLAG;
-                const method = (flagsAndLength & DEFLATE_FLAG) === 0 ? 0 : 8;
-                if (!isMediaRange(offset - 1, length, outputLength, method, descriptor.dataBytes)) {
-                    throw new Error('Generation media index points outside its data');
-                }
-                const start = HEADER_BYTES + descriptor.indexBytes + offset - 1;
-                const content = await file.slice(start, start + length).arrayBuffer();
-                if (content.byteLength !== length) { throw new Error('Generation media payload length mismatch'); }
-                return {content, method, outputLength, signature};
-            } catch (error) {
-                if (this._files.get(generationId)?.promise === filePromise) { this._invalidateSnapshot(generationId); }
-                throw error;
+                const pathSlot = findV3PathSlot(index, view, descriptor.slotCount, pathTableStart, pathTableBytes, path, true);
+                if (pathSlot === -2) { throw new Error('Generation media path index entry is out of bounds'); }
+                if (pathSlot === -3) { throw new Error('Generation media index row identity mismatch'); }
+                if (pathSlot === -1) { return null; }
+                return await readIndexedPayload(file, descriptor, view, pathSlot * V3_ROW_BYTES);
             }
-        }
-        if (descriptor.version === 4) {
-            const id = getPathId(path, descriptor.prefix, descriptor.suffix);
-            if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
-            const filePromise = this._getFile(generationId, descriptor);
-            try {
-                const file = await filePromise;
-                const slot = id - descriptor.firstId;
-                const blockIndex = slot >>> 6;
-                const localSlot = slot & 63;
-                const blockFirstId = descriptor.firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
-                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, descriptor.slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
-                const blockFileStart = HEADER_BYTES + (blockIndex * V4_BLOCK_STRIDE_BYTES);
-                const blockByteLen = V4_BLOCK_HEADER_BYTES + (blockSlots * V4_ROW_BYTES);
-                const blockBuffer = await file.slice(blockFileStart, blockFileStart + blockByteLen).arrayBuffer();
-                if (blockBuffer.byteLength !== blockByteLen) { throw new Error('Generation media v4 block length mismatch'); }
-                const blockBytes = new Uint8Array(blockBuffer);
-                const blockView = new DataView(blockBuffer);
-                if (
-                    blockView.getUint32(4, true) !== 0 ||
-                    blockView.getUint32(8, true) !== computeGenerationMediaV4BlockCrc(blockBytes, 0, blockFirstId, blockSlots)
-                ) {
-                    throw new Error('Generation media v4 block checksum mismatch');
-                }
-                let offset = blockView.getUint32(0, true);
-                for (let k = 0; k < localSlot; ++k) {
-                    offset += blockView.getUint16(V4_BLOCK_HEADER_BYTES + (k * V4_ROW_BYTES), true) & V4_LENGTH_MASK;
-                }
-                const targetRow = V4_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
-                const modeAndLen = blockView.getUint16(targetRow, true);
-                const signature = blockView.getUint32(targetRow + 2, true);
-                const mode = modeAndLen >>> 14;
-                const storedLen = modeAndLen & V4_LENGTH_MASK;
-                if (storedLen === 0) {
-                    if (mode !== V4_MODE_RAW || signature !== 0) {
-                        throw new Error('Generation media empty slot has payload metadata');
-                    }
-                    return null;
-                }
-                if (mode === V4_MODE_DROPPED) { return null; }
-                if (!Number.isSafeInteger(offset) || offset < 0 || offset + storedLen > descriptor.dataBytes) {
-                    throw new Error('Generation media index points outside its data');
-                }
-                const indexBytes = getGenerationMediaV4IndexBytes(descriptor.slotCount);
-                const payloadStart = HEADER_BYTES + indexBytes + offset;
-                const content = await file.slice(payloadStart, payloadStart + storedLen).arrayBuffer();
-                if (content.byteLength !== storedLen) { throw new Error('Generation media payload length mismatch'); }
-                if (mode === V4_MODE_RAW) {
-                    return {content, method: 0, outputLength: storedLen, signature};
-                }
-                if (storedLen < 3) {
-                    throw new Error('Generation media v4 WebP payload is truncated');
-                }
-                const pad = mode === V4_MODE_WEBP_VP8_ODD_PAD ? 1 : 0;
-                const vp8Len = storedLen + 3;
-                const origLen = vp8Len + 20 + pad;
-                const out = new Uint8Array(origLen);
-                const outView = new DataView(out.buffer);
-                const src = new Uint8Array(content);
-                outView.setUint32(0, 0x46464952, true); // RIFF
-                outView.setUint32(4, origLen - 8, true);
-                outView.setUint32(8, 0x50424557, true); // WEBP
-                outView.setUint32(12, 0x20385056, true); // VP8 chunk
-                outView.setUint32(16, vp8Len, true);
-                out[20] = src[0];
-                out[21] = src[1];
-                out[22] = src[2];
-                out[23] = 0x9d;
-                out[24] = 0x01;
-                out[25] = 0x2a;
-                out.set(src.subarray(3), 26);
-                return {content: out.buffer, method: 0, outputLength: origLen, signature};
-            } catch (error) {
-                if (this._files.get(generationId)?.promise === filePromise) { this._files.delete(generationId); }
-                throw error;
+            if (descriptor.version === 4 || descriptor.version === 5) {
+                return await readCompactMedia(file, descriptor, slot);
             }
-        }
-        if (descriptor.version === 5) {
-            const id = getPathId(path, descriptor.prefix, descriptor.suffix);
-            if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
-            const filePromise = this._getFile(generationId, descriptor);
-            try {
-                const file = await filePromise;
-                const slot = id - descriptor.firstId;
-                const blockIndex = slot >>> 6;
-                const localSlot = slot & 63;
-                const blockFirstId = descriptor.firstId + (blockIndex * V4_SLOTS_PER_BLOCK);
-                const blockSlots = Math.min(V4_SLOTS_PER_BLOCK, descriptor.slotCount - (blockIndex * V4_SLOTS_PER_BLOCK));
-                const blockFileStart = HEADER_BYTES + (blockIndex * V5_BLOCK_STRIDE_BYTES);
-                const blockByteLen = V5_BLOCK_HEADER_BYTES + (blockSlots * V4_ROW_BYTES);
-                const blockBuffer = await file.slice(blockFileStart, blockFileStart + blockByteLen).arrayBuffer();
-                if (blockBuffer.byteLength !== blockByteLen) { throw new Error('Generation media v5 block length mismatch'); }
-                const blockBytes = new Uint8Array(blockBuffer);
-                const blockView = new DataView(blockBuffer);
-                const templateFlags = blockView.getUint32(4, true);
-                if (
-                    (templateFlags !== 0 && templateFlags !== V5_TEMPLATE_FLAG_BITPACK) ||
-                    blockView.getUint32(8, true) !== computeGenerationMediaV5BlockCrc(blockBytes, 0, blockFirstId, blockSlots)
-                ) {
-                    throw new Error('Generation media v5 block checksum mismatch');
-                }
-                const templateStart = V4_BLOCK_HEADER_BYTES;
-                const maskStart = templateStart + V5_HEADER_PREFIX_BYTES;
-                let packedPrefixBytes = V5_HEADER_PREFIX_BYTES;
-                if (templateFlags === 0) {
-                    for (let j = 0; j < V5_TEMPLATE_BYTES; ++j) {
-                        if (blockBytes[templateStart + j] !== 0) {
-                            throw new Error('Generation media v5 unused template bytes are non-zero');
-                        }
-                    }
-                } else {
-                    for (let j = 0; j < V5_HEADER_PREFIX_BYTES; ++j) {
-                        if ((blockBytes[templateStart + j] & blockBytes[maskStart + j]) !== 0) {
-                            throw new Error('Generation media v5 template fixed/variable masks overlap');
-                        }
-                    }
-                    const varBits = countTemplateVarBits(blockBytes, maskStart);
-                    packedPrefixBytes = (varBits + 7) >>> 3;
-                    if (packedPrefixBytes >= V5_HEADER_PREFIX_BYTES) {
-                        throw new Error('Generation media v5 template does not reduce header size');
-                    }
-                }
-                let offset = blockView.getUint32(0, true);
-                for (let k = 0; k < localSlot; ++k) {
-                    offset += blockView.getUint16(V5_BLOCK_HEADER_BYTES + (k * V4_ROW_BYTES), true) & V4_LENGTH_MASK;
-                }
-                const targetRow = V5_BLOCK_HEADER_BYTES + (localSlot * V4_ROW_BYTES);
-                const modeAndLen = blockView.getUint16(targetRow, true);
-                const signature = blockView.getUint32(targetRow + 2, true);
-                const mode = modeAndLen >>> 14;
-                const storedLen = modeAndLen & V4_LENGTH_MASK;
-                if (storedLen === 0) {
-                    if (mode !== V4_MODE_RAW || signature !== 0) {
-                        throw new Error('Generation media empty slot has payload metadata');
-                    }
-                    return null;
-                }
-                if (mode === V4_MODE_DROPPED) { return null; }
-                if (!Number.isSafeInteger(offset) || offset < 0 || offset + storedLen > descriptor.dataBytes) {
-                    throw new Error('Generation media index points outside its data');
-                }
-                const indexBytes = getGenerationMediaV5IndexBytes(descriptor.slotCount);
-                const payloadStart = HEADER_BYTES + indexBytes + offset;
-                const content = await file.slice(payloadStart, payloadStart + storedLen).arrayBuffer();
-                if (content.byteLength !== storedLen) { throw new Error('Generation media payload length mismatch'); }
-                if (mode === V4_MODE_RAW) {
-                    return {content, method: 0, outputLength: storedLen, signature};
-                }
-                const src = new Uint8Array(content);
-                const pad = mode === V4_MODE_WEBP_VP8_ODD_PAD ? 1 : 0;
-                if (templateFlags === 0) {
-                    if (storedLen < 3) {
-                        throw new Error('Generation media v5 WebP payload is truncated');
-                    }
-                    const vp8Len = storedLen + 3;
-                    const origLen = vp8Len + 20 + pad;
-                    const out = new Uint8Array(origLen);
-                    const outView = new DataView(out.buffer);
-                    outView.setUint32(0, 0x46464952, true); // RIFF
-                    outView.setUint32(4, origLen - 8, true);
-                    outView.setUint32(8, 0x50424557, true); // WEBP
-                    outView.setUint32(12, 0x20385056, true); // VP8 chunk
-                    outView.setUint32(16, vp8Len, true);
-                    out[20] = src[0];
-                    out[21] = src[1];
-                    out[22] = src[2];
-                    out[23] = 0x9d;
-                    out[24] = 0x01;
-                    out[25] = 0x2a;
-                    out.set(src.subarray(3), 26);
-                    return {content: out.buffer, method: 0, outputLength: origLen, signature};
-                }
-                if (storedLen < packedPrefixBytes + 1) {
-                    throw new Error('Generation media v5 templated WebP payload is truncated');
-                }
-                const v4Len = storedLen - packedPrefixBytes + V5_HEADER_PREFIX_BYTES;
-                const vp8Len = v4Len + 3;
-                const origLen = vp8Len + 20 + pad;
-                const out = new Uint8Array(origLen);
-                const outView = new DataView(out.buffer);
-                outView.setUint32(0, 0x46464952, true); // RIFF
-                outView.setUint32(4, origLen - 8, true);
-                outView.setUint32(8, 0x50424557, true); // WEBP
-                outView.setUint32(12, 0x20385056, true); // VP8 chunk
-                outView.setUint32(16, vp8Len, true);
-                out[23] = 0x9d;
-                out[24] = 0x01;
-                out[25] = 0x2a;
-                let inBit = 0;
-                for (let j = 0; j < V5_HEADER_PREFIX_BYTES; ++j) {
-                    let val = blockBytes[templateStart + j];
-                    let mask = blockBytes[maskStart + j];
-                    while (mask !== 0) {
-                        const lsb = mask & -mask;
-                        if (((src[inBit >>> 3] >>> (inBit & 7)) & 1) !== 0) {
-                            val |= lsb;
-                        }
-                        ++inBit;
-                        mask ^= lsb;
-                    }
-                    out[j < 3 ? 20 + j : 23 + j] = val;
-                }
-                out.set(src.subarray(packedPrefixBytes), 47);
-                return {content: out.buffer, method: 0, outputLength: origLen, signature};
-            } catch (error) {
-                if (this._files.get(generationId)?.promise === filePromise) { this._files.delete(generationId); }
-                throw error;
-            }
-        }
-        const id = getPathId(path, descriptor.prefix, descriptor.suffix);
-        if (id === null || id < descriptor.firstId || id >= descriptor.firstId + descriptor.slotCount) { return null; }
-        const filePromise = this._getFile(generationId, descriptor);
-        try {
-            const file = await filePromise;
-            const indexBytes = descriptor.slotCount * ROW_BYTES;
-            const rowStart = HEADER_BYTES + (id - descriptor.firstId) * ROW_BYTES;
+            const rowStart = HEADER_BYTES + slot * ROW_BYTES;
             const rowBytes = await file.slice(rowStart, rowStart + ROW_BYTES).arrayBuffer();
             if (rowBytes.byteLength !== ROW_BYTES) { throw new Error('Generation media index row length mismatch'); }
             const row = new DataView(rowBytes);
             if (
-                row.getUint32(ROW_ID_OFFSET, true) !== id ||
+                row.getUint32(ROW_ID_OFFSET, true) !== descriptor.firstId + slot ||
                 row.getUint32(ROW_CRC_OFFSET, true) !== computeGenerationMediaCrc(new Uint8Array(rowBytes), 0, ROW_CRC_OFFSET)
             ) {
                 throw new Error('Generation media index row identity mismatch');
             }
-            const offset = row.getUint32(0, true);
-            const flagsAndLength = row.getUint32(4, true);
-            const outputLength = row.getUint32(8, true);
-            const signature = row.getUint32(12, true);
-            if (offset === 0) {
-                if (flagsAndLength !== 0 || outputLength !== 0 || signature !== 0) {
-                    throw new Error('Generation media empty slot has payload metadata');
-                }
-                return null;
-            }
-            const length = flagsAndLength & ~DEFLATE_FLAG;
-            const method = (flagsAndLength & DEFLATE_FLAG) === 0 ? 0 : 8;
-            if (!isMediaRange(offset - 1, length, outputLength, method, descriptor.dataBytes)) {
-                throw new Error('Generation media index points outside its data');
-            }
-            const start = HEADER_BYTES + indexBytes + offset - 1;
-            const content = await file.slice(start, start + length).arrayBuffer();
-            if (content.byteLength !== length) { throw new Error('Generation media payload length mismatch'); }
-            return {content, method, outputLength, signature};
+            return await readIndexedPayload(file, descriptor, row, 0);
         } catch (error) {
-            // A File snapshot can become unreadable even when the directory
-            // and generation are intact. Allow a later request to reopen it.
-            if (this._files.get(generationId)?.promise === filePromise) { this._files.delete(generationId); }
+            // A late read failure must not evict a newer snapshot of this generation.
+            if (this._files.get(generationId)?.promise === filePromise) { this._invalidateSnapshot(generationId); }
             throw error;
         }
     }
 
     /**
      * @param {string} generationId
-     * @param {import('dictionary-importer').GenerationMediaV3Descriptor} descriptor
+     * @param {GenerationMediaV3Descriptor} descriptor
      * @param {File} file
      * @param {Promise<File>} filePromise
      * @returns {Promise<Uint8Array>}

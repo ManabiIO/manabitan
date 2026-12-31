@@ -17,6 +17,7 @@
 /* eslint @stylistic/semi: ["error", "never"] */
 
 import {afterEach, describe, expect, test, vi} from 'vitest'
+import {deferPromise} from '../ext/js/core/utilities.js'
 import {
     computeGenerationMediaCrc,
     createGenerationMediaPathIndex,
@@ -183,6 +184,43 @@ describe('Generation media v3 sorted-path index', () => {
             }
             await expect(store.read(GENERATION, newPlan.descriptor, 'old.png')).resolves.toBeNull()
             await expect(store.read(GENERATION, newPlan.descriptor, 'new.png')).resolves.toMatchObject({method: 0})
+        } finally {
+            opfs.restore()
+        }
+    })
+
+    test('a late read failure cannot evict the replacement snapshot or its shared index', async () => {
+        const opfs = installMockOpfs()
+        try {
+            const store = new DictionaryGenerationMediaStore()
+            const payload = Uint8Array.of(1, 2, 3)
+            const blob = new Blob([payload])
+            const plan = createGenerationMediaPathIndex([makeRecord('img.png', 0, payload)], blob.size)
+            if (!plan) { throw new Error('Invalid media fixture') }
+            await store.write(GENERATION, blob, plan)
+            await store.inspect(GENERATION, plan.descriptor)
+            const entered = deferPromise()
+            const release = deferPromise()
+            const failure = new Error('Old snapshot unavailable')
+            const read = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementationOnce(async () => {
+                entered.resolve(void 0)
+                await release.promise
+                throw failure
+            })
+            const oldRead = store.read(GENERATION, plan.descriptor, 'img.png')
+            await entered.promise
+            try {
+                store.clearReadSnapshots()
+                await store.inspect(GENERATION, plan.descriptor)
+                read.mockClear()
+                await Promise.all([store.read(GENERATION, plan.descriptor, 'one.png'), store.read(GENERATION, plan.descriptor, 'two.png')])
+                expect(read).toHaveBeenCalledOnce()
+            } finally {
+                release.resolve(void 0)
+                await expect(oldRead).rejects.toBe(failure)
+            }
+            await expect(store.read(GENERATION, plan.descriptor, 'img.png')).resolves.toMatchObject({method: 0})
+            expect(read).toHaveBeenCalledTimes(2)
         } finally {
             opfs.restore()
         }
