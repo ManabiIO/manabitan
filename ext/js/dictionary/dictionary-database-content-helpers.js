@@ -186,13 +186,14 @@ export function resolveArtifactTermContentPlanDictNames(plan, uniqueIndexList, c
  */
 export function estimateCachedTermEntryContentBytes(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) { return 0; }
-    const content = /** @type {{definitionTags?: unknown, termTags?: unknown, rules?: unknown, glossaryJson?: unknown}} */ (value);
+    const content = /** @type {{definitionTags?: unknown, termTags?: unknown, rules?: unknown, glossaryJson?: unknown, glossaryJsonLength?: number}} */ (value);
     let stringCodeUnits = 0;
     for (const item of [content.definitionTags, content.termTags, content.rules]) {
         if (typeof item === 'string') { stringCodeUnits += item.length; }
     }
     // Parsed glossary objects generally occupy several times their JSON text.
-    const glossaryCodeUnits = typeof content.glossaryJson === 'string' ? content.glossaryJson.length : 0;
+    // A parsed entry can discard its original text, for example after image normalization.
+    const glossaryCodeUnits = typeof content.glossaryJson === 'string' ? content.glossaryJson.length : (content.glossaryJsonLength ?? 0);
     return 128 + stringCodeUnits * 2 + glossaryCodeUnits * 4;
 }
 

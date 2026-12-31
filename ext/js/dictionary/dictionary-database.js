@@ -34,6 +34,7 @@ import {toError} from '../core/to-error.js';
 import {WeightedLruMap} from '../core/weighted-lru-map.js';
 import {arrayBufferDigest, stringReverse} from '../core/utilities.js';
 import {deleteOpfsDatabaseFiles, didLastOpenUseFallbackStorage, getLastOpenStorageDiagnostics, getSqlite3, openOpfsDatabase} from './sqlite-wasm.js';
+import {isZstdResourceError} from './zstd-resource-error.js';
 import * as zstdTermContent from './zstd-term-content.js';
 import {
     compressTermContentZstd,
@@ -45,6 +46,7 @@ import {
     resolveTermContentZstdDictName,
 } from './zstd-term-content.js';
 import {
+    decodeRawTermBytes,
     decodeRawTermContentHeader,
     decodeRawTermContentTokenGlossaryJson,
     decodeRawTermContentTokenHeader,
@@ -290,6 +292,15 @@ const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
  * @property {boolean} [recentSourceHit]
  */
 
+/**
+ * @typedef {object} CachedTermEntryContent
+ * @property {string|null} definitionTags
+ * @property {string|undefined} termTags
+ * @property {string} rules
+ * @property {string} [glossaryJson]
+ * @property {number} [glossaryJsonLength] Size estimate in code units when only the parsed glossary is kept.
+ * @property {import('dictionary-data').TermGlossary[]} [glossary]
+ */
 /** @typedef {import('./dictionary-database-content-helpers.js').ArtifactTermContentDedupPlan} ArtifactTermContentDedupPlan */
 /** @typedef {import('./dictionary-database-content-helpers.js').OnlineContentRootManifest} OnlineContentRootManifest */
 /** @typedef {OnlineContentRootSnapshot & {manifest: OnlineContentRootManifest}} OnlineContentStorageState */
@@ -434,7 +445,7 @@ export class DictionaryDatabase {
         this._statementCache = new Map();
         /** @type {number} */
         this._statementCacheMaxEntries = this._computeStatementCacheMaxEntries();
-        /** @type {Map<string, {definitionTags: string|null, termTags: string|undefined, rules: string, glossaryJson?: string, glossary?: import('dictionary-data').TermGlossary[]}>} */
+        /** @type {Map<string, CachedTermEntryContent>} */
         this._termEntryContentCache = new WeightedLruMap(
             TERM_ENTRY_CONTENT_CACHE_MAX_ENTRIES,
             TERM_ENTRY_CONTENT_CACHE_MAX_BYTES,
@@ -16509,7 +16520,7 @@ null :
                                 }
                                 rawGlossaryJsonBytes = glossaryReadResult.bytes;
                             }
-                            const glossaryJson = this._textDecoder.decode(rawGlossaryJsonBytes);
+                            const glossaryJson = decodeRawTermBytes(rawGlossaryJsonBytes, this._textDecoder);
                             glossary = parseJson(glossaryJson);
                             if (!Array.isArray(glossary)) {
                                 throw new Error('Shared glossary payload is not an array');
@@ -16559,7 +16570,7 @@ null :
                                         rawContentHeader.glossaryJsonOffset,
                                         rawContentHeader.glossaryJsonLength,
                                     );
-                                    glossaryJson = this._textDecoder.decode(rawGlossaryJsonBytes);
+                                    glossaryJson = decodeRawTermBytes(rawGlossaryJsonBytes, this._textDecoder);
                                 }
                                 glossary = parseJson(glossaryJson);
                                 if (!Array.isArray(glossary)) {
@@ -16574,72 +16585,54 @@ null :
                                     definitionTags,
                                     termTags,
                                     rules,
-                                    ...(imagesNormalized ? {} : {glossaryJson}),
+                                    ...(imagesNormalized ? {glossaryJsonLength: glossaryJson.length} : {glossaryJson}),
                                     glossary: Array.isArray(glossary) ? glossary : [],
                                 };
                             } else {
                                 // Detailed block-store reads return the canonical
                                 // entry payload for legacy compression and block references.
-                                const contentJson = this._textDecoder.decode(contentBytes);
-                                const parsedHeader = this._parseSerializedTermEntryContentHeader(contentJson);
-                                if (parsedHeader !== null) {
-                                    definitionTags = parsedHeader.definitionTags;
-                                    termTags = parsedHeader.termTags;
-                                    rules = parsedHeader.rules;
-                                    glossary = parseJson(parsedHeader.glossaryJson);
-                                    if (!Array.isArray(glossary)) {
-                                        throw new Error('Serialized term glossary payload is not an array');
-                                    }
-                                    cached = {
-                                        definitionTags,
-                                        termTags,
-                                        rules,
-                                        glossaryJson: parsedHeader.glossaryJson,
-                                        glossary: Array.isArray(glossary) ? glossary : [],
-                                    };
-                                } else {
-                                    const parsedContent = /** @type {unknown} */ (parseJson(contentJson));
-                                    if (parsedContent === null || typeof parsedContent !== 'object' || Array.isArray(parsedContent)) {
-                                        throw new Error('Serialized term content payload is not an object');
-                                    }
-                                    const content = /** @type {{rules?: string, definitionTags?: string, termTags?: string, glossary?: import('dictionary-data').TermGlossary[]}} */ (parsedContent);
-                                    if (!Array.isArray(content.glossary)) {
-                                        throw new Error('Serialized term content glossary is not an array');
-                                    }
-                                    definitionTags = this._asNullableString(content.definitionTags) ?? null;
-                                    termTags = this._asNullableString(content.termTags);
-                                    rules = this._asString(content.rules);
-                                    glossary = Array.isArray(content.glossary) ? content.glossary : [];
-                                    cached = {
-                                        definitionTags,
-                                        termTags,
-                                        rules,
-                                        glossaryJson: JSON.stringify(glossary),
-                                        glossary,
-                                    };
+                                // Parse the whole object once. Field order and optional trailing
+                                // properties must not change the glossary or hide invalid tag escapes.
+                                const contentJson = decodeRawTermBytes(contentBytes, this._textDecoder);
+                                const parsedContent = parseJson(contentJson);
+                                if (parsedContent === null || typeof parsedContent !== 'object' || Array.isArray(parsedContent)) {
+                                    throw new Error('Serialized term content payload is not an object');
                                 }
+                                const content = /** @type {{rules?: string, definitionTags?: string, termTags?: string, glossary?: import('dictionary-data').TermGlossary[]}} */ (parsedContent);
+                                if (!Array.isArray(content.glossary)) {
+                                    throw new Error('Serialized term content glossary is not an array');
+                                }
+                                cached = {
+                                    definitionTags: this._asNullableString(content.definitionTags) ?? null,
+                                    termTags: this._asNullableString(content.termTags),
+                                    rules: this._asString(content.rules),
+                                    glossary: content.glossary,
+                                    glossaryJsonLength: contentJson.length,
+                                };
                             }
                         }
                     } catch (e) {
                         this._assertTermLookupGeneration(generation, dictionaryName);
-                        if (e instanceof TermContentLookupReadError) {
+                        if (e instanceof TermContentLookupReadError || isZstdResourceError(e)) {
+                            const status = e instanceof TermContentLookupReadError ? e.status : 'temporarilyUnavailable';
+                            const reason = toError(e).message;
                             reportDiagnostics('term-content-lookup-read-failed', {
                                 dictionaryName,
-                                status: e.status,
-                                reason: e.message,
+                                status,
+                                reason,
                                 contentOffset,
                                 contentLength,
                                 contentDictName,
                                 phase: 'content-decode',
                             });
-                            if (e.status === 'corrupt' && dictionaryName.length > 0) {
+                            if (status === 'corrupt' && dictionaryName.length > 0) {
                                 this._termRecordStore.markDictionaryReimportRequired(
                                     this._getTermRecordStorageName(dictionaryName),
-                                    e.message,
+                                    reason,
                                 );
                             }
                             throw new Error(
-                                e.status === 'corrupt' ?
+                                status === 'corrupt' ?
                                     `Dictionary content is damaged and must be re-imported: ${dictionaryName}` :
                                     `Dictionary content is temporarily unavailable: ${dictionaryName}`,
                                 {cause: e},
@@ -16786,7 +16779,7 @@ null :
 
     /**
      * @param {string} cacheKey
-     * @returns {{definitionTags: string|null, termTags: string|undefined, rules: string, glossaryJson?: string, glossary?: import('dictionary-data').TermGlossary[]}|undefined}
+     * @returns {CachedTermEntryContent|undefined}
      */
     _getCachedTermEntryContent(cacheKey) {
         const cached = this._termEntryContentCache.get(cacheKey);
@@ -16795,7 +16788,7 @@ null :
 
     /**
      * @param {string} cacheKey
-     * @param {{definitionTags: string|null, termTags: string|undefined, rules: string, glossaryJson?: string, glossary?: import('dictionary-data').TermGlossary[]}} value
+     * @param {CachedTermEntryContent} value
      */
     _setCachedTermEntryContent(cacheKey, value) {
         this._termEntryContentCache.set(cacheKey, value);
@@ -16848,7 +16841,7 @@ null :
     }
 
     /**
-     * @param {{glossaryJson?: string, glossary?: import('dictionary-data').TermGlossary[], definitionTags: string|null, termTags: string|undefined, rules: string}} cached
+     * @param {CachedTermEntryContent} cached
      * @returns {import('dictionary-data').TermGlossary[]}
      */
     _resolveCachedTermEntryGlossary(cached) {
@@ -16858,76 +16851,6 @@ null :
         const parsedGlossary = this._safeParseJson(typeof cached.glossaryJson === 'string' ? cached.glossaryJson : '[]', []);
         cached.glossary = Array.isArray(parsedGlossary) ? parsedGlossary : [];
         return cached.glossary;
-    }
-
-    /**
-     * @param {string} value
-     * @param {number} startIndex
-     * @returns {{token: string, endIndex: number}|null}
-     */
-    _readJsonStringToken(value, startIndex) {
-        if (startIndex < 0 || startIndex >= value.length || value[startIndex] !== '"') {
-            return null;
-        }
-        let i = startIndex + 1;
-        const ii = value.length;
-        while (i < ii) {
-            const c = value[i];
-            if (c === '\\') {
-                i += 2;
-                continue;
-            }
-            if (c === '"') {
-                return {
-                    token: value.slice(startIndex, i + 1),
-                    endIndex: i + 1,
-                };
-            }
-            ++i;
-        }
-        return null;
-    }
-
-    /**
-     * @param {string} contentJson
-     * @returns {{rules: string, definitionTags: string|null, termTags: string|undefined, glossaryJson: string}|null}
-     */
-    _parseSerializedTermEntryContentHeader(contentJson) {
-        const prefixRules = '{"rules":';
-        const prefixDefinitionTags = ',"definitionTags":';
-        const prefixTermTags = ',"termTags":';
-        const prefixGlossary = ',"glossary":';
-        if (!contentJson.startsWith(prefixRules) || !contentJson.endsWith('}')) {
-            return null;
-        }
-
-        let index = prefixRules.length;
-        const rulesToken = this._readJsonStringToken(contentJson, index);
-        if (rulesToken === null) { return null; }
-        index = rulesToken.endIndex;
-        if (!contentJson.startsWith(prefixDefinitionTags, index)) { return null; }
-        index += prefixDefinitionTags.length;
-
-        const definitionTagsToken = this._readJsonStringToken(contentJson, index);
-        if (definitionTagsToken === null) { return null; }
-        index = definitionTagsToken.endIndex;
-        if (!contentJson.startsWith(prefixTermTags, index)) { return null; }
-        index += prefixTermTags.length;
-
-        const termTagsToken = this._readJsonStringToken(contentJson, index);
-        if (termTagsToken === null) { return null; }
-        index = termTagsToken.endIndex;
-        if (!contentJson.startsWith(prefixGlossary, index)) { return null; }
-        index += prefixGlossary.length;
-        if (index > contentJson.length - 1) { return null; }
-
-        const glossaryJson = contentJson.slice(index, -1);
-        return {
-            rules: /** @type {string} */ (this._safeParseJson(rulesToken.token, '')),
-            definitionTags: this._asNullableString(this._safeParseJson(definitionTagsToken.token, '')) ?? null,
-            termTags: this._asNullableString(this._safeParseJson(termTagsToken.token, '')),
-            glossaryJson,
-        };
     }
 
     /**
