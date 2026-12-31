@@ -639,6 +639,30 @@ function normalizeReferencedAssetKey(path, assetPrefix, sourceAssetPath = null) 
 }
 
 /**
+ * Semicolons in a quoted MIME parameter belong to its value, even when
+ * the following text looks like a charset or a base64 marker.
+ * @param {string} header
+ * @returns {string[]}
+ */
+function splitDataUrlHeader(header) {
+    const parts = [];
+    let start = 0;
+    let quoted = false;
+    for (let i = 0; i < header.length; ++i) {
+        if (quoted && header[i] === '\\') {
+            ++i;
+        } else if (header[i] === '"') {
+            quoted = !quoted;
+        } else if (!quoted && header[i] === ';') {
+            parts.push(header.slice(start, i).trim());
+            start = i + 1;
+        }
+    }
+    parts.push(header.slice(start).trim());
+    return parts;
+}
+
+/**
  * @param {string} value
  * @returns {{mediaType: string, data: Uint8Array}|null}
  */
@@ -649,7 +673,7 @@ function decodeDataUrl(value) {
     const header = value.slice(5, headerEnd);
     const fragment = value.indexOf('#', headerEnd + 1);
     const payload = value.slice(headerEnd + 1, fragment < 0 ? value.length : fragment);
-    const parts = header.split(';').map((part) => part.trim());
+    const parts = splitDataUrlHeader(header);
     const mediaType = (parts.shift() || 'text/plain').toLowerCase();
     const isBase64 = parts.some((part) => part.toLowerCase() === 'base64');
     try {
