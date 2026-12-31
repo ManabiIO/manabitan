@@ -61,6 +61,45 @@ const LARGE_LEVEL4_SEARCH_LOG = 1;
 const LARGE_LEVEL4_MIN_MATCH = 5;
 const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
+const DICTLESS_LARGE_HIGH_LEVEL_MIN_BYTES = 1024 * 1024;
+const DICTLESS_LARGE_HIGH_LEVEL_MIN_LEVEL = 16;
+
+/**
+ * Returns true when `dictionary` is a formatted Zstandard dictionary
+ * (`0xEC30A437` magic) carrying a non-zero dictionary ID.
+ * @param {Uint8Array|null} dictionary
+ * @returns {boolean}
+ */
+function isFormattedZstdDictionary(dictionary) {
+    return (
+        dictionary instanceof Uint8Array &&
+        dictionary.byteLength >= 8 &&
+        dictionary[0] === 0x37 &&
+        dictionary[1] === 0xa4 &&
+        dictionary[2] === 0x30 &&
+        dictionary[3] === 0xec &&
+        (dictionary[4] | dictionary[5] | dictionary[6] | dictionary[7]) !== 0
+    );
+}
+
+/**
+ * Returns true when the Zstandard frame header at `[offset, offset + length)`
+ * specifies `Dictionary_ID_flag === 0` (dictless frame).
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} length
+ * @returns {boolean}
+ */
+function isDictlessZstdFrame(bytes, offset, length) {
+    return (
+        length >= 5 &&
+        bytes[offset] === 0x28 &&
+        bytes[offset + 1] === 0xb5 &&
+        bytes[offset + 2] === 0x2f &&
+        bytes[offset + 3] === 0xfd &&
+        (bytes[offset + 4] & 0x03) === 0
+    );
+}
 
 /**
  * @param {string} path
@@ -497,8 +536,13 @@ export function compressUsingDictWithPrefix(context, content, dictionary, prefix
     if (!Number.isSafeInteger(destinationSize)) {
         throw new RangeError('Zstd output buffer size exceeds the safe integer range');
     }
-    const cdict = getOrCreateCDict(module, dictionary, level);
-    const useCompressCCtx = cdict === 0 && dictionary.byteLength === 0 && typeof module._ZSTD_compressCCtx === 'function';
+    const bypassFormattedDict = (
+        level >= DICTLESS_LARGE_HIGH_LEVEL_MIN_LEVEL &&
+        content.byteLength >= DICTLESS_LARGE_HIGH_LEVEL_MIN_BYTES &&
+        isFormattedZstdDictionary(dictionary)
+    );
+    const cdict = bypassFormattedDict ? 0 : getOrCreateCDict(module, dictionary, level);
+    const useCompressCCtx = cdict === 0 && (bypassFormattedDict || dictionary.byteLength === 0) && typeof module._ZSTD_compressCCtx === 'function';
     const rawDictionaryBytes = cdict !== 0 || useCompressCCtx ? 0 : dictionary.byteLength;
     const buffers = ensureContextBuffers(context, content.byteLength, destinationSize, rawDictionaryBytes);
     module.HEAPU8.set(content, buffers.source);
@@ -1241,24 +1285,32 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
             if (destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
             ownsDestination = true;
         }
+        const frameByteOffset = verifyEnvelope ? TERM_CONTENT_BLOCK_ENVELOPE_BYTES : 0;
+        const effectiveDictionary = (
+            dictionary !== null &&
+            isFormattedZstdDictionary(dictionary) &&
+            isDictlessZstdFrame(content, frameByteOffset, frameLength)
+        ) ?
+            null :
+            dictionary;
         let dictionaryPointer = 0;
         try {
-            const ddict = context !== 0 ? getOrCreateDDict(module, dictionary) : 0;
+            const ddict = context !== 0 ? getOrCreateDDict(module, effectiveDictionary) : 0;
             let size;
             if (ddict !== 0) {
                 size = /** @type {NonNullable<typeof module._ZSTD_decompress_usingDDict>} */ (
                     module._ZSTD_decompress_usingDDict
                 )(context, destination, outputSize, frameSource, frameLength, ddict);
-            } else if (dictionary === null && context !== 0 && typeof module._ZSTD_decompressDCtx === 'function') {
+            } else if (effectiveDictionary === null && context !== 0 && typeof module._ZSTD_decompressDCtx === 'function') {
                 size = module._ZSTD_decompressDCtx(context, destination, outputSize, frameSource, frameLength);
-            } else if (dictionary === null && context === 0) {
+            } else if (effectiveDictionary === null && context === 0) {
                 size = module._ZSTD_decompress(destination, outputSize, frameSource, frameLength);
             } else {
-                dictionaryPointer = dictionary === null ? 0 : module._malloc(dictionary.byteLength);
-                if (dictionary !== null && dictionaryPointer === 0) {
+                dictionaryPointer = effectiveDictionary === null ? 0 : module._malloc(effectiveDictionary.byteLength);
+                if (effectiveDictionary !== null && dictionaryPointer === 0) {
                     throw new Error('Failed to allocate Zstd dictionary buffer');
                 }
-                if (dictionary !== null) { module.HEAPU8.set(dictionary, dictionaryPointer); }
+                if (effectiveDictionary !== null) { module.HEAPU8.set(effectiveDictionary, dictionaryPointer); }
                 size = module._ZSTD_decompress_usingDict(
                     context,
                     destination,
@@ -1266,7 +1318,7 @@ function decompressUsingContext(context, content, dictionary, defaultHeapSize, m
                     frameSource,
                     frameLength,
                     dictionaryPointer,
-                    dictionary === null ? 0 : dictionary.byteLength,
+                    effectiveDictionary === null ? 0 : effectiveDictionary.byteLength,
                 );
             }
             checkResult(size);
