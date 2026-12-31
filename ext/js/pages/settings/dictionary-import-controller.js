@@ -121,6 +121,23 @@ function isMdxDictionaryFileName(fileName) {
 }
 
 /**
+ * Fragments never reach the HTTP server. Keep the original input for retries
+ * and leave custom schemes alone, including inline dictionary identifiers.
+ * @param {string} url
+ * @returns {string}
+ */
+function getImportUrlKey(url) {
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') { return url; }
+        parsed.hash = '';
+        return parsed.href;
+    } catch (_) {
+        return url;
+    }
+}
+
+/**
  * @param {string} url
  * @returns {string|null}
  */
@@ -1450,12 +1467,13 @@ export class DictionaryImportController {
         const errors = [];
         try {
             for (const url of urls) {
-                if (this._pendingImportSources.has(url)) { continue; }
+                const key = getImportUrlKey(url);
+                if (this._pendingImportSources.has(key)) { continue; }
                 try {
                     // Staging is independent of any local import and its progress bar.
                     for await (const source of this._generateFilesFromUrls([url], () => {}, batch.signal)) {
                         if (batch.signal.aborted) { return; }
-                        this._pendingImportSources.set(url, source);
+                        this._pendingImportSources.set(key, source);
                     }
                 } catch (error) {
                     if (batch.signal.aborted) { return; }
@@ -1520,8 +1538,10 @@ export class DictionaryImportController {
         /** @type {Set<string>} */
         const seen = new Set();
         for (const url of text.split('\n').map((value) => value.trim())) {
-            if (url.length === 0 || seen.has(url)) { continue; }
-            seen.add(url);
+            if (url.length === 0) { continue; }
+            const key = getImportUrlKey(url);
+            if (seen.has(key)) { continue; }
+            seen.add(key);
             urls.push(url);
         }
         return urls;
@@ -2169,10 +2189,18 @@ export class DictionaryImportController {
         /** @type {File[]} */
         const files = [];
         for (const {url, fileName} of listingFiles) {
-            files.push(await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal));
-            if (files[files.length - 1].name !== fileName) {
-                files[files.length - 1] = new File([files[files.length - 1]], fileName, {type: files[files.length - 1].type});
+            const downloadInfo = {responseUrl: url};
+            const file = await this._downloadDictionaryFileViaXhr(url, timeoutMs, onProgress, abortSignal, downloadInfo);
+            // Opaque CDN endpoints keep the listing name. A named dictionary
+            // redirect must still identify the requested resource volume.
+            const deliveredName = getDictionaryFileNameFromUrl(downloadInfo.responseUrl);
+            if (
+                deliveredName !== null && /\.(?:mdx|mdd|zip)$/iu.test(deliveredName) &&
+                normalizeMdictImportPath(deliveredName) !== normalizeMdictImportPath(fileName)
+            ) {
+                throw new Error(`MDD resource ${fileName} redirected to a different dictionary file. Download the matching set and select its files together.`);
             }
+            files.push(file.name === fileName ? file : new File([file], fileName, {type: file.type}));
         }
         // listingFiles already has validated, exact-stem-aware volume order.
         // Re-sorting by the last numeric suffix moves Book.2024.mdd behind its volumes.
