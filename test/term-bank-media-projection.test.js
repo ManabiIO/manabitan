@@ -167,6 +167,16 @@ async function parseCompressedGlossary(glossary, inspect) {
 }
 
 describe('compressed worker-source media projection', () => {
+    test('retains nested tag-first images in a compact WTY glossary', async () => {
+        const item = {tag: 'li', content: [{tag: 'img', path: 'img/猫.webp'}, {tag: 'img', path: 'img/犬.png'}]};
+        const list = {tag: 'ol', data: {content: 'glosses'}, lang: 'en', content: [item]};
+        const glossary = JSON.stringify([{type: 'structured-content', content: [list]}]);
+        await parseCompressedGlossary(glossary, (chunk, source) => {
+            const actual = copyWasmBackedColumnChunk(chunk, false, true, false, source);
+            expect(actual.mediaRows.map(({imagePaths}) => imagePaths)).toEqual([['img/猫.webp', 'img/犬.png']]);
+        });
+    });
+
     /* eslint-disable @stylistic/semi */
     test.each([false, true])('preserves prepared lookup routes with shared content=%s', async (shareContent) => {
         await parseCompressedGlossary('[{"type":"image","path":"route.png"}]', (chunk, source) => {
