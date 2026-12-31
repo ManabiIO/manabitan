@@ -525,7 +525,7 @@ export class SearchDisplayController {
         e.preventDefault();
         e.stopImmediatePropagation();
         this._display.blurElement(element);
-        this._search(true, 'new', true, null);
+        this._submitSearch();
     }
 
     /**
@@ -537,7 +537,16 @@ export class SearchDisplayController {
             lastSearchTrigger: 'button',
             lastSearchTriggerAt: Date.now(),
         });
-        this._search(true, 'new', true, null);
+        this._submitSearch();
+    }
+
+    /** */
+    _submitSearch() {
+        // Commit a live preview in place. Independent navigations such as
+        // pasting on the page still create their own history entry.
+        const {history} = this._display;
+        const preview = history.state?.cause === 'liveSearch' && !history.hasNext();
+        this._search(true, preview ? 'overwrite' : 'new', true, null);
     }
 
     /**
@@ -1032,14 +1041,23 @@ export class SearchDisplayController {
      * @param {import('display').HistoryMode} historyMode
      * @param {boolean} lookup
      * @param {?import('settings').OptionsContextFlag[]} flags
-     * @param {boolean} [preserveSearchInput]
+     * @param {boolean} [liveSearch]
      */
-    _search(animate, historyMode, lookup, flags, preserveSearchInput = false) {
+    _search(animate, historyMode, lookup, flags, liveSearch = false) {
         ++this._clipboardUpdateSequence;
         this._cancelLiveSearch();
-        if (!preserveSearchInput) { this._updateSearchText(); }
+        if (!liveSearch) { this._updateSearchText(); }
 
         const query = this._queryInput.value;
+        const url = window.location.href;
+        if (liveSearch) {
+            // Draft invalidation already cleared display.query. Read the visited
+            // URL to distinguish an initial blank page from a previous lookup.
+            const {history} = this._display;
+            if (history?.hasNext() || (history?.state?.cause !== 'liveSearch' && new URL(url).searchParams.get('query'))) {
+                historyMode = 'new';
+            }
+        }
         const sequence = ++this._searchRequestSequence;
         updateSearchDebugState({
             lastSearchRequest: {
@@ -1052,7 +1070,6 @@ export class SearchDisplayController {
             },
         });
         const depth = this._display.depth;
-        const url = window.location.href;
         const documentTitle = document.title;
         /** @type {import('settings').OptionsContext} */
         const optionsContext = {depth, url};
@@ -1068,6 +1085,7 @@ export class SearchDisplayController {
                 query,
             },
             state: {
+                ...(liveSearch ? {cause: 'liveSearch'} : {}),
                 focusEntry: 0,
                 optionsContext,
                 url,
@@ -1076,7 +1094,7 @@ export class SearchDisplayController {
             },
             content: {
                 dictionaryEntries: void 0,
-                preserveSearchInput,
+                preserveSearchInput: liveSearch,
                 animate,
                 contentOrigin: {tabId, frameId},
             },
