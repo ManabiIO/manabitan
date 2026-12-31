@@ -148,10 +148,12 @@ describe('native single-image semantic projection', () => {
 /**
  * @param {string} glossary
  * @param {(chunk: Parameters<typeof copyWasmBackedColumnChunk>[0], source: Awaited<ReturnType<typeof inflateCompressedTermBankSourcesWasm>>) => void} inspect
+ * @param {number} [bankCount]
  */
-async function parseCompressedGlossary(glossary, inspect) {
+async function parseCompressedGlossary(glossary, inspect, bankCount = 1) {
     const bytes = encoder.encode(`[["画像","がぞう","","",0,${glossary},1,""]]`);
-    const source = await inflateCompressedTermBankSourcesWasm([{bytes, compressionMethod: 0, compressedSize: bytes.length, uncompressedSize: bytes.length, signature: crc32(bytes)}]);
+    const bank = /** @type {const} */ ({bytes, compressionMethod: 0, compressedSize: bytes.length, uncompressedSize: bytes.length, signature: crc32(bytes)});
+    const source = await inflateCompressedTermBankSourcesWasm(Array.from({length: bankCount}, () => bank));
     await parseTermBankWithWasmColumnChunks(new Uint8Array(0), 3, (chunk) => inspect(chunk, source), 2048, {
         singleChunk: true,
         emitTermByteLists: false,
@@ -167,6 +169,17 @@ async function parseCompressedGlossary(glossary, inspect) {
 }
 
 describe('compressed worker-source media projection', () => {
+    test('retains nested tag-first images once across fused WTY banks', async () => {
+        const item = {tag: 'li', content: [{tag: 'img', path: 'img/猫.webp'}, {tag: 'img', path: 'img/犬.png'}]};
+        const list = {tag: 'ol', data: {content: 'glosses'}, lang: 'en', content: [item]};
+        const glossary = JSON.stringify([{type: 'structured-content', content: [list]}]);
+        await parseCompressedGlossary(glossary, (chunk, source) => {
+            const actual = copyWasmBackedColumnChunk(chunk, false, true, false, source);
+            expect(actual.contentUniqueIndexList).toEqual(new Uint32Array([0, 0]));
+            expect(actual.mediaRows.map(({imagePaths}) => imagePaths)).toEqual([['img/猫.webp', 'img/犬.png']]);
+        }, 2);
+    });
+
     /* eslint-disable @stylistic/semi */
     test.each([false, true])('preserves prepared lookup routes with shared content=%s', async (shareContent) => {
         await parseCompressedGlossary('[{"type":"image","path":"route.png"}]', (chunk, source) => {
