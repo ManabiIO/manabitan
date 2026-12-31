@@ -100,3 +100,31 @@ test('MDX URL retry keeps only failures and lets users discard one incomplete se
     await expect(pending).toHaveCount(1);
     expect(attempts).toBe(3);
 });
+
+test('MDX URL queue ignores fragments within and across batches while keeping distinct query strings', async ({page, extensionId}) => {
+    await openImport(page, extensionId);
+    const input = page.locator('#dictionary-import-url-text');
+    const add = page.locator('#dictionary-import-url-button');
+    const pending = page.locator('.dictionary-import-source');
+    const url = 'https://example.test/Book.mdx';
+    /** @type {string[]} */
+    const downloads = [];
+    await page.route('https://example.test/**', async (route) => {
+        const request = new URL(route.request().url());
+        if (request.pathname.endsWith('.mdx')) {
+            downloads.push(request.search);
+            await route.fulfill({body: 'definitions'});
+        } else {
+            await route.fulfill({status: 404});
+        }
+    });
+    await input.fill(url + '?v=1#top\n' + url + '?v=1#bottom');
+    await add.click();
+    await expect(add).toBeEnabled();
+    await expect(pending).toHaveCount(1);
+    await input.fill(url + '?v=1\n' + url + '?v=2');
+    await add.click();
+    await expect(add).toBeEnabled();
+    await expect(pending).toHaveCount(2);
+    expect(downloads).toEqual(['?v=1', '?v=2']);
+});

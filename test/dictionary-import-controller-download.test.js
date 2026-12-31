@@ -356,7 +356,8 @@ describe('settings MDX directory redirects', () => {
         expect(source.mddFiles).toEqual([resource]);
         expect(fetch).toHaveBeenCalledTimes(2);
         expect(fetch).toHaveBeenLastCalledWith('https://example.com/files/', {signal});
-        expect(download).toHaveBeenCalledExactlyOnceWith('https://example.com/files/Book%202.mdd', 120_000, onProgress, signal);
+        const resourceUrl = 'https://example.com/files/Book%202.mdd';
+        expect(download).toHaveBeenCalledExactlyOnceWith(resourceUrl, 120_000, onProgress, signal, {responseUrl: resourceUrl});
     });
 
     test('redirected optional listing retains matching media and excludes other directories', async () => {
@@ -412,4 +413,40 @@ test('leaving Settings cancels a pending URL download and releases its listener'
     await expect(task).rejects.toThrow('Leaving Settings');
     expect(DownloadRequest.instances[0].abort).toHaveBeenCalledOnce();
     expect(remove).toHaveBeenCalledOnce();
+});
+
+describe('dictionary download identity', () => {
+    test('only HTTP request identity decides duplicates and failed downloads retain their original spelling', () => {
+        const first = 'https://Example.com:443/%23Book.mdx?v=1#top';
+        const second = 'https://example.com/%23Book.mdx?v=2';
+        const urls = [first, 'https://example.com/%23Book.mdx?v=1#download', second, second + '#', 'manabitan-e2e-dict:a#1', 'manabitan-e2e-dict:a#2', 'invalid input'];
+        expect(createController()._normalizeImportUrls(urls.join('\n'))).toEqual([first, second, ...urls.slice(4)]);
+    });
+
+    /**
+     * @param {string} name
+     * @returns {Promise<File[]>}
+     */
+    function downloadVolume(name) {
+        vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+        const resource = {url: 'https://example.com/Book.1.mdd', fileName: 'Book.1.mdd'};
+        const task = createController()._downloadListingFiles([resource], 120_000, vi.fn(), new AbortController().signal);
+        const request = DownloadRequest.instances[0];
+        Reflect.set(request, 'responseURL', 'https://cdn.example.com/' + name + '?token=private');
+        request.onload?.();
+        return task;
+    }
+
+    test.each(['Other.1.mdd', 'Book.2.MDD', 'Book.mdd', 'Book.1%2Emdx', 'Book.zip'])('a companion redirected to %s cannot be relabelled as the first volume', async (name) => {
+        const task = downloadVolume(name);
+        await expect(task).rejects.toThrow(/Book\.1\.mdd.*redirect/iu);
+        await expect(task).rejects.not.toThrow(/private/u);
+        expect(DownloadRequest.instances[0].onload).toBeNull();
+    });
+
+    test.each(['BOOK%2E1.MDD', 'opaque/download.bin', 'download'])('a compatible companion redirect to %s keeps its listed name and bytes', async (name) => {
+        const [file] = await downloadVolume(name);
+        expect(file.name).toBe('Book.1.mdd');
+        expect(new Uint8Array(await file.arrayBuffer())).toEqual(Uint8Array.of(0, 128, 255));
+    });
 });
