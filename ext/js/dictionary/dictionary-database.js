@@ -6131,8 +6131,8 @@ null :
                     if (freelistPages >= 16) {
                         db.exec('VACUUM');
                     }
-                    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-                } catch (_) { /* Best-effort compaction after terminal maintenance. */ }
+                } catch (_) { /* A failed VACUUM must not suppress the WAL checkpoint. */ }
+                try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) { /* Best-effort WAL compaction. */ }
             }
             return version;
         } catch (error) {
