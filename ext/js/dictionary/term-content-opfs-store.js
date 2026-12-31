@@ -20,9 +20,10 @@ import {safePerformance} from '../core/safe-performance.js';
 import {SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
 import {toError} from '../core/to-error.js';
-import {createDictionaryImportSessionId} from './dictionary-import-journal.js';
+import {createDictionaryImportSessionId, inspectImportCheckpointFiles, restoreImportCheckpointFiles} from './dictionary-import-journal.js';
 
-const ARENA_DIRECTORY = 'manabitan-term-content-arenas-v1';
+export const ARENA_DIRECTORY = 'manabitan-term-content-arenas-v1';
+
 const ARENA_IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 const FILE_NAME = 'manabitan-term-content.bin';
@@ -1245,6 +1246,49 @@ export class TermContentOpfsStore {
     }
 
     /**
+     * @param {import('dictionary-import-journal').LegacyTermContentCheckpoint} checkpoint
+     * @returns {Map<string, number>}
+     * @throws {TypeError} If a checkpoint name or length is invalid.
+     */
+    _getCheckpointSegmentLengths(checkpoint) {
+        if (
+            typeof checkpoint !== 'object' ||
+            checkpoint === null ||
+            !Array.isArray(checkpoint.segments)
+        ) {
+            throw new TypeError('Invalid term-content import checkpoint');
+        }
+        /** @type {Map<string, number>} */
+        const checkpointByName = new Map();
+        for (let index = 0; index < checkpoint.segments.length; ++index) {
+            const segment = checkpoint.segments[index];
+            if (
+                typeof segment !== 'object' ||
+                segment === null ||
+                typeof segment.fileName !== 'string' ||
+                segment.fileName !== this._getSegmentFileName(index) ||
+                !Number.isSafeInteger(segment.fileLength) ||
+                segment.fileLength < 0 ||
+                checkpointByName.has(segment.fileName)
+            ) {
+                throw new TypeError('Failed to roll back term-content import storage: invalid checkpoint segment');
+            }
+            checkpointByName.set(segment.fileName, segment.fileLength);
+        }
+        return checkpointByName;
+    }
+
+    /**
+     * @param {import('dictionary-import-journal').LegacyTermContentCheckpoint} checkpoint
+     * @returns {Promise<void>}
+     */
+    async verifyImportCheckpoint(checkpoint) {
+        if (this._committedRoot !== null) { throw new Error('Legacy rollback is forbidden after immutable activation'); }
+        const lengths = this._getCheckpointSegmentLengths(checkpoint);
+        await inspectImportCheckpointFiles(await this._getStorageDirectory(), lengths, 'term-content');
+    }
+
+    /**
      * @param {import('dictionary-import-journal').TermContentCheckpoint} checkpoint
      * @returns {Promise<void>}
      */
@@ -1255,91 +1299,15 @@ export class TermContentOpfsStore {
         }
         if (this._committedRoot !== null) { throw new Error('Legacy rollback is forbidden after immutable activation'); }
         const rollback = async () => {
-            if (
-                typeof checkpoint !== 'object' ||
-                checkpoint === null ||
-                !Array.isArray(checkpoint.segments)
-            ) {
-                throw new TypeError('Invalid term-content import checkpoint');
-            }
-            /** @type {Map<string, number>} */
-            const checkpointByName = new Map();
-            for (let index = 0; index < checkpoint.segments.length; ++index) {
-                const segment = checkpoint.segments[index];
-                if (
-                    typeof segment !== 'object' ||
-                    segment === null ||
-                    typeof segment.fileName !== 'string' ||
-                    segment.fileName !== this._getSegmentFileName(index) ||
-                    !Number.isSafeInteger(segment.fileLength) ||
-                    segment.fileLength < 0 ||
-                    checkpointByName.has(segment.fileName)
-                ) {
-                    throw new TypeError('Failed to roll back term-content import storage: invalid checkpoint segment');
-                }
-                checkpointByName.set(segment.fileName, segment.fileLength);
-            }
+            const checkpointByName = this._getCheckpointSegmentLengths(checkpoint);
             // Validate the complete restoration target before abandoning writes.
             // A corrupt journal must not mutate a live import before rejection.
             await this._abandonImportWritesForRollback();
             if (!this._hasStorageDirectoryApi()) { return; }
             const root = await this._getStorageDirectory();
-            /** @type {Error[]} */
-            const errors = [];
-            /** @type {Array<{index: number, fileName: string, fileHandle: FileSystemFileHandle, fileLength: number, startOffset: number, readFile: File|null}>} */
-            let currentStates = [];
-            try {
-                // Interrupted-only files may contain a gap. They are never
-                // published as a readable address map and are removed below.
-                currentStates = await this._loadSegmentStates(root, true);
-            } catch (error) {
-                errors.push(error instanceof Error ? error : new Error(String(error)));
-            }
-            // Truncation can extend a short file with zeroes. Confirm that every
-            // committed prefix exists before changing or deleting any storage file.
-            for (const [fileName, fileLength] of checkpointByName) {
-                try {
-                    const handle = await root.getFileHandle(fileName);
-                    if ((await handle.getFile()).size < fileLength) {
-                        throw new Error(`Cannot restore missing term-content bytes for ${fileName}`);
-                    }
-                } catch (error) {
-                    errors.push(error instanceof Error ? error : new Error(String(error)));
-                }
-            }
-            if (errors.length > 0) {
-                throw new AggregateError(errors, 'Failed to roll back term-content import storage');
-            }
-            for (const state of currentStates) {
-                try {
-                    const fileLength = checkpointByName.get(state.fileName);
-                    if (typeof fileLength === 'undefined') {
-                        await root.removeEntry(state.fileName);
-                        continue;
-                    }
-                    const nextWritable = await state.fileHandle.createWritable({keepExistingData: true});
-                    try {
-                        await nextWritable.truncate(fileLength);
-                    } finally {
-                        await nextWritable.close();
-                    }
-                } catch (error) {
-                    errors.push(error instanceof Error ? error : new Error(String(error)));
-                }
-            }
-            for (const {fileName, fileLength} of checkpoint.segments) {
-                try {
-                    const handle = await root.getFileHandle(fileName);
-                    if ((await handle.getFile()).size !== fileLength) {
-                        throw new Error(`Cannot restore missing term-content bytes for ${fileName}`);
-                    }
-                } catch (error) {
-                    errors.push(error instanceof Error ? error : new Error(String(error)));
-                }
-            }
-            if (errors.length > 0) {
-                throw new AggregateError(errors, 'Failed to roll back term-content import storage');
-            }
+            // Interrupted-only files may contain gaps. Never publish that address map.
+            const states = await this._loadSegmentStates(root, true);
+            await restoreImportCheckpointFiles(root, checkpointByName, states.map(({fileName}) => fileName), 'term-content');
             this._segmentStates = await this._loadSegmentStates(root);
             if (this._segmentStates.length === 0) {
                 const fileHandle = await root.getFileHandle(FILE_NAME, {create: true});

@@ -73,7 +73,7 @@ import {
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
     RAW_TERM_CONTENT_TOKEN_DICT_NAME,
 } from './raw-term-content.js';
-import {TermContentIntegrityError, TermContentOpfsStore} from './term-content-opfs-store.js';
+import {ARENA_DIRECTORY, TermContentIntegrityError, TermContentOpfsStore} from './term-content-opfs-store.js';
 import {TermContentImmutableFileStore} from './term-content-immutable-file-store.js';
 import {skipLegacyEligibilitySelector} from './term-content-legacy-eligibility.js';
 import {assertTermContentOptimizationHeadroom} from './term-content-optimization-headroom.js';
@@ -15167,7 +15167,7 @@ null :
         }
         // An interrupted rollback can leave gaps among unpublished segments.
         // Reconcile its journal before preparing the corresponding store.
-        await this._recoverInterruptedImportSession();
+        await this._recoverInterruptedImportSession(committedContent);
         await (committedContent.storageEpoch > 0 ? this._termContentStore.activateCommittedRoot(committedContent) : this._termContentStore.prepare());
         await this._termRecordStore.prepare();
         this._termContentBlockStore.clearCache();
@@ -15189,8 +15189,10 @@ null :
         }
     }
 
-    /** */
-    async _recoverInterruptedImportSession() {
+    /**
+     * @param {{storageEpoch: number, logicalHighWater: number}|null} [committedContent] SQLite state before store activation on startup.
+     */
+    async _recoverInterruptedImportSession(committedContent = null) {
         const db = this._requireDb();
         let record = null;
         try {
@@ -15212,6 +15214,36 @@ null :
                 });
             }
             if (!published) {
+                // A persisted journal can pass JSON validation yet name an invalid
+                // shard or require bytes that no longer exist. Check both stores
+                // before either one truncates files or removes generation media.
+                this._importJournalRecoveryPending = true;
+                const checks = [];
+                const checkpoint = record.contentCheckpoint;
+                if (checkpoint.version === 2) {
+                    const state = this.getOnlineContentStorageState();
+                    if (state.epoch === 0 || state.epoch !== checkpoint.storageEpoch ||
+                    state.logicalHighWater !== checkpoint.logicalHighWater ||
+                    db.selectValue(
+                        'SELECT 1 FROM termContentStorageFiles WHERE instr(path, ?) = 1 LIMIT 1',
+                        [`${ARENA_DIRECTORY}/${checkpoint.arenaNamespace}/`],
+                    ) === 1) {
+                        throw new Error('Import checkpoint conflicts with committed content storage');
+                    }
+                } else {
+                    const length = checkpoint.segments.reduce((sum, segment) => sum + segment.fileLength, 0);
+                    if ((committedContent?.storageEpoch ?? 0) > 0 || this._onlineContentSnapshots !== null ||
+                    !Number.isSafeInteger(length) || length < (committedContent?.logicalHighWater ?? 0)) {
+                        throw new Error('Legacy import checkpoint would discard committed content');
+                    }
+                    if (checkpoint.segments.length > 0) {
+                        checks.push(this._termContentStore.verifyImportCheckpoint(checkpoint));
+                    }
+                }
+                if (record.recordCheckpoint.shards.length > 0) {
+                    checks.push(this._termRecordStore.verifyImportCheckpoint(record.recordCheckpoint));
+                }
+                if (checks.length > 0) { await joinPromises(checks); }
                 const rollbackResults = await Promise.allSettled([
                     this._termContentStore.rollbackImportSession(record.contentCheckpoint),
                     this._termRecordStore.rollbackImportSession(record.recordCheckpoint),
