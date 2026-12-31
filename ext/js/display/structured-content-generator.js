@@ -447,7 +447,7 @@ export class StructuredContentGenerator {
         if (hasStyle) {
             const {style, title, open} = /** @type {import('structured-content').StyledElement} */ (content);
             if (typeof style === 'object' && style !== null) {
-                this._setStructuredContentElementStyle(node, style);
+                this._setStructuredContentElementStyle(node, style, data?.mdictImportant);
             }
             if (typeof title === 'string') { node.title = title; }
             if (typeof open === 'boolean' && open) { node.setAttribute('open', ''); }
@@ -461,8 +461,9 @@ export class StructuredContentGenerator {
     /**
      * @param {HTMLElement} node
      * @param {import('structured-content').StructuredContentStyle} contentStyle
+     * @param {string} [mdictImportant]
      */
-    _setStructuredContentElementStyle(node, contentStyle) {
+    _setStructuredContentElementStyle(node, contentStyle, mdictImportant) {
         const {style} = node;
         const {
             fontFamily,
@@ -544,6 +545,14 @@ export class StructuredContentGenerator {
         if (typeof whiteSpace === 'string') { style.whiteSpace = whiteSpace; }
         if (typeof cursor === 'string') { style.cursor = cursor; }
         if (typeof listStyleType === 'string') { style.listStyleType = listStyleType; }
+        // Only promote properties already applied through the supported style
+        // fields above. CSSOM rejects !important inside a property value.
+        if (typeof mdictImportant === 'string') {
+            for (const property of mdictImportant.split(' ')) {
+                const value = style.getPropertyValue(property);
+                if (value) { style.setProperty(property, value, 'important'); }
+            }
+        }
     }
 
     /**
@@ -576,7 +585,7 @@ export class StructuredContentGenerator {
             language = lang;
         }
         if (typeof style === 'object' && style !== null) {
-            this._setStructuredContentElementStyle(node, style);
+            this._setStructuredContentElementStyle(node, style, data?.mdictImportant);
         }
         if (typeof title === 'string') {
             node.title = title;
