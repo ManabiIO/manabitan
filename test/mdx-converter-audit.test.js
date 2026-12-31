@@ -467,3 +467,25 @@ test('embedded image data ignores surrounding URL whitespace and fragments but k
     expect(files.get('mdict-media/embedded/image/000002.png')).toEqual(Uint8Array.of(35, 0, 255));
     expect(files.get('mdict-media/embedded/asset/000003.bin')).toEqual(new TextEncoder().encode('value'));
 });
+
+test('MDict image sizes respect inline precedence, units and automatic aspect ratios', async () => {
+    const value = [
+        '<img src="icon.png" width="36" height="20" style="WIDTH: 1.5EM !important; width: 9em; vertical-align:MiDdLe">',
+        '<img src="icon.png" width="48" height="40" style="width: auto; height: 12.5px;vertical-align:-1px">',
+        '<img src="icon.png" width="15" height="20" style="width: 50%; height: -2px">',
+        '<img src="icon.png" style="/* width: 92px; */width:.75em; height:1em; height:invalid">',
+        '<img src="icon.png" width="256" style="height: 2em">',
+    ].join('');
+    const mdx = makeMdictFixture([{key: 'illustrated', value}]);
+    const mdd = makeMdictFixture([{key: 'icon.png', value: makeFixturePng([1, 2, 3, 255])}], {mdd: true});
+    const {files} = await createMdxImportData('icons.mdx', {}, mdx.bytes, [{name: 'icons.mdd', bytes: mdd.bytes}]);
+    const image = {tag: 'img', path: 'mdict-media/icon.png', data: {tag: 'img'}};
+    const root = readRows(files)[0][5][0];
+    expect(root).toHaveProperty('content.content', [
+        {...image, width: 1.5, sizeUnits: 'em', verticalAlign: 'middle'},
+        {...image, height: 12.5, sizeUnits: 'px'},
+        {...image, width: 15, height: 20},
+        {...image, width: 0.75, height: 1, sizeUnits: 'em'},
+        {...image, height: 2, sizeUnits: 'em'},
+    ]);
+});
