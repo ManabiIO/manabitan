@@ -26,7 +26,7 @@ vi.mock('../ext/js/dictionary/zstd-term-content.js', async (original) => ({
  * @typedef {object} RecoveryTestOpfs
  * @property {FileSystemDirectoryHandle} root
  * @property {() => Promise<void>} dispose
- * @property {{beforeRemove: ((name: string) => void)|null, beforeWrite: ((name: string) => void|Promise<void>)|null, beforeTruncate: ((name: string) => void)|null}} hooks
+ * @property {{beforeCreateWritable: ((name: string) => void)|null, beforeAbort: ((name: string) => void)|null, beforeClose: ((name: string) => void)|null, beforeRemove: ((name: string) => void)|null, beforeWrite: ((name: string) => void|Promise<void>)|null, beforeTruncate: ((name: string) => void)|null}} hooks
  */
 /** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static} */
 let sqlite3
@@ -186,6 +186,116 @@ test.each([
     expect(await reopened.findTermsBulk(['Fresh'], new Set(['Survivor']), 'exact')).toMatchObject([{dictionary: 'Survivor', definitions: ['Fresh definition']}])
     expect(await reopened.findTermsBulk(['Keeper'], new Set(['Keeper']), 'exact')).toMatchObject([{dictionary: 'Keeper', definitions: ['Keeper definition']}])
 })
+
+test.each(['abort', 'reopen'])('recovers unchanged dictionaries without writable space on %s', async (mode) => {
+    const {database, opfs, bytes} = await fixture()
+    const sessionId = await database.startBulkImport()
+    if (mode === 'reopen') {
+        // Leave a real unpublished journal while both stores are already at their checkpoints.
+        opfs.hooks.beforeRemove = (name) => {
+            if (name.endsWith('import-journal.json')) { throw new DOMException('Locked', 'NoModificationAllowedError') }
+        }
+        await expect(database.abortBulkImport(sessionId)).rejects.toThrow()
+        opfs.hooks.beforeRemove = null
+    }
+    const recovered = mode === 'reopen' ? new DictionaryDatabase() : database
+    const open = vi.fn(() => { throw new DOMException('Disk full', 'QuotaExceededError') })
+    opfs.hooks.beforeCreateWritable = open
+    await (mode === 'reopen' ? recovered.prepare() : recovered.abortBulkImport(sessionId))
+    expect(open).not.toHaveBeenCalled()
+    expect(await recovered._importJournal.read()).toBeNull()
+    expect(await recovered.findTermsBulk(['Survivor'], new Set(['Survivor']), 'exact')).toMatchObject([{definitions: ['Survivor definition']}])
+    const [media] = await recovered.getMedia([{dictionary: 'Survivor', path: 'image.png'}])
+    expect(new Uint8Array(media.content)).toEqual(bytes)
+    opfs.hooks.beforeCreateWritable = null
+    await recovered.abortBulkImport(await recovered.startBulkImport())
+})
+
+test('an obsolete legacy journal cannot truncate content below the published SQLite length', async () => {
+    const {database, opfs, persistedContent} = await fixture()
+    const recordCheckpoint = await database._termRecordStore.createImportCheckpoint()
+    await database.finishBulkImport(null, null, await database.startBulkImport())
+    expect(database.getOnlineContentStorageState().logicalHighWater).toBe(persistedContent.length)
+    const record = {version: /** @type {const} */ (1), sessionId: 'obsolete', createdAt: 1, contentCheckpoint: {segments: []}, recordCheckpoint}
+    await database._importJournal.write(record)
+    await database.close()
+    const recovered = new DictionaryDatabase()
+    await expect(recovered.prepare()).rejects.toThrow(/checkpoint/i)
+    const handle = await opfs.root.getFileHandle('manabitan-term-content.bin')
+    expect(new Uint8Array(await (await handle.getFile()).arrayBuffer())).toEqual(persistedContent)
+    expect(await recovered._importJournal.read()).toEqual(record)
+})
+
+test.each(['content', 'records'].flatMap((store) => ['name', 'length'].map((invalid) => ({store, invalid}))))(
+    'checks the $store checkpoint $invalid before changing either store on restart',
+    async ({store, invalid}) => {
+        const {database, opfs, persistedContent} = await fixture()
+        const contentCheckpoint = await database._termContentStore.createImportCheckpoint()
+        const recordCheckpoint = await database._termRecordStore.createImportCheckpoint()
+        const segment = contentCheckpoint.segments[0]
+        const shard = recordCheckpoint.shards[0]
+        const directory = await opfs.root.getDirectoryHandle('manabitan-term-records')
+        const shardHandle = await directory.getFileHandle(shard.fileName)
+        const persistedShard = new Uint8Array(await (await shardHandle.getFile()).arrayBuffer())
+        const bad = store === 'content' ? segment : shard
+        const peer = store === 'content' ? shard : segment
+        peer.fileLength = 0
+        if (invalid === 'name') {
+            bad.fileName = 'foreign.bin'
+        } else {
+            ++bad.fileLength
+        }
+        // A legacy JSON journal can be well formed but inconsistent with storage.
+        const record = {version: 1, sessionId: 'invalid-checkpoint', createdAt: 1, contentCheckpoint, recordCheckpoint}
+        await database.close()
+        const journal = await opfs.root.getFileHandle('manabitan-dictionary-import-journal.json', {create: true})
+        const writable = await journal.createWritable()
+        await writable.write(JSON.stringify(record))
+        await writable.close()
+        const recovered = new DictionaryDatabase()
+        const remove = vi.spyOn(recovered._generationMediaStore, 'remove')
+        await expect(recovered.prepare()).rejects.toThrow()
+        const contentHandle = await opfs.root.getFileHandle('manabitan-term-content.bin')
+        expect(new Uint8Array(await (await contentHandle.getFile()).arrayBuffer())).toEqual(persistedContent)
+        expect(new Uint8Array(await (await shardHandle.getFile()).arrayBuffer())).toEqual(persistedShard)
+        expect(remove).not.toHaveBeenCalled()
+        expect(await (await journal.getFile()).text()).toBe(JSON.stringify(record))
+        expect(recovered.isPrepared()).toBe(false)
+    },
+)
+
+test.each(['content', 'records'].flatMap((store) => ['truncate', 'close'].map((phase) => ({store, phase}))))(
+    'aborts a failed $store rollback stream on $phase and retries on restart',
+    async ({store, phase}) => {
+        const {database, opfs} = await fixture()
+        const sessionId = await database.startBulkImport()
+        await database._termContentStore.endImportSession()
+        const directory = store === 'content' ? opfs.root : await opfs.root.getDirectoryHandle('manabitan-term-records')
+        const name = store === 'content' ? 'manabitan-term-content.bin' : database._termRecordStore._getShardFileName('Survivor', 'raw')
+        const handle = await directory.getFileHandle(name)
+        const original = new Uint8Array(await (await handle.getFile()).arrayBuffer())
+        const writer = await handle.createWritable({keepExistingData: true})
+        await writer.seek(original.length)
+        await writer.write(Uint8Array.of(9))
+        await writer.close()
+        const fail = (/** @type {string} */ file) => {
+            if (file === name) { throw new DOMException('Disk full', 'QuotaExceededError') }
+        }
+        const abort = vi.fn()
+        opfs.hooks.beforeAbort = abort
+        opfs.hooks[phase === 'truncate' ? 'beforeTruncate' : 'beforeClose'] = fail
+        await expect(database.abortBulkImport(sessionId)).rejects.toThrow()
+        expect(abort).toHaveBeenCalledWith(name)
+        expect(await database._importJournal.read()).toHaveProperty('sessionId', sessionId)
+        opfs.hooks.beforeTruncate = null
+        opfs.hooks.beforeClose = null
+        const recovered = new DictionaryDatabase()
+        await recovered.prepare()
+        expect(new Uint8Array(await (await handle.getFile()).arrayBuffer())).toEqual(original)
+        expect(await recovered._importJournal.read()).toBeNull()
+        expect(await recovered.findTermsBulk(['Survivor'], new Set(['Survivor']), 'exact')).toMatchObject([{definitions: ['Survivor definition']}])
+    },
+)
 
 test.each([false, true])('an interrupted import rollback can recover through real prepare; new worker=%s', async (newWorker) => {
     const {database, opfs, bytes} = await fixture()

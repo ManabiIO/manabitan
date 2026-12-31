@@ -58,6 +58,85 @@ const MAX_CHECKPOINT_FILES = 100000;
 // twelve ASCII characters, before the shard and lookup index suffixes.
 export const MAX_CHECKPOINT_SHARD_NAME_LENGTH = 4096;
 
+/**
+ * Truncation can extend a short file with zeroes. Check every committed prefix
+ * before touching any files and keep only handles that need a shorter extent.
+ * @param {FileSystemDirectoryHandle} directory
+ * @param {Map<string, number>} lengths
+ * @param {'term-content'|'term-record'} store
+ * @returns {Promise<Map<FileSystemFileHandle, number>>}
+ */
+export async function inspectImportCheckpointFiles(directory, lengths, store) {
+    /** @type {Map<FileSystemFileHandle, number>} */
+    const grown = new Map();
+    for (const [name, length] of lengths) {
+        const handle = await directory.getFileHandle(name);
+        const size = (await handle.getFile()).size;
+        if (!Number.isSafeInteger(size) || size < length) {
+            throw new Error(`Cannot restore missing ${store} bytes for ${name}`);
+        }
+        if (size > length) { grown.set(handle, length); }
+    }
+    return grown;
+}
+
+/**
+ * Restore append-only files after the owning store has drained its writers.
+ * Rewriting unchanged files can exhaust quota and invalidate live snapshots.
+ * @param {FileSystemDirectoryHandle} directory
+ * @param {Map<string, number>} lengths
+ * @param {string[]} currentNames
+ * @param {'term-content'|'term-record'} store
+ * @returns {Promise<void>}
+ */
+export async function restoreImportCheckpointFiles(directory, lengths, currentNames, store) {
+    const message = `Failed to roll back ${store} import storage`;
+    let grown;
+    try {
+        grown = await inspectImportCheckpointFiles(directory, lengths, store);
+    } catch (error) {
+        throw new AggregateError([error], message);
+    }
+    /** @type {unknown[]} */
+    const errors = [];
+    // Free space from unpublished files before opening any swap files.
+    for (const name of currentNames) {
+        if (lengths.has(name)) { continue; }
+        try {
+            await directory.removeEntry(name);
+        } catch (error) {
+            errors.push(error);
+        }
+    }
+    for (const [handle, length] of grown) {
+        let writable;
+        try {
+            writable = await handle.createWritable({keepExistingData: length > 0});
+            await writable.truncate(length);
+            await writable.close();
+        } catch (error) {
+            errors.push(error);
+            try {
+                await writable?.abort(error);
+            } catch (abortError) {
+                errors.push(abortError);
+            }
+        }
+    }
+    // Reopen even unchanged files to confirm the final durable lengths.
+    for (const [name, length] of lengths) {
+        try {
+            const handle = await directory.getFileHandle(name);
+            if ((await handle.getFile()).size !== length) {
+                throw new Error(`Cannot restore missing ${store} bytes for ${name}`);
+            }
+        } catch (error) {
+            errors.push(error);
+        }
+    }
+    if (errors.length > 0) { throw new AggregateError(errors, message); }
+}
+
 export class DictionaryImportJournal {
     /** Creates one serialized journal operation queue. */
     constructor() {

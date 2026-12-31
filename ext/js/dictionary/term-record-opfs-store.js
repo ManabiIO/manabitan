@@ -17,7 +17,7 @@
 //# allFunctionsCalledOnLoad
 
 import {compressPackedRecordFields, restorePackedRecordFieldDeltas} from './term-record-packed-fields.js';
-import {MAX_CHECKPOINT_SHARD_NAME_LENGTH} from './dictionary-import-journal.js';
+import {inspectImportCheckpointFiles, MAX_CHECKPOINT_SHARD_NAME_LENGTH, restoreImportCheckpointFiles} from './dictionary-import-journal.js';
 import {openSyncImportIndexWriter, SyncImportIndexWriter} from './term-record-import-index-writer.js';
 import {createImportIndexWorkerClient, WorkerImportIndexWriter} from './term-record-import-index-worker-client.js';
 import {buildTermLookupFilter, buildTermLookupFilterFromBase, MIN_EXACT_LOOKUP_SOURCE_BYTES, MIN_RETAINED_EXACT_LOOKUP_SOURCE_BYTES, termLookupFilterMayContain, termLookupLeadByteMaskMayContain} from './term-lookup-route.js';
@@ -2721,9 +2721,10 @@ export class TermRecordOpfsStore {
 
     /**
      * @param {import('dictionary-import-journal').TermRecordCheckpoint} checkpoint
-     * @returns {Promise<void>}
+     * @returns {Map<string, number>}
+     * @throws {TypeError} If a checkpoint name or length is invalid.
      */
-    async _rollbackImportSession(checkpoint) {
+    _getCheckpointShardLengths(checkpoint) {
         if (
             typeof checkpoint !== 'object' ||
             checkpoint === null ||
@@ -2747,6 +2748,26 @@ export class TermRecordOpfsStore {
             }
             checkpointByName.set(shard.fileName, shard.fileLength);
         }
+        return checkpointByName;
+    }
+
+    /**
+     * @param {import('dictionary-import-journal').TermRecordCheckpoint} checkpoint
+     * @returns {Promise<void>}
+     */
+    async verifyImportCheckpoint(checkpoint) {
+        const lengths = this._getCheckpointShardLengths(checkpoint);
+        const root = await navigator.storage.getDirectory();
+        const directory = await root.getDirectoryHandle(SHARD_DIRECTORY_NAME);
+        await inspectImportCheckpointFiles(directory, lengths, 'term-record');
+    }
+
+    /**
+     * @param {import('dictionary-import-journal').TermRecordCheckpoint} checkpoint
+     * @returns {Promise<void>}
+     */
+    async _rollbackImportSession(checkpoint) {
+        const checkpointByName = this._getCheckpointShardLengths(checkpoint);
         // Validate the complete restoration target before abandoning writes. A
         // corrupt journal must not mutate the active store before it is rejected.
         await this._abandonImportWritesForRollback();
@@ -2754,67 +2775,9 @@ export class TermRecordOpfsStore {
         // must not have to pass ordinary lookup loading first.
         await this._ensureRecordsDirectoryHandle();
         if (this._recordsDirectoryHandle === null) { return; }
-        /** @type {Error[]} */
-        const errors = [];
-        // Truncation can extend a short file with zeroes. Confirm every
-        // committed checkpoint prefix exists before deleting or truncating any
-        // term-record storage file.
-        for (const [fileName, fileLength] of checkpointByName) {
-            try {
-                const fileHandle = await this._recordsDirectoryHandle.getFileHandle(fileName);
-                if ((await fileHandle.getFile()).size < fileLength) {
-                    throw new Error(`Cannot restore missing term-record bytes for ${fileName}`);
-                }
-            } catch (error) {
-                errors.push(error instanceof Error ? error : new Error(String(error)));
-            }
-        }
-        if (errors.length > 0) {
-            throw new AggregateError(errors, 'Failed to roll back term-record import storage');
-        }
-        /** @type {string[]} */
-        let currentFileNames = [];
-        try {
-            currentFileNames = await this._listTermRecordStorageFileNames();
-        } catch (error) {
-            errors.push(error instanceof Error ? error : new Error(String(error)));
-        }
-        for (const fileName of currentFileNames) {
-            try {
-                const fileLength = checkpointByName.get(fileName);
-                if (typeof fileLength === 'undefined') {
-                    await this._recordsDirectoryHandle.removeEntry(fileName);
-                    continue;
-                }
-                const fileHandle = await this._recordsDirectoryHandle.getFileHandle(fileName);
-                const writable = await fileHandle.createWritable({keepExistingData: true});
-                try {
-                    await writable.truncate(fileLength);
-                } finally {
-                    await writable.close();
-                }
-            } catch (error) {
-                errors.push(error instanceof Error ? error : new Error(String(error)));
-            }
-        }
-        for (const {fileName, fileLength} of checkpoint.shards) {
-            try {
-                const fileHandle = await this._recordsDirectoryHandle.getFileHandle(fileName);
-                if ((await fileHandle.getFile()).size !== fileLength) {
-                    throw new Error(`Cannot restore missing term-record bytes for ${fileName}`);
-                }
-            } catch (error) {
-                errors.push(error instanceof Error ? error : new Error(String(error)));
-            }
-        }
-        try {
-            await this._prepare();
-        } catch (error) {
-            errors.push(error instanceof Error ? error : new Error(String(error)));
-        }
-        if (errors.length > 0) {
-            throw new AggregateError(errors, 'Failed to roll back term-record import storage');
-        }
+        const names = await this._listTermRecordStorageFileNames();
+        await restoreImportCheckpointFiles(this._recordsDirectoryHandle, checkpointByName, names, 'term-record');
+        await this._prepare();
     }
 
     /**
