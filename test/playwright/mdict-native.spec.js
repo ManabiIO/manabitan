@@ -1357,3 +1357,37 @@ test('MDX inline styles preserve functional roots, cascade and pseudo-elements w
     await expect.poll(() => scoped.evaluate((node) => getComputedStyle(node, '::after').content)).toBe('"legacy"');
     await expect.poll(() => outside.evaluate((node) => getComputedStyle(node, '::before').content)).toBe('none');
 });
+
+test('MDX important inline illustrations and link colors survive competing stylesheet rules', async ({page, extensionId}) => {
+    const title = 'MDict inline priority';
+    const base = 'chrome-extension://' + extensionId;
+    const value = [
+        '<span class="art" style="background-image:url(icon.png) !important; background-image:none">illustration</span>',
+        '<a class="cross" href="entry://犬" style="color:#123456 !IMPORTANT; color:blue">see dog</a>',
+    ].join('');
+    const mdx = makeMdictFixture([{key: '猫', value}, {key: '犬', value: 'dog definition'}], {title});
+    const png = makeFixturePng([44, 78, 112, 255]);
+    const mdd = makeMdictFixture([
+        {key: 'icon.png', value: png},
+        {key: 'theme.css', value: '.art{background-image:none!important} .cross{color:red!important}'},
+    ], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'Priority.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'Priority.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.goto(base + '/search.html?query=猫');
+    const entries = page.locator('#dictionary-entries');
+    const illustration = entries.getByText('illustration', {exact: true});
+    const link = entries.locator('a.gloss-link');
+    await expect(illustration).toHaveCSS('background-image', /^url\("blob:/u);
+    const bytes = await illustration.evaluate(async (node) => {
+        const url = getComputedStyle(node).backgroundImage.slice(5, -2);
+        return [...new Uint8Array(await (await fetch(url)).arrayBuffer())];
+    });
+    expect(bytes).toEqual([...png]);
+    await expect(link).toHaveCSS('color', 'rgb(18, 52, 86)');
+    await link.click();
+    await expect(entries).toContainText('dog definition');
+    await page.goBack();
+    await expect(illustration).toHaveCSS('background-image', /^url\("blob:/u);
+});

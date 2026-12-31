@@ -1716,7 +1716,8 @@ function stripCssCommentsOutsideStrings(value) {
 
 /**
  * @param {string} styleText
- * @yields {[string, string]} Property and value in declaration order.
+ * @yields {[string, string, boolean]} Property, value and priority in declaration order.
+ * @returns {Generator<[property: string, value: string, important: boolean], void, unknown>}
  */
 function *inlineDeclarations(styleText) {
     for (const rawDeclaration of splitInlineCssDeclarations(styleText)) {
@@ -1724,8 +1725,10 @@ function *inlineDeclarations(styleText) {
         const separator = declaration.indexOf(':');
         if (separator < 0) { continue; }
         const property = trimCssWhitespace(declaration.slice(0, separator)).toLowerCase();
-        const value = trimCssWhitespace(declaration.slice(separator + 1));
-        if (property && value) { yield [property, value]; }
+        const rawValue = trimCssWhitespace(declaration.slice(separator + 1));
+        const priority = /(?<!\\)![\t\n\f\r ]*important$/iu.exec(rawValue);
+        const value = priority ? trimCssWhitespace(rawValue.slice(0, priority.index)) : rawValue;
+        if (property && value) { yield [property, value, priority !== null]; }
     }
 }
 
@@ -1733,26 +1736,35 @@ function *inlineDeclarations(styleText) {
  * @param {string|null|undefined} styleText
  * @param {string} assetPrefix
  * @param {Set<string>} assetReferences
- * @returns {Record<string, string|string[]>|null}
+ * @param {Record<string, string>} data
+ * @returns {StructuredStyle|null}
  */
-function convertInlineStyle(styleText, assetPrefix, assetReferences) {
+function convertInlineStyle(styleText, assetPrefix, assetReferences, data) {
     if (typeof styleText !== 'string' || trimCssWhitespace(styleText).length === 0) { return null; }
-    /** @type {Record<string, string|string[]>} */
+    /** @type {StructuredStyle} */
     const style = {};
-    for (const [propertyName, rawValue] of inlineDeclarations(styleText)) {
-        let value = rawValue;
-        if (propertyName === 'text-decoration' || propertyName === 'text-decoration-line') {
-            const parts = value.split(/[\t\n\f\r ]+/u).filter((part) => ['underline', 'overline', 'line-through', 'none'].includes(part));
+    // Priorities belong to the declaration, not the structured style value.
+    // Keep the CSS name for the renderer, but compare aliases by output field.
+    const important = new Map();
+    for (const [property, value, priority] of inlineDeclarations(styleText)) {
+        const decoration = property === 'text-decoration' || property === 'text-decoration-line';
+        const field = decoration ? 'textDecorationLine' : INLINE_STYLE_PROPERTY_MAP.get(property);
+        if (!field || (!priority && important.has(field))) { continue; }
+        if (decoration) {
+            const parts = value.toLowerCase().split(/[\t\n\f\r ]+/u).filter((part) => ['underline', 'overline', 'line-through', 'none'].includes(part));
             if (parts.length === 0) { continue; }
-            style.textDecorationLine = parts.length === 1 ? parts[0] : parts;
-            continue;
+            style[field] = parts.length === 1 ? parts[0] : parts;
+        } else {
+            style[field] = value;
         }
-        const mappedName = INLINE_STYLE_PROPERTY_MAP.get(propertyName);
-        if (typeof mappedName !== 'string') { continue; }
-        if (value.includes('(')) {
-            value = rewriteCssAssetUrls(value, assetPrefix, null, assetReferences);
+        if (priority) { important.set(field, decoration ? 'text-decoration-line' : property); }
+    }
+    if (important.size > 0) { data.mdictImportant = [...important.values()].join(' '); }
+    // Superseded declarations must not import unused files or report false misses.
+    for (const [field, value] of Object.entries(style)) {
+        if (typeof value === 'string' && value.includes('(')) {
+            style[field] = rewriteCssAssetUrls(value, assetPrefix, null, assetReferences);
         }
-        style[mappedName] = value;
     }
     return Object.keys(style).length > 0 ? style : null;
 }
@@ -1816,11 +1828,10 @@ function applyImageStyle(image, styleText) {
     const important = new Set();
     /** @type {{width?: string, height?: string}} */
     const units = {};
-    for (const [property, rawValue] of inlineDeclarations(styleText)) {
+    for (const [property, rawValue, priority] of inlineDeclarations(styleText)) {
         if (property !== 'width' && property !== 'height' && property !== 'vertical-align') { continue; }
-        const priority = /![\t\n\f\r ]*important$/iu.exec(rawValue);
         if (!priority && important.has(property)) { continue; }
-        const value = trimCssWhitespace(rawValue.slice(0, priority?.index)).toLowerCase();
+        const value = rawValue.toLowerCase();
         if (property === 'vertical-align') {
             if (!['baseline', 'sub', 'super', 'text-top', 'text-bottom', 'middle', 'top', 'bottom'].includes(value)) { continue; }
             image.verticalAlign = value;
@@ -2006,8 +2017,9 @@ function appendStructuredContent(parent, content, details) {
             continue;
         }
 
+        const data = buildStructuredData(attrs, tagName);
         /** @type {Record<string, unknown>} */
-        const element = {tag: mappedTag, data: buildStructuredData(attrs, tagName)};
+        const element = {tag: mappedTag, data};
 
         /** @type {StructuredStyle} */
         const style = {};
@@ -2015,7 +2027,7 @@ function appendStructuredContent(parent, content, details) {
         if (typeof defaultStyle !== 'undefined') {
             Object.assign(style, defaultStyle);
         }
-        const inlineStyle = convertInlineStyle(attrs.style, details.assetPrefix, details.assetReferences);
+        const inlineStyle = convertInlineStyle(attrs.style, details.assetPrefix, details.assetReferences, data);
         if (inlineStyle !== null) {
             Object.assign(style, inlineStyle);
         }

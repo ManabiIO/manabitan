@@ -489,3 +489,22 @@ test('MDict image sizes respect inline precedence, units and automatic aspect ra
         {...image, height: 2, sizeUnits: 'em'},
     ]);
 });
+
+test('MDict inline CSS resolves priority before collecting media or writing structured styles', async () => {
+    const png = makeFixturePng([44, 78, 112, 255]);
+    const value = [
+        '<span style="background:url(old.png); background-image:url(icon.png) !/**/Important; background:none;',
+        'color:red!important; color:blue; color:green !IMPORTANT; font-weight:bold!important;',
+        'text-decoration:underline!important; text-decoration-line:none">definition</span>',
+        '<a href="entry://犬" style="font-family:&quot;literal !important&quot;; color:teal; color: !important">link</a>',
+    ].join('');
+    const mdx = makeMdictFixture([{key: '猫', value}]);
+    const mdd = makeMdictFixture([{key: 'icon.png', value: png}], {mdd: true});
+    const {files, phaseTimings} = await createMdxImportData('priority.mdx', {}, mdx.bytes, [{name: 'priority.mdd', bytes: mdd.bytes}]);
+    expect(readRows(files)[0][5][0]).toMatchObject({content: {content: [
+        {tag: 'span', style: {background: 'url("mdict-media/icon.png")', color: 'green', fontWeight: 'bold', textDecorationLine: 'underline'}},
+        {tag: 'a', style: {fontFamily: '"literal !important"', color: 'teal'}},
+    ]}});
+    expect(files.get('mdict-media/icon.png')).toEqual(png);
+    expect(phaseTimings.find(({phase}) => phase === 'prepare-mdx:materialize-assets')?.details?.missingReferencedAssetCount).toBe(0);
+});
