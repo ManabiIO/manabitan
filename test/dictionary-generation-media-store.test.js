@@ -16,7 +16,7 @@ const retired = 'b255d1d4-2074-463c-a0d7-2a1edd656224';
 
 /**
  * Minimal persistent OPFS stand-in. Each read takes a File snapshot.
- * @param {{onOpen?: () => Promise<void>, onWrite?: (position: number, data: Blob) => Promise<void>, onClose?: () => void, onAbort?: () => void, onRemove?: () => void}} [hooks]
+ * @param {{onOpen?: () => Promise<void>, onWrite?: (position: number, data: Blob) => Promise<void>, onClose?: () => void, onAbort?: () => void, onRemove?: () => void, beforeRemove?: () => Promise<void>, onSnapshot?: () => void}} [hooks]
  * @returns {Map<string, File>}
  */
 function stubOpfs(hooks = {}) {
@@ -38,6 +38,7 @@ function stubOpfs(hooks = {}) {
                 async getFile() {
                     const file = files.get(name);
                     if (typeof file === 'undefined') { throw new DOMException('File not found', 'NotFoundError'); }
+                    hooks.onSnapshot?.();
                     return file;
                 },
                 async createWritable() {
@@ -67,6 +68,7 @@ function stubOpfs(hooks = {}) {
         },
         /** @param {string} name */
         async removeEntry(name) {
+            await hooks.beforeRemove?.();
             hooks.onRemove?.();
             if (!files.delete(name)) { throw new DOMException('File not found', 'NotFoundError'); }
         },
@@ -88,6 +90,7 @@ function stubOpfs(hooks = {}) {
             return directory;
         },
         async removeEntry() {
+            await hooks.beforeRemove?.();
             files.clear();
             directoryExists = false;
         },
@@ -339,6 +342,59 @@ describe('Dictionary generation media storage', () => {
         files.set(generation + '.bin', original);
         await expect(store.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({method: 0});
         await expect(store.inspect(generation, {...plan.descriptor, suffix: '.png'})).rejects.toThrow('file identity mismatch');
+    });
+
+    test.each(['remove', 'reset'])('evicts snapshots opened during %s', async (action) => {
+        const {blob, plan} = createPack();
+        const store = new DictionaryGenerationMediaStore();
+        stubOpfs({beforeRemove: async () => await store.inspect(generation, plan.descriptor)});
+        await store.write(generation, blob, plan);
+        await (action === 'remove' ? store.remove(generation) : store.reset());
+        await expect(store.inspect(generation, plan.descriptor)).rejects.toThrow(/not found|Missing generation media directory/);
+        await store.write(generation, blob, plan);
+        await expect(store.inspect(generation, plan.descriptor)).resolves.toBeUndefined();
+    });
+
+    test('clearing a pending range snapshot prevents validation from caching it again', async () => {
+        const {blob, plan} = createPack();
+        const store = new DictionaryGenerationMediaStore();
+        const files = stubOpfs({onSnapshot: () => store.clearReadSnapshots()});
+        const staged = store.stageRanges(generation, plan.descriptor);
+        await staged.appendRange(0, blob);
+        staged.select(plan);
+        await staged.promise;
+        files.clear();
+        await expect(store.inspect(generation, plan.descriptor)).rejects.toThrow('File not found');
+    });
+
+    test('reopens storage after the first OPFS root request fails', async () => {
+        stubOpfs();
+        const {blob, plan} = createPack();
+        await new DictionaryGenerationMediaStore().write(generation, blob, plan);
+        const store = new DictionaryGenerationMediaStore();
+        const failure = new DOMException('Temporarily unavailable', 'NotReadableError');
+        const open = vi.spyOn(navigator.storage, 'getDirectory').mockRejectedValueOnce(failure);
+        await expect(store.inspect(generation, plan.descriptor)).rejects.toBe(failure);
+        await expect(store.read(generation, plan.descriptor, 'img/card1.webp')).resolves.toMatchObject({method: 0});
+        expect(open).toHaveBeenCalledTimes(2);
+    });
+
+    test('range staging retains the original namespace if the caller reuses its geometry', async () => {
+        stubOpfs();
+        const {blob, plan} = createPack();
+        const store = new DictionaryGenerationMediaStore();
+        const geometry = {...plan.descriptor};
+        const staged = store.stageRanges(generation, geometry);
+        geometry.prefix = 'another/';
+        try {
+            await staged.appendRange(0, blob);
+            expect(() => staged.select({...plan, descriptor: {...geometry}})).toThrow('does not match staged geometry');
+            staged.select(plan);
+            await staged.promise;
+        } finally {
+            staged.cancel();
+            await Promise.allSettled([staged.promise]);
+        }
     });
 
     test('reports a missing pack at startup without hiding other dictionary data', async () => {

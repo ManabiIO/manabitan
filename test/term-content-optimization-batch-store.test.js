@@ -4,7 +4,7 @@
  */
 
 import {expect, test, vi} from 'vitest';
-import {arrayBufferDigest} from '../ext/js/core/utilities.js';
+import {arrayBufferDigest, deferPromise} from '../ext/js/core/utilities.js';
 import {TermContentOptimizationBatchStore} from '../ext/js/dictionary/term-content-optimization-batch-store.js';
 import {wrapCompressedTermContentBlock} from '../ext/js/dictionary/term-content-block-envelope.js';
 import {createTermContentOptimizationCheckpoint, TermContentOptimizationIntegrityError, TermContentOptimizationUnsupportedFrameError} from '../ext/js/dictionary/term-content-optimization-controller.js';
@@ -18,7 +18,9 @@ import {createTermContentOptimizationCheckpoint, TermContentOptimizationIntegrit
 /** @typedef {import('../ext/js/dictionary/term-content-layout.js').PhysicalFile} PhysicalFile */
 /** @typedef {import('../ext/js/dictionary/term-content-layout.js').Frame} Frame */
 
-async function fixture() {
+/** @typedef {() => import('../ext/js/dictionary/term-content-optimization-replacement.js').CodecOwner} CodecFactory */
+
+async function fixture(/** @type {CodecFactory|undefined} */ createBatchCodec = void 0) {
     const dictionary = new Uint8Array(32).fill(7);
     const sha256 = await arrayBufferDigest('SHA-256', dictionary.buffer);
     const codecId = 'manabitan-zstd-' + sha256;
@@ -170,7 +172,7 @@ async function fixture() {
     });
     const batchStore = new TermContentOptimizationBatchStore({
         store: {observe, write, readSlice, remove},
-        replacement: {recompress, verify},
+        replacement: {recompress, verify, createBatchCodec},
         frames: (_job, after, limit) => discovered.filter(({identity}) => identity.logicalOffset > (after ?? -1)).slice(0, limit),
         acquire,
         lookup: (_job, fileId) => {
@@ -191,7 +193,7 @@ async function fixture() {
         for (const fileId of plan.fileIds) { receipts.set(fileId, {fileId, ownerJobId: job.jobId, state: 'intent', byteLength: 0, sha256: null}); }
         return {...plan, stage: 'write', verifyCursor: null};
     };
-    return {job, dictionary, codecId, discovered, stored, write, readSlice, remove, observeSeal, recompress, verify, reserve, batchStore, signal: new AbortController().signal};
+    return {job, dictionary, codecId, discovered, stored, close, write, readSlice, remove, observeSeal, recompress, verify, reserve, batchStore, signal: new AbortController().signal};
 }
 
 test('stages a complete crossing frame and resumes sealed independent verification without writing again', async () => {
@@ -249,4 +251,52 @@ test('an oversized frame cannot turn a partial pass into a no-gain disposition',
     expect(first?.nextCursor).toBe(8);
     expect(first?.last).toBe(false);
     await expect(batchStore.planBatch(job, first?.nextCursor, signal)).rejects.toBeInstanceOf(TermContentOptimizationUnsupportedFrameError);
+});
+
+test('drains active repack frames before releasing their codecs and source on failure', async () => {
+    const closeCodec = vi.fn();
+    const {job, dictionary, reserve, batchStore, signal, recompress, close, write, observeSeal} = await fixture(() => ({run: vi.fn(), close: closeCodec}));
+    const batch = reserve(await batchStore.planBatch(job, null, signal));
+    close.mockClear();
+    const entered = deferPromise();
+    const release = deferPromise();
+    const failure = new Error('Compression failed');
+    recompress.mockImplementationOnce(async () => {
+        await entered.promise;
+        throw failure;
+    }).mockImplementationOnce(async () => {
+        entered.resolve(void 0);
+        await release.promise;
+        throw new Error('Late peer failure');
+    });
+    const result = batchStore.stageBatch(job, batch, dictionary, signal).catch((error) => error);
+    await entered.promise;
+    try {
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        expect(closeCodec).not.toHaveBeenCalled();
+        expect(close).not.toHaveBeenCalled();
+    } finally {
+        release.resolve(void 0);
+        await result;
+    }
+    expect(await result).toBe(failure);
+    expect(closeCodec).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+    expect(observeSeal).not.toHaveBeenCalled();
+});
+
+test('closes already created codecs when the next repack worker fails to initialize', async () => {
+    const closeCodec = vi.fn();
+    const failure = new Error('Codec creation failed');
+    let created = false;
+    const {job, dictionary, reserve, batchStore, signal, write} = await fixture(() => {
+        if (created) { throw failure; }
+        created = true;
+        return {run: vi.fn(), close: closeCodec};
+    });
+    const batch = reserve(await batchStore.planBatch(job, null, signal));
+    await expect(batchStore.stageBatch(job, batch, dictionary, signal)).rejects.toBe(failure);
+    expect(closeCodec).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
 });
