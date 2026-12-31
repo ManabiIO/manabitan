@@ -604,13 +604,15 @@ test('MDX fonts render private glyphs from active local faces and retire them on
     await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
     const glyphs = page.locator('#dictionary-entries [data-sc-class="glyph"], #dictionary-entries [data-sc-class="inline"]');
     const widths = () => glyphs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().width));
-    await expect.poll(widths).toEqual([24, 24]);
+    // Linux Chromium can round the scaled 24px advance up by 1/64px.
+    const scaledWidth = expect.closeTo(24, 1);
+    await expect.poll(widths).toEqual([scaledWidth, scaledWidth]);
     const family = await glyphs.first().evaluate((node) => getComputedStyle(node).fontFamily.split(',')[0].trim().replaceAll('"', ''));
     expect(family).not.toBe('Glyphs');
     const weights = () => page.evaluate((name) => [...document.fonts].filter((face) => face.family === name).map((face) => face.weight).sort(), family);
     await page.setViewportSize({width: 500, height: 800});
     await expect.poll(weights).toEqual(['500', '700', '700']);
-    await expect.poll(widths).toEqual([24, 24]);
+    await expect.poll(widths).toEqual([scaledWidth, scaledWidth]);
     await page.setViewportSize({width: 900, height: 800});
     await expect.poll(weights).toEqual(['700']);
     await page.locator('#search-textbox').fill('犬');
