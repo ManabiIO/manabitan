@@ -1587,7 +1587,9 @@ export class Display extends EventDispatcher {
             /** @type {Map<string, Set<string>>} */
             const activeFamilies = new Map();
             const {targets, activeBlobUrls, inlineStyleElements} = collectDictionaryCssMediaTargets(this._container, options.dictionaries, window.location.href, activeFamilies);
-            void fonts?.resolve(activeFamilies).catch((error) => { log.error(error); });
+            void fonts?.resolve(activeFamilies, () => {
+                void this._resolveDictionaryCssMedia(token);
+            }).catch((error) => { log.error(error); });
             if (this._dictionaryCssMediaResolver.retainActive(targets, activeBlobUrls)) {
                 // Restore original paths before another render can read revoked URLs.
                 this.setCustomCss(this._getCustomCss(options));

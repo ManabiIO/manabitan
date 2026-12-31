@@ -24,8 +24,8 @@ import {getFontMediaTypeFromFileName} from '../media/media-util.js';
  * @typedef {{dictionary: string, path: string, mediaType: string, content: string}} FontMedia
  * @typedef {{getMedia: (targets: Array<{dictionary: string, path: string}>) => Promise<FontMedia[]>}} FontApi
  */
-/** @typedef {{family: string, paths: string[], descriptors: FontFaceDescriptors}} Face */
-/** @typedef {{source: string, css: string, names: Map<string, string>, faces: Face[]}} FontStyles */
+/** @typedef {{family: string, paths: string[], descriptors: FontFaceDescriptors, conditions: MediaQueryList[]}} Face */
+/** @typedef {{source: string, css: string, names: Map<string, string>, faces: Face[], queries: Map<string, MediaQueryList>, listener?: AbortController}} FontStyles */
 
 /**
  * CSSOM serializes quoted names with double quotes. Keep commas inside names.
@@ -70,10 +70,21 @@ function compile(source) {
     const names = new Map();
     /** @type {Face[]} */
     const faces = [];
-    const rules = [...sheet.cssRules];
-    for (const rule of rules) {
+    /** @type {Map<string, MediaQueryList>} */
+    const queries = new Map();
+    /** @type {Array<{rule: CSSRule, conditions: MediaQueryList[]}>} */
+    const rules = [...sheet.cssRules].map((rule) => ({rule, conditions: []}));
+    for (const {rule, conditions} of rules) {
         if (rule instanceof CSSGroupingRule) {
-            for (const child of rule.cssRules) { rules.push(child); }
+            if (rule instanceof CSSSupportsRule && !CSS.supports(rule.conditionText)) { continue; }
+            let nested = conditions;
+            if (rule instanceof CSSMediaRule) {
+                const {conditionText} = rule;
+                const query = queries.get(conditionText) ?? window.matchMedia(conditionText);
+                queries.set(conditionText, query);
+                nested = [...conditions, query];
+            }
+            for (const child of rule.cssRules) { rules.push({rule: child, conditions: nested}); }
         }
         if (!(rule instanceof CSSFontFaceRule)) { continue; }
         const {style} = rule;
@@ -90,13 +101,13 @@ function compile(source) {
             stretch: style.getPropertyValue('font-stretch') || 'normal',
             unicodeRange: style.getPropertyValue('unicode-range') || 'U+0-10FFFF',
         };
-        faces.push({family, paths, descriptors});
+        faces.push({family, paths, descriptors, conditions});
     }
-    for (const rule of rules) {
+    for (const {rule} of rules) {
         if (rule instanceof CSSStyleRule) { scopeFamily(rule.style, names); }
     }
     const css = names.size === 0 ? source : [...sheet.cssRules].map((rule) => rule.cssText).join('\n');
-    return {source, css, names, faces};
+    return {source, css, names, faces, queries};
 }
 
 export class DictionaryFontResolver {
@@ -125,6 +136,7 @@ export class DictionaryFontResolver {
         }
         for (const [name, styles] of previous) {
             if (this._styles.get(name) !== styles) {
+                styles.listener?.abort();
                 for (const face of styles.faces) { this._release(face); }
             }
         }
@@ -152,18 +164,28 @@ export class DictionaryFontResolver {
 
     /**
      * @param {Map<string, Set<string>>} activeFamilies
+     * @param {() => void} [onMediaChange]
      * @returns {Promise<void>}
      */
-    async resolve(activeFamilies) {
+    async resolve(activeFamilies, onMediaChange) {
         /** @type {Array<() => Promise<void>>} */
         const pending = [];
-        for (const [dictionary, {faces}] of this._styles) {
+        for (const [dictionary, styles] of this._styles) {
+            styles.listener?.abort();
             const active = new Set();
             for (const value of activeFamilies.get(dictionary) ?? []) {
                 for (const family of families(value)) { active.add(key(family)); }
             }
-            for (const face of faces) {
-                if (!active.has(face.family)) {
+            // A media change can switch the family on a selector as well as
+            // the faces available to it. Re-read computed styles in that case.
+            if (active.size > 0 && styles.queries.size > 0 && onMediaChange) {
+                styles.listener = new AbortController();
+                for (const query of styles.queries.values()) {
+                    query.addEventListener('change', onMediaChange, {signal: styles.listener.signal});
+                }
+            }
+            for (const face of styles.faces) {
+                if (!active.has(face.family) || !face.conditions.every((query) => query.matches)) {
                     this._release(face);
                 } else if (!this._active.has(face)) {
                     const owner = {};
@@ -183,6 +205,7 @@ export class DictionaryFontResolver {
 
     /** */
     clear() {
+        for (const styles of this._styles.values()) { styles.listener?.abort(); }
         for (const face of this._active.keys()) { this._release(face); }
     }
 

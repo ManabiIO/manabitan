@@ -581,6 +581,9 @@ test('MDX fonts render private glyphs from active local faces and retire them on
     ], {title});
     const css = [
         '@font-face {font-family:"Glyphs"; src:url("../fonts/missing.woff2"),url("../fonts/字.woff") format("woff"); font-weight:700}',
+        '@media print { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:300} }',
+        '@supports (display: unknown-value) { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:400} }',
+        '@media screen { @supports (display: grid) { @media (max-width: 600px) { @font-face {font-family:Glyphs; src:url("../fonts/字.woff"); font-weight:500} } } }',
         '@font-face {font-family:Unused; src:url("../fonts/unused.woff")}',
         '.glyph{font:700 20px Glyphs, monospace}',
         '.inline{font-size:20px; font-weight:700}',
@@ -601,7 +604,11 @@ test('MDX fonts render private glyphs from active local faces and retire them on
     await expect.poll(() => glyphs.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().width))).toEqual([30, 30]);
     const family = await glyphs.first().evaluate((node) => getComputedStyle(node).fontFamily.split(',')[0].trim().replaceAll('"', ''));
     expect(family).not.toBe('Glyphs');
-    expect(await page.evaluate((name) => [...document.fonts].filter((face) => face.family === name).map((face) => face.weight), family)).toEqual(['700']);
+    const weights = () => page.evaluate((name) => [...document.fonts].filter((face) => face.family === name).map((face) => face.weight).sort(), family);
+    await page.setViewportSize({width: 500, height: 800});
+    await expect.poll(weights).toEqual(['500', '700']);
+    await page.setViewportSize({width: 900, height: 800});
+    await expect.poll(weights).toEqual(['700']);
     await page.locator('#search-textbox').fill('犬');
     await page.locator('#search-button').click();
     await expect(page.locator('#dictionary-entries')).toContainText('plain entry');
@@ -852,6 +859,7 @@ test('a ZIP URL redirected to MDX imports text notes and opens them as plain tex
         key: '注釈',
         value: [
             '<a href="data:text/plain;charset=utf-8,Reading%20%E7%8C%AB">inline note</a>',
+            '<a href="data:text/plain;charset=Shift_JIS;base64,lEw=">legacy note</a>',
             '<a href="notes.TXT">file note</a>',
         ].join(''),
     }], {title});
@@ -901,7 +909,7 @@ test('a ZIP URL redirected to MDX imports text notes and opens them as plain tex
     await expect(page.locator('#dictionaries')).toHaveText('Dictionaries (1 installed, 1 enabled)', {timeout: 60_000});
     await page.goto(extension + '/search.html?query=注釈');
     await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
-    for (const [label, expected] of [['inline note', 'Reading 猫'], ['file note', note]]) {
+    for (const [label, expected] of [['inline note', 'Reading 猫'], ['legacy note', '猫'], ['file note', note]]) {
         const opened = context.waitForEvent('page');
         await page.locator('#dictionary-entries a.gloss-link').filter({hasText: label}).click();
         const tab = await opened;
