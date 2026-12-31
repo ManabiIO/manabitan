@@ -1013,9 +1013,10 @@ export function estimateDenseFormBankRows(source, defaultCapacity = Math.min(
  * fallback.
  * @param {PreloadedTermBankSource|null} source
  * @param {number} defaultCapacity
+ * @param {boolean} [largePlainBalancedBlocks=false]
  * @returns {number}
  */
-function estimateFusedTermBankMetaCapacity(source, defaultCapacity) {
+function estimateFusedTermBankMetaCapacity(source, defaultCapacity, largePlainBalancedBlocks = false) {
     const bankSpanCount = source?.bankSpanCount ?? 0;
     if (source === null) { return defaultCapacity; }
     const {wasm, bankSpansPtr, jsonPtr, jsonLength} = source;
@@ -1044,7 +1045,7 @@ function estimateFusedTermBankMetaCapacity(source, defaultCapacity) {
         }
         return defaultCapacity;
     }
-    if (source.sourceCount >= 2 && source.sourceCount <= 4 && bankSpanCount === source.sourceCount && bankSpansPtr !== 0) {
+    if (largePlainBalancedBlocks && source.sourceCount >= 2 && source.sourceCount <= 4 && bankSpanCount === source.sourceCount && bankSpansPtr !== 0) {
         const spans = new Uint32Array(wasm.memory.buffer, bankSpansPtr, bankSpanCount * 2);
         let estimated = 0;
         for (let i = 0; i < spans.length; i += 2) {
@@ -1121,12 +1122,13 @@ function estimateFusedTermBankMetaCapacity(source, defaultCapacity) {
  * @param {import('dictionary-importer').ImportExperiments} [experiments]
  * @param {boolean} [validateGlossaryTypes]
  * @param {boolean} [skipUniqueSignatures]
+ * @param {boolean} [largePlainBalancedBlocks]
  * @returns {Promise<ParsedTermBankWasmBuffers>}
  * @throws {Error}
  */
-async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse = true, preloadedSource = null, experiments = {}, validateGlossaryTypes = false, skipUniqueSignatures = false) {
+async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse = true, preloadedSource = null, experiments = {}, validateGlossaryTypes = false, skipUniqueSignatures = false, largePlainBalancedBlocks = false) {
     try {
-        return await parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse, preloadedSource, experiments, validateGlossaryTypes, skipUniqueSignatures);
+        return await parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse, preloadedSource, experiments, validateGlossaryTypes, skipUniqueSignatures, largePlainBalancedBlocks);
     } finally {
         // Allocation errors, native traps, and every early return still settle
         // the original source CRC before an importer can select its fallback.
@@ -1147,10 +1149,11 @@ async function parseTermBankWasmBuffers(contentBytes, includeContentMetadata, in
  * @param {import('dictionary-importer').ImportExperiments} [experiments]
  * @param {boolean} [validateGlossaryTypes]
  * @param {boolean} [skipUniqueSignatures]
+ * @param {boolean} [largePlainBalancedBlocks]
  * @returns {Promise<ParsedTermBankWasmBuffers>}
  * @throws {Error}
  */
-async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse = true, preloadedSource = null, experiments = {}, validateGlossaryTypes = false, skipUniqueSignatures = false) {
+async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMetadata, initialContentBytesPerRow, mediaHintFastScan, computeContentHashes, emitTokenBinaryContent, deduplicateContent, allowFusedParse = true, preloadedSource = null, experiments = {}, validateGlossaryTypes = false, skipUniqueSignatures = false, largePlainBalancedBlocks = false) {
     const sourceArrays = Array.isArray(contentBytes) ? contentBytes : [contentBytes];
     // Every multi-bank route must retain source boundaries until the native
     // term-bank cursor has validated each source as a complete JSON array.
@@ -1254,7 +1257,7 @@ async function parseTermBankWasmBuffersUnchecked(contentBytes, includeContentMet
         const denseFormRows = typeof preloadedSource?.denseFormMetaCapacity !== 'undefined' ?
             preloadedSource.denseFormMetaCapacity :
             0;
-        const fusedMetaCapacity = denseFormRows || estimateFusedTermBankMetaCapacity(preloadedSource, initialMetaCapacity);
+        const fusedMetaCapacity = denseFormRows || estimateFusedTermBankMetaCapacity(preloadedSource, initialMetaCapacity, largePlainBalancedBlocks);
         const outPtr = wasm.wasm_alloc(fusedMetaCapacity * META_U32_FIELDS * 4);
         const contentMetaPtr = wasm.wasm_alloc(fusedMetaCapacity * CONTENT_META_U32_FIELDS * 4);
         let contentHashTableSize = 1;
@@ -3127,6 +3130,7 @@ export async function parseTermBankWithWasmColumnChunks(contentBytes, version, o
         experiments,
         options.validateGlossaryTypes === true && version >= 3,
         options.precompressTermContentBlocks === true,
+        options.largePlainBalancedBlocks === true,
     );
     const bufferSetupMs = Math.max(0, Date.now() - tBufferSetupStart);
     const {contentOutPtr, contentUniqueCount, rowCount, metaCapacity, contentCapacity} = parsed;

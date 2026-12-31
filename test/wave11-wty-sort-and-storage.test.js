@@ -354,6 +354,7 @@ describe('fused meta capacity estimators for 2-bank pairs', () => {
                 validateGlossaryTypes: true,
                 prepareLookupIndexes: true,
                 precompressTermContentBlocks: true,
+                largePlainBalancedBlocks: true,
                 experimentalFusedSingleBank: true,
                 preloadedSource: pre,
             });
