@@ -20,7 +20,10 @@ import {createTermContentOptimizationCheckpoint, TermContentOptimizationIntegrit
 
 /** @typedef {() => import('../ext/js/dictionary/term-content-optimization-replacement.js').CodecOwner} CodecFactory */
 
-async function fixture(/** @type {CodecFactory|undefined} */ createBatchCodec = void 0) {
+async function fixture(
+    /** @type {CodecFactory|undefined} */ createBatchCodec = void 0,
+    /** @type {((offset: number) => Promise<Uint8Array>)|undefined} */ compress = void 0,
+) {
     const dictionary = new Uint8Array(32).fill(7);
     const sha256 = await arrayBufferDigest('SHA-256', dictionary.buffer);
     const codecId = 'manabitan-zstd-' + sha256;
@@ -142,18 +145,21 @@ async function fixture(/** @type {CodecFactory|undefined} */ createBatchCodec = 
         /** @type {SourceFrame} */ original,
         /** @type {Uint8Array} */ _dictionary,
         /** @type {{fileId: string, physicalOffset: number}} */ destination,
-    ) => ({
-        bytes: new Uint8Array(freshBytes),
-        frame: /** @type {Frame} */ ({
-            ...original.identity,
-            ...destination,
-            codecId,
-            envelope: 'mbc2',
-            storedLength: freshBytes.byteLength,
-            decodedLength: original.decodedLength ?? 0,
-            decodedDigest: 'f'.repeat(64),
-        }),
-    }));
+    ) => {
+        const bytes = compress ? await compress(original.identity.logicalOffset) : new Uint8Array(freshBytes);
+        return {
+            bytes,
+            frame: /** @type {Frame} */ ({
+                ...original.identity,
+                ...destination,
+                codecId,
+                envelope: 'mbc2',
+                storedLength: bytes.byteLength,
+                decodedLength: original.decodedLength ?? 0,
+                decodedDigest: 'f'.repeat(64),
+            }),
+        };
+    });
     const verify = vi.fn(async (
         /** @type {Job} */ _job,
         /** @type {SourceFrame} */ _original,
@@ -251,6 +257,32 @@ test('an oversized frame cannot turn a partial pass into a no-gain disposition',
     expect(first?.nextCursor).toBe(8);
     expect(first?.last).toBe(false);
     await expect(batchStore.planBatch(job, first?.nextCursor, signal)).rejects.toBeInstanceOf(TermContentOptimizationUnsupportedFrameError);
+});
+
+test('keeps frame order when parallel repack workers finish in reverse', async () => {
+    const closeCodec = vi.fn();
+    const secondDone = deferPromise();
+    const {job, dictionary, reserve, batchStore, signal, stored, observeSeal} = await fixture(
+        () => ({run: vi.fn(), close: closeCodec}),
+        async (offset) => {
+            if (offset === 8) {
+                await secondDone.promise;
+            } else {
+                secondDone.resolve(void 0);
+            }
+            return wrapCompressedTermContentBlock(Uint8Array.of(10, offset));
+        },
+    );
+    const batch = reserve(await batchStore.planBatch(job, null, signal));
+    await batchStore.stageBatch(job, batch, dictionary, signal);
+    const receipt = await batchStore.readPreparedBatch(job, batch, signal);
+    expect(receipt.replacements.map(({frame}) => frame.logicalOffset)).toEqual([8, 56]);
+    for (const {frame} of receipt.replacements) {
+        const bytes = stored.get(frame.fileId);
+        expect(bytes?.[frame.physicalOffset + frame.storedLength - 1]).toBe(frame.logicalOffset);
+    }
+    expect(closeCodec).toHaveBeenCalledTimes(2);
+    expect(observeSeal).toHaveBeenCalledOnce();
 });
 
 test('drains active repack frames before releasing their codecs and source on failure', async () => {
