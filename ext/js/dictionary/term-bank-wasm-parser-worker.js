@@ -56,7 +56,7 @@ const COLUMNAR_MEDIUM_GROUP_TARGET_BYTES = 256 * 1024;
 const COLUMNAR_MEDIUM_GROUP_ZSTD_LEVEL = -3;
 const COLUMNAR_LARGE_GROUP_MIN_BYTES = 1024 * 1024;
 const COLUMNAR_BALANCED_GROUP_TARGET_BYTES = 1024 * 1024;
-const COLUMNAR_LARGE_PLAIN_BALANCED_TARGET_BYTES = 4 * 1024 * 1024;
+const COLUMNAR_LARGE_PLAIN_BALANCED_TARGET_BYTES = 8 * 1024 * 1024;
 // Large glossary groups can spend more time finding matches than parsing.
 // Let the initial write use a longer search stride. Background repacking
 // still decides independently whether it can save space.

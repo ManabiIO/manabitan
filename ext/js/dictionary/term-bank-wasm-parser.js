@@ -2139,7 +2139,7 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     // compress more efficiently with level 2's fast matcher.
                     const uniformKeyLevel = !useRawVariants && fcTotalBytes * 2 < keyBytesLength ? 2 : 1;
                     const sortedFcKeyZstdLevel = isUniformSequence ?
-                        (largePlainBalancedBlocks ? 6 : uniformKeyLevel) :
+                        (largePlainBalancedBlocks ? 4 : uniformKeyLevel) :
                         nonUniformKeyLevel;
                     // Zigzag planes make small deltas cheap even at low levels.
                     // Uniform chunks retain interleaved words and benefit from level 3,
@@ -4730,6 +4730,10 @@ class ParallelTermBankPipelineRun {
             cloneableOptions.experimentalFusedSingleBank === true ||
             ((overlapFirstCompressedGroup || pipelineDoubleBuffer) && cloneableOptions.experimentalSkipFusedParse !== true)
         );
+        const largePlainBalancedBlocks = cloneableOptions.largePlainBalancedBlocks ?? (
+            totalBytes >= 512 * 1024 * 1024 &&
+            cloneableOptions.mediaHintFastScan !== true
+        );
         /** @type {Record<string, unknown>} */
         this._options = {
             ...cloneableOptions,
@@ -4749,10 +4753,7 @@ class ParallelTermBankPipelineRun {
                 totalBytes >= RAW_COLUMNAR_INITIAL_WRITE_MIN_SOURCE_BYTES &&
                 totalBytes < FULL_SINK_LEAD_MAX_SOURCE_BYTES
             ),
-            largePlainBalancedBlocks: cloneableOptions.largePlainBalancedBlocks ?? (
-                totalBytes >= 512 * 1024 * 1024 &&
-                cloneableOptions.mediaHintFastScan !== true
-            ),
+            largePlainBalancedBlocks,
             ...(pipelineDoubleBuffer ? {forbidBorrowedMemory: true} : {}),
         };
         /** @type {Record<string, unknown>} */
@@ -5787,23 +5788,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
         options.mediaHintFastScan !== true &&
         groups.length >= 32
     ) {
-        const merged = [];
-        for (let g = 0; g < groups.length; ++g) {
-            const cur = groups[g];
-            if (
-                g + 1 < groups.length &&
-                cur.length === 1 &&
-                groups[g + 1].length === 1 &&
-                getPartitionSourceByteLength(cur[0]) <= 4 * 1024 * 1024 &&
-                getPartitionSourceByteLength(groups[g + 1][0]) <= 4 * 1024 * 1024
-            ) {
-                merged.push([cur[0], groups[g + 1][0]]);
-                ++g;
-            } else {
-                merged.push(cur);
-            }
-        }
-        groups = merged;
+        groups = pairLargePlainSingleBankGroups(groups);
     }
     if (groups.length < 2) {
         lastParallelParserSkipReason = 'partition-count';
@@ -6520,6 +6505,43 @@ function partitionSourceBanksBalanced(contentBytes, groupCount) {
         start = end;
     }
     return groups;
+}
+
+/**
+ * Pairs adjacent single-bank groups for large plain dictionaries:
+ * small inflection banks (`<= 4 MiB`) are paired together, and medium lemma
+ * banks (`4 MiB < bytes <= 36 MiB`, sum `<= 72 MiB`) are paired together to
+ * reduce MBTIDX11 overhead and eliminate runt tail blocks without mixing the
+ * two classes or enlarging the largest solo banks (`> 36 MiB`).
+ * @template T
+ * @param {T[][]} groups
+ * @returns {T[][]}
+ */
+export function pairLargePlainSingleBankGroups(groups) {
+    /** @type {T[][]} */
+    const merged = [];
+    for (let g = 0; g < groups.length; ++g) {
+        const cur = groups[g];
+        if (g + 1 < groups.length && cur.length === 1 && groups[g + 1].length === 1) {
+            const curBytes = getPartitionSourceByteLength(cur[0]);
+            const nextBytes = getPartitionSourceByteLength(groups[g + 1][0]);
+            const pairSmallBanks = curBytes <= 4 * 1024 * 1024 && nextBytes <= 4 * 1024 * 1024;
+            const pairMediumLemmaBanks = (
+                curBytes > 4 * 1024 * 1024 &&
+                nextBytes > 4 * 1024 * 1024 &&
+                curBytes <= 36 * 1024 * 1024 &&
+                nextBytes <= 36 * 1024 * 1024 &&
+                curBytes + nextBytes <= 72 * 1024 * 1024
+            );
+            if (pairSmallBanks || pairMediumLemmaBanks) {
+                merged.push([cur[0], groups[g + 1][0]]);
+                ++g;
+                continue;
+            }
+        }
+        merged.push(cur);
+    }
+    return merged;
 }
 
 /**

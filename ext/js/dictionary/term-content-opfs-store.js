@@ -2785,7 +2785,7 @@ export class TermContentOpfsStore {
             this._committedRoot !== null ||
             this._importReadOverlayChunks.length > 0 ||
             length <= 0 ||
-            length > 8 * 1024 * 1024
+            length > 12 * 1024 * 1024
         ) {
             return null;
         }
@@ -2806,7 +2806,7 @@ export class TermContentOpfsStore {
             this._committedRoot !== null ||
             this._importReadOverlayChunks.length > 0 ||
             length <= 0 ||
-            length > 8 * 1024 * 1024
+            length > 12 * 1024 * 1024
         ) {
             return null;
         }

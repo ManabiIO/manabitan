@@ -91,8 +91,6 @@ try {
         '-msign-ext',
         '-mnontrapping-fptoint',
         '-DZSTD_LEGACY_SUPPORT=0',
-        '-DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR',
-        '-DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR',
         '-o',
         generatedJs,
         '-s',
@@ -350,6 +348,11 @@ function patchZstdSourceForWasmSimd(filePath) {
         '            ZSTD_updateFseStateWithDInfo(&seqState->stateOffb, &seqState->DStream, ofNext, ofnbBits);  /* <=  8 bits */',
         'ZSTD_decodeSequence_fse',
     );
+    replaceOnce(
+        'static size_t ZSTD_maxShortOffset(void)\n{\n    if (MEM_64bits()) {',
+        'static size_t ZSTD_maxShortOffset(void)\n{\n    if (sizeof(BitContainerType) == 8) {',
+        'ZSTD_maxShortOffset',
+    );
 
     // 5. huf.h + huf_compress.c: 64-bit HUF_CStream_t and 64-bit HUF_CElt on wasm32
     // so HUF_addBits uses pre-shifted codewords directly with kFast = 1.
@@ -546,7 +549,7 @@ function patchZstdSourceForWasmSimd(filePath) {
         '{\n' +
         '    const BYTE* const pStart = pIn;\n' +
         '#if defined(__wasm_simd128__)\n' +
-        '    if (pIn + 8 <= pInLimit) {\n' +
+        '    if ((size_t)(pInLimit - pIn) >= 8u) {\n' +
         '        const U64 diff = MEM_read64(pMatch) ^ MEM_read64(pIn);\n' +
         '        if (diff != 0u) {\n' +
         '            return (size_t)(ZSTD_countTrailingZeros64(diff) >> 3);\n' +
@@ -554,7 +557,7 @@ function patchZstdSourceForWasmSimd(filePath) {
         '        pIn += 8;\n' +
         '        pMatch += 8;\n' +
         '    }\n' +
-        '    while (pIn + 16 <= pInLimit) {\n' +
+        '    while ((size_t)(pInLimit - pIn) >= 16u) {\n' +
         '        const v128_t a = wasm_v128_load(pIn);\n' +
         '        const v128_t b = wasm_v128_load(pMatch);\n' +
         '        const v128_t x = wasm_v128_xor(a, b);\n' +
@@ -565,7 +568,7 @@ function patchZstdSourceForWasmSimd(filePath) {
         '        pIn += 16;\n' +
         '        pMatch += 16;\n' +
         '    }\n' +
-        '    if (pIn + 8 <= pInLimit) {\n' +
+        '    if ((size_t)(pInLimit - pIn) >= 8u) {\n' +
         '        const U64 diff = MEM_read64(pMatch) ^ MEM_read64(pIn);\n' +
         '        if (diff != 0u) {\n' +
         '            return (size_t)(pIn - pStart) + (ZSTD_countTrailingZeros64(diff) >> 3);\n' +
@@ -573,6 +576,10 @@ function patchZstdSourceForWasmSimd(filePath) {
         '        pIn += 8;\n' +
         '        pMatch += 8;\n' +
         '    }\n' +
+        '    if (((size_t)(pInLimit - pIn) >= 4u) && (MEM_read32(pMatch) == MEM_read32(pIn))) { pIn += 4; pMatch += 4; }\n' +
+        '    if (((size_t)(pInLimit - pIn) >= 2u) && (MEM_read16(pMatch) == MEM_read16(pIn))) { pIn += 2; pMatch += 2; }\n' +
+        '    if ((pIn < pInLimit) && (*pMatch == *pIn)) { ++pIn; }\n' +
+        '    return (size_t)(pIn - pStart);\n' +
         '#endif\n' +
         '    const BYTE* const pInLoopLimit = pInLimit - (sizeof(size_t)-1);\n',
         'ZSTD_count',

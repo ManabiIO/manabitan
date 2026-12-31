@@ -7,8 +7,7 @@ and verifies the checksummed term-content envelope inside the WASM buffer.
 
 The current checked-in assets were produced with Emscripten `5.0.1-git` using
 `-O3 -flto -msimd128 -mbulk-memory -msign-ext -mnontrapping-fptoint
--DZSTD_LEGACY_SUPPORT=0 -DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR
--DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR`, plus deterministic patches in
+-DZSTD_LEGACY_SUPPORT=0`, plus deterministic patches in
 `dev/bin/build-zstd-wasm.js` adding WASM SIMD128 `ZSTD_row_getMatchMask`,
 SIMD128/64-bit `ZSTD_count`, and 64-bit `BitContainerType` bitstream/Huffman
 coders on `wasm32` (preserving standard Zstd frame format and 32-bit pointer
