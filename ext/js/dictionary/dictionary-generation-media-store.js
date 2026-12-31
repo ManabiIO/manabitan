@@ -1757,7 +1757,7 @@ export class DictionaryGenerationMediaStore {
     constructor() {
         /** @type {Map<string, {descriptorKey: string, promise: Promise<File>}>} */
         this._files = new Map();
-        /** @type {Map<string, {descriptorKey: string, promise: Promise<Uint8Array>}>} */
+        /** @type {Map<string, {file: File, promise: Promise<Uint8Array>}>} */
         this._v3Indexes = new Map();
         /** @type {Promise<import('./term-record-import-index-worker-client.js').ImportIndexWorkerClient|null>|null} */
         this._prewarmedWorkerClientPromise = null;
@@ -1817,6 +1817,7 @@ export class DictionaryGenerationMediaStore {
             }
             throw error;
         }
+        this._invalidateSnapshot(generationId);
         await this._validateFile(await handle.getFile(), generationId, descriptor, descriptorKey);
     }
 
@@ -1882,11 +1883,12 @@ export class DictionaryGenerationMediaStore {
      * `Uint8Array` inputs passed to `appendRange()` may be transferred when the
      * dedicated I/O worker writer is active.
      * @param {string} generationId
-     * @param {GenerationMediaGeometry} geometry
+     * @param {GenerationMediaGeometry} requestedGeometry
      * @returns {{promise: Promise<void>, appendRange: (offset: number, data: Blob|Uint8Array, expectedTotalBytes?: number) => Promise<void>, acquireDirectWritePort: () => ({port: MessagePort, payloadOffset: number, maxDataBytes: number}|null), recordDirectRange: (offset: number, size: number, expectedTotalBytes?: number) => void, select: (plan: GenerationMediaIndex) => string, cancel: () => void, getTimings: () => Record<string, number>}}
      * @throws {Error} If the staging geometry is invalid.
      */
-    stageRanges(generationId, geometry) {
+    stageRanges(generationId, requestedGeometry) {
+        const geometry = {...requestedGeometry};
         if (!GENERATION_ID.test(generationId) || !isGenerationMediaGeometry(geometry)) {
             throw new Error('Invalid generation media range staging geometry');
         }
@@ -2466,22 +2468,11 @@ export class DictionaryGenerationMediaStore {
                     metrics.closeMs = safePerformance.now() - t;
                     closed = true;
                 }
-                let handle = openedHandleState.handle;
-                if (handle === null) {
-                    const directory = await this._getDirectory(false);
-                    if (directory === null) { throw new Error('Missing generation media directory'); }
-                    handle = await directory.getFileHandle(generationId + '.bin');
-                }
-                let t = safePerformance.now();
-                const file = await handle.getFile();
-                metrics.fileSnapshotMs = safePerformance.now() - t;
-                t = safePerformance.now();
-                await this._validateFile(file, generationId, selectedPrefix.descriptor, selectedPrefix.descriptorKey);
-                metrics.headerValidationMs = safePerformance.now() - t;
-                this._files.set(generationId, {
-                    descriptorKey: selectedPrefix.descriptorKey,
-                    promise: Promise.resolve(file),
-                });
+                // Register the pending validation now. A later clear or removal
+                // must win even if this File takes longer to validate.
+                const {descriptor, descriptorKey} = selectedPrefix;
+                const snapshot = Promise.resolve().then(() => this._openFile(generationId, descriptor, descriptorKey, openedHandleState.handle, metrics));
+                await this._cacheSnapshot(generationId, descriptorKey, snapshot);
                 metrics.totalMs = safePerformance.now() - startedAt;
             } catch (error) {
                 if ((writable !== null || syncAccess !== null || workerWriter !== null || workerClient !== null) && !closed) {
@@ -2601,6 +2592,7 @@ export class DictionaryGenerationMediaStore {
             if (isCancelled()) { return; }
             await writable.close();
             closed = true;
+            this._invalidateSnapshot(generationId);
             await this._validateFile(await handle.getFile(), generationId, selected.descriptor, selected.descriptorKey);
         } catch (error) {
             if (!closed) {
@@ -2632,7 +2624,7 @@ export class DictionaryGenerationMediaStore {
             const filePromise = this._getFile(generationId, descriptor);
             try {
                 const file = await filePromise;
-                const index = await this._getV3Index(generationId, descriptor, file);
+                const index = await this._getV3Index(generationId, descriptor, file, filePromise);
                 const view = new DataView(index.buffer, index.byteOffset, index.byteLength);
                 const pathTableStart = descriptor.slotCount * V3_ROW_BYTES;
                 const pathTableBytes = descriptor.indexBytes - pathTableStart;
@@ -2661,8 +2653,7 @@ export class DictionaryGenerationMediaStore {
                 if (content.byteLength !== length) { throw new Error('Generation media payload length mismatch'); }
                 return {content, method, outputLength, signature};
             } catch (error) {
-                if (this._files.get(generationId)?.promise === filePromise) { this._files.delete(generationId); }
-                this._v3Indexes.delete(generationId);
+                if (this._files.get(generationId)?.promise === filePromise) { this._invalidateSnapshot(generationId); }
                 throw error;
             }
         }
@@ -2921,19 +2912,23 @@ export class DictionaryGenerationMediaStore {
      * @param {string} generationId
      * @param {import('dictionary-importer').GenerationMediaV3Descriptor} descriptor
      * @param {File} file
+     * @param {Promise<File>} filePromise
      * @returns {Promise<Uint8Array>}
      */
-    _getV3Index(generationId, descriptor, file) {
-        const descriptorKey = encodeGenerationMediaDescriptor(descriptor);
+    _getV3Index(generationId, descriptor, file, filePromise) {
+        // Equal descriptor dimensions do not imply equal path tables.
         const previous = this._v3Indexes.get(generationId);
-        if (previous?.descriptorKey === descriptorKey) { return previous.promise; }
+        if (previous?.file === file) { return previous.promise; }
         const promise = file.slice(HEADER_BYTES, HEADER_BYTES + descriptor.indexBytes).arrayBuffer().then((buffer) => {
             if (buffer.byteLength !== descriptor.indexBytes) {
                 throw new Error('Generation media path index length mismatch');
             }
             return new Uint8Array(buffer);
         });
-        const entry = {descriptorKey, promise};
+        // Reads already in flight may finish after invalidation, but must
+        // never install their old index in the replacement snapshot.
+        if (this._files.get(generationId)?.promise !== filePromise) { return promise; }
+        const entry = {file, promise};
         if (this._v3Indexes.size >= 8) { this._v3Indexes.clear(); }
         this._v3Indexes.set(generationId, entry);
         void promise.catch(() => {
@@ -2972,8 +2967,18 @@ export class DictionaryGenerationMediaStore {
         const descriptorKey = encodeGenerationMediaDescriptor(descriptor);
         const previous = this._files.get(generationId);
         if (previous?.descriptorKey === descriptorKey) { return previous.promise; }
-        const promise = this._openFile(generationId, descriptor, descriptorKey);
+        return this._cacheSnapshot(generationId, descriptorKey, this._openFile(generationId, descriptor, descriptorKey));
+    }
+
+    /**
+     * @param {string} generationId
+     * @param {string} descriptorKey
+     * @param {Promise<File>} promise
+     * @returns {Promise<File>}
+     */
+    _cacheSnapshot(generationId, descriptorKey, promise) {
         const snapshot = {descriptorKey, promise};
+        this._v3Indexes.delete(generationId);
         this._files.set(generationId, snapshot);
         void promise.catch(() => {
             if (this._files.get(generationId) === snapshot) { this._files.delete(generationId); }
@@ -2985,13 +2990,24 @@ export class DictionaryGenerationMediaStore {
      * @param {string} generationId
      * @param {GenerationMediaDescriptor} descriptor
      * @param {string} descriptorKey
+     * @param {FileSystemFileHandle|null} [handle]
+     * @param {{fileSnapshotMs: number, headerValidationMs: number}} [metrics]
      * @returns {Promise<File>}
      */
-    async _openFile(generationId, descriptor, descriptorKey) {
-        const directory = await this._getDirectory(false);
-        if (directory === null) { throw new Error('Missing generation media directory'); }
-        const file = await (await directory.getFileHandle(generationId + '.bin')).getFile();
+    async _openFile(generationId, descriptor, descriptorKey, handle = null, metrics) {
+        if (handle === null) {
+            const directory = await this._getDirectory(false);
+            if (directory === null) { throw new Error('Missing generation media directory'); }
+            handle = await directory.getFileHandle(generationId + '.bin');
+        }
+        const start = metrics ? safePerformance.now() : 0;
+        const file = await handle.getFile();
+        const validationStart = metrics ? safePerformance.now() : 0;
         await this._validateFile(file, generationId, descriptor, descriptorKey);
+        if (metrics) {
+            metrics.fileSnapshotMs = validationStart - start;
+            metrics.headerValidationMs = safePerformance.now() - validationStart;
+        }
         return file;
     }
 
@@ -3013,16 +3029,23 @@ export class DictionaryGenerationMediaStore {
     }
 
     /** @param {string} generationId */
-    async remove(generationId) {
-        if (!GENERATION_ID.test(generationId)) { return; }
+    _invalidateSnapshot(generationId) {
         this._files.delete(generationId);
         this._v3Indexes.delete(generationId);
+    }
+
+    /** @param {string} generationId */
+    async remove(generationId) {
+        if (!GENERATION_ID.test(generationId)) { return; }
+        this._invalidateSnapshot(generationId);
         const directory = await this._getDirectory(false);
         if (directory === null) { return; }
         try {
             await directory.removeEntry(generationId + '.bin');
         } catch (error) {
             if (!isNotFound(error)) { throw error; }
+        } finally {
+            this._invalidateSnapshot(generationId);
         }
     }
 
@@ -3043,11 +3066,10 @@ export class DictionaryGenerationMediaStore {
             }
             try {
                 await directory.removeEntry(name);
-                this._files.delete(match[1]);
-                this._v3Indexes.delete(match[1]);
             } catch (error) {
                 if (!isNotFound(error)) { throw error; }
             }
+            this._invalidateSnapshot(match[1]);
         }
     }
 
@@ -3055,8 +3077,7 @@ export class DictionaryGenerationMediaStore {
      *
      */
     async reset() {
-        this._files.clear();
-        this._v3Indexes.clear();
+        this.clearReadSnapshots();
         if (this._prewarmedWorkerClientPromise !== null) {
             const clientPromise = this._prewarmedWorkerClientPromise;
             this._prewarmedWorkerClientPromise = null;
@@ -3076,6 +3097,10 @@ export class DictionaryGenerationMediaStore {
             await root.removeEntry(DIRECTORY, {recursive: true});
         } catch (error) {
             if (!isNotFound(error)) { throw error; }
+        } finally {
+            this.clearReadSnapshots();
+            this._cachedDirectory = null;
+            this._cachedDirectoryPromise = null;
         }
     }
 
@@ -3090,26 +3115,30 @@ export class DictionaryGenerationMediaStore {
         if (this._cachedDirectoryPromise !== null && !create) {
             return await this._cachedDirectoryPromise;
         }
-        /** @type {Promise<FileSystemDirectoryHandle|null>|null} */
-        let promise = null;
-        promise = (async () => {
-            const root = await this._getRoot();
-            if (root === null || typeof root.getDirectoryHandle !== 'function') { return null; }
-            try {
-                const handle = await root.getDirectoryHandle(DIRECTORY, {create});
-                this._cachedDirectory = handle;
-                return handle;
-            } catch (error) {
-                if (!isNotFound(error) || create) { throw error; }
-                return null;
-            } finally {
-                if (this._cachedDirectoryPromise === promise) {
-                    this._cachedDirectoryPromise = null;
-                }
-            }
-        })();
+        const promise = this._openDirectory(create);
         this._cachedDirectoryPromise = promise;
-        return await promise;
+        try {
+            const handle = await promise;
+            if (this._cachedDirectoryPromise === promise) { this._cachedDirectory = handle; }
+            return handle;
+        } finally {
+            if (this._cachedDirectoryPromise === promise) { this._cachedDirectoryPromise = null; }
+        }
+    }
+
+    /**
+     * @param {boolean} create
+     * @returns {Promise<FileSystemDirectoryHandle|null>}
+     */
+    async _openDirectory(create) {
+        const root = await this._getRoot();
+        if (root === null || typeof root.getDirectoryHandle !== 'function') { return null; }
+        try {
+            return await root.getDirectoryHandle(DIRECTORY, {create});
+        } catch (error) {
+            if (!isNotFound(error) || create) { throw error; }
+            return null;
+        }
     }
 
     /** @returns {Promise<FileSystemDirectoryHandle|null>} */

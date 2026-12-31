@@ -144,6 +144,50 @@ afterEach(() => {
 })
 
 describe('Generation media v3 sorted-path index', () => {
+    test.each(['clear', 'write', 'stage', 'ranges'])('binds the path index to its own file snapshot after %s', async (mode) => {
+        const opfs = installMockOpfs()
+        try {
+            const store = new DictionaryGenerationMediaStore()
+            const payload = Uint8Array.of(1, 2, 3)
+            const blob = new Blob([payload])
+            const oldPlan = createGenerationMediaPathIndex([makeRecord('old.png', 0, payload)], blob.size)
+            const newPlan = createGenerationMediaPathIndex([makeRecord('new.png', 0, payload)], blob.size)
+            if (oldPlan === null || newPlan === null) { throw new Error('Invalid media fixture') }
+            expect(oldPlan.descriptor).toEqual(newPlan.descriptor)
+            await store.write(GENERATION, blob, oldPlan)
+            await store.inspect(GENERATION, oldPlan.descriptor)
+            const oldRead = store.read(GENERATION, oldPlan.descriptor, 'old.png')
+            if (mode === 'clear') {
+                // The old read has acquired the File promise but has not yet requested its index.
+                store.clearReadSnapshots()
+                await new DictionaryGenerationMediaStore().write(GENERATION, blob, newPlan)
+            }
+            await expect(oldRead).resolves.toMatchObject({method: 0})
+            switch (mode) {
+                case 'write':
+                    await store.write(GENERATION, blob, newPlan)
+                    break
+                case 'stage': {
+                    const staged = store.stage(GENERATION, blob, newPlan)
+                    staged.select(newPlan)
+                    await staged.promise
+                    break
+                }
+                case 'ranges': {
+                    const staged = store.stageRanges(GENERATION, newPlan.descriptor)
+                    await staged.appendRange(0, blob)
+                    staged.select(newPlan)
+                    await staged.promise
+                    break
+                }
+            }
+            await expect(store.read(GENERATION, newPlan.descriptor, 'old.png')).resolves.toBeNull()
+            await expect(store.read(GENERATION, newPlan.descriptor, 'new.png')).resolves.toMatchObject({method: 0})
+        } finally {
+            opfs.restore()
+        }
+    })
+
     test('writer matches direct builder byte-for-byte for unsorted mixed-folder/mixed-extension paths and >256 MiB spans', () => {
         const p1 = new TextEncoder().encode('webp-payload-1')
         const p2 = new TextEncoder().encode('gif-payload-2222')

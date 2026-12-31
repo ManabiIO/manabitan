@@ -265,15 +265,17 @@ describe('SQLite freelist reclamation after terminal maintenance', () => {
     /**
      * Builds a minimal fake DictionaryDatabase instance exercising the terminal checkpoint path.
      * @param {number} freelistCount
+     * @param {boolean} [failVacuum]
      * @returns {{instance: DictionaryDatabase, executed: string[]}}
      */
-    function createDbHarness(freelistCount) {
+    function createDbHarness(freelistCount, failVacuum = false) {
         /** @type {string[]} */
         const executed = [];
         const db = {
             pointer: 1,
             exec(/** @type {string|{sql: string}} */ stmt) {
                 executed.push(typeof stmt === 'string' ? stmt : stmt.sql);
+                if (failVacuum && stmt === 'VACUUM') { throw new Error('Compaction unavailable'); }
             },
             selectValue(/** @type {string} */ sql) {
                 if (sql === 'PRAGMA freelist_count') { return freelistCount; }
@@ -302,8 +304,8 @@ describe('SQLite freelist reclamation after terminal maintenance', () => {
         return {instance, executed};
     }
 
-    test('runs VACUUM before WAL truncate when freelist_count >= 16 on terminal phase', () => {
-        const {instance, executed} = createDbHarness(218);
+    test.each([false, true])('attempts WAL truncate after terminal VACUUM (failure %s)', (failVacuum) => {
+        const {instance, executed} = createDbHarness(218, failVacuum);
         instance.checkpointOnlineContentOptimizationJob({
             job: {
                 jobId: 'job-1',
