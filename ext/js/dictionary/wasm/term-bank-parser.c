@@ -10575,6 +10575,17 @@ static __attribute__((noinline)) int try_match_wty_v2_backlink_slug(
     return 1;
 }
 
+/* Some WTY tokens end at an opening quote, others inside a URL or before a container.
+ * Only a complete JSON string can mark media. Keep the hint local until the parse succeeds. */
+static inline void note_wty_media_marker(
+    const uint8_t* src, uint32_t len, uint32_t body, int media_hints, uint32_t* local_media
+) {
+    if (media_hints && !*local_media && body < len && (src[body] == 'i' || src[body] == '\\') &&
+        src[body - 1u] == '"' && is_media_marker_at(src, len, body - 1u)) {
+        *local_media = 1u;
+    }
+}
+
 static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
     const uint8_t* src, uint32_t len, uint32_t start, uint32_t* out_end,
     int media_hints, uint32_t* media_hint,
@@ -10619,6 +10630,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
         depth = 10u;
         const uint32_t w_start = p;
         uint32_t w_len = 0u;
+        note_wty_media_marker(src, len, p, media_hints, &local_media);
         if (!parse_and_copy_wty_v2_rich_string(src, len, &p, &dst, dst_end, 0, 0u, 0, 1, 1, &w_len)) {
             return 0;
         }
@@ -10665,6 +10677,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                 *dst++ = code1;
                 if (code2 != 0u) { *dst++ = code2; }
                 p += consumed;
+                note_wty_media_marker(src, len, p, media_hints, &local_media);
                 if (code1 == 0x0Cu) {
                     if (depth == 3u && (state == ARRAY_FIRST || state == ARRAY_VALUE) &&
                         parents[0] == ARRAY_AFTER_VALUE && parents[1] == OBJECT_AFTER_VALUE) {
@@ -10716,6 +10729,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
                         }
                         dst[0] = 0x1Fu; dst[1] = ext_code; dst += 2u;
                         p = q;
+                        note_wty_media_marker(src, len, p, media_hints, &local_media);
                         if (ext_code == 0x47u) {
                             parents[depth - 1u] = next_state;
                             parents[depth] = OBJECT_AFTER_VALUE;
@@ -10865,6 +10879,7 @@ static __attribute__((noinline)) int parse_and_encode_wty_sc_glossary(
             if (p + 12u < len && src[p + 12u] == '"') {
                 dst[0] = 0x1Fu; dst[1] = 0x38u; dst += 2u;
                 p += 13u;
+                note_wty_media_marker(src, len, p, media_hints, &local_media);
                 if (!parse_and_copy_wty_v2_plain_string(src, len, &p, &dst, dst_end, word_ptr, word_len, word_ascii_safe)) { return 0; }
                 last_was_string_close = 1;
                 state = OBJECT_AFTER_VALUE;

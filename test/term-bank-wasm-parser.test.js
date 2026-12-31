@@ -6247,6 +6247,26 @@ describe('term bank wide sequence parity', () => {
             await expect(parse(glossary, false)).rejects.toThrow();
             await expect(parse(glossary, true)).rejects.toThrow();
         }
+        // WTY v2 can consume the opening quote as part of a token, bypassing ordinary string parsing.
+        for (const {node, media} of [
+            {node: '{"tag":"img","path":"img/1.png"}', media: true},
+            {node: '{"path":"img/1.png","tag":"img"}', media: true},
+            {node: '{"tag":"div","content":[{"tag":"i\\u006dg","path":"img/2.png"}]}', media: true},
+            {node: '{"tag":"\\u0069mage","path":"img/3.png"}', media: true},
+            {node: '{"tag":"div","data":{"content":"note"},"content":"img"}', media: true},
+            {node: '{"tag":"span","title":"test","data":{"content":"tag","category":"topic"},"content":"image"}', media: true},
+            {node: '{"tag":"a","href":"https://en.wiktionary.org/wiki/img","content":"images"}', media: false},
+        ]) {
+            const glossary = '[{"type":"structured-content","content":[{"tag":"ol","data":{"content":"glosses"},"lang":"en","content":[{"tag":"li","content":[' + node + ']}]}]}]';
+            const [reference] = await parse(glossary, false);
+            const [fused] = await parse(glossary, true);
+            expect(reference.media, node).toBe(media);
+            expect(fused.media, node).toBe(media);
+            const header = decodeRawTermContentTokenHeader(fused.bytes, textDecoder);
+            if (header === null) { throw new Error('Expected a raw-v6 record'); }
+            expect(fused.bytes[header.glossaryJsonOffset], node).toBe(0x08);
+            expect(decodeRawTermContentTokenBinary(fused.bytes, textDecoder)?.glossaryJson).toBe(glossary);
+        }
         for (const glossary of [
             '[{"type": "structured-content", "content": []}]',
             '[{"type": "structured-content", "content": [{"tag": "a", "href": "?query=x", "content": "img"}]}]',
