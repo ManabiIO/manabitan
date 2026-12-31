@@ -133,7 +133,7 @@ export class QueryParser extends EventDispatcher {
             this._useInternalParser = useInternalParser;
         }
         if (typeof useMecabParser === 'boolean') {
-            this._useMecabParser = useMecabParser;
+            this._useMecabParser = useMecabParser && language === 'ja';
         }
         if (typeof useAllFrequencyDictionaries === 'boolean') {
             this._useAllFrequencyDictionaries = useAllFrequencyDictionaries;
@@ -160,7 +160,6 @@ export class QueryParser extends EventDispatcher {
         if (parsingChanged || !parsingEnabled) {
             this.invalidateText();
         } else if ((selectedParserChanged || previousReadingMode !== this._readingMode) && this._parseResults.length > 0) {
-            this._refreshSelectedParser(false);
             this._renderParserSelect();
             this._renderParseResult();
         }
@@ -185,7 +184,6 @@ export class QueryParser extends EventDispatcher {
             const parseResults = await this._api.parseText(text, this._getOptionsContext(), this._scanLength, this._useInternalParser, this._useMecabParser, this._useAllFrequencyDictionaries);
             if (this._setTextToken !== token) { return; }
             this._parseResults = parseResults;
-            this._refreshSelectedParser();
             this._renderParserSelect();
             this._renderParseResult();
         } catch (error) {
@@ -267,21 +265,6 @@ export class QueryParser extends EventDispatcher {
     }
 
     /**
-     * @param {boolean} [persist] Whether a fallback should be saved, rather than applied locally.
-     */
-    _refreshSelectedParser(persist = true) {
-        if (this._parseResults.length > 0 && !this._getParseResult()) {
-            const value = this._parseResults[0].id;
-            if (persist) {
-                void this._setSelectedParser(value);
-            } else {
-                // Receiving settings must not trigger another settings broadcast.
-                this._selectedParser = value;
-            }
-        }
-    }
-
-    /**
      * @param {string} value
      */
     async _setSelectedParser(value) {
@@ -320,7 +303,9 @@ export class QueryParser extends EventDispatcher {
      */
     _getParseResult() {
         const selectedParser = this._selectedParser;
-        return this._parseResults.find((r) => r.id === selectedParser);
+        // A missing parser can be temporary. Saving a fallback would overwrite
+        // the preference and broadcast a settings change that reopens the lookup.
+        return this._parseResults.find((r) => r.id === selectedParser) ?? this._parseResults[0];
     }
 
     /**
@@ -341,7 +326,7 @@ export class QueryParser extends EventDispatcher {
     _renderParserSelect() {
         const visible = (this._parseResults.length > 1);
         if (visible) {
-            this._updateParserModeSelect(this._queryParserModeSelect, this._parseResults, this._selectedParser);
+            this._updateParserModeSelect(this._queryParserModeSelect, this._parseResults, this._getParseResult()?.id ?? null);
         }
         this._queryParserModeContainer.hidden = !visible;
     }

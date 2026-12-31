@@ -33,6 +33,47 @@ const IMAGE_BEARING_PROPERTIES = [
 ];
 
 /**
+ * Delegate only the interactions that can change resources in a rendered
+ * dictionary. Capture toggle because it does not bubble. Paired enter/leave
+ * events should cause one style read after the browser applies the new state.
+ * @param {HTMLElement} container
+ * @param {Array<{name: string, styles?: string}>} dictionaries
+ * @param {Map<string, Set<string>>} activeStyles
+ * @param {import('../core/event-listener-collection.js').EventListenerCollection} listeners
+ * @param {() => void} refresh
+ */
+export function watchDictionaryCssInteractions(container, dictionaries, activeStyles, listeners, refresh) {
+    if (activeStyles.size === 0) { return; }
+    /** @type {Map<string, Set<string>>} */
+    const owners = new Map();
+    for (const {name, styles = ''} of dictionaries) {
+        if (!activeStyles.has(name)) { continue; }
+        const events = [];
+        if (/:open\b|\[\s*open\b/iu.test(styles)) { events.push('toggle'); }
+        if (/:focus\b/iu.test(styles)) { events.push('focusin', 'focusout'); }
+        if (/:hover\b/iu.test(styles)) { events.push('pointerover', 'pointerout'); }
+        for (const type of events) {
+            const names = owners.get(type) ?? new Set();
+            names.add(name);
+            owners.set(type, names);
+        }
+    }
+    let pending = false;
+    for (const [type, names] of owners) {
+        listeners.addEventListener(container, type, (/** @type {Event} */ event) => {
+            if (pending || !(event.target instanceof Element)) { return; }
+            const name = event.target.closest('[data-dictionary]')?.getAttribute('data-dictionary');
+            if (!name || !names.has(name)) { return; }
+            pending = true;
+            requestAnimationFrame(() => {
+                pending = false;
+                refresh();
+            });
+        }, true);
+    }
+}
+
+/**
  * Discover active resources without fetching bytes or mutating the display.
  * @param {HTMLElement} container
  * @param {Array<{name: string, enabled: boolean, styles?: string}>} dictionaries
