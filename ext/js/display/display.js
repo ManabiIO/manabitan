@@ -41,7 +41,7 @@ import {HotkeyHelpController} from '../input/hotkey-help-controller.js';
 import {TextScanner} from '../language/text-scanner.js';
 import {checkPopupPreviewURL} from '../pages/settings/popup-preview-controller.js';
 import {DictionaryCssMediaResolver} from './dictionary-css-media-resolver.js';
-import {collectDictionaryCssMediaTargets} from './dictionary-css-media-targets.js';
+import {collectDictionaryCssMediaTargets, watchDictionaryCssInteractions} from './dictionary-css-media-targets.js';
 import {DisplayContentManager} from './display-content-manager.js';
 import {DisplayGenerator} from './display-generator.js';
 import {DisplayHistory} from './display-history.js';
@@ -1575,9 +1575,10 @@ export class Display extends EventDispatcher {
      * currently rendered structured content. This avoids eagerly loading every
      * image in an MDD merely because a stylesheet mentions it.
      * @param {import('core').TokenObject} token
+     * @param {boolean} [watchInteractions] Install listeners once per rendered result.
      * @returns {Promise<void>}
      */
-    async _resolveDictionaryCssMedia(token) {
+    async _resolveDictionaryCssMedia(token, watchInteractions = false) {
         const options = this._options;
         if (options === null || this._setContentToken !== token) { return; }
 
@@ -1585,9 +1586,11 @@ export class Display extends EventDispatcher {
             const {stylesheets} = this._dictionaryCssMediaResolver;
             stylesheets?.scopeInline(this._container);
             const {targets, activeBlobUrls, inlineStyleElements, activeStyles} = collectDictionaryCssMediaTargets(this._container, options.dictionaries, window.location.href);
-            void stylesheets?.resolve(activeStyles, () => {
-                void this._resolveDictionaryCssMedia(token);
-            }).catch((error) => { log.error(error); });
+            const refresh = () => { void this._resolveDictionaryCssMedia(token); };
+            if (watchInteractions) {
+                watchDictionaryCssInteractions(this._container, options.dictionaries, activeStyles, this._eventListeners, refresh);
+            }
+            void stylesheets?.resolve(activeStyles, refresh).catch((error) => { log.error(error); });
             if (this._dictionaryCssMediaResolver.retainActive(targets, activeBlobUrls)) {
                 // Restore original paths before another render can read revoked URLs.
                 this.setCustomCss(this._getCustomCss(options));
@@ -1910,7 +1913,7 @@ export class Display extends EventDispatcher {
         }
         if (this._setContentToken !== token) { return; }
         void this._contentManager.executeMediaRequests();
-        void this._resolveDictionaryCssMedia(token);
+        void this._resolveDictionaryCssMedia(token, true);
 
         if (typeof scrollX === 'number' || typeof scrollY === 'number') {
             let {x, y} = this._windowScroll;

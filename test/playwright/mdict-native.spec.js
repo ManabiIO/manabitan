@@ -821,6 +821,81 @@ test('MDX image-only styles follow viewport changes without losing temporarily h
     }, iconUrl)).toBe(false);
 });
 
+test('MDX illustrations respond to disclosure, keyboard focus and hover without a new lookup', async ({page, extensionId}) => {
+    const title = 'Interactive MDict illustrations';
+    const base = 'chrome-extension://' + extensionId;
+    const mdx = makeMdictFixture([{
+        key: '猫',
+        value: '<details><summary>examples</summary><span>example</span></details><span class="hint">hint</span>',
+    }], {title});
+    const theme = [
+        'details[open] summary {background:url(open.png)}',
+        'details:focus-within summary::before {content:"";background:url(focus.png)}',
+        '.hint:hover {background:url(hover.png)}',
+    ].join('\n');
+    const open = makeFixturePng([193, 43, 25, 255]);
+    const focus = makeFixturePng([32, 174, 69, 255]);
+    const hover = makeFixturePng([59, 79, 229, 255]);
+    const mdd = makeMdictFixture([
+        {key: 'theme.css', value: theme},
+        {key: 'open.png', value: open},
+        {key: 'focus.png', value: focus},
+        {key: 'hover.png', value: hover},
+    ], {mdd: true});
+    await importFiles(page, base, [
+        {name: 'Examples.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+        {name: 'Examples.mdd', mimeType: 'application/octet-stream', buffer: Buffer.from(mdd.bytes)},
+    ], title);
+    await page.goto(base + '/search.html?query=猫');
+    const details = page.locator('#dictionary-entries details');
+    const summary = details.locator('summary');
+    const hint = page.locator('#dictionary-entries [data-sc-class="hint"]');
+    await expect(summary).toBeVisible();
+    /**
+     * @param {import('@playwright/test').Locator} element
+     * @param {Uint8Array} expected
+     * @param {string|null} [pseudo]
+     * @returns {Promise<string>}
+     */
+    const image = async (element, expected, pseudo = null) => {
+        const url = () => element.evaluate((node, part) => (
+            /^url\("(blob:[^"]+)"\)$/u.exec(getComputedStyle(node, part).backgroundImage)?.[1] ?? ''
+        ), pseudo);
+        await expect.poll(url).toMatch(/^blob:/u);
+        const value = await url();
+        expect(await page.evaluate(async (src) => [...new Uint8Array(await (await fetch(src)).arrayBuffer())], value)).toEqual([...expected]);
+        return value;
+    };
+    /**
+     * @param {string} url
+     * @returns {Promise<void>}
+     */
+    const expectReleased = async (url) => {
+        await expect.poll(() => page.evaluate(async (src) => {
+            try {
+                return (await fetch(src)).ok;
+            } catch {
+                return false;
+            }
+        }, url)).toBe(false);
+    };
+    await details.evaluate((node) => node.setAttribute('open', ''));
+    const opened = await image(summary, open);
+    await summary.focus();
+    const focused = await image(summary, focus, '::before');
+    await hint.hover();
+    const hovered = await image(hint, hover);
+    await page.mouse.move(1, 1);
+    await expectReleased(hovered);
+    await page.keyboard.press('Tab');
+    await expectReleased(focused);
+    expect(await image(summary, open)).toBe(opened);
+    await details.evaluate((node) => node.removeAttribute('open'));
+    await expectReleased(opened);
+    await summary.press('Enter');
+    expect(await image(summary, open)).not.toBe(opened);
+});
+
 test('MDX bare tags and ID-only elements retain stylesheet rules and CSS media after reopening', async ({page, context, extensionId}) => {
     test.setTimeout(180_000);
     const title = 'MDict bare tag regression';

@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 import {expect, vi} from 'vitest';
-import {collectDictionaryCssMediaTargets} from '../ext/js/display/dictionary-css-media-targets.js';
+import {EventListenerCollection} from '../ext/js/core/event-listener-collection.js';
+import {collectDictionaryCssMediaTargets, watchDictionaryCssInteractions} from '../ext/js/display/dictionary-css-media-targets.js';
 import {createDomTest} from './fixtures/dom-test.js';
 
 const domTest = createDomTest();
@@ -118,6 +119,49 @@ domTest('discovery skips computed-style reads without enabled dictionary media C
             expect(result).toStrictEqual({activeStyles: new Map(), targets: [], activeBlobUrls: new Set(), inlineStyleElements: []});
         }
         expect(getStyle).not.toHaveBeenCalled();
+    } finally {
+        vi.unstubAllGlobals();
+    }
+});
+
+domTest('interactive CSS refreshes once per frame only for matching rendered dictionaries', ({window}) => {
+    const container = window.document.createElement('div');
+    const details = window.document.createElement('details');
+    details.dataset.dictionary = 'A';
+    const hint = window.document.createElement('span');
+    hint.dataset.dictionary = 'B';
+    container.append(details, hint);
+    const listeners = new EventListenerCollection();
+    const refresh = vi.fn();
+    const schedule = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', schedule);
+    try {
+        const dictionaries = [
+            {name: 'A', styles: 'details[open], details:focus-within {background:url(mdict-media/a.png)}'},
+            {name: 'B', styles: '.hint:hover {background:url(mdict-media/b.png)}'},
+            {name: 'C', styles: '.hint:hover {background:url(mdict-media/c.png)}'},
+        ];
+        /** @type {Map<string, Set<string>>} */
+        const active = new Map([['A', new Set()], ['B', new Set()]]);
+        watchDictionaryCssInteractions(container, dictionaries, active, listeners, refresh);
+        details.dispatchEvent(new window.Event('pointerover'));
+        hint.dispatchEvent(new window.Event('focusin'));
+        hint.dataset.dictionary = 'C';
+        hint.dispatchEvent(new window.Event('pointerover'));
+        expect(schedule).not.toHaveBeenCalled();
+        details.dispatchEvent(new window.Event('toggle'));
+        details.dispatchEvent(new window.Event('focusin'));
+        expect(schedule).toHaveBeenCalledTimes(1);
+        schedule.mock.calls[0][0]();
+        expect(refresh).toHaveBeenCalledTimes(1);
+        hint.dataset.dictionary = 'B';
+        hint.dispatchEvent(new window.Event('pointerover'));
+        hint.dispatchEvent(new window.Event('pointerout'));
+        expect(schedule).toHaveBeenCalledTimes(2);
+        schedule.mock.calls[1][0]();
+        listeners.removeAllEventListeners();
+        details.dispatchEvent(new window.Event('toggle'));
+        expect(schedule).toHaveBeenCalledTimes(2);
     } finally {
         vi.unstubAllGlobals();
     }
