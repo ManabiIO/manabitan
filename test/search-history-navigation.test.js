@@ -86,3 +86,60 @@ test('only the initial blank page preserves a draft before any local search subm
     display.trigger('contentUpdateStart', {type: 'clear', query: ''});
     expect(controller._queryInput.value).toBe('');
 });
+
+test('one editable preview survives refresh and commits even when the last edit beats the debounce', async ({window}) => {
+    const {controller, display, publish} = await setup();
+    vi.useFakeTimers();
+    const input = controller._queryInput;
+    display.history.replaceState({}, null, '?query=犬');
+    publish.mockImplementationOnce(async ({state, content}) => {
+        display.history.pushState(state, content, '?query=小');
+        return 'completed';
+    });
+    input.value = '小';
+    controller._scheduleLiveSearch();
+    await vi.advanceTimersByTimeAsync(100);
+    const first = publish.mock.calls[0][0];
+    expect(first).toMatchObject({historyMode: 'new', params: {query: '小'}});
+    display.history.replaceState({...first.state}, null, '?query=小&type=terms');
+    input.value = '小鳥';
+    controller._scheduleLiveSearch();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(publish.mock.calls[1][0]).toMatchObject({historyMode: 'overwrite', params: {query: '小鳥'}});
+    input.value = '小鳥達';
+    controller._scheduleLiveSearch();
+    controller._searchButton.click();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(publish).toHaveBeenCalledTimes(3);
+    const submitted = publish.mock.calls[2][0];
+    expect(submitted).toMatchObject({historyMode: 'overwrite', params: {query: '小鳥達'}});
+    display.history.replaceState(submitted.state, submitted.content, '?query=小鳥達');
+    input.value = '猫';
+    controller._scheduleLiveSearch();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(publish.mock.calls[3][0]).toMatchObject({historyMode: 'new', params: {query: '猫'}});
+    expect(new URL(window.location.href).searchParams.get('query')).toBe('小鳥達');
+});
+
+test('a new live search after Back branches from the revisited preview', async ({window}) => {
+    const {controller, display, publish} = await setup();
+    vi.useFakeTimers();
+    controller._queryInput.value = '猫';
+    controller._scheduleLiveSearch();
+    await vi.advanceTimersByTimeAsync(100);
+    display.history.replaceState({}, null, '?query=猫');
+    publish.mockClear();
+    vi.useRealTimers();
+    display.history.pushState({}, null, '?query=犬');
+    const visited = new Promise((resolve) => {
+        window.addEventListener('popstate', resolve, {once: true});
+    });
+    display.history.back();
+    await visited;
+    expect(display.history.hasNext()).toBe(true);
+    vi.useFakeTimers();
+    controller._queryInput.value = '鳥';
+    controller._scheduleLiveSearch();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({historyMode: 'new', params: {query: '鳥'}}));
+});

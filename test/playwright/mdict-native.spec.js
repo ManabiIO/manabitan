@@ -180,6 +180,70 @@ test('ZIP images with skipped metadata render pixels after import and reopening'
     await reopened.close();
 });
 
+test('MDX live searches preserve the previous definition and submit only one history entry', async ({page, extensionId}) => {
+    const title = 'Live search history';
+    const base = 'chrome-extension://' + extensionId;
+    const mdx = makeMdictFixture([
+        {key: '犬', value: '<a href="entry://猫">see cat</a>'},
+        {key: '猫', value: 'cat definition'},
+        {key: '鳥', value: 'bird definition'},
+        {key: '小鳥', value: 'chick definition'},
+    ], {title});
+    await importFiles(page, base, [
+        {name: 'History.mdx', mimeType: 'application/octet-stream', buffer: Buffer.from(mdx.bytes)},
+    ], title);
+    await page.goto(base + '/search.html?query=犬');
+    const results = page.locator('#dictionary-entries');
+    const input = page.locator('#search-textbox');
+    await results.getByText('see cat').click();
+    await expect(results).toContainText('cat definition');
+    const initial = await page.evaluate(() => history.length);
+    await input.fill('鳥');
+    await expect(results).toContainText('bird definition');
+    await input.fill('小鳥');
+    await expect(results).toContainText('chick definition');
+    await input.press('Enter');
+    await expect(results).toContainText('chick definition');
+    expect(await page.evaluate(() => history.length)).toBe(initial + 1);
+    await page.goBack();
+    await expect(input).toHaveValue('猫');
+    await expect(results).toContainText('cat definition');
+    expect(new URL(page.url()).searchParams.get('wildcards')).toBe('off');
+    await page.goBack();
+    await expect(results).toContainText('see cat');
+    await page.goForward();
+    await expect(results).toContainText('cat definition');
+    await page.goForward();
+    await expect(results).toContainText('chick definition');
+    await page.locator('#clear-button').click();
+    await expect(input).toHaveValue('');
+    await input.fill('鳥');
+    await expect(results).toContainText('bird definition');
+    await page.locator('#search-button').click();
+    await page.goBack();
+    await expect(input).toHaveValue('小鳥');
+    await expect(results).toContainText('chick definition');
+
+    // Reloading at the link destination discards the in-memory history map.
+    // Going Back still revisits a complete lookup, not an editable draft.
+    await input.fill('犬');
+    await results.getByText('see cat').click();
+    await expect(results).toContainText('cat definition');
+    await page.reload();
+    await expect(results).toContainText('cat definition');
+    await page.goBack();
+    await expect(results).toContainText('see cat');
+    await input.fill('鳥');
+    await expect(results).toContainText('bird definition');
+    await input.press('Enter');
+    await expect(results).toContainText('bird definition');
+    await page.goBack();
+    await expect(input).toHaveValue('犬');
+    await expect(results).toContainText('see cat');
+    await page.goForward();
+    await expect(results).toContainText('bird definition');
+});
+
 test('MDX search keeps both navigation directions across dictionary toggles', async ({page, extensionId}) => {
     const title = 'MDict navigation';
     const extensionBaseUrl = `chrome-extension://${extensionId}`;

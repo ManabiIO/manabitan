@@ -8,8 +8,11 @@ index, Anki service or external lookup API is introduced.
 
 The extension's full search renderer remains intact. Search input debounces for
 100 ms, suspends during IME composition, invalidates obsolete entry actions before
-waiting, replaces browser history for live results and preserves the input/caret.
-Explicit submission retains existing behavior. Pasted queries longer than 256
+waiting and preserves the input and caret. The first live edit after a submitted
+search or a dictionary link starts one history entry. Further edits and explicit
+submission replace that entry so Back returns to the previous result. Reloading
+or navigating away ends the edit, even when Back restores a live result. A blank
+initial page can host the first live result. Pasted queries longer than 256
 Unicode code points retain explicit submission instead of live enumeration.
 
 `japaneseSearchQueries` keeps the literal input first. It adds width normalization

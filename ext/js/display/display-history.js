@@ -58,6 +58,11 @@ export class DisplayHistory extends EventDispatcher {
         this._historyMap.set(this._current.id, this._current);
     }
 
+    /** @type {string} */
+    get currentId() {
+        return this._current.id;
+    }
+
     /** @type {?import('display-history').EntryState} */
     get state() {
         return this._current.state;
