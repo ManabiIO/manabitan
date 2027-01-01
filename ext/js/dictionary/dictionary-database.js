@@ -2535,6 +2535,18 @@ null;
             const db = this._requireDb();
             return db.selectObject('SELECT id, version, summaryJson FROM dictionaries WHERE title = $title ORDER BY id DESC LIMIT 1', {$title: title});
         };
+        // Hash outside the write transaction. Check the original value again
+        // at cutover so a concurrent replacement cannot supply the receipt.
+        let priorStyles = null;
+        let previousStylesDigest = null;
+        if (explicitTransientSessionToken && replacedTitle === toTitle && fromTitle !== toTitle) {
+            const row = getSummaryRowByTitle(toTitle);
+            const prior = row ? /** @type {import('dictionary-importer').Summary|null} */ (this._safeParseJson(this._asString(row.summaryJson), null)) : null;
+            if (typeof prior?.styles === 'string' && prior.styles !== summaryOverride?.styles) {
+                priorStyles = prior.styles;
+                previousStylesDigest = await arrayBufferDigest('SHA-256', new TextEncoder().encode(priorStyles).buffer);
+            }
+        }
         const snapshotRows = () => {
             const snapshotDb = this._requireDb();
             return snapshotDb.selectObjects('SELECT id, title, version, summaryJson FROM dictionaries ORDER BY id ASC').map((row) => {
@@ -2642,6 +2654,10 @@ null;
             const nextSummary = buildSummaryForTitle(summaryRow, targetTitle, summaryValue, sourceTitle);
             if (finalPublication) {
                 delete nextSummary.transientUpdateStage;
+                delete nextSummary.previousStylesDigest;
+                if (previousStylesDigest && priorStyles !== nextSummary.styles) {
+                    nextSummary.previousStylesDigest = previousStylesDigest;
+                }
                 // Explicit updates retain their completion receipt; recovery must
                 // not inherit the interrupted generation's staging token.
                 if (explicitTransientSessionToken !== null) {
@@ -2723,10 +2739,12 @@ null;
                 if (!(replacedSummaryRow && typeof replacedSummaryRow === 'object')) {
                     throw new Error(`Dictionary title not found for replacement delete stage: ${replacedTitle}`);
                 }
+                const backup = buildTransientSummaryForTitle(replacedSummaryRow, temporaryReplacedTitle, 'replaced', null, replacedTitle);
+                if (priorStyles !== Reflect.get(backup, 'styles')) { previousStylesDigest = null; }
                 renameDictionaryData(
                     replacedTitle,
                     temporaryReplacedTitle,
-                    buildTransientSummaryForTitle(replacedSummaryRow, temporaryReplacedTitle, 'replaced', null, replacedTitle),
+                    backup,
                     'afterTemporaryReplacedRows',
                 );
                 this._lastReplaceDictionaryTitleDebug = {

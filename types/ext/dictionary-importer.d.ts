@@ -175,6 +175,7 @@ export type Summary = {
     storageImportOperationId?: string;
     sourceTitle?: string | null;
     replacedDictionaryTitle?: string | null;
+    previousStylesDigest?: string;
     transientUpdateStage?: string | null;
     updateSessionToken?: string | null;
     revision: string;
