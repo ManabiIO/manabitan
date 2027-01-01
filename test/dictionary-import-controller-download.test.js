@@ -160,6 +160,34 @@ describe('settings dictionary unused response cleanup', () => {
     });
 });
 
+describe('dictionary update downloads without a service worker', () => {
+    test('routes named MDX updates through companion discovery and keeps ZIPs in the background', async () => {
+        vi.stubGlobal('navigator', {});
+        const controller = createController();
+        const url = 'https://example.test/Word%2EMDX?rev=2#top';
+        const zip = 'https://example.test/Other.zip';
+        const source = {type: /** @type {const} */ ('mdx'), mdxFile: new File(['definitions'], 'Word.MDX'), mddFiles: [new File(['image'], 'Word.mdd')]};
+        const download = vi.spyOn(controller, '_createImportSourceFromUrl').mockResolvedValue(source);
+        const progress = vi.fn();
+        const sources = controller._getUrlImportSources([zip, url, zip], progress);
+        try {
+            expect((await sources.next()).value).toEqual({downloadUrl: zip});
+            expect((await sources.next()).value).toEqual(source);
+            expect((await sources.next()).value).toEqual({downloadUrl: zip});
+            expect((await sources.next()).done).toBe(true);
+            expect(download).toHaveBeenCalledExactlyOnceWith(url, 120_000, progress, expect.any(AbortSignal));
+        } finally {
+            await sources.return();
+        }
+    });
+
+    test('rejects standalone MDD updates before the ZIP importer is called', async () => {
+        vi.stubGlobal('navigator', {});
+        const sources = createController()._getUrlImportSources(['https://example.test/Word%2EmDd?rev=2'], vi.fn());
+        await expect(sources.next()).rejects.toThrow('MDD resources cannot be imported alone');
+    });
+});
+
 describe('settings MDX directory redirects', () => {
     test('mixed byte escapes do not hide the dictionary extension or change the requested URL', async () => {
         vi.stubGlobal('DOMParser', DOMParser);

@@ -15,6 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+import JSZip from 'jszip';
 import {makeFixturePng, makeMdictFixture} from '../util/mdict-binary-fixture.js';
 import {expect, test} from './playwright-util.js';
 
@@ -154,4 +155,101 @@ test('MDX conversion errors identify each bad file and keep valid dictionaries i
     }
     await search.locator('#search-textbox').fill('犬');
     await expect(search.locator('#dictionary-entries')).toContainText('middle dictionary definition');
+});
+
+test('queued MDX updates keep a failed dictionary and its error when the next update succeeds', async ({page, extensionId}) => {
+    test.setTimeout(120_000);
+    const base = 'https://updates.example.test/';
+    const titles = ['Alpha', 'Bravo'];
+    const files = await Promise.all(titles.map(async (title) => {
+        const zip = new JSZip();
+        zip.file('index.json', JSON.stringify({
+            title,
+            revision: '1',
+            format: 3,
+            isUpdatable: true,
+            indexUrl: base + title + '.json',
+            downloadUrl: base + title + '.mdx',
+        }));
+        zip.file('term_bank_1.json', JSON.stringify([[title === 'Alpha' ? '猫' : '犬', '', '', '', 0, ['original ' + title], 1, '']]));
+        return {name: title + '.zip', mimeType: 'application/zip', buffer: await zip.generateAsync({type: 'nodebuffer'})};
+    }));
+    const mdx = makeMdictFixture([{key: '犬', value: 'updated dog<img src="pet.png">'}], {title: 'Bravo'});
+    const png = makeFixturePng([20, 40, 60, 255]);
+    const mdd = makeMdictFixture([{key: 'pet.png', value: png}], {mdd: true});
+    let revision = '2';
+    const first = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
+    await page.route(base + '**', async (route) => {
+        const path = route.request().url().slice(base.length);
+        switch (path) {
+            case 'Bravo.json':
+            case 'moved/Bravo.json':
+                await route.fulfill(path === 'Bravo.json' && revision === '3' ?
+                    {status: 410} :
+                    {json: {title: 'Bravo', revision, format: 3, indexUrl: base + 'moved/Bravo.json'}});
+                break;
+            case 'Alpha.json':
+                await route.fulfill({json: {title: 'Alpha', revision, format: 3}});
+                break;
+            case '':
+                await route.fulfill({contentType: 'text/html', body: '<a href="Alpha.mdx">A</a><a href="Bravo.mdx">B</a><a href="Bravo.mdd">media</a>'});
+                break;
+            case 'Alpha.mdx':
+                await first.promise;
+                await route.fulfill({body: Buffer.from(mdx.bytes.slice(0, 8))});
+                break;
+            case 'Bravo.mdd':
+            case 'Bravo.mdx':
+                await route.fulfill({body: Buffer.from(path === 'Bravo.mdd' ? mdd.bytes : mdx.bytes)});
+                break;
+            default:
+                await route.fulfill({status: 404});
+                break;
+        }
+    });
+    await page.goto(`chrome-extension://${extensionId}/settings.html`);
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    await page.locator('#dictionary-import-button').click();
+    await page.locator('#dictionary-import-file-input').setInputFiles(files);
+    await expect(page.locator('#dictionaries')).toContainText('2 installed, 2 enabled', {timeout: 30_000});
+    await page.locator('#dictionary-check-updates').click();
+    await expect(page.locator('#dictionary-check-updates')).toHaveText('2 updates');
+    try {
+        for (const title of titles) {
+            await page.locator(`.dictionary-update-available[data-download-url="${base}${title}.mdx"]`).click();
+            await expect(page.locator('#dictionary-confirm-update-name')).toHaveText(title);
+            await page.locator('#dictionary-confirm-update-button').click();
+        }
+    } finally {
+        first.resolve();
+    }
+    await expect(async () => {
+        const rows = /** @type {import('dictionary-importer').Summary[]} */ (await api(page, 'getDictionaryInfo'));
+        expect(rows).toHaveLength(2);
+        expect(rows).toEqual(expect.arrayContaining([
+            expect.objectContaining({title: 'Alpha', revision: '1'}),
+            expect.objectContaining({title: 'Bravo', revision: '2', isUpdatable: true, indexUrl: base + 'moved/Bravo.json', downloadUrl: base + 'Bravo.mdx'}),
+        ]));
+    }).toPass({timeout: 30_000});
+    await expect(page.locator('#dictionary-import-button')).toBeEnabled();
+    const errors = page.locator('#dictionary-error p');
+    await expect(errors).toHaveCount(1);
+    await expect(errors).toContainText('Alpha.mdx');
+    const media = /** @type {Array<{content: string}>} */ (await api(page, 'getMedia', {targets: [{dictionary: 'Bravo', path: 'mdict-media/pet.png'}]}));
+    expect(Buffer.from(media[0].content, 'base64')).toEqual(Buffer.from(png));
+    for (const [text, expected] of [['猫', 'original Alpha'], ['犬', 'updated dog']]) {
+        const result = await api(page, 'termsFind', {
+            text, details: {matchType: 'exact', deinflect: false, primaryReading: ''}, optionsContext: {depth: 0, url: page.url()},
+        });
+        expect(JSON.stringify(result)).toContain(expected);
+    }
+    // Only the new index knows about revision 3 after the provider moves.
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});
+    await page.locator('.settings-item[data-modal-action="show,dictionaries"]').click();
+    revision = '3';
+    await page.locator('#dictionary-check-updates').click();
+    await expect(page.locator('#dictionary-check-updates')).toHaveText('2 updates');
+    await expect(page.locator('.dictionary-update-available:visible')).toHaveCount(2);
 });

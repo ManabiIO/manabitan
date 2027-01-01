@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* eslint @stylistic/semi: ["error", "never"] */
 
+import assert from 'node:assert/strict'
 import {describe, expect, test} from 'vitest'
 
 import {hashTermEntryContentBytes, hashTermEntryContentBytesPair, hashPairToHex} from '../ext/js/dictionary/term-entry-content-hash.js'
@@ -116,7 +117,7 @@ describe('term content XXH32 pair', () => {
             const before = new Uint8Array(owner)
             const bytes = owner.subarray(offset, offset + length)
             expect(hashTermEntryContentBytesPair(bytes)).toEqual([h1, h2])
-            expect(owner).toEqual(before)
+            assert.deepStrictEqual(owner, before, `Backing buffer changed at length ${length}`)
         }
     })
 
@@ -126,7 +127,7 @@ describe('term content XXH32 pair', () => {
             owner.set(createPayload(length), 5)
             const before = new Uint8Array(owner)
             expect(hashTermEntryContentBytesPair(owner.subarray(5, length + 5))).toEqual([h1, h2])
-            expect(owner).toEqual(before)
+            assert.deepStrictEqual(owner, before, `Backing buffer changed at length ${length}`)
         }
     })
 })

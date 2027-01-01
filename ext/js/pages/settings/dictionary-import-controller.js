@@ -1960,12 +1960,22 @@ export class DictionaryImportController {
     /**
      * @param {string[]} urls
      * @param {import('dictionary-worker').ImportProgressCallback} onProgress
+     * @yields {DictionaryImportSource|{downloadUrl: string}}
      * @returns {AsyncGenerator<DictionaryImportSource|{downloadUrl: string}, void, void>}
      */
-    _getUrlImportSources(urls, onProgress) {
-        return ('serviceWorker' in navigator) ?
-            this._generateFilesFromUrls(urls, onProgress) :
-            this._generateImportSourcesFromUrls(urls);
+    async *_getUrlImportSources(urls, onProgress) {
+        for (const url of urls) {
+            const trimmedUrl = url.trim();
+            if (trimmedUrl.length === 0) { continue; }
+            // The background URL importer only reads ZIPs. Named MDict updates
+            // need the same listing, companion and conversion path as Add URLs.
+            const name = getDictionaryFileNameFromUrl(trimmedUrl);
+            if ('serviceWorker' in navigator || trimmedUrl.startsWith('manabitan-e2e-dict:') || (name !== null && /\.md[dx]$/iu.test(name))) {
+                yield *this._generateFilesFromUrls([trimmedUrl], onProgress);
+            } else {
+                yield {downloadUrl: trimmedUrl};
+            }
+        }
     }
 
     /**
@@ -2296,29 +2306,6 @@ export class DictionaryImportController {
             resourceNames.add(key);
         }
         return {mdxLink, mddLinks};
-    }
-
-    /**
-     * @param {string[]} urls
-     * @yields {Promise<DictionaryImportSource|{downloadUrl: string}>}
-     * @returns {AsyncGenerator<DictionaryImportSource|{downloadUrl: string}, void, void>}
-     */
-    async *_generateImportSourcesFromUrls(urls) {
-        for (const url of urls) {
-            const trimmedUrl = url.trim();
-            if (trimmedUrl.length === 0) { continue; }
-            if (trimmedUrl.startsWith('manabitan-e2e-dict:')) {
-                const inlineArchiveBase64 = this._getInlineArchiveBase64ForUrl(trimmedUrl);
-                if (typeof inlineArchiveBase64 !== 'string') {
-                    throw new Error(`Missing inline archive for ${trimmedUrl}`);
-                }
-                const tokenName = trimmedUrl.slice('manabitan-e2e-dict:'.length).trim();
-                const safeName = tokenName.length > 0 ? tokenName.replaceAll(/[^a-zA-Z0-9._-]/g, '-') : 'fileFromURL';
-                yield {type: 'zip', file: new File([this._base64ToUint8Array(inlineArchiveBase64)], `${safeName}.zip`, {type: 'application/zip'})};
-                continue;
-            }
-            yield {downloadUrl: trimmedUrl};
-        }
     }
 
     /**
@@ -2777,7 +2764,8 @@ export class DictionaryImportController {
                         }
                     }
                     this._setModifying(false);
-                    this._showErrors(errors);
+                    const reportToQueue = importDetailsOverrides?.replacementDictionaryTitle && onImportDone !== null && errors.length > 0;
+                    if (!reportToQueue) { this._showErrors(errors); }
                     setTimeout(() => { this._triggerStorageChanged(); }, 150);
                     if (importModeEnabled && errors.length === 0) {
                         // Let an immediate lookup start while the callback is pending.
@@ -2788,6 +2776,7 @@ export class DictionaryImportController {
                             await onImportDone({
                                 ok: errors.length === 0,
                                 errors,
+                                ...(reportToQueue ? {errorMessages: errors.map((error) => this._errorToString(error))} : {}),
                                 importedTitles: [...new Set(importedTitles)],
                             });
                         } catch (error) {
@@ -3110,6 +3099,7 @@ export class DictionaryImportController {
                 {
                     mdxFile: source.mdxFile,
                     mddFiles: source.mddFiles,
+                    update: importDetails.mdxUpdate,
                     enableAudio: false,
                     includeAssets: true,
                 },

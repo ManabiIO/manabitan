@@ -266,6 +266,18 @@ test.each([
     expect(done.mock.calls[0][0].errors[0].message).toMatch(reason);
 });
 
+test('a failed replacement returns formatted troubleshooting advice and the original error to its queue', async () => {
+    const {controller, importZip, showErrors} = setup();
+    const failure = new Error('Storage full');
+    const done = vi.fn();
+    importZip.mockResolvedValueOnce({errors: [failure], importedTitle: null});
+    Reflect.set(controller, '_errorToString', () => 'Free up space and try again.');
+    await controller.importFiles([new File(['x'], 'one.zip')], {}, done, {replacementDictionaryTitle: 'Old'});
+    expect(done).toHaveBeenCalledExactlyOnceWith({ok: false, errors: [failure], errorMessages: ['Free up space and try again.'], importedTitles: []});
+    expect(done.mock.calls[0][0].errors[0]).toBe(failure);
+    expect(showErrors).not.toHaveBeenCalled();
+});
+
 test('a replacement honors its explicit standalone import setting', async () => {
     const {controller, importZip} = setup();
     Reflect.set(controller, '_getUseImportSession', () => true);

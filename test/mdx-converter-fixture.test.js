@@ -111,6 +111,14 @@ function stringifyGlossary(value) {
 }
 
 describe('convertMdxToArchive real fixtures', () => {
+    test('carries the checked provider into the generated index without overriding the MDX title', async () => {
+        const fileName = 'playwright-read.mdx';
+        const update = {revision: '2', indexUrl: 'https://example.test/index.json', downloadUrl: 'https://example.test/book.mdx'};
+        const result = await convertMdxToArchive(fileName, {update}, readFileSync(path.join(dictionaryDir, fileName)), []);
+        const index = await readJson(await loadArchive(result.archiveContent), 'index.json');
+        expect(index).toMatchObject({...update, isUpdatable: true, title: 'Manabitan Manual MDX Read Dictionary'});
+    });
+
     test.each([
         {
             fileName: 'playwright-read.mdx',
@@ -140,6 +148,9 @@ describe('convertMdxToArchive real fixtures', () => {
             revision: 'mdx import',
             format: 3,
         });
+        expect(index).not.toHaveProperty('isUpdatable');
+        expect(index).not.toHaveProperty('indexUrl');
+        expect(index).not.toHaveProperty('downloadUrl');
         expect(termBank.map(([expression]) => expression)).toStrictEqual(terms);
         expect(stringifyGlossary(termBank)).toContain(glossaryText);
     });

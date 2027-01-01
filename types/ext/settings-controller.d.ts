@@ -36,6 +36,7 @@ export type ProfilesDictionarySettings = {[profileId: string]: ProfileDictionary
 export type ImportDictionaryDoneResult = {
     ok: boolean;
     errors: Error[];
+    errorMessages?: string[];
     importedTitles: string[];
 };
 

@@ -2231,7 +2231,7 @@ function getFallbackRedirectTargets(redirects, keywords, normalizeRedirectKey) {
 
 /**
  * @param {string} fileName
- * @param {{titleOverride?: string, descriptionOverride?: string, revision?: string, enableAudio?: boolean, includeAssets?: boolean, termBankSize?: number}} options
+ * @param {import('dictionary-importer').MdxImportOptions} options
  * @param {Uint8Array} mdxBytes
  * @param {Array<{name: string, bytes: Uint8Array}>} mddSources
  * @param {?(details: {stage: 'convert', completed: number, total: number}) => void} onProgress
@@ -2242,6 +2242,7 @@ export async function createMdxImportData(fileName, options, mdxBytes, mddSource
         titleOverride = '',
         descriptionOverride = '',
         revision = '',
+        update,
         enableAudio = false,
         includeAssets = true,
         termBankSize = 10000,
@@ -2362,7 +2363,8 @@ export async function createMdxImportData(fileName, options, mdxBytes, mddSource
 
         writeJson('index.json', {
             title,
-            revision: revision.trim().length > 0 ? revision.trim() : 'mdx import',
+            revision: update?.revision ?? (revision.trim() || 'mdx import'),
+            ...(update ? {isUpdatable: true, indexUrl: update.indexUrl, downloadUrl: update.downloadUrl} : {}),
             sequenced: true,
             format: 3,
             description,
@@ -2566,7 +2568,7 @@ export async function createMdxImportData(fileName, options, mdxBytes, mddSource
 
 /**
  * @param {string} fileName
- * @param {{titleOverride?: string, descriptionOverride?: string, revision?: string, enableAudio?: boolean, includeAssets?: boolean, termBankSize?: number}} options
+ * @param {import('dictionary-importer').MdxImportOptions} options
  * @param {Uint8Array} mdxBytes
  * @param {Array<{name: string, bytes: Uint8Array}>} mddSources
  * @param {?(details: {stage: 'convert'|'download', completed: number, total: number}) => void} onProgress
