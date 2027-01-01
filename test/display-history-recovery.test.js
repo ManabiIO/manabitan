@@ -45,6 +45,7 @@ function setup(window, pageType = 'search') {
     options.dictionaries = [{name: 'Test', alias: 'Test', enabled: true, allowSecondarySearches: false, definitionsCollapsible: 'not-collapsible', partsOfSpeechFilter: false, useDeinflections: true}]
     const api = {
         kanjiFind: vi.fn().mockResolvedValue([entry]),
+        termsFind: vi.fn().mockResolvedValue({dictionaryEntries: []}),
         getDictionaryInfo: vi.fn().mockResolvedValue([]),
         drawMedia: vi.fn(),
         optionsGetProfile: async () => ({profileId: 'test-profile', options}),
@@ -179,6 +180,35 @@ async function navigate(display, direction) {
     await render.mock.results[0].value
     render.mockRestore()
 }
+
+test.for([
+    {count: 4, selected: 2},
+    {count: 2, selected: 1},
+    {count: 1, selected: 0},
+    {count: 0, selected: 0},
+])('Search restores selection after Back and a dictionary refresh leaves $count entries', async ({count, selected}, {window}) => {
+    const {display, api} = setup(window)
+    display.history.useBrowserHistory = false
+    const entries = ['A', 'B', 'C', 'D'].map((dictionary) => ({...entry, dictionary, dictionaryAlias: dictionary}))
+    await publish(display, {dictionaryEntries: entries})
+    display.dictionaryEntryNodes[2].click()
+    await publish(display, {dictionaryEntries: [entry]})
+    expect(display.selectedIndex).toBe(0)
+    await navigate(display, 'back')
+    expect(display.selectedIndex).toBe(2)
+    expect(display.dictionaryEntryNodes[2].classList.contains('entry-current')).toBe(true)
+
+    api.kanjiFind.mockResolvedValue(entries.slice(0, count))
+    display._onOptionsUpdated()
+    const publishRefresh = vi.spyOn(display, 'setContent')
+    display.searchLast(false, true)
+    expect(await publishRefresh.mock.results[0].value).toBe('completed')
+    expect(display.dictionaryEntryNodes).toHaveLength(count)
+    expect(display.selectedIndex).toBe(selected)
+    const current = display._container.querySelectorAll('.entry-current')
+    expect(current).toHaveLength(count === 0 ? 0 : 1)
+    if (count > 0) { expect(current[0]).toBe(display.dictionaryEntryNodes[display.selectedIndex]) }
+})
 
 test.for(['options', 'dictionary'])('%s updates keep popup history and invalidate supplied results on both sides', async (event, {window}) => {
     const {display, api} = setup(window, 'popup')
