@@ -237,6 +237,42 @@ describe('settings MDX directory redirects', () => {
         }
     });
 
+    test.each([
+        {selected: '?rev=2', listed: '?rev=1', count: 0},
+        {selected: '?rev=2#download', listed: '?rev=2#preview', count: 1},
+        {selected: '?rev=2', listed: '', count: 1},
+        {selected: '', listed: '?rev=2', count: 1},
+    ])('a direct MDX "$selected" uses a single listed MDX "$listed" only when queries are compatible', async ({selected, listed, count}) => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        const controller = createController();
+        const html = `<a href="Book.mdx${listed}">book</a><a href="Book.mdd">media</a>`;
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(html, {headers: {'Content-Type': 'text/html'}})));
+        const download = vi.spyOn(controller, '_downloadListingFiles').mockResolvedValue([new File(['media'], 'Book.mdd')]);
+        const url = `https://example.com/sets/Book.mdx${selected}`;
+        const source = await controller._attachMdxCompanions(url, new File(['definitions'], 'Book.mdx'), 120_000, vi.fn(), new AbortController().signal);
+        expect(download).toHaveBeenCalledTimes(count);
+        expect(source.mddFiles).toHaveLength(count);
+    });
+
+    test('a query-only MDX redirect cannot retain the original revision’s listed resources', async () => {
+        vi.stubGlobal('DOMParser', DOMParser);
+        vi.stubGlobal('XMLHttpRequest', DownloadRequest);
+        const controller = createController();
+        const base = 'https://example.com/sets/';
+        const html = '<a href="Book.mdx?rev=1">book</a><a href="Book.mdd?rev=1">media</a>';
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(html, {headers: {'Content-Type': 'text/html'}})));
+        const download = vi.spyOn(controller, '_downloadListingFiles').mockResolvedValue([]);
+        const task = controller._downloadMdxImportSourceFromListing({
+            mdxLink: {url: base + 'Book.mdx?rev=1', fileName: 'Book.mdx'},
+            mddLinks: [{url: base + 'Book.mdd?rev=1', fileName: 'Book.mdd'}],
+        }, 120_000, vi.fn(), new AbortController().signal);
+        const request = DownloadRequest.instances[0];
+        Reflect.set(request, 'responseURL', base + 'Book.mdx?rev=2');
+        request.onload?.();
+        await expect(task).resolves.toMatchObject({type: 'mdx', mddFiles: []});
+        expect(download).not.toHaveBeenCalled();
+    });
+
     test('an explicit query selects the matching MDX link without guessing between MDD files', async () => {
         vi.stubGlobal('DOMParser', DOMParser);
         const controller = createController();
