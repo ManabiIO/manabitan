@@ -4,6 +4,7 @@
  */
 
 import {expect, test, vi} from 'vitest';
+import {arrayBufferDigest} from '../ext/js/core/utilities.js';
 import {Backend} from '../ext/js/background/backend.js';
 
 function fixture() {
@@ -55,6 +56,26 @@ test('startup keeps newer target preferences while completing a partially applie
     expect(profile.options.dictionaries).toEqual([newer]);
     expect(profile.options.general.mainDictionary).toBe('New title');
     expect(save).toHaveBeenCalledOnce();
+});
+
+test.each(['published', 'staged', 'failed', 'missing-token', 'missing-generation', 'wrong-source'])('startup recovers only prior archive CSS after a %s same-title update', async (state) => {
+    const {backend, profile, oldEntry, summary, save} = fixture();
+    summary.title = summary.sourceTitle = oldEntry.name;
+    summary.replacedDictionaryTitle = '';
+    const previousStylesDigest = await arrayBufferDigest('SHA-256', new TextEncoder().encode(oldEntry.styles).buffer);
+    Object.assign(summary, {previousStylesDigest});
+    if (state === 'staged') { Reflect.set(summary, 'transientUpdateStage', 'update-staging'); }
+    if (state === 'missing-token') { summary.updateSessionToken = ''; }
+    if (state === 'missing-generation') { summary.storageGenerationId = ''; }
+    if (state === 'failed') { summary.importSuccess = false; }
+    if (state === 'wrong-source') { summary.sourceTitle = 'Other'; }
+    const custom = {...oldEntry, alias: 'Custom', styles: 'my styles'};
+    profile.options.dictionaries.push({...custom});
+    const expected = {...oldEntry, styles: state === 'published' ? summary.styles : oldEntry.styles};
+    await backend._pruneStaleProfileDictionaryOptions();
+    expect(profile.options.dictionaries).toEqual([expected, custom]);
+    await backend._pruneStaleProfileDictionaryOptions();
+    expect(save).toHaveBeenCalledTimes(state === 'published' ? 1 : 0);
 });
 
 test('startup never migrates a source dictionary which is still installed', async () => {

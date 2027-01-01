@@ -1046,6 +1046,7 @@ export class Display extends EventDispatcher {
             this._triggerContentClear();
             this._dictionaryEntries = [];
             this._dictionaryEntryNodes = [];
+            this._index = 0;
             this._elementOverflowController.clearElements();
             safePerformance.mark('display:_onStateChanged:clear:end');
             safePerformance.measure('display:_onStateChanged:clear', 'display:_onStateChanged:clear:start', 'display:_onStateChanged:clear:end');
@@ -1784,7 +1785,7 @@ export class Display extends EventDispatcher {
         }
 
         let {focusEntry, scrollX, scrollY, optionsContext} = state;
-        if (typeof focusEntry !== 'number') { focusEntry = 0; }
+        if (typeof focusEntry !== 'number' || !Number.isSafeInteger(focusEntry)) { focusEntry = 0; }
         if (!(typeof optionsContext === 'object' && optionsContext !== null)) {
             optionsContext = this.getOptionsContext();
             state.optionsContext = optionsContext;
@@ -1867,6 +1868,9 @@ export class Display extends EventDispatcher {
         }
 
         this._dictionaryEntries = dictionaryEntries;
+        // A dictionary change can shorten the result list saved in history.
+        // The render loop only focuses an entry when its index matches.
+        focusEntry = Math.max(0, Math.min(focusEntry, dictionaryEntries.length - 1));
 
         safePerformance.mark('display:updateNavigationAuto:start');
         this._updateNavigationAuto();

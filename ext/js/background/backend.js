@@ -36,7 +36,7 @@ import {getCompletedDictionaryReplacements} from '../data/dictionary-replacement
 import {reportDiagnostics, reportDiagnosticsLazy} from '../core/diagnostics-reporter.js';
 import {safePerformance} from '../core/safe-performance.js';
 import {toError} from '../core/to-error.js';
-import {clone, deferPromise, promiseTimeout} from '../core/utilities.js';
+import {arrayBufferDigest, clone, deferPromise, promiseTimeout} from '../core/utilities.js';
 import {generateAnkiNoteMediaFileName, generateAnkiNoteMediaFileNameWithUniqueTimestamp, INVALID_NOTE_ID, isNoteDataValid, mediaFileNameHashOrTimestamp} from '../data/anki-util.js';
 import {arrayBufferToBase64} from '../data/array-buffer-util.js';
 import {OptionsUtil} from '../data/options-util.js';
@@ -55,6 +55,45 @@ import {ClipboardReaderProxy, DictionaryDatabaseProxy, DictionaryImportNotAdmitt
 import {createSchema, normalizeContext} from './profile-conditions-util.js';
 import {RequestBuilder} from './request-builder.js';
 import {injectStylesheet} from './script-manager.js';
+
+/**
+ * A saved profile can outlive the Settings tab or a failed options save.
+ * Match only CSS from the immediately preceding archive, once per distinct
+ * value across aliases. Skip current CSS on startup.
+ * @param {import('settings').Options['profiles']} profiles
+ * @param {string} name
+ * @param {string} digest
+ * @param {string} [currentStyles]
+ * @returns {Promise<string|null>}
+ */
+async function findPreviousDictionaryStyles(profiles, name, digest, currentStyles) {
+    if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) { return null; }
+    /** @type {Set<string>} */
+    const checked = new Set();
+    for (const profile of profiles) {
+        for (const entry of profile.options.dictionaries) {
+            const styles = entry.styles ?? '';
+            if (entry.name !== name || typeof styles !== 'string' || styles === currentStyles || checked.has(styles)) { continue; }
+            checked.add(styles);
+            if (await arrayBufferDigest('SHA-256', new TextEncoder().encode(styles).buffer) === digest) { return styles; }
+        }
+    }
+    return null;
+}
+
+/**
+ * @param {import('dictionary-importer').Summary} info
+ * @returns {boolean}
+ */
+function hasStyleReplacementReceipt(info) {
+    return (
+        info.importSuccess === true && !info.transientUpdateStage && !info.replacedDictionaryTitle &&
+        info.sourceTitle === info.title && typeof info.styles === 'string' &&
+        typeof info.storageGenerationId === 'string' && info.storageGenerationId.length > 0 &&
+        typeof info.updateSessionToken === 'string' && info.updateSessionToken.trim().length > 0 &&
+        typeof info.previousStylesDigest === 'string'
+    );
+}
 
 const STARTUP_DIAGNOSTICS_STORAGE_KEY = 'manabitanStartupDiagnostics';
 const DICTIONARY_REFRESH_RETRY_DELAYS_MS = [250, 1000, 3000, 10000];
@@ -3063,6 +3102,7 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
             target.action === 'removeDictionaryByName' ||
             target.action === 'ensureDictionary' ||
             target.action === 'setDictionarySelector' ||
+            target.action === 'refreshDictionaryStyles' ||
             (target.action === 'replaceDictionaryName' && typeof target.replacementGuard !== 'undefined')
         ))) {
             // Read installed state after earlier options writes commit. The
@@ -3104,6 +3144,15 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
             // This runs inside the options queue and before staging or writing.
             // Do not acquire the dictionary mutation queue here: imports can
             // themselves need to commit settings after publishing.
+            // Finish asynchronous comparisons before the live catalog read
+            // and before exposing the synchronous staging copy.
+            /** @type {Map<import('settings-modifications').ScopedModificationRefreshDictionaryStyles, string>} */
+            const priorStyles = new Map();
+            for (const target of targets) {
+                if (target.action !== 'refreshDictionaryStyles') { continue; }
+                const styles = await findPreviousDictionaryStyles(this._getOptionsFull(false).profiles, target.name, target.previousStylesDigest);
+                if (styles !== null) { priorStyles.set(target, styles); }
+            }
             const dictionaryInfo = getDictionaryInfo !== null ? await getDictionaryInfo() : null;
             const installedDictionaryNames = dictionaryInfo !== null ? new Set(dictionaryInfo.map(({title}) => title)) : null;
             const completedReplacements = dictionaryInfo !== null ? getCompletedDictionaryReplacements(dictionaryInfo) : null;
@@ -3134,6 +3183,12 @@ offscreenDictionaryRowsResult.termRecordShardFileNames :
             try {
                 for (const target of targets) {
                     try {
+                        if (target.action === 'refreshDictionaryStyles') {
+                            const changed = this._refreshDictionaryStyles(target, dictionaryInfo, priorStyles.get(target));
+                            results.push({result: changed});
+                            hasChanges ||= changed;
+                            continue;
+                        }
                         if ((target.action === 'replaceDictionaryName' || target.action === 'setDictionarySelector') && target.replacementGuard) {
                             const guard = target.replacementGuard;
                             const candidates = completedReplacements?.get(guard.sourceName);
@@ -3188,6 +3243,41 @@ null;
             await this._saveOptions(source, stagedOptions);
             return results;
         });
+    }
+
+    /**
+     * Read the new stylesheet from the installed generation inside the options
+     * queue. Only rows still using the prior archive's CSS follow its update.
+     * @param {import('settings-modifications').ScopedModificationRefreshDictionaryStyles} target
+     * @param {import('dictionary-importer').Summary[]|null} dictionaryInfo
+     * @param {string|undefined} previousStyles
+     * @returns {boolean}
+     * @throws {Error} If the request is malformed or scoped to one profile.
+     */
+    _refreshDictionaryStyles(target, dictionaryInfo, previousStyles) {
+        const {name, generationId, updateSessionToken, previousStylesDigest} = target;
+        if (
+            target.scope !== 'global' || typeof name !== 'string' || !name ||
+            typeof generationId !== 'string' || !generationId ||
+            typeof updateSessionToken !== 'string' || !updateSessionToken ||
+            typeof previousStylesDigest !== 'string'
+        ) { throw new Error('Invalid dictionary stylesheet update'); }
+        const installed = dictionaryInfo?.find(({title}) => title === name);
+        if (
+            typeof previousStyles !== 'string' || !installed || !hasStyleReplacementReceipt(installed) ||
+            installed.storageGenerationId !== generationId || installed.updateSessionToken !== updateSessionToken ||
+            installed.previousStylesDigest !== previousStylesDigest || installed.styles === previousStyles
+        ) { return false; }
+
+        let changed = false;
+        for (const profile of this._getOptionsFull(true).profiles) {
+            for (const entry of profile.options.dictionaries) {
+                if (entry.name !== name || (entry.styles ?? '') !== previousStyles) { continue; }
+                entry.styles = installed.styles;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     /**
@@ -5711,6 +5801,13 @@ null;
         // preferences. Recover only an unambiguous, completed update receipt;
         // never infer replacement from similar display titles.
         const replacements = getCompletedDictionaryReplacements(dictionaryInfo);
+        /** @type {Map<string, {previous: string, styles: string}>} */
+        const styleUpdates = new Map();
+        for (const info of dictionaryInfo) {
+            if (!info.previousStylesDigest || !hasStyleReplacementReceipt(info)) { continue; }
+            const previous = await findPreviousDictionaryStyles(options.profiles, info.title, info.previousStylesDigest, info.styles);
+            if (previous !== null) { styleUpdates.set(info.title, {previous, styles: info.styles}); }
+        }
         // Conflicting receipts do not authorize choosing a dictionary or
         // deleting the source preferences. Leave them for explicit resolution.
         const ambiguousReplacementNames = new Set([...replacements].filter(([, candidates]) => candidates.length !== 1).map(([name]) => name));
@@ -5759,6 +5856,11 @@ null;
                 profileChanged = true;
             }
             for (const dictionary of dictionaries) {
+                const update = styleUpdates.get(dictionary.name);
+                if (update && (dictionary.styles ?? '') === update.previous) {
+                    dictionary.styles = update.styles;
+                    profileChanged = true;
+                }
                 if (!retainDictionaryName(dictionary.name)) {
                     removedDictionaryNames.push(dictionary.name);
                 }

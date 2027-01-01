@@ -157,7 +157,7 @@ test('MDX conversion errors identify each bad file and keep valid dictionaries i
     await expect(search.locator('#dictionary-entries')).toContainText('middle dictionary definition');
 });
 
-test('queued MDX updates keep a failed dictionary and its error when the next update succeeds', async ({page, extensionId}) => {
+test('queued MDX updates keep a failed dictionary and its error when the next update succeeds', async ({page, context, extensionId}) => {
     test.setTimeout(120_000);
     const base = 'https://updates.example.test/';
     const titles = ['Alpha', 'Bravo'];
@@ -171,12 +171,20 @@ test('queued MDX updates keep a failed dictionary and its error when the next up
             indexUrl: base + title + '.json',
             downloadUrl: base + title + '.mdx',
         }));
-        zip.file('term_bank_1.json', JSON.stringify([[title === 'Alpha' ? '猫' : '犬', '', '', '', 0, ['original ' + title], 1, '']]));
+        zip.file('styles.css', '[data-sc-class~="sense"] { color: rgb(211, 33, 44); }');
+        const readings = [
+            ['犬', 'いぬ', '', '', 0, ['original Bravo'], 1, ''],
+            ['犬', 'けん', '', '', 0, ['other reading'], 2, ''],
+        ];
+        zip.file('term_bank_1.json', JSON.stringify(title === 'Alpha' ? [['猫', '', '', '', 0, ['original Alpha'], 1, '']] : readings));
         return {name: title + '.zip', mimeType: 'application/zip', buffer: await zip.generateAsync({type: 'nodebuffer'})};
     }));
-    const mdx = makeMdictFixture([{key: '犬', value: 'updated dog<img src="pet.png">'}], {title: 'Bravo'});
+    const mdx = makeMdictFixture([{key: '犬', value: '<span class="sense">updated dog</span><img src="pet.png">'}], {title: 'Bravo'});
     const png = makeFixturePng([20, 40, 60, 255]);
-    const mdd = makeMdictFixture([{key: 'pet.png', value: png}], {mdd: true});
+    const mdd = makeMdictFixture([
+        {key: 'pet.png', value: png},
+        {key: 'theme.css', value: '.sense { color: rgb(12, 34, 56); }'},
+    ], {mdd: true});
     let revision = '2';
     const first = /** @type {PromiseWithResolvers<void>} */ (Promise.withResolvers());
     await page.route(base + '**', async (route) => {
@@ -213,6 +221,17 @@ test('queued MDX updates keep a failed dictionary and its error when the next up
     await page.locator('#dictionary-import-button').click();
     await page.locator('#dictionary-import-file-input').setInputFiles(files);
     await expect(page.locator('#dictionaries')).toContainText('2 installed, 2 enabled', {timeout: 30_000});
+    // Revisit the second result before the update removes one reading.
+    const search = await context.newPage();
+    await search.goto(`chrome-extension://${extensionId}/search.html?query=犬`);
+    const entries = search.locator('#dictionary-entries > [data-index]');
+    await expect(entries).toHaveCount(2);
+    await entries.nth(1).dispatchEvent('click');
+    await entries.nth(1).locator('.headword-kanji-link').first()
+        .click();
+    await expect(search).toHaveURL(/type=kanji/);
+    await search.goBack();
+    await expect(entries.nth(1)).toHaveClass(/entry-current/);
     await page.locator('#dictionary-check-updates').click();
     await expect(page.locator('#dictionary-check-updates')).toHaveText('2 updates');
     try {
@@ -244,6 +263,10 @@ test('queued MDX updates keep a failed dictionary and its error when the next up
         });
         expect(JSON.stringify(result)).toContain(expected);
     }
+    await expect(entries).toHaveCount(1);
+    const sense = search.locator('.entry-current [data-sc-class~="sense"]');
+    await expect(sense).toHaveText('updated dog');
+    await expect(sense).toHaveCSS('color', 'rgb(12, 34, 56)');
     // Only the new index knows about revision 3 after the provider moves.
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('data-loaded', 'true', {timeout: 30_000});

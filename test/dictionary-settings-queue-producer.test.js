@@ -2,9 +2,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 import {describe, expect, test, vi} from 'vitest';
+import {arrayBufferDigest} from '../ext/js/core/utilities.js';
 import {Backend} from '../ext/js/background/backend.js';
 import {SettingsController} from '../ext/js/pages/settings/settings-controller.js';
-import {DictionaryController} from '../ext/js/pages/settings/dictionary-controller.js';
+import {DictionaryController, DictionaryImportTimeoutError} from '../ext/js/pages/settings/dictionary-controller.js';
 import {DictionaryImportController} from '../ext/js/pages/settings/dictionary-import-controller.js';
 
 /**
@@ -49,6 +50,93 @@ describe('dictionary settings producers through the real options queue', () => {
         Reflect.set(settingsController, '_profileId', 'profile-a');
         return {backend, settingsController, installed, dictionaryDatabase};
     }
+
+    test.each(['update', 'add', 'remove', 'timeout', 'reinstalled', 'changed-token', 'changed-digest', 'failed', 'staged', 'unchanged'])('same-title replacement styles follow the verified installation (%s)', async (scenario) => {
+        const {backend, settingsController, dictionaryDatabase} = await createHarness();
+        const original = {...importSummary('Book'), storageGenerationId: 'original', styles: scenario === 'add' ? '' : '.old {}'};
+        const published = {
+            ...original,
+            importSuccess: true,
+            sourceTitle: 'Book',
+            storageGenerationId: 'published',
+            previousStylesDigest: await arrayBufferDigest('SHA-256', new TextEncoder().encode(original.styles).buffer),
+            updateSessionToken: 'attempt',
+            styles: scenario === 'remove' ? '' : '.new {}',
+        };
+        if (scenario === 'unchanged') {
+            published.styles = original.styles;
+            Reflect.deleteProperty(published, 'previousStylesDigest');
+        }
+        const initial = /** @type {import('settings').Options} */ (Reflect.get(backend, '_options'));
+        const row = DictionaryController.createDefaultDictionarySettings('Book', true, original.styles);
+        initial.profiles[0].options.dictionaries = [
+            {...row, alias: 'Primary', allowSecondarySearches: true},
+            {...row, alias: 'Secondary', enabled: false, definitionsCollapsible: 'expanded'},
+            {...row, alias: 'Custom', styles: '.user {}'},
+            {...row, name: 'Book 2'},
+        ];
+        initial.profiles[1].options.dictionaries = [{...row, enabled: false}];
+        if (scenario === 'add') { Reflect.deleteProperty(initial.profiles[1].options.dictionaries[0], 'styles'); }
+        const expected = structuredClone(initial);
+        const live = {...published};
+        if (scenario === 'reinstalled') { live.storageGenerationId = 'another'; }
+        if (scenario === 'changed-token') { live.updateSessionToken = 'another'; }
+        if (scenario === 'changed-digest') { live.previousStylesDigest = '0'.repeat(64); }
+        if (scenario === 'failed') { live.importSuccess = false; }
+        if (scenario === 'staged') { Reflect.set(live, 'transientUpdateStage', 'staging'); }
+        dictionaryDatabase.getDictionaryInfo.mockResolvedValue([live]);
+        Reflect.set(settingsController.application.api, 'getDictionaryInfo', async () => [published]);
+        const refresh = vi.spyOn(settingsController, 'refresh').mockResolvedValue(void 0);
+        const controller = /** @type {DictionaryController} */ (Object.create(DictionaryController.prototype));
+        Object.assign(controller, {_settingsController: settingsController, _createUpdateImportToken: () => 'attempt'});
+        const ok = scenario !== 'timeout';
+        vi.spyOn(settingsController, 'importDictionaryFromUrl').mockResolvedValue({
+            ok,
+            errors: ok ? [] : [new DictionaryImportTimeoutError('Import timed out')],
+            importedTitles: ok ? ['Book'] : [],
+        });
+        await controller._runReplacement(original, 'https://example.test/book.mdx');
+        const shouldChange = ['update', 'add', 'remove', 'timeout'].includes(scenario);
+        if (shouldChange) {
+            expected.profiles[0].options.dictionaries[0].styles = published.styles;
+            expected.profiles[0].options.dictionaries[1].styles = published.styles;
+            expected.profiles[1].options.dictionaries[0].styles = published.styles;
+        }
+        expect(await settingsController.getOptionsFull()).toEqual(expected);
+        expect(refresh).toHaveBeenCalledTimes(shouldChange ? 1 : 0);
+    });
+
+    test('a retry finishes a failed CSS save before replacing the published generation again', async () => {
+        const {backend, settingsController, dictionaryDatabase} = await createHarness();
+        const original = {...importSummary('Book'), storageGenerationId: 'original', styles: '.old {}'};
+        const published = {
+            ...original,
+            importSuccess: true,
+            sourceTitle: 'Book',
+            storageGenerationId: 'published',
+            updateSessionToken: 'first',
+            styles: '.new {}',
+            previousStylesDigest: await arrayBufferDigest('SHA-256', new TextEncoder().encode(original.styles).buffer),
+        };
+        const retried = {...published, storageGenerationId: 'retry', updateSessionToken: 'second', previousStylesDigest: void 0};
+        const row = DictionaryController.createDefaultDictionarySettings('Book', true, original.styles);
+        const custom = {...row, alias: 'Custom', styles: '.user {}'};
+        const initial = /** @type {import('settings').Options} */ (Reflect.get(backend, '_options'));
+        initial.profiles[0].options.dictionaries = [row, custom];
+        const save = vi.spyOn(backend, '_saveOptions').mockRejectedValueOnce(new Error('Storage unavailable'));
+        dictionaryDatabase.getDictionaryInfo.mockResolvedValue([published]);
+        Reflect.set(settingsController.application.api, 'getDictionaryInfo', vi.fn().mockResolvedValueOnce([published]).mockResolvedValue([retried]));
+        vi.spyOn(settingsController, 'refresh').mockResolvedValue(void 0);
+        vi.spyOn(settingsController, 'importDictionaryFromUrl').mockResolvedValue({ok: true, errors: [], importedTitles: ['Book']});
+        const controller = /** @type {DictionaryController} */ (Object.create(DictionaryController.prototype));
+        Object.assign(controller, {_settingsController: settingsController, _createUpdateImportToken: vi.fn().mockReturnValueOnce('first').mockReturnValue('second')});
+        const url = 'https://example.test/book.mdx';
+        await expect(controller._runReplacement(original, url)).rejects.toThrow('Storage unavailable');
+        expect((await settingsController.getOptionsFull()).profiles[0].options.dictionaries).toEqual([row, custom]);
+        await controller._runReplacement(published, url);
+        expect((await settingsController.getOptionsFull()).profiles[0].options.dictionaries).toEqual([{...row, styles: published.styles}, custom]);
+        expect(save).toHaveBeenCalledTimes(2);
+    });
 
     test('profile reorder ahead of an identity-targeted frontend producer cannot retarget the mutation', async () => {
         const {backend, settingsController, installed} = await createHarness();

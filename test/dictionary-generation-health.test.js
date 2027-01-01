@@ -7,6 +7,7 @@ import sqlite3InitModule from '@sqlite.org/sqlite-wasm';
 import {afterEach, beforeAll, describe, expect, test, vi} from 'vitest';
 import {getCompletedDictionaryReplacements} from '../ext/js/data/dictionary-replacement.js';
 import {DictionaryDatabase} from '../ext/js/dictionary/dictionary-database.js';
+import {arrayBufferDigest} from '../ext/js/core/utilities.js';
 import {log} from '../ext/js/core/log.js';
 
 /** @type {import('@sqlite.org/sqlite-wasm').Sqlite3Static} */
@@ -70,6 +71,20 @@ describe('generation-owned durable dictionary health', () => {
         const summary = (await reopen(connection).getDictionaryInfo()).find((entry) => entry.title === title);
         expect(summary).toMatchObject({title, updateSessionToken: 'current-operation', storageGenerationId: 'new-generation'});
         expect(summary).not.toHaveProperty('transientUpdateStage');
+    });
+
+    test.each(['JMdict', 'Renamed'])('only a same-title publication records the previous archive stylesheet for %s', async (title) => {
+        const {database, connection, newSummary} = createDatabase();
+        await database.replaceDictionaryTitle(stagingTitle, title, {
+            ...newSummary, title, sourceTitle: title, styles: '.new {}', updateSessionToken: 'health-test', previousStylesDigest: 'untrusted',
+        }, 'JMdict', 'old-generation');
+        const [installed] = await reopen(connection).getDictionaryInfo();
+        expect(installed.styles).toBe('.new {}');
+        if (title === 'JMdict') {
+            expect(installed.previousStylesDigest).toBe(await arrayBufferDigest('SHA-256', new ArrayBuffer(0)));
+        } else {
+            expect(installed).not.toHaveProperty('previousStylesDigest');
+        }
     });
 
     test('renamed replacement retains its settings migration receipt after reopening the database', async () => {

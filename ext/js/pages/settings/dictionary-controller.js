@@ -2095,6 +2095,8 @@ export class DictionaryController {
     async _runReplacement(dictionaryInfo, source) {
         const {title: dictionaryTitle} = dictionaryInfo;
         const expectedGenerationId = getInstalledGeneration(dictionaryInfo);
+        // A retry must finish the prior settings save before replacing its receipt.
+        if (dictionaryInfo.previousStylesDigest) { await this._refreshReplacementStyles(dictionaryTitle, dictionaryInfo); }
         const options = await this._settingsController.getOptionsFull();
         this._clearMutationErrors();
         const profilesDictionarySettings = this._getProfilesDictionarySettingsForTitle(options.profiles, dictionaryTitle);
@@ -2256,6 +2258,7 @@ export class DictionaryController {
                 `transientTitles=${JSON.stringify(transientTitles)})`,
             );
         }
+        await this._refreshReplacementStyles(dictionaryTitle, updatedDictionary);
     }
 
     /**
@@ -2285,7 +2288,25 @@ export class DictionaryController {
             transientTitles,
             installedTitles: dictionaryInfo.map((dictionary) => dictionary.title),
         });
-        return updateTokenApplied && originalDictionaryRemoved && stagedDictionaryRemoved && transientTitles.length === 0;
+        if (!updateTokenApplied || !originalDictionaryRemoved || !stagedDictionaryRemoved || transientTitles.length > 0) { return false; }
+        await this._refreshReplacementStyles(dictionaryTitle, updatedDictionary);
+        return true;
+    }
+
+    /**
+     * Renames migrate preferences separately. Same-title replacements keep
+     * their existing rows, including aliases and per-profile overrides.
+     * @param {string} name
+     * @param {import('dictionary-importer').Summary} updatedDictionary
+     */
+    async _refreshReplacementStyles(name, updatedDictionary) {
+        const {title, storageGenerationId: generationId, updateSessionToken, previousStylesDigest} = updatedDictionary;
+        if (title !== name || !generationId || !updateSessionToken || !previousStylesDigest) { return; }
+        const [{result, error}] = await this._settingsController.modifyGlobalSettings([{
+            action: 'refreshDictionaryStyles', name, generationId, updateSessionToken, previousStylesDigest,
+        }]);
+        if (typeof error !== 'undefined') { throw ExtensionError.deserialize(error); }
+        if (result === true) { await this._settingsController.refresh(); }
     }
 
     /**

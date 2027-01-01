@@ -164,6 +164,14 @@ export type ModificationRemoveDictionaryByName = {
     name: string;
 };
 
+export type ModificationRefreshDictionaryStyles = {
+    action: 'refreshDictionaryStyles';
+    name: string;
+    generationId: string;
+    updateSessionToken: string;
+    previousStylesDigest: string;
+};
+
 export type ModificationReplaceDictionaryName = {
     action: 'replaceDictionaryName';
     profileId: string;
@@ -194,6 +202,7 @@ export type Modification = (
     ModificationSetDictionaryEnabled |
     ModificationSetDictionarySelector |
     ModificationRemoveDictionaryByName |
+    ModificationRefreshDictionaryStyles |
     ModificationReplaceDictionaryName
 );
 
@@ -231,6 +240,8 @@ export type ScopedModificationSetDictionarySelector = ModificationSetDictionaryS
 
 export type ScopedModificationRemoveDictionaryByName = ModificationRemoveDictionaryByName & OptionsScope;
 
+export type ScopedModificationRefreshDictionaryStyles = ModificationRefreshDictionaryStyles & OptionsScope;
+
 export type ScopedModificationReplaceDictionaryName = ModificationReplaceDictionaryName & OptionsScope;
 
 export type ScopedModification = (
@@ -250,6 +261,7 @@ export type ScopedModification = (
     ScopedModificationSetDictionaryEnabled |
     ScopedModificationSetDictionarySelector |
     ScopedModificationRemoveDictionaryByName |
+    ScopedModificationRefreshDictionaryStyles |
     ScopedModificationReplaceDictionaryName
 );
 

@@ -171,6 +171,19 @@ function isMddUrl(url) {
 }
 
 /**
+ * An unversioned listing can describe a direct download, but two explicit
+ * queries can select different editions of the same MDX filename.
+ * @param {string} selectedUrl
+ * @param {string} listedUrl
+ * @returns {boolean}
+ */
+function hasConflictingMdxQueries(selectedUrl, listedUrl) {
+    const selected = new URL(selectedUrl).search;
+    const listed = new URL(listedUrl).search;
+    return selected !== '' && listed !== '' && selected !== listed;
+}
+
+/**
  * @param {number} valueMs
  * @returns {string}
  */
@@ -2133,7 +2146,8 @@ export class DictionaryImportController {
         if (deliveredName !== null && (isMdxDictionaryFileName(deliveredName) || isZipDictionaryFileName(deliveredName))) {
             if (
                 normalizeMdictImportPath(deliveredName) !== normalizeMdictImportPath(fileName) ||
-                new URL('.', downloadInfo.responseUrl).href !== new URL('.', url).href
+                new URL('.', downloadInfo.responseUrl).href !== new URL('.', url).href ||
+                hasConflictingMdxQueries(downloadInfo.responseUrl, url)
             ) {
                 listedResources = null;
             }
@@ -2283,6 +2297,7 @@ export class DictionaryImportController {
         const selectedName = mdxFileName ? normalizeMdictImportPath(mdxFileName) : null;
         const matches = selectedName === null ? mdxLinks : mdxLinks.filter(({fileName}) => normalizeMdictImportPath(fileName) === selectedName);
         let mdxLink = matches.length === 1 ? matches[0] : void 0;
+        if (mdxLink && selectedUrl !== null && hasConflictingMdxQueries(selectedUrl, mdxLink.url)) { return null; }
         if (matches.length > 1 && selectedUrl !== null) {
             // Fragments are local to the browser, but the query can select
             // a specific download. Never guess between distinct URLs.
