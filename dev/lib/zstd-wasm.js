@@ -33,7 +33,7 @@ const cdictCache = [];
 /** @type {Array<{dictionary: Uint8Array, byteLength: number, pointer: number}>} */
 const ddictCache = [];
 const MAX_CACHED_DICTS = 8;
-const MAX_SECONDARY_LEVEL_CCTXS = 6;
+const MAX_SECONDARY_LEVEL_CCTXS = 8;
 const MIN_CACHED_DICT_BYTES = 1024;
 const MAX_RETAINED_DECODE_BUFFER_BYTES = 4 * 1024 * 1024 + 65536;
 const TERM_CONTENT_BLOCK_ENVELOPE_BYTES = 12;
@@ -45,9 +45,14 @@ const ZSTD_C_CHAIN_LOG = 103;
 const ZSTD_C_SEARCH_LOG = 104;
 const ZSTD_C_MIN_MATCH = 105;
 const ZSTD_C_STRATEGY = 107;
+const ZSTD_C_LITERAL_COMPRESSION_MODE = 1002;
 const ZSTD_C_USE_ROW_MATCH_FINDER = 1011;
+const ZSTD_LCM_HUFFMAN = 1;
 const ZSTD_PS_DISABLE = 2;
 const ZSTD_STRATEGY_DFAST = 2;
+const FAST_HUFFMAN_BALANCED_SENTINEL = -102;
+const FAST_HUFFMAN_AGGRESSIVE_SENTINEL = -104;
+const FAST_HUFFMAN_MAX_SPEED_SENTINEL = -108;
 const LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES = 64 * 1024;
 // Cover the full 2 MiB compact columnar block target.
 // Zstd bounds the effective window by the input size for smaller frames.
@@ -278,6 +283,25 @@ function getOrCreateDDict(module, dictionary) {
 }
 
 /**
+ * Resolves Wave 15 fast negative-level Zstd profiles that keep RFC 8878 Huffman
+ * literal compression enabled (`ZSTD_c_literalCompressionMode = 1`).
+ * @param {number} level
+ * @returns {{compressionLevel: number, hashLog: number, minMatch: number, configKey: number}|null}
+ */
+function resolveFastHuffmanProfile(level) {
+    if (level === FAST_HUFFMAN_BALANCED_SENTINEL) {
+        return {compressionLevel: -2, hashLog: 13, minMatch: 5, configKey: 4102};
+    }
+    if (level === FAST_HUFFMAN_AGGRESSIVE_SENTINEL) {
+        return {compressionLevel: -4, hashLog: 12, minMatch: 6, configKey: 4104};
+    }
+    if (level === FAST_HUFFMAN_MAX_SPEED_SENTINEL) {
+        return {compressionLevel: -8, hashLog: 12, minMatch: 7, configKey: 4108};
+    }
+    return null;
+}
+
+/**
  * @param {import('./zstd-simd-module.js').ZstdModule} module
  * @param {number} context
  * @param {{configuredFastLevel: number}} buffers
@@ -286,12 +310,13 @@ function getOrCreateDDict(module, dictionary) {
  * @returns {boolean}
  */
 function configureFastDictlessContext(module, context, buffers, level, sourceBytes = 0) {
+    const fastHuffman = resolveFastHuffmanProfile(level);
     const wideWindowHighLevel = level >= LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_LEVEL && sourceBytes > LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_BYTES;
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const fastLargeLevel4 = level === 4 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const disableRowMatchFinder = level === 6;
     if (
-        (level > -1 && !wideWindowHighLevel && !capLargeLevel1 && !fastLargeLevel4 && !disableRowMatchFinder) ||
+        (level > -1 && fastHuffman === null && !wideWindowHighLevel && !capLargeLevel1 && !fastLargeLevel4 && !disableRowMatchFinder) ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
         typeof module._ZSTD_CCtx_setParameter !== 'function' ||
         typeof module._ZSTD_compress2 !== 'function'
@@ -300,7 +325,9 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
         return false;
     }
     let configKey = level;
-    if (wideWindowHighLevel) {
+    if (fastHuffman !== null) {
+        configKey = fastHuffman.configKey;
+    } else if (wideWindowHighLevel) {
         configKey = 3000 + level;
     } else if (disableRowMatchFinder) {
         configKey = 2000 + level;
@@ -313,7 +340,14 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
         return true;
     }
     let ok = module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) === 0;
-    if (ok && wideWindowHighLevel) {
+    if (ok && fastHuffman !== null) {
+        ok = (
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, fastHuffman.compressionLevel)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_HASH_LOG, fastHuffman.hashLog)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_MIN_MATCH, fastHuffman.minMatch)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_LITERAL_COMPRESSION_MODE, ZSTD_LCM_HUFFMAN)) === 0
+        );
+    } else if (ok && wideWindowHighLevel) {
         ok = (
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_WINDOW_LOG, LARGE_HIGH_LEVEL_WINDOW_LOG)) === 0
@@ -356,12 +390,15 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
  * @returns {{cctx: number, state: {configuredFastLevel: number}, useFastCompress2: boolean}}
  */
 function resolveDictlessCompressTarget(module, primaryContext, buffers, level, sourceBytes) {
+    const fastHuffman = resolveFastHuffmanProfile(level);
     const wideWindowHighLevel = level >= LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_LEVEL && sourceBytes > LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_BYTES;
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const fastLargeLevel4 = level === 4 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const disableRowMatchFinder = level === 6;
     let fastKey = 0;
-    if (wideWindowHighLevel) {
+    if (fastHuffman !== null) {
+        fastKey = fastHuffman.configKey;
+    } else if (wideWindowHighLevel) {
         fastKey = 3000 + level;
     } else if (disableRowMatchFinder) {
         fastKey = 2000 + level;

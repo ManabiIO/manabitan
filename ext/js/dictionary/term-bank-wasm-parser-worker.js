@@ -143,9 +143,10 @@ function ensureZstdInitialized(zstdModule, zstdDictionary, allowFetchFallback) {
  * @param {boolean} [balancedStorageTarget=false]
  * @param {boolean} [rawColumnarInitialWrite=false]
  * @param {boolean} [largePlainBalancedBlocks=false]
+ * @param {boolean} [fastLookupZstd=false]
  * @returns {import('./zstd-term-content.js').PrecompressedTermContentBlocks|null}
  */
-function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false, rawColumnarInitialWrite = false, largePlainBalancedBlocks = false) {
+function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wasm = null, compressionLevel = void 0, compactStorageTarget = true, balancedStorageTarget = false, rawColumnarInitialWrite = false, largePlainBalancedBlocks = false, fastLookupZstd = false) {
     if (
         chunk.contentRowStart !== 0 ||
         chunk.rowCount <= 0 ||
@@ -528,6 +529,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     ...(columnarBlocks ? {unitLengths: true} : {}),
                     compactStorageTarget,
                     balancedStorageTarget,
+                    preferLz4RecordFields: fastLookupZstd && balancedStorageTarget,
                 };
                 const encoded = encodePrecompressedPackedRecordFieldsNative(wasm, segParams) ?? encodePrecompressedPackedRecordFields(segParams);
                 if (encoded !== null) {
@@ -549,6 +551,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                 ...(columnarBlocks ? {unitLengths: true} : {}),
                 compactStorageTarget,
                 balancedStorageTarget,
+                preferLz4RecordFields: fastLookupZstd && balancedStorageTarget,
             };
             recordFields = encodePrecompressedPackedRecordFieldsNative(wasm, recordFieldParams) ?? encodePrecompressedPackedRecordFields(recordFieldParams);
         }
@@ -894,6 +897,9 @@ async function initialize(data) {
             });
             compressTermContentZstd(warmupJson, null, 1);
             compressTermContentZstd(warmupJson, null, 2);
+            compressTermContentZstd(warmupJson, null, -102);
+            compressTermContentZstd(warmupJson, null, -104);
+            compressTermContentZstd(warmupJson, null, -108);
             const largeWarmup = new Uint8Array(72 * 1024);
             for (let i = 0; i < largeWarmup.byteLength; ++i) {
                 largeWarmup[i] = warmupJson[i % warmupJson.byteLength];
@@ -1050,6 +1056,7 @@ async function parse(data, receivedEpochMs, directReadPromise) {
                         options.balancedStorageTarget === true,
                         options.rawColumnarInitialWrite === true,
                         options.largePlainBalancedBlocks === true,
+                        options.fastLookupZstd === true,
                     ) :
                     null;
                 const deduplicateProjectedMedia = options.deduplicateProjectedMedia === true;
