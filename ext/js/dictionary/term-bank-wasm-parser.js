@@ -5774,6 +5774,7 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     const splitCompactWaveEdges = (
         useCompactPrecompressedWaves &&
         options.mediaHintFastScan !== true &&
+        totalBytes >= 96 * 1024 * 1024 &&
         workerCount >= 4 &&
         precompressedTargetGroups >= workerCount * 3
     );

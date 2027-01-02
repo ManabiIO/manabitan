@@ -1149,8 +1149,9 @@ describe('Wave 4A media diagnostic packing and SORTED_FC Zstd levels', () => {
         )
         expect(preparedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
-        expect(seenLevels.at(-1)).toBe(3)
+        // Wave 14: non-largePlainBalancedBlocks SORTED_FC uses fast level 1 for keys and columns.
+        expect(seenLevels.slice(0, -1).every((level) => level === 1)).toBe(true)
+        expect(seenLevels.at(-1)).toBe(1)
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
@@ -1227,8 +1228,8 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        // Keys use level 2 on compactStorageTarget >= 192 KiB for faster SORTED_FC builds under JMdict's 10 MiB quota; delta planes use level 1.
-        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
+        // Wave 14: keys and delta planes both use fast level 1 on compactStorageTarget (non-largePlainBalancedBlocks).
+        expect(seenLevels.slice(0, -1).every((level) => level === 1)).toBe(true)
         expect(seenLevels[seenLevels.length - 1]).toBe(1)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
@@ -1288,7 +1289,8 @@ describe('Wave 4B compact SORTED_FC and retired-scratch spillover', () => {
         const resolvedBytes = /** @type {Uint8Array|null} */ (preparedBytes)
         expect(resolvedBytes).not.toBeNull()
         expect(seenLevels.length).toBeGreaterThanOrEqual(2)
-        expect(seenLevels.slice(0, -1).every((level) => level === 2)).toBe(true)
+        // Wave 14: keys use fast level 1 on compactStorageTarget (non-largePlainBalancedBlocks).
+        expect(seenLevels.slice(0, -1).every((level) => level === 1)).toBe(true)
         if (resolvedBytes !== null) {
             const dv = new DataView(resolvedBytes.buffer, resolvedBytes.byteOffset, resolvedBytes.byteLength)
             const keyCount = dv.getUint32(20, true)
