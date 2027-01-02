@@ -15,6 +15,15 @@ import {encodePrecompressedPackedRecordFields} from '../ext/js/dictionary/term-r
 import {createNativePackedLz4RecordFieldsValidator} from '../ext/js/dictionary/term-lookup-native-validation.js';
 import {parseChecksummedPersistedTermLookupIndex} from '../ext/js/dictionary/term-lookup-index.js';
 import {compressTermContentZstd, initializeTermContentZstd} from '../ext/js/dictionary/zstd-term-content.js';
+import {
+    compressUsingDict,
+    createCCtx,
+    createDCtx,
+    decompressUsingDict,
+    freeCCtx,
+    freeDCtx,
+    init as initZstd,
+} from '../dev/lib/zstd-wasm.js';
 
 const encoder = new TextEncoder();
 
@@ -26,6 +35,7 @@ beforeAll(async () => {
     const zstdModule = await WebAssembly.compile(zstdBytes);
     const zstdDict = await readFile(new URL('../ext/lib/zstd-dicts/jmdict.zdict', import.meta.url));
     await initializeTermContentZstd({module: zstdModule, dictionary: new Uint8Array(zstdDict)}, {prewarmWorkers: false});
+    await initZstd('/lib/zstd.wasm', zstdModule);
 });
 
 describe('Wave 15 native MRF7 LZ4 opt-in with Zstd initialized', () => {
@@ -89,8 +99,38 @@ describe('Wave 15 native MRF7 LZ4 opt-in with Zstd initialized', () => {
     });
 });
 
-describe('Wave 15 fastLookupZstd negative Zstd levels and 256 KiB buckets', () => {
-    test('non-uniform SORTED_FC uses level -3 for keys and columns with fastLookupZstd', async () => {
+describe('Wave 15 fast-Huffman negative Zstd sentinels (-102/-104/-108)', () => {
+    test('round-trips and beats raw level -3 via RFC 8878 Huffman literal coding', () => {
+        // Build a pseudorandom 4-symbol payload (entropy ~2 bits/byte) with no
+        // long repeated matches so Huffman literal coding dominates directly.
+        const payload = new Uint8Array(65536);
+        const alphabet = [0x61, 0x62, 0x63, 0x64];
+        let seed = 1234567;
+        for (let i = 0; i < payload.byteLength; ++i) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            payload[i] = alphabet[(seed >>> 28) & 3];
+        }
+        const empty = new Uint8Array(0);
+        const cctx = createCCtx();
+        const dctx = createDCtx();
+        try {
+            const rawNeg3 = compressUsingDict(cctx, payload, empty, -3);
+            for (const sentinel of [-102, -104, -108]) {
+                const compressed = compressUsingDict(cctx, payload, empty, sentinel);
+                expect(compressed.byteLength).toBeGreaterThan(0);
+                expect(compressed.byteLength).toBeLessThan(rawNeg3.byteLength);
+                const restored = decompressUsingDict(dctx, compressed, null, {maxOutputSize: payload.byteLength});
+                expect(Buffer.from(restored).equals(payload)).toBe(true);
+            }
+        } finally {
+            freeCCtx(cctx);
+            freeDCtx(dctx);
+        }
+    });
+});
+
+describe('Wave 15 fastLookupZstd negative-Huffman Zstd levels and 256 KiB buckets', () => {
+    test('non-uniform SORTED_FC uses -104 for compact and -108 for balanced with fastLookupZstd', async () => {
         const rowCount = 2400;
         const rows = Array.from({length: rowCount}, (_, i) => {
             const prefix = `w15-nonuni-${String(Math.floor(i / 24)).padStart(3, '0')}-segment-0123456789abcdef-`;
@@ -105,16 +145,17 @@ describe('Wave 15 fastLookupZstd negative Zstd levels and 256 KiB buckets', () =
                 '',
             ];
         });
+        const payload = encoder.encode(JSON.stringify(rows));
         /** @type {number[]} */
-        const seenLevels = [];
+        const compactLevels = [];
         /** @type {Uint8Array|null} */
-        let preparedBytes = null;
+        let compactBytes = null;
         await parseTermBankWithWasmColumnChunks(
-            [encoder.encode(JSON.stringify(rows))],
+            [payload],
             3,
             (chunk) => {
                 if (chunk.preparedLookupIndexes && chunk.preparedLookupIndexes.size > 0) {
-                    preparedBytes = [...chunk.preparedLookupIndexes.values()][0].bytes;
+                    compactBytes = [...chunk.preparedLookupIndexes.values()][0].bytes;
                 }
             },
             rowCount,
@@ -123,24 +164,60 @@ describe('Wave 15 fastLookupZstd negative Zstd levels and 256 KiB buckets', () =
                 emitContentSlab: true,
                 emitTokenBinaryContent: true,
                 prepareLookupIndexes: true,
+                compactStorageTarget: true,
+                balancedStorageTarget: false,
                 fastLookupZstd: true,
                 compressLookupKeys: (content, dictName, level) => {
-                    seenLevels.push(level ?? 1);
+                    compactLevels.push(level ?? 1);
                     return compressTermContentZstd(content, dictName, level);
                 },
             },
         );
-        expect(preparedBytes).not.toBeNull();
-        expect(seenLevels.length).toBeGreaterThanOrEqual(2);
-        expect(seenLevels.every((level) => level === -3)).toBe(true);
-        const resolved = /** @type {Uint8Array|null} */ (preparedBytes);
-        if (resolved !== null) {
-            const parsed = parseChecksummedPersistedTermLookupIndex(resolved);
-            expect(parsed.expressionKeys.length).toBe(rowCount);
+        expect(compactBytes).not.toBeNull();
+        expect(compactLevels.length).toBeGreaterThanOrEqual(2);
+        expect(compactLevels.every((level) => level === -104)).toBe(true);
+        const resolvedCompact = /** @type {Uint8Array|null} */ (compactBytes);
+        if (resolvedCompact !== null) {
+            expect(parseChecksummedPersistedTermLookupIndex(resolvedCompact).expressionKeys.length).toBe(rowCount);
+        }
+
+        /** @type {number[]} */
+        const balancedLevels = [];
+        /** @type {Uint8Array|null} */
+        let balancedBytes = null;
+        await parseTermBankWithWasmColumnChunks(
+            [payload],
+            3,
+            (chunk) => {
+                if (chunk.preparedLookupIndexes && chunk.preparedLookupIndexes.size > 0) {
+                    balancedBytes = [...chunk.preparedLookupIndexes.values()][0].bytes;
+                }
+            },
+            rowCount,
+            {
+                singleChunk: true,
+                emitContentSlab: true,
+                emitTokenBinaryContent: true,
+                prepareLookupIndexes: true,
+                compactStorageTarget: false,
+                balancedStorageTarget: true,
+                fastLookupZstd: true,
+                compressLookupKeys: (content, dictName, level) => {
+                    balancedLevels.push(level ?? 1);
+                    return compressTermContentZstd(content, dictName, level);
+                },
+            },
+        );
+        expect(balancedBytes).not.toBeNull();
+        expect(balancedLevels.length).toBeGreaterThanOrEqual(2);
+        expect(balancedLevels.every((level) => level === -108)).toBe(true);
+        const resolvedBalanced = /** @type {Uint8Array|null} */ (balancedBytes);
+        if (resolvedBalanced !== null) {
+            expect(parseChecksummedPersistedTermLookupIndex(resolvedBalanced).expressionKeys.length).toBe(rowCount);
         }
     });
 
-    test('uniform SORTED_FC uses level -2 with fastLookupZstd and level 9 with largePlainBalancedBlocks', async () => {
+    test('uniform SORTED_FC uses level -102 with fastLookupZstd and level 9 with largePlainBalancedBlocks', async () => {
         const sharedPrefix = 'w15-uniform-shared-prefix-for-sorted-fc-bucket-compression-0123456789abcdef-';
         const rowCount = 2400;
         const rows = Array.from({length: rowCount}, (_, i) => [
@@ -182,7 +259,7 @@ describe('Wave 15 fastLookupZstd negative Zstd levels and 256 KiB buckets', () =
         );
         expect(fastBytes).not.toBeNull();
         expect(fastLevels.length).toBeGreaterThanOrEqual(2);
-        expect(fastLevels.every((level) => level === -2)).toBe(true);
+        expect(fastLevels.every((level) => level === -102)).toBe(true);
         const resolvedFast = /** @type {Uint8Array|null} */ (fastBytes);
         if (resolvedFast !== null) {
             expect(parseChecksummedPersistedTermLookupIndex(resolvedFast).expressionKeys.length).toBe(rowCount);

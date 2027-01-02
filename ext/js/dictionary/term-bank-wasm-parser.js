@@ -116,6 +116,9 @@ const PARALLEL_WORKER_CANCELLATION_POLL_MS = 25;
 const OWNED_PROJECTED_CONTENT_MIN_SOURCE_BYTES = 512 * 1024 * 1024;
 const LOW_MEMORY_PARALLEL_SOURCE_LIMIT_BYTES = 64 * 1024 * 1024;
 const MAX_WASM32_BUFFER_BYTES = 0xffffffff;
+const FAST_LOOKUP_ZSTD_UNIFORM_LEVEL = -102;
+const FAST_LOOKUP_ZSTD_COMPACT_LEVEL = -104;
+const FAST_LOOKUP_ZSTD_BALANCED_LEVEL = -108;
 /** @type {Uint8Array} */
 let reusableMediaPackedPaths = new Uint8Array(0);
 
@@ -1950,14 +1953,14 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
  * @param {boolean} [_compactStorageTarget=false]
- * @param {boolean} [_balancedStorageTarget=false]
+ * @param {boolean} [balancedStorageTarget=false]
  * @param {((source: Uint8Array, sourceOffsets: Uint32Array, sourceLengths: Uint32Array, blockLengths: Uint32Array, compressionLevel: number) => {bytes: Uint8Array, blockCompressedLengths: Uint32Array})|null} [compressLookupKeyBatch=null]
  * @param {boolean} [largePlainBalancedBlocks=false]
  * @param {boolean} [_rowsSortedByExpression=false]
  * @param {boolean} [fastLookupZstd=false]
  * @returns {Uint8Array|null}
  */
-function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, _compactStorageTarget = false, _balancedStorageTarget = false, compressLookupKeyBatch = null, largePlainBalancedBlocks = false, _rowsSortedByExpression = false, fastLookupZstd = false) {
+function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, _compactStorageTarget = false, balancedStorageTarget = false, compressLookupKeyBatch = null, largePlainBalancedBlocks = false, _rowsSortedByExpression = false, fastLookupZstd = false) {
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
@@ -2139,15 +2142,21 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                     const fcTotalBytes = rawOffsets[bucketCount];
                     // Large plain archives (wty-en-en) use level 9 to bypass the
                     // fastLargeLevel4 downgrade and maximize MBTIDX11 compression.
-                    // Fast plain/balanced imports use negative Zstd levels (-2 uniform,
-                    // -3 non-uniform); VNDB and standalone defaults stay at level 1.
+                    // Fast plain/balanced imports use negative Zstd levels with
+                    // Huffman literal coding enabled (-102 uniform, -104 compact,
+                    // -108 balanced); VNDB and standalone defaults stay at level 1.
                     let sortedFcKeyZstdLevel = 1;
                     let sortedFcColsZstdLevel = 1;
                     if (isUniformSequence && largePlainBalancedBlocks) {
                         sortedFcKeyZstdLevel = 9;
                         sortedFcColsZstdLevel = 9;
                     } else if (fastLookupZstd) {
-                        const fastLevel = isUniformSequence ? -2 : -3;
+                        let fastLevel = FAST_LOOKUP_ZSTD_COMPACT_LEVEL;
+                        if (isUniformSequence) {
+                            fastLevel = FAST_LOOKUP_ZSTD_UNIFORM_LEVEL;
+                        } else if (balancedStorageTarget) {
+                            fastLevel = FAST_LOOKUP_ZSTD_BALANCED_LEVEL;
+                        }
                         sortedFcKeyZstdLevel = fastLevel;
                         sortedFcColsZstdLevel = fastLevel;
                     }
@@ -2406,11 +2415,12 @@ encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, 0);
                         useCompactKanaKeys = true;
                     }
                 }
+                const fastFallbackLevel = balancedStorageTarget ? FAST_LOOKUP_ZSTD_BALANCED_LEVEL : FAST_LOOKUP_ZSTD_COMPACT_LEVEL;
                 let keyLevel = 1;
                 if (largePlainBalancedBlocks) {
                     keyLevel = 9;
                 } else if (fastLookupZstd) {
-                    keyLevel = -3;
+                    keyLevel = fastFallbackLevel;
                 }
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
@@ -2437,7 +2447,7 @@ encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, 0);
 new Uint8Array(wasm.memory.buffer, scratch.outputPtr + planeDstOff, expectedCompactColsLen) :
 encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, plan.stringLengths.length);
                 }
-                const colsLevel = fastLookupZstd ? -3 : 1;
+                const colsLevel = (fastLookupZstd && !largePlainBalancedBlocks) ? fastFallbackLevel : 1;
                 const compressedCols = compressFn(columns, null, colsLevel);
                 if (
                     compressedCols.byteLength > 0 &&

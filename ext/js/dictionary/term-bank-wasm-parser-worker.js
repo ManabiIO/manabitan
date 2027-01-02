@@ -897,8 +897,9 @@ async function initialize(data) {
             });
             compressTermContentZstd(warmupJson, null, 1);
             compressTermContentZstd(warmupJson, null, 2);
-            compressTermContentZstd(warmupJson, null, -2);
-            compressTermContentZstd(warmupJson, null, -3);
+            compressTermContentZstd(warmupJson, null, -102);
+            compressTermContentZstd(warmupJson, null, -104);
+            compressTermContentZstd(warmupJson, null, -108);
             const largeWarmup = new Uint8Array(72 * 1024);
             for (let i = 0; i < largeWarmup.byteLength; ++i) {
                 largeWarmup[i] = warmupJson[i % warmupJson.byteLength];
