@@ -130,7 +130,7 @@ describe('Wave 15 fast-Huffman negative Zstd sentinels (-102/-104/-108)', () => 
 });
 
 describe('Wave 15 fastLookupZstd negative-Huffman Zstd levels and 256 KiB buckets', () => {
-    test('non-uniform SORTED_FC uses -104 for compact and -108 for balanced with fastLookupZstd', async () => {
+    test('non-uniform SORTED_FC uses -102 for compact and -108 for balanced with fastLookupZstd', async () => {
         const rowCount = 2400;
         const rows = Array.from({length: rowCount}, (_, i) => {
             const prefix = `w15-nonuni-${String(Math.floor(i / 24)).padStart(3, '0')}-segment-0123456789abcdef-`;
@@ -175,7 +175,7 @@ describe('Wave 15 fastLookupZstd negative-Huffman Zstd levels and 256 KiB bucket
         );
         expect(compactBytes).not.toBeNull();
         expect(compactLevels.length).toBeGreaterThanOrEqual(2);
-        expect(compactLevels.every((level) => level === -104)).toBe(true);
+        expect(compactLevels.every((level) => level === -102)).toBe(true);
         const resolvedCompact = /** @type {Uint8Array|null} */ (compactBytes);
         if (resolvedCompact !== null) {
             expect(parseChecksummedPersistedTermLookupIndex(resolvedCompact).expressionKeys.length).toBe(rowCount);

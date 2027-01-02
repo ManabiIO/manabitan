@@ -529,7 +529,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                     ...(columnarBlocks ? {unitLengths: true} : {}),
                     compactStorageTarget,
                     balancedStorageTarget,
-                    preferLz4RecordFields: fastLookupZstd,
+                    preferLz4RecordFields: fastLookupZstd && balancedStorageTarget,
                 };
                 const encoded = encodePrecompressedPackedRecordFieldsNative(wasm, segParams) ?? encodePrecompressedPackedRecordFields(segParams);
                 if (encoded !== null) {
@@ -551,7 +551,7 @@ function tryPrecompressChunkTermContent(chunk, blockTargetBytes, experiments, wa
                 ...(columnarBlocks ? {unitLengths: true} : {}),
                 compactStorageTarget,
                 balancedStorageTarget,
-                preferLz4RecordFields: fastLookupZstd,
+                preferLz4RecordFields: fastLookupZstd && balancedStorageTarget,
             };
             recordFields = encodePrecompressedPackedRecordFieldsNative(wasm, recordFieldParams) ?? encodePrecompressedPackedRecordFields(recordFieldParams);
         }
