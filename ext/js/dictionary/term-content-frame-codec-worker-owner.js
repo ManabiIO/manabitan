@@ -44,7 +44,7 @@ export class TermContentFrameCodecWorkerOwner {
     constructor({
         createWorker = () => new Worker(new URL('term-content-frame-codec-worker.js', import.meta.url), {type: 'module'}),
         initializationTimeoutMs = 30000,
-        operationTimeoutMs = 30000,
+        operationTimeoutMs = 90000,
     } = {}) {
         if (!Number.isSafeInteger(initializationTimeoutMs) || initializationTimeoutMs <= 0 ||
         !Number.isSafeInteger(operationTimeoutMs) || operationTimeoutMs <= 0 || typeof createWorker !== 'function') {

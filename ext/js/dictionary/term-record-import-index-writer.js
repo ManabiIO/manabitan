@@ -614,7 +614,7 @@ export class SyncImportIndexWriter {
             this._position += written;
             if (this._position > this._knownSize) { this._knownSize = this._position; }
             this._unflushedBytes += written;
-            if (this._periodicFlush && !this._aborted && this._unflushedBytes >= this._periodicFlushBytes) {
+            if (this._periodicFlush && !this._closing && !this._aborted && this._unflushedBytes >= this._periodicFlushBytes) {
                 // Persist bounded batches while parser workers can still make progress.
                 // Successful close must also flush the final index header and tail.
                 this._access.flush();

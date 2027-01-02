@@ -405,11 +405,11 @@ describe('WTY v2 extra tokens (0x07, etymology 0x6a..0x74, closings 0x75..0x77)'
         ];
         const records = await encodeRows(rows);
         for (let i = 0; i < records.length; ++i) {
-            expect(decodeRawTermContentTokenBinary(records[i], textDecoder)?.glossaryJson).toBe(JSON.stringify(rows[i][5]));
+            expect(decodeRawTermContentTokenBinary(records[i], textDecoder, String(rows[i][0]))?.glossaryJson).toBe(JSON.stringify(rows[i][5]));
         }
         const h0 = /** @type {NonNullable<ReturnType<typeof decodeRawTermContentTokenHeader>>} */ (decodeRawTermContentTokenHeader(records[0], textDecoder));
         const g0 = records[0].subarray(h0.glossaryJsonOffset, h0.glossaryJsonOffset + h0.glossaryJsonLength);
-        expect(g0[0]).toBe(0x08);
+        expect(g0[0]).toBe(0x0e);
         expect(g0.includes(0x07)).toBe(true); // '"},\"'
         for (let code = 0x6a; code <= 0x74; ++code) {
             expect(hasExtByte(g0, code)).toBe(true);

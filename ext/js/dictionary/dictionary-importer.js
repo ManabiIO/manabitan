@@ -36,11 +36,14 @@ import {getAudioMediaTypeFromFileName, getFileExtensionFromImageMediaType, getFo
 import {
     decodeRawTermContentBinary,
     decodeRawTermContentTokenBinary,
+    decodeRawTermContentTokenGlossaryJson,
+    decodeRawTermContentTokenHeader,
     encodeRawTermContentBinary,
     RAW_TERM_CONTENT_DICT_NAME,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
     RAW_TERM_CONTENT_SHARED_GLOSSARY_DICT_NAME,
     RAW_TERM_CONTENT_TOKEN_DICT_NAME,
+    isExpressionDependentTokenGlossary,
     isRawTermContentSharedGlossaryBinary,
     isRawTermContentTokenBinary,
     isValidRawTermContentSharedGlossaryBinary,
@@ -7716,7 +7719,18 @@ null;
         if (decodeRawTermContentBinary(contentBytes, this._textDecoder) !== null) {
             return {contentBytes, contentDictName: RAW_TERM_CONTENT_DICT_NAME};
         }
-        if (decodeRawTermContentTokenBinary(contentBytes, this._textDecoder) !== null) {
+        const tokenHeader = decodeRawTermContentTokenHeader(contentBytes, this._textDecoder);
+        if (
+            tokenHeader !== null && (
+                isExpressionDependentTokenGlossary(contentBytes, tokenHeader.glossaryJsonOffset, tokenHeader.glossaryJsonLength) ||
+                decodeRawTermContentTokenGlossaryJson(
+                    contentBytes,
+                    tokenHeader.glossaryJsonOffset,
+                    tokenHeader.glossaryJsonLength,
+                    this._textDecoder,
+                ) !== null
+            )
+        ) {
             return {contentBytes, contentDictName: RAW_TERM_CONTENT_TOKEN_DICT_NAME};
         }
         try {
@@ -7847,7 +7861,7 @@ null;
     }
 
     /**
-     * @param {{termEntryContentBytes?: Uint8Array}} row
+     * @param {{termEntryContentBytes?: Uint8Array, expression?: string}} row
      * @param {string} fileName
      * @returns {{rules: string, definitionTags: string, termTags: string, glossary: import('dictionary-data').TermGlossary[]}}
      * @throws {Error}
@@ -7859,7 +7873,11 @@ null;
         const termEntryContentBytes = row.termEntryContentBytes;
         try {
             const rawContent = decodeRawTermContentBinary(termEntryContentBytes, this._textDecoder);
-            const tokenContent = rawContent ?? decodeRawTermContentTokenBinary(termEntryContentBytes, this._textDecoder);
+            const tokenContent = rawContent ?? decodeRawTermContentTokenBinary(
+                termEntryContentBytes,
+                this._textDecoder,
+                typeof row.expression === 'string' ? row.expression : '',
+            );
             if (tokenContent !== null) {
                 return {
                     rules: tokenContent.rules,
