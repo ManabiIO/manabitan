@@ -63,6 +63,9 @@ const FAST_BLOCK_HASH_LOG = 14;
 const FAST_BLOCK_MIN_MATCH = 7;
 const DICTLESS_LARGE_HIGH_LEVEL_MIN_BYTES = 1024 * 1024;
 const DICTLESS_LARGE_HIGH_LEVEL_MIN_LEVEL = 16;
+const LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_BYTES = 8 * 1024 * 1024;
+const LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_LEVEL = 19;
+const LARGE_HIGH_LEVEL_WINDOW_LOG = 24;
 
 /**
  * Returns true when `dictionary` is a formatted Zstandard dictionary
@@ -283,11 +286,12 @@ function getOrCreateDDict(module, dictionary) {
  * @returns {boolean}
  */
 function configureFastDictlessContext(module, context, buffers, level, sourceBytes = 0) {
+    const wideWindowHighLevel = level >= LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_LEVEL && sourceBytes > LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_BYTES;
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const fastLargeLevel4 = level === 4 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const disableRowMatchFinder = level === 6;
     if (
-        (level > -1 && !capLargeLevel1 && !fastLargeLevel4 && !disableRowMatchFinder) ||
+        (level > -1 && !wideWindowHighLevel && !capLargeLevel1 && !fastLargeLevel4 && !disableRowMatchFinder) ||
         typeof module._ZSTD_CCtx_reset !== 'function' ||
         typeof module._ZSTD_CCtx_setParameter !== 'function' ||
         typeof module._ZSTD_compress2 !== 'function'
@@ -296,7 +300,9 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
         return false;
     }
     let configKey = level;
-    if (disableRowMatchFinder) {
+    if (wideWindowHighLevel) {
+        configKey = 3000 + level;
+    } else if (disableRowMatchFinder) {
         configKey = 2000 + level;
     } else if (fastLargeLevel4) {
         configKey = 1004;
@@ -307,7 +313,12 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
         return true;
     }
     let ok = module._ZSTD_isError(module._ZSTD_CCtx_reset(context, ZSTD_RESET_SESSION_AND_PARAMETERS)) === 0;
-    if (ok && fastLargeLevel4) {
+    if (ok && wideWindowHighLevel) {
+        ok = (
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, level)) === 0 &&
+            module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_WINDOW_LOG, LARGE_HIGH_LEVEL_WINDOW_LOG)) === 0
+        );
+    } else if (ok && fastLargeLevel4) {
         ok = (
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_COMPRESSION_LEVEL, LARGE_LEVEL4_COMPRESSION_LEVEL)) === 0 &&
             module._ZSTD_isError(module._ZSTD_CCtx_setParameter(context, ZSTD_C_WINDOW_LOG, LARGE_LEVEL4_WINDOW_LOG)) === 0 &&
@@ -345,11 +356,14 @@ function configureFastDictlessContext(module, context, buffers, level, sourceByt
  * @returns {{cctx: number, state: {configuredFastLevel: number}, useFastCompress2: boolean}}
  */
 function resolveDictlessCompressTarget(module, primaryContext, buffers, level, sourceBytes) {
+    const wideWindowHighLevel = level >= LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_LEVEL && sourceBytes > LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_BYTES;
     const capLargeLevel1 = level === 1 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const fastLargeLevel4 = level === 4 && sourceBytes > LARGE_LEVEL1_HASH_LOG_THRESHOLD_BYTES;
     const disableRowMatchFinder = level === 6;
     let fastKey = 0;
-    if (disableRowMatchFinder) {
+    if (wideWindowHighLevel) {
+        fastKey = 3000 + level;
+    } else if (disableRowMatchFinder) {
         fastKey = 2000 + level;
     } else if (fastLargeLevel4) {
         fastKey = 1004;
@@ -488,7 +502,42 @@ export function compress(content, level = 3) {
         if (destination === 0) { throw new Error('Failed to allocate Zstd destination buffer'); }
         try {
             module.HEAPU8.set(content, source);
-            const size = module._ZSTD_compress(destination, bound, source, content.byteLength, level);
+            let size = -1;
+            const setParameter = module._ZSTD_CCtx_setParameter;
+            const compress2 = module._ZSTD_compress2;
+            const useWideWindow = (
+                level >= LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_LEVEL &&
+                content.byteLength > LARGE_HIGH_LEVEL_WINDOW_LOG_MIN_BYTES &&
+                typeof module._ZSTD_createCCtx === 'function' &&
+                typeof setParameter === 'function' &&
+                typeof compress2 === 'function' &&
+                typeof module._ZSTD_freeCCtx === 'function'
+            );
+            if (useWideWindow && typeof setParameter === 'function' && typeof compress2 === 'function') {
+                const cctx = module._ZSTD_createCCtx();
+                if (cctx !== 0) {
+                    try {
+                        const configured = (
+                            module._ZSTD_isError(setParameter(cctx, ZSTD_C_COMPRESSION_LEVEL, level)) === 0 &&
+                            module._ZSTD_isError(setParameter(cctx, ZSTD_C_WINDOW_LOG, LARGE_HIGH_LEVEL_WINDOW_LOG)) === 0
+                        );
+                        if (configured) {
+                            size = compress2(
+                                cctx,
+                                destination,
+                                bound,
+                                source,
+                                content.byteLength,
+                            );
+                        }
+                    } finally {
+                        module._ZSTD_freeCCtx(cctx);
+                    }
+                }
+            }
+            if (size < 0) {
+                size = module._ZSTD_compress(destination, bound, source, content.byteLength, level);
+            }
             checkResult(size);
             return module.HEAPU8.slice(destination, destination + size);
         } finally {

@@ -1948,14 +1948,14 @@ function createNativeLookupIndexScratch(wasm, rowCapacity, keyCapacity, keyBytes
  * @param {number} rowCount
  * @param {ReturnType<typeof createNativeLookupIndexScratch>} scratch
  * @param {((content: Uint8Array, dictName: string|null, compressionLevel?: number) => Uint8Array)|null} [compressLookupKeys=null]
- * @param {boolean} [compactStorageTarget=false]
- * @param {boolean} [balancedStorageTarget=false]
+ * @param {boolean} [_compactStorageTarget=false]
+ * @param {boolean} [_balancedStorageTarget=false]
  * @param {((source: Uint8Array, sourceOffsets: Uint32Array, sourceLengths: Uint32Array, blockLengths: Uint32Array, compressionLevel: number) => {bytes: Uint8Array, blockCompressedLengths: Uint32Array})|null} [compressLookupKeyBatch=null]
  * @param {boolean} [largePlainBalancedBlocks=false]
- * @param {boolean} [rowsSortedByExpression=false]
+ * @param {boolean} [_rowsSortedByExpression=false]
  * @returns {Uint8Array|null}
  */
-function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, compactStorageTarget = false, balancedStorageTarget = false, compressLookupKeyBatch = null, largePlainBalancedBlocks = false, rowsSortedByExpression = false) {
+function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, sequenceList, rowCount, scratch, compressLookupKeys = null, _compactStorageTarget = false, _balancedStorageTarget = false, compressLookupKeyBatch = null, largePlainBalancedBlocks = false, _rowsSortedByExpression = false) {
     const memory = wasm.memory.buffer;
     if (
         !(sequenceList instanceof Int32Array) ||
@@ -2010,7 +2010,12 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
             const keyBytesLength = plan.stringsBuffer.byteLength;
             // Only use a full Zstd block on large, non-uniform key sets.
             // Keep cold reads small for shorter sets and prefix-heavy uniform keys.
-            const bucketTargetBytes = isUniformSequence ? 256 * 1024 : (keyBytesLength > 256 * 1024 ? 256 * 1024 : 128 * 1024);
+            let bucketTargetBytes = keyBytesLength > 256 * 1024 ? 256 * 1024 : 128 * 1024;
+            if (largePlainBalancedBlocks) {
+                bucketTargetBytes = 512 * 1024;
+            } else if (isUniformSequence) {
+                bucketTargetBytes = 256 * 1024;
+            }
             let useCompactKanaSortedFc = false;
             let hasCanonicalKeyOver255 = false;
             let prepStringsPtr = plan.stringsBuffer.byteOffset;
@@ -2134,17 +2139,11 @@ function encodeNativeTermLookupIndex(wasm, plan, readingEqualsExpressionList, se
                 try {
                     const rawOffsets = new Uint32Array(mem, scratch.outputPtr + bucketRawOffsetsOff, bucketCount + 1);
                     const fcTotalBytes = rawOffsets[bucketCount];
-                    const nonUniformKeyLevel = (balancedStorageTarget || (compactStorageTarget && keyBytesLength >= 192 * 1024)) ? 2 : 1;
-                    // Short, repetitive suffixes in uniform, prefix-heavy chunks
-                    // compress more efficiently with level 2's fast matcher.
-                    const uniformKeyLevel = !useRawVariants && fcTotalBytes * 2 < keyBytesLength ? 2 : 1;
-                    const sortedFcKeyZstdLevel = isUniformSequence ?
-                        (largePlainBalancedBlocks ? 4 : uniformKeyLevel) :
-                        nonUniformKeyLevel;
-                    // Zigzag planes make small deltas cheap even at low levels.
-                    // Uniform chunks retain interleaved words and benefit from level 3,
-                    // unless rows were already sorted by expression (d_expr is ~all 0/1).
-                    const sortedFcColsZstdLevel = isUniformSequence ? (rowsSortedByExpression ? 1 : 3) : 1;
+                    // Level 1 uses the fast capped-hash matcher (~2x faster than level 2 DFAST
+                    // during import). Large plain archives (wty-en-en) use level 9 to bypass
+                    // the fastLargeLevel4 downgrade and maximize MBTIDX11 compression.
+                    const sortedFcKeyZstdLevel = (isUniformSequence && largePlainBalancedBlocks) ? 9 : 1;
+                    const sortedFcColsZstdLevel = (isUniformSequence && largePlainBalancedBlocks) ? 9 : 1;
                     if (compBuckets !== null) {
                         if (typeof compressLookupKeyBatch === 'function' && bucketCount > 1) {
                             const rawLengths = new Uint32Array(bucketCount);
@@ -2400,7 +2399,7 @@ encodeV9DeltaPlanes(deltaColsView, v9Flags, rowCount, 0);
                         useCompactKanaKeys = true;
                     }
                 }
-                const keyLevel = (balancedStorageTarget || (compactStorageTarget && keyBytesLength >= 192 * 1024)) ? 2 : 1;
+                const keyLevel = largePlainBalancedBlocks ? 9 : 1;
                 const compressedKeys = compressFn(keyInputBytes, null, keyLevel);
                 if (
                     compressedKeys.byteLength > 0 &&
@@ -5772,10 +5771,16 @@ function createParallelTermBankPipelineRun(sources, version, onChunk, options, s
     ) ?
         Math.min(4, Math.floor(workerCount / 2)) :
         0;
+    const splitCompactWaveEdges = (
+        useCompactPrecompressedWaves &&
+        options.mediaHintFastScan !== true &&
+        workerCount >= 4 &&
+        precompressedTargetGroups >= workerCount * 3
+    );
     let groups = useCompactPrecompressedWaves ?
         (options.mediaHintFastScan === true && precompressedTargetGroups > workerCount ?
             partitionSourceBanksFrontLoaded(sources, precompressedTargetGroups) :
-            partitionSourceBanksBalanced(sources, precompressedTargetGroups)) :
+            partitionSourceBanksBalanced(sources, precompressedTargetGroups, splitCompactWaveEdges, splitCompactWaveEdges ? 2 : 0)) :
         partitionSourceBanks(
             sources,
             totalBytes,
@@ -6470,9 +6475,11 @@ function partitionSourceBanksFrontLoaded(contentBytes, groupCount) {
  * @template T
  * @param {T[]} contentBytes
  * @param {number} groupCount
+ * @param {boolean} [splitFirstGroup=false]
+ * @param {number} [splitTailGroups=0]
  * @returns {T[][]}
  */
-function partitionSourceBanksBalanced(contentBytes, groupCount) {
+export function partitionSourceBanksBalanced(contentBytes, groupCount, splitFirstGroup = false, splitTailGroups = 0) {
     const count = Math.min(groupCount, contentBytes.length);
     if (count <= 1) { return [[...contentBytes]]; }
     let remainingBytes = 0;
@@ -6503,6 +6510,27 @@ function partitionSourceBanksBalanced(contentBytes, groupCount) {
         groups.push(contentBytes.slice(start, end));
         remainingBytes -= acc;
         start = end;
+    }
+    if (splitFirstGroup && groups.length > 0 && groups[0].length >= 2) {
+        const firstGroup = groups[0];
+        const midpoint = findBalancedGroupMidpoint(firstGroup);
+        groups.splice(0, 1, firstGroup.slice(0, midpoint), firstGroup.slice(midpoint));
+    }
+    if (splitTailGroups > 0 && groups.length > 2) {
+        const tailCount = Math.min(splitTailGroups, groups.length - 2);
+        const tailStart = groups.length - tailCount;
+        /** @type {T[][]} */
+        const splitTail = [];
+        for (let i = tailStart; i < groups.length; ++i) {
+            const group = groups[i];
+            if (group.length < 2) {
+                splitTail.push(group);
+                continue;
+            }
+            const midpoint = findBalancedGroupMidpoint(group);
+            splitTail.push(group.slice(0, midpoint), group.slice(midpoint));
+        }
+        groups.splice(tailStart, tailCount, ...splitTail);
     }
     return groups;
 }
