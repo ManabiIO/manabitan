@@ -214,8 +214,7 @@ describe('Wave 12 pairLargePlainSingleBankGroups', () => {
             ['5'],
             ['6'],
             ['7'],
-            ['8', '9'],
-            ['10'],
+            ['8', '9', '10'],
         ]);
     });
 
@@ -246,8 +245,7 @@ describe('Wave 12 pairLargePlainSingleBankGroups', () => {
             ['2'],
             ['3'],
             ['4'],
-            ['8', '9'],
-            ['10'],
+            ['8', '9', '10'],
         ]);
     });
 });
