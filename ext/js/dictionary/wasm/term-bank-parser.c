@@ -14813,6 +14813,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
     uint32_t glossary_reuse_probe_budget = 0u;
     uint32_t recent_content_match_streak = 0u;
     int prev_row_expr_relative = 0;
+    int bank_has_expr_relative = 0;
 #if RECENT_CONTENT_DEDUP_WINDOW > 0
     uint32_t recent_content_signatures[RECENT_CONTENT_DEDUP_WINDOW] = {0};
     uint32_t recent_content_probes = 0u;
@@ -14944,7 +14945,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 if (
                     raw_content_hashes[candidate] == raw_hash &&
                     raw_term_content_tokens_equal(src, parsed_row, &rows[candidate], candidate == glossary_witness) &&
-                    can_dedup_mbr6_candidate(src, parsed_row, &rows[candidate], out, row_meta[candidate * 4u], row_meta[candidate * 4u + 1u])
+                    (!bank_has_expr_relative || can_dedup_mbr6_candidate(src, parsed_row, &rows[candidate], out, row_meta[candidate * 4u], row_meta[candidate * 4u + 1u]))
                 ) {
                     recent_match = candidate;
                     if (experiment_stats != 0) { ++experiment_stats[2]; }
@@ -14959,7 +14960,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             if (
                 glossary_witness != 0xffffffffu &&
                 (parsed == FORMAT3_REUSED_TAIL || raw_term_content_tokens_equal(src, parsed_row, &rows[glossary_witness], 1)) &&
-                can_dedup_mbr6_candidate(src, parsed_row, &rows[glossary_witness], out, row_meta[glossary_witness * 4u], row_meta[glossary_witness * 4u + 1u])
+                (!bank_has_expr_relative || can_dedup_mbr6_candidate(src, parsed_row, &rows[glossary_witness], out, row_meta[glossary_witness * 4u], row_meta[glossary_witness * 4u + 1u]))
             ) {
                 recent_match = glossary_witness;
                 recent_content_signatures[row_count % RECENT_CONTENT_DEDUP_WINDOW] =
@@ -14990,7 +14991,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                         if (
                             recent_content_signatures[candidate % RECENT_CONTENT_DEDUP_WINDOW] == raw_content_signature &&
                             raw_term_content_tokens_equal(src, parsed_row, &rows[candidate], candidate == glossary_witness) &&
-                            can_dedup_mbr6_candidate(src, parsed_row, &rows[candidate], out, row_meta[candidate * 4u], row_meta[candidate * 4u + 1u])
+                            (!bank_has_expr_relative || can_dedup_mbr6_candidate(src, parsed_row, &rows[candidate], out, row_meta[candidate * 4u], row_meta[candidate * 4u + 1u]))
                         ) {
                             recent_match = candidate;
                             ++recent_window_hits;
@@ -15025,7 +15026,9 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 }
             }
             ++recent_content_hits;
-            prev_row_expr_relative = is_expr_relative_marker(mbr6_gloss_marker(out, row_meta[canonical_offset], row_meta[canonical_offset + 1u]));
+            prev_row_expr_relative = bank_has_expr_relative ?
+                is_expr_relative_marker(mbr6_gloss_marker(out, row_meta[canonical_offset], row_meta[canonical_offset + 1u])) :
+                0;
         } else {
             recent_content_match_streak = 0u;
             const uint32_t start = cursor;
@@ -15036,7 +15039,8 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 rows[row_count].glossary_length > 0u &&
                 rows[row_count].glossary_requires_text_normalization == 0u &&
                 rows[glossary_witness].glossary_requires_text_normalization == 0u &&
-                (!is_expr_relative_marker(mbr6_gloss_marker(out, row_meta[glossary_witness * 4u], row_meta[glossary_witness * 4u + 1u])) ||
+                (!bank_has_expr_relative ||
+                 !is_expr_relative_marker(mbr6_gloss_marker(out, row_meta[glossary_witness * 4u], row_meta[glossary_witness * 4u + 1u])) ||
                  row_expressions_equal(src, parsed_row, &rows[glossary_witness]))
             ) {
                 const uint32_t w_off = glossary_witness * 4u;
@@ -15134,6 +15138,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             const uint32_t length = cursor - start;
             const uint8_t gloss_marker = mbr6_gloss_marker(out, start, length);
             prev_row_expr_relative = is_expr_relative_marker(gloss_marker);
+            bank_has_expr_relative |= prev_row_expr_relative;
             if (gloss_marker == 0x0Cu && length < 64u) {
                 /* Keep short headword-relative inflection rows monotonic so
                  * MRF5 stays ~40 B instead of paying random-access dedup refs. */

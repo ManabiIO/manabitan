@@ -10492,7 +10492,7 @@ null,
                 this._importIndexWorkerPromise ??= createImportIndexWorkerClient();
                 const worker = await this._importIndexWorkerPromise;
                 if (worker !== null) {
-                    const writer = await worker.open(fileHandle, 16 * 1024 * 1024, 16 * 1024 * 1024);
+                    const writer = await worker.open(fileHandle, 3 * 1024 * 1024, 16 * 1024 * 1024);
                     if (writer !== null) {
                         ++this._lookupIndexWriteMetrics.workerFileCount;
                         return writer;
