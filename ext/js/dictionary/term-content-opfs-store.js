@@ -728,7 +728,7 @@ export class TermContentOpfsStore {
                     throwIfNonEmpty: true,
                     maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
                     periodicFlush: true,
-                    periodicFlushBytes: 4 * 1024 * 1024,
+                    periodicFlushBytes: 16 * 1024 * 1024,
                 });
                 if (workerWriter === null) { return false; }
                 this._firstLegacySyncWriter = {
@@ -1176,7 +1176,7 @@ export class TermContentOpfsStore {
                                 throwIfNonEmpty: true,
                                 maxWriteBytes: CONTENT_SYNC_WRITER_MAX_WRITE_BYTES,
                                 periodicFlush: true,
-                                periodicFlushBytes: 4 * 1024 * 1024,
+                                periodicFlushBytes: 16 * 1024 * 1024,
                             });
                         });
                     // The worker may acquire an exclusive handle even after enumeration
@@ -2785,7 +2785,7 @@ export class TermContentOpfsStore {
             this._committedRoot !== null ||
             this._importReadOverlayChunks.length > 0 ||
             length <= 0 ||
-            length > 12 * 1024 * 1024
+            length > 16 * 1024 * 1024
         ) {
             return null;
         }
@@ -2806,7 +2806,7 @@ export class TermContentOpfsStore {
             this._committedRoot !== null ||
             this._importReadOverlayChunks.length > 0 ||
             length <= 0 ||
-            length > 12 * 1024 * 1024
+            length > 16 * 1024 * 1024
         ) {
             return null;
         }

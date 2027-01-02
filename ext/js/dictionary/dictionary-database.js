@@ -50,6 +50,7 @@ import {
     decodeRawTermContentHeader,
     decodeRawTermContentTokenGlossaryJson,
     decodeRawTermContentTokenHeader,
+    isExpressionDependentTokenGlossary,
     RAW_TERM_CONTENT_COMPRESSED_SHARED_GLOSSARY_DICT_NAME,
     getRawTermContentBlockReferenceBytes,
     createRawTermContentColumnarBlockDictName,
@@ -300,6 +301,9 @@ const SPARSE_TERM_CONTENT_REPEAT_BYTE_LIMIT = 6 * 1024 * 1024;
  * @property {string} [glossaryJson]
  * @property {number} [glossaryJsonLength] Size estimate in code units when only the parsed glossary is kept.
  * @property {import('dictionary-data').TermGlossary[]} [glossary]
+ * @property {boolean} [expressionDependent]
+ * @property {Uint8Array} [rawBytes]
+ * @property {number} [glossaryJsonOffset]
  */
 /** @typedef {import('./dictionary-database-content-helpers.js').ArtifactTermContentDedupPlan} ArtifactTermContentDedupPlan */
 /** @typedef {import('./dictionary-database-content-helpers.js').OnlineContentRootManifest} OnlineContentRootManifest */
@@ -16495,7 +16499,8 @@ null :
         /** @type {string} */
         let rules;
         /** @type {import('dictionary-data').TermGlossary[]} */
-        let glossary;
+        let glossary = [];
+        let hasDecodedGlossary = false;
         /** @type {(() => import('dictionary-data').TermGlossary[])|null} */
         let glossaryResolver = null;
 
@@ -16600,16 +16605,45 @@ null :
                                 rules = this._asString(rawContentHeader.rules);
                                 let glossaryJson;
                                 if (isTokenBinary) {
+                                    const expression = this._asString(row.expression);
+                                    const isExprDependent = isExpressionDependentTokenGlossary(
+                                        contentBytes,
+                                        rawContentHeader.glossaryJsonOffset,
+                                        rawContentHeader.glossaryJsonLength,
+                                    );
                                     const decodedGlossaryJson = decodeRawTermContentTokenGlossaryJson(
                                         contentBytes,
                                         rawContentHeader.glossaryJsonOffset,
                                         rawContentHeader.glossaryJsonLength,
                                         this._textDecoder,
+                                        isExprDependent ? expression : '',
                                     );
                                     if (decodedGlossaryJson === null) {
                                         throw new Error('Invalid tokenized term glossary payload');
                                     }
                                     glossaryJson = decodedGlossaryJson;
+                                    if (isExprDependent) {
+                                        glossary = parseJson(glossaryJson);
+                                        if (!Array.isArray(glossary)) {
+                                            throw new Error('Term glossary payload is not an array');
+                                        }
+                                        if (
+                                            (glossaryJson.includes('"image"') || glossaryJson.includes('"img"') || glossaryJson.includes('\\u')) &&
+                                            isRawTermContentTokenBinary(contentBytes)
+                                        ) {
+                                            this._normalizeNativeTermGlossaryImages(glossary);
+                                        }
+                                        hasDecodedGlossary = true;
+                                        cached = {
+                                            definitionTags,
+                                            termTags,
+                                            rules,
+                                            expressionDependent: true,
+                                            rawBytes: contentBytes,
+                                            glossaryJsonOffset: rawContentHeader.glossaryJsonOffset,
+                                            glossaryJsonLength: rawContentHeader.glossaryJsonLength,
+                                        };
+                                    }
                                 } else {
                                     const rawGlossaryJsonBytes = getRawTermContentGlossaryJsonBytes(
                                         contentBytes,
@@ -16618,22 +16652,25 @@ null :
                                     );
                                     glossaryJson = decodeRawTermBytes(rawGlossaryJsonBytes, this._textDecoder);
                                 }
-                                glossary = parseJson(glossaryJson);
-                                if (!Array.isArray(glossary)) {
-                                    throw new Error('Term glossary payload is not an array');
+                                if (typeof cached === 'undefined') {
+                                    glossary = parseJson(glossaryJson);
+                                    if (!Array.isArray(glossary)) {
+                                        throw new Error('Term glossary payload is not an array');
+                                    }
+                                    hasDecodedGlossary = true;
+                                    const imagesNormalized = (
+                                        (glossaryJson.includes('"image"') || glossaryJson.includes('"img"') || glossaryJson.includes('\\u')) &&
+                                        isRawTermContentTokenBinary(contentBytes) &&
+                                        this._normalizeNativeTermGlossaryImages(glossary)
+                                    );
+                                    cached = {
+                                        definitionTags,
+                                        termTags,
+                                        rules,
+                                        ...(imagesNormalized ? {glossaryJsonLength: glossaryJson.length} : {glossaryJson}),
+                                        glossary: Array.isArray(glossary) ? glossary : [],
+                                    };
                                 }
-                                const imagesNormalized = (
-                                    (glossaryJson.includes('"image"') || glossaryJson.includes('"img"') || glossaryJson.includes('\\u')) &&
-                                    isRawTermContentTokenBinary(contentBytes) &&
-                                    this._normalizeNativeTermGlossaryImages(glossary)
-                                );
-                                cached = {
-                                    definitionTags,
-                                    termTags,
-                                    rules,
-                                    ...(imagesNormalized ? {glossaryJsonLength: glossaryJson.length} : {glossaryJson}),
-                                    glossary: Array.isArray(glossary) ? glossary : [],
-                                };
                             } else {
                                 // Detailed block-store reads return the canonical
                                 // entry payload for legacy compression and block references.
@@ -16720,7 +16757,49 @@ null :
             definitionTags = cached.definitionTags;
             termTags = cached.termTags;
             rules = cached.rules;
-            if (Array.isArray(cached.glossary)) {
+            if (cached.expressionDependent === true) {
+                if (!hasDecodedGlossary) {
+                    const rawBytes = /** @type {Uint8Array} */ (cached.rawBytes);
+                    const glossaryOffset = /** @type {number} */ (cached.glossaryJsonOffset);
+                    const glossaryLength = /** @type {number} */ (cached.glossaryJsonLength);
+                    const decodedGlossaryJson = decodeRawTermContentTokenGlossaryJson(
+                        rawBytes,
+                        glossaryOffset,
+                        glossaryLength,
+                        this._textDecoder,
+                        this._asString(row.expression),
+                    );
+                    if (decodedGlossaryJson === null) {
+                        const reason = 'Invalid tokenized term glossary payload';
+                        reportDiagnostics('term-content-lookup-corrupt', {
+                            dictionaryName,
+                            reason,
+                            contentOffset,
+                            contentLength,
+                            contentDictName,
+                        });
+                        if (dictionaryName.length > 0) {
+                            this._termRecordStore.markDictionaryReimportRequired(
+                                this._getTermRecordStorageName(dictionaryName),
+                                reason,
+                            );
+                        }
+                        throw new Error(`Dictionary term content is malformed: ${reason}`);
+                    }
+                    const parsedGlossary = /** @type {unknown} */ (parseJson(decodedGlossaryJson));
+                    if (!Array.isArray(parsedGlossary)) {
+                        throw new Error('Dictionary term content is malformed: Term glossary payload is not an array');
+                    }
+                    const typedGlossary = /** @type {import('dictionary-data').TermGlossary[]} */ (parsedGlossary);
+                    if (
+                        (decodedGlossaryJson.includes('"image"') || decodedGlossaryJson.includes('"img"') || decodedGlossaryJson.includes('\\u')) &&
+                        isRawTermContentTokenBinary(rawBytes)
+                    ) {
+                        this._normalizeNativeTermGlossaryImages(typedGlossary);
+                    }
+                    glossary = typedGlossary;
+                }
+            } else if (Array.isArray(cached.glossary)) {
                 glossary = cached.glossary;
             } else {
                 glossary = [];

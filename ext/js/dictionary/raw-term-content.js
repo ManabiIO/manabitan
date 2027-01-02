@@ -33,8 +33,17 @@ const RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_EXT_MARKER = 0x05;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_CONTENT_FIRST_EXT_MARKER = 0x06;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_WTY_V2_MARKER = 0x08;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_INFLECTION_MARKER = 0x0b;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_INFLECTION_RELATIVE_MARKER = 0x0c;
+const RAW_TERM_CONTENT_TOKEN_GLOSSARY_WTY_V2_RELATIVE_MARKER = 0x0e;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_ESCAPE = 0x1f;
 const RAW_TERM_CONTENT_TOKEN_GLOSSARY_EXT_BASE = 0x20;
+/** @type {TextEncoder|null} */
+let sharedTextEncoder = null;
+/** @returns {TextEncoder} */
+function getSharedTextEncoder() {
+    if (sharedTextEncoder === null) { sharedTextEncoder = new TextEncoder(); }
+    return sharedTextEncoder;
+}
 const WTY_V2_TOK_GRAMMAR_ROOT = 0x01;
 const WTY_V2_TOK_BACKLINK_PREFIX = 0x0c;
 const WTY_V2_TOK_BACKLINK_AUTO = 0x16;
@@ -1441,16 +1450,35 @@ function countPct20(bytes, start, end) {
 }
 
 /**
- * Decodes WTY v2 (`0x08`) structured-content token streams with single-byte
- * closing runs, Grammar/Etymology templates, word/stem echoes, and derived
- * Wiktionary/Kaikki backlinks.
+ * Returns true when a tokenized glossary payload depends on the row's
+ * headword expression (`0x0c` relative inflection or `0x0e` relative WTY v2).
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} length
+ * @returns {boolean}
+ */
+export function isExpressionDependentTokenGlossary(bytes, offset, length) {
+    if (length <= 0 || offset < 0 || offset + length > bytes.byteLength) { return false; }
+    const marker = bytes[offset];
+    return (
+        marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_INFLECTION_RELATIVE_MARKER ||
+        marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_WTY_V2_RELATIVE_MARKER
+    );
+}
+
+/**
+ * Decodes WTY v2 (`0x08`) or headword-relative WTY v2 (`0x0e`) structured-content
+ * token streams with single-byte closing runs, Grammar/Etymology templates,
+ * word/stem echoes, and derived Wiktionary/Kaikki backlinks.
  * @param {Uint8Array} bytes
  * @param {number} offset
  * @param {number} length
  * @param {TextDecoder} textDecoder
+ * @param {string} [expression='']
+ * @param {boolean} [isRelative=false]
  * @returns {string|null}
  */
-function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
+function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder, expression = '', isRelative = false) {
     if (length < 2) { return null; }
     const start = offset + 1;
     const end = offset + length;
@@ -1462,11 +1490,28 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
         backlinkEndBytes: WTY_V2_BACKLINK_END_BYTES,
     } = getWtyV2Tables();
 
+    /** @type {Uint8Array} */
+    let wordSource = bytes;
     let wordStart = -1;
     let wordEnd = -1;
     let wordSpaces = 0;
     let wordAsciiSafe = false;
-    if (bytes[start] === WTY_V2_TOK_GRAMMAR_ROOT) {
+    if (isRelative) {
+        if (typeof expression !== 'string' || expression.length === 0) { return null; }
+        const exprBytes = getSharedTextEncoder().encode(expression);
+        if (
+            exprBytes.byteLength < 2 ||
+            exprBytes.byteLength > 128 ||
+            !isWtyDynamicAsciiSlice(exprBytes, 0, exprBytes.byteLength)
+        ) {
+            return null;
+        }
+        wordSource = exprBytes;
+        wordStart = 0;
+        wordEnd = exprBytes.byteLength;
+        wordAsciiSafe = true;
+        wordSpaces = countSpaces(exprBytes, 0, wordEnd);
+    } else if (bytes[start] === WTY_V2_TOK_GRAMMAR_ROOT) {
         wordStart = start + 1;
         let p = wordStart;
         while (p < end) {
@@ -1483,6 +1528,7 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
             }
         }
     }
+    const minWordEchoLen = isRelative ? 2 : 4;
 
     let slugStart = -1;
     let expandedLength = 0;
@@ -1540,7 +1586,7 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
                     break;
                 }
                 case WTY_V2_TOK_WORD_ECHO: {
-                    if (!wordAsciiSafe || wordEnd - wordStart < 4) { return null; }
+                    if (!wordAsciiSafe || wordEnd - wordStart < minWordEchoLen) { return null; }
                     expandedLength += wordEnd - wordStart;
                     break;
                 }
@@ -1595,7 +1641,7 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
                     expanded.set(WTY_V2_BACKLINK_OPEN_BYTES, outPos);
                     outPos += WTY_V2_BACKLINK_OPEN_BYTES.byteLength;
                     for (let k = wordStart; k < wordEnd; ++k) {
-                        const ch = bytes[k];
+                        const ch = wordSource[k];
                         if (ch === 0x20) {
                             expanded[outPos++] = 0x25;
                             expanded[outPos++] = 0x32;
@@ -1606,17 +1652,17 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
                     }
                     expanded.set(WTY_V2_BACKLINK_MID_BYTES, outPos);
                     outPos += WTY_V2_BACKLINK_MID_BYTES.byteLength;
-                    const c0 = bytes[wordStart];
+                    const c0 = wordSource[wordStart];
                     const wordLen = wordEnd - wordStart;
                     expanded[outPos++] = c0;
                     expanded[outPos++] = 0x2f;
                     expanded[outPos++] = c0;
                     if (wordLen >= 2) {
-                        expanded[outPos++] = bytes[wordStart + 1];
+                        expanded[outPos++] = wordSource[wordStart + 1];
                     }
                     expanded[outPos++] = 0x2f;
                     for (let k = wordStart; k < wordEnd; ++k) {
-                        expanded[outPos++] = bytes[k];
+                        expanded[outPos++] = wordSource[k];
                     }
                     expanded.set(WTY_V2_BACKLINK_END_BYTES, outPos);
                     outPos += WTY_V2_BACKLINK_END_BYTES.byteLength;
@@ -1657,14 +1703,14 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
                 }
                 case WTY_V2_TOK_WORD_ECHO: {
                     for (let k = wordStart; k < wordEnd; ++k) {
-                        expanded[outPos++] = bytes[k];
+                        expanded[outPos++] = wordSource[k];
                     }
                     runStart = i + 1;
                     break;
                 }
                 case WTY_V2_TOK_STEM_ECHO: {
                     for (let k = wordStart; k < wordEnd - 1; ++k) {
-                        expanded[outPos++] = bytes[k];
+                        expanded[outPos++] = wordSource[k];
                     }
                     runStart = i + 1;
                     break;
@@ -1696,19 +1742,32 @@ function decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder) {
 }
 
 /**
- * Decodes compact non-lemma inflection token streams (`0x0b` v2).
- * Format: `[0x0b]` + one or more pairs:
- *   - First pair or after `0x01`: `[formCode][raw lemma JSON body]` (or `[0x7f][lemma][0x03][form]`)
+ * Decodes compact non-lemma inflection token streams (`0x0b` v2 or `0x0c`
+ * headword-relative v2).
+ * Format: `[0x0b|0x0c]` + one or more pairs:
+ *   - First pair or after `0x01`: `[formCode][lemma]` (or `[0x7f][lemma][0x03][form]`)
+ *     In `0x0c`, if the first byte of `[lemma]` is `0x80..0x9f`, it encodes
+ *     `trim = byte & 0x1f` bytes removed from UTF-8 `expression`, followed by
+ *     literal suffix bytes.
  *   - After `0x02` (repeat previous lemma): `[formCode]` (or `[0x7f][form]`)
  * where `formCode` is in `0x20..0x5e` (table form) or `0x7f` (literal single-string form).
  * @param {Uint8Array} bytes
  * @param {number} offset
  * @param {number} length
  * @param {TextDecoder} textDecoder
+ * @param {string} [expression='']
+ * @param {boolean} [isRelative=false]
  * @returns {string|null}
  */
-function decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder) {
+function decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder, expression = '', isRelative = false) {
     if (length < 3) { return null; }
+    /** @type {Uint8Array|null} */
+    let exprBytes = null;
+    if (isRelative) {
+        if (typeof expression !== 'string' || expression.length === 0) { return null; }
+        exprBytes = getSharedTextEncoder().encode(expression);
+        if (exprBytes.byteLength === 0) { return null; }
+    }
     const start = offset + 1;
     const end = offset + length;
     const {bytes: formBytes, lengths: formLengths} = getInflectionFormTable();
@@ -1739,6 +1798,20 @@ function decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder) {
         if (isRepeat) {
             if (prevLemmaLen <= 0) { return null; }
             lemmaLen = prevLemmaLen;
+        } else if (isRelative && p < end && bytes[p] >= 0x80 && bytes[p] <= 0x9f) {
+            const trim = bytes[p++] & 0x1f;
+            const exprLen = /** @type {Uint8Array} */ (exprBytes).byteLength;
+            if (trim > exprLen) { return null; }
+            const prefixLen = exprLen - trim;
+            const suffixStart = p;
+            while (p < end && bytes[p] !== 0x01 && bytes[p] !== 0x02 && (!isLiteralForm || bytes[p] !== 0x03)) {
+                if (bytes[p] < 0x20) { return null; }
+                ++p;
+            }
+            const suffixLen = p - suffixStart;
+            lemmaLen = prefixLen + suffixLen;
+            if (lemmaLen <= 0) { return null; }
+            prevLemmaLen = lemmaLen;
         } else {
             const lemmaStart = p;
             while (p < end && bytes[p] !== 0x01 && bytes[p] !== 0x02 && (!isLiteralForm || bytes[p] !== 0x03)) {
@@ -1772,6 +1845,8 @@ function decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder) {
     let outPos = 0;
     expanded[outPos++] = 0x5b; // '['
     p = start;
+    let prevIsDelta = false;
+    let prevPrefixLen = 0;
     let prevLemmaStart = -1;
     let prevLemmaEnd = -1;
     for (let k = 0; k < pairCount; ++k) {
@@ -1785,10 +1860,32 @@ function decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder) {
         expanded[outPos++] = 0x5b; // '['
         expanded[outPos++] = 0x22; // '"'
         if (isRepeat) {
+            if (prevIsDelta) {
+                const expr = /** @type {Uint8Array} */ (exprBytes);
+                for (let q = 0; q < prevPrefixLen; ++q) {
+                    expanded[outPos++] = expr[q];
+                }
+            }
             for (let q = prevLemmaStart; q < prevLemmaEnd; ++q) {
                 expanded[outPos++] = bytes[q];
             }
+        } else if (isRelative && p < end && bytes[p] >= 0x80 && bytes[p] <= 0x9f) {
+            const trim = bytes[p++] & 0x1f;
+            const expr = /** @type {Uint8Array} */ (exprBytes);
+            const prefixLen = expr.byteLength - trim;
+            for (let q = 0; q < prefixLen; ++q) {
+                expanded[outPos++] = expr[q];
+            }
+            prevIsDelta = true;
+            prevPrefixLen = prefixLen;
+            prevLemmaStart = p;
+            while (p < end && bytes[p] !== 0x01 && bytes[p] !== 0x02 && (!isLiteralForm || bytes[p] !== 0x03)) {
+                expanded[outPos++] = bytes[p++];
+            }
+            prevLemmaEnd = p;
         } else {
+            prevIsDelta = false;
+            prevPrefixLen = 0;
             prevLemmaStart = p;
             while (p < end && bytes[p] !== 0x01 && bytes[p] !== 0x02 && (!isLiteralForm || bytes[p] !== 0x03)) {
                 expanded[outPos++] = bytes[p++];
@@ -1822,23 +1919,30 @@ function decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder) {
 /**
  * Decodes the glossary JSON payload of a raw-v6 token binary record, expanding
  * RFC-8259 structured-content control-byte tokens (including 2-byte `0x1f`
- * extended escapes) when a `0x01`–`0x06`, `0x08`, or `0x0b` marker is present.
+ * extended escapes) when a `0x01`–`0x06`, `0x08`, `0x0b`, `0x0c`, or `0x0e` marker is present.
  * @param {Uint8Array} bytes
  * @param {number} offset
  * @param {number} length
  * @param {TextDecoder} textDecoder
+ * @param {string} [expression='']
  * @returns {string|null}
  */
-export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, textDecoder) {
+export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, textDecoder, expression = '') {
     if (length <= 0 || offset < 0 || offset + length > bytes.byteLength) {
         return null;
     }
     const marker = bytes[offset];
     if (marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_WTY_V2_MARKER) {
-        return decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder);
+        return decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder, '', false);
+    }
+    if (marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_WTY_V2_RELATIVE_MARKER) {
+        return decodeWtyV2TokenGlossaryJson(bytes, offset, length, textDecoder, expression, true);
     }
     if (marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_INFLECTION_MARKER) {
-        return decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder);
+        return decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder, '', false);
+    }
+    if (marker === RAW_TERM_CONTENT_TOKEN_GLOSSARY_INFLECTION_RELATIVE_MARKER) {
+        return decodeInflectionTokenGlossaryJson(bytes, offset, length, textDecoder, expression, true);
     }
     if (
         marker !== RAW_TERM_CONTENT_TOKEN_GLOSSARY_COMPACT_MARKER &&
@@ -1967,9 +2071,10 @@ export function decodeRawTermContentTokenGlossaryJson(bytes, offset, length, tex
 /**
  * @param {Uint8Array} bytes
  * @param {TextDecoder} textDecoder
+ * @param {string} [expression='']
  * @returns {{rules: string, definitionTags: string, termTags: string, glossaryJson: string}|null}
  */
-export function decodeRawTermContentTokenBinary(bytes, textDecoder) {
+export function decodeRawTermContentTokenBinary(bytes, textDecoder, expression = '') {
     const header = decodeRawTermContentTokenHeader(bytes, textDecoder);
     if (header === null) {
         return null;
@@ -1979,6 +2084,7 @@ export function decodeRawTermContentTokenBinary(bytes, textDecoder) {
         header.glossaryJsonOffset,
         header.glossaryJsonLength,
         textDecoder,
+        expression,
     );
     if (glossaryJson === null) {
         return null;
