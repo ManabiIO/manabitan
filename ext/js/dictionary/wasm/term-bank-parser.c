@@ -6320,9 +6320,10 @@ static int parse_format3_row(
     uint32_t pre_out_cursor,
     uint32_t pre_out_capacity,
     uint32_t* out_pre_gloss_off,
-    uint32_t* out_pre_gloss_len,
-    int prev_row_expr_relative
+    uint32_t* out_pre_gloss_len
 ) {
+    const int media_hints_enabled = (media_hints & 1) != 0;
+    const int prev_row_expr_relative = (media_hints & 2) != 0;
     if (out_pre_gloss_off != 0) { *out_pre_gloss_off = 0u; }
     if (out_pre_gloss_len != 0) { *out_pre_gloss_len = 0u; }
     if (row_start >= len || src[row_start] != '[') { return 0; }
@@ -6433,7 +6434,7 @@ static int parse_format3_row(
                 uint32_t pre_len = 0u;
                 if (glossary_second == '"') {
                     if (parse_and_copy_compact_plain_string_array(
-                        src, len, i, &end, media_hints ? &meta->glossary_may_contain_media : 0,
+                        src, len, i, &end, media_hints_enabled ? &meta->glossary_may_contain_media : 0,
                         pre_out + target_off, target_cap, &pre_len
                     )) {
                         *out_pre_gloss_off = target_off;
@@ -6446,16 +6447,16 @@ static int parse_format3_row(
                         consume_glossary_literal(src, len, &lp, "[{\"content\":", 12u) &&
                         (src[i + 12u] == '{' || src[i + 12u] == '[')) {
                         if (src[i + 12u] == '{' && parse_and_encode_compact_glossary_list(
-                            src, len, i, &end, media_hints,
-                            media_hints ? &meta->glossary_may_contain_media : 0,
+                            src, len, i, &end, media_hints_enabled,
+                            media_hints_enabled ? &meta->glossary_may_contain_media : 0,
                             pre_out + target_off, target_cap, &pre_len
                         )) {
                             *out_pre_gloss_off = target_off;
                             *out_pre_gloss_len = end - i >= 64u ? pre_len : 0u;
                             glossary_parsed = 1;
                         } else if (parse_and_encode_content_first_sc_glossary(
-                            src, len, i, &end, media_hints,
-                            media_hints ? &meta->glossary_may_contain_media : 0,
+                            src, len, i, &end, media_hints_enabled,
+                            media_hints_enabled ? &meta->glossary_may_contain_media : 0,
                             &meta->glossary_requires_normalization,
                             pre_out + target_off, target_cap, &pre_len
                         )) {
@@ -6466,8 +6467,8 @@ static int parse_format3_row(
                     } else if (src[i + 2u] == '"' && src[i + 3u] == 't' &&
                         consume_glossary_literal(src, len, &lp, "[{\"type\": \"structured-content\", \"content\": ", 43u)) {
                         if (parse_and_encode_spaced_sc_glossary(
-                            src, len, i, &end, media_hints,
-                            media_hints ? &meta->glossary_may_contain_media : 0,
+                            src, len, i, &end, media_hints_enabled,
+                            media_hints_enabled ? &meta->glossary_may_contain_media : 0,
                             pre_out + target_off, target_cap, &pre_len
                         )) {
                             meta->glossary_requires_normalization = 1u;
@@ -6485,13 +6486,15 @@ static int parse_format3_row(
                         expr_len = meta->expression_length - 2u;
                     }
                     if (try_parse_and_encode_wty_glossary(
-                        src, len, i, &end, media_hints,
-                        media_hints ? &meta->glossary_may_contain_media : 0,
+                        src, len, i, &end, media_hints_enabled,
+                        media_hints_enabled ? &meta->glossary_may_contain_media : 0,
                         pre_out + target_off, target_cap, &pre_len,
                         expr_ptr, expr_len
                     )) {
                         *out_pre_gloss_off = target_off;
-                        *out_pre_gloss_len = pre_len;
+                        *out_pre_gloss_len = (pre_len > 0u && is_expr_relative_marker(pre_out[target_off])) ?
+                            (pre_len | 0x80000000u) :
+                            pre_len;
                         glossary_parsed = 1;
                     }
                 }
@@ -6499,13 +6502,13 @@ static int parse_format3_row(
         }
     }
     if (!glossary_parsed &&
-        !(glossary_second == '{' && parse_compact_glossary_list(src, len, i, &end, media_hints)) &&
+        !(glossary_second == '{' && parse_compact_glossary_list(src, len, i, &end, media_hints_enabled)) &&
         !(glossary_second == '"' && parse_compact_plain_string_array(
-            src, len, i, &end, media_hints ? &meta->glossary_may_contain_media : 0
+            src, len, i, &end, media_hints_enabled ? &meta->glossary_may_contain_media : 0
         )) &&
         !parse_value_span_with_glossary_hints(
             src, len, i, &end,
-            media_hints ? &meta->glossary_may_contain_media : 0,
+            media_hints_enabled ? &meta->glossary_may_contain_media : 0,
             &meta->glossary_requires_normalization,
             &meta->glossary_requires_text_normalization,
             1
@@ -6563,8 +6566,7 @@ static int parse_row_single_pass(
     uint32_t pre_out_cursor,
     uint32_t pre_out_capacity,
     uint32_t* out_pre_gloss_off,
-    uint32_t* out_pre_gloss_len,
-    int prev_row_expr_relative
+    uint32_t* out_pre_gloss_len
 ) {
     if (score_fast_valid != 0) { *score_fast_valid = 0; }
     if (sequence_fast_valid != 0) { *sequence_fast_valid = 0; }
@@ -6576,8 +6578,7 @@ static int parse_row_single_pass(
             prior_rows, prior_count, glossary_witness, glossary_lookback, key_escape_mask,
             score_token_end, sequence_token_end,
             score_fast_value, score_fast_valid, sequence_fast_value, sequence_fast_valid,
-            pre_out, pre_out_cursor, pre_out_capacity, out_pre_gloss_off, out_pre_gloss_len,
-            prev_row_expr_relative
+            pre_out, pre_out_cursor, pre_out_capacity, out_pre_gloss_off, out_pre_gloss_len
         );
     }
     if (row_start >= len || src[row_start] != '[') { return 0; }
@@ -6609,7 +6610,7 @@ static int parse_row_single_pass(
             if (field_index == 6u && sequence_token_end != 0) { *sequence_token_end = value_end; }
         } else if (field_index == 5u) {
             if (validate_glossary_types && src[i] != '[') { return 0; }
-            uint32_t* media_hint = media_hints ? &out_meta->glossary_may_contain_media : 0;
+            uint32_t* media_hint = (media_hints & 1) ? &out_meta->glossary_may_contain_media : 0;
             if (
                 !(glossary_witness != 0 && reuse_validated_glossary(
                     src, len, i, prior_rows, prior_count, out_meta, &value_end, glossary_witness, glossary_lookback
@@ -11750,7 +11751,7 @@ static int32_t parse_contiguous_term_bank(uint32_t json_ptr, uint32_t json_len, 
             }
         }
         uint32_t row_end = 0u;
-        if (!parse_row_single_pass(src, json_len, i, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u, 0, 0, 0)) {
+        if (!parse_row_single_pass(src, json_len, i, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u, 0, 0)) {
             return -1;
         }
         ++row_count;
@@ -11788,7 +11789,7 @@ static int32_t parse_term_bank_impl(
     while (status > 0) {
         if (row_count >= out_capacity && !grow_term_row_buffer(out_ptr, out_capacity, &out_capacity)) { return -2; }
         uint32_t row_end = 0u;
-        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u, 0, 0, 0)) {
+        if (!parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints, &row_end, 0, 0u, 0, 0u, validate_glossary_types, 0, 0, 0, 0, 0, 0, 0, 0, 0u, 0u, 0, 0)) {
             return -1;
         }
         ++row_count;
@@ -14876,12 +14877,11 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         int sequence_fast_valid = 0;
         uint32_t pre_gloss_off = 0u;
         uint32_t pre_gloss_len = 0u;
-        const int parsed = parse_row_single_pass(src, source.end, source.position, &rows[row_count], media_hints != 0u, &row_end,
+        const int parsed = parse_row_single_pass(src, source.end, source.position, &rows[row_count], (media_hints != 0u ? 1 : 0) | (prev_row_expr_relative ? 2 : 0), &row_end,
                 rows, row_count, glossary_lookback > 0u ? &glossary_witness : 0, glossary_lookback,
                 validate_glossary_types != 0u, &key_escape_mask, &score_token_end, &sequence_token_end,
                 &score_fast_value, &score_fast_valid, &sequence_fast_value, &sequence_fast_valid,
-                validate_glossary_types != 0u ? out : 0, cursor, out_capacity, &pre_gloss_off, &pre_gloss_len,
-                prev_row_expr_relative);
+                validate_glossary_types != 0u ? out : 0, cursor, out_capacity, &pre_gloss_off, &pre_gloss_len);
         if (!parsed) { return -1; }
         if (parsed == FORMAT3_REUSED_TAIL) {
             score_fast_value = scores[row_count - 1u];
@@ -15066,6 +15066,8 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                     }
                 }
             }
+            const int pre_gloss_expr_rel = (pre_gloss_len & 0x80000000u) != 0u;
+            pre_gloss_len &= 0x7fffffffu;
             if (reused_gloss_len == 0u && pre_gloss_len > 0u) {
                 reused_gloss_off = pre_gloss_off;
                 reused_gloss_len = pre_gloss_len;
@@ -15123,7 +15125,9 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                     *dst++ = 0u;
                 }
                 cursor = start + header_actual + reused_gloss_len;
-                gloss_marker = out[start + header_actual];
+                if (__builtin_expect(pre_gloss_expr_rel, 0)) {
+                    gloss_marker = out[start + header_actual];
+                }
                 hash_content_xxh32_pair(out + start, cursor - start, FNV1A_OFFSET, MIX_OFFSET, &hash1, &hash2);
                 if ((hash1 | hash2) == 0u) { hash1 = 1u; }
             } else {
@@ -15152,9 +15156,13 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                 }
             }
             const uint32_t length = cursor - start;
-            prev_row_expr_relative = is_expr_relative_marker(gloss_marker);
-            bank_has_expr_relative |= prev_row_expr_relative;
-            if (gloss_marker == 0x0Cu && length < 64u) {
+            if (__builtin_expect(gloss_marker != 0u, 0)) {
+                prev_row_expr_relative = is_expr_relative_marker(gloss_marker);
+                bank_has_expr_relative |= prev_row_expr_relative;
+            } else if (__builtin_expect(prev_row_expr_relative, 0)) {
+                prev_row_expr_relative = 0;
+            }
+            if (__builtin_expect(gloss_marker == 0x0Cu && length < 64u, 0)) {
                 /* Keep short headword-relative inflection rows monotonic so
                  * MRF5 stays ~40 B instead of paying random-access dedup refs. */
                 if (unique_count == 0xffffffffu) { return -3; }
@@ -15245,8 +15253,9 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
         // One byte-identical tail is enough to try another adjacent variant.
         // For other content matches keep the longer admission streak. A miss
         // leaves the cursor untouched for the ordinary parser.
-        if (!prev_row_expr_relative && validate_glossary_types && validated_glossary_reuse_enabled &&
+        if (validate_glossary_types && validated_glossary_reuse_enabled &&
             (parsed == FORMAT3_REUSED_TAIL || recent_content_match_streak >= VALIDATED_GLOSSARY_REUSE_ADMISSION_MATCHES) &&
+            !prev_row_expr_relative &&
             metas_capacity <= 0x7ffffu && (experiment_mask & EXPERIMENT_GLOBAL_EXACT_CONTENT_REUSE) == 0u &&
             parsed_row->glossary_length >= VALIDATED_GLOSSARY_REUSE_MIN_PREVIOUS_BYTES) {
             while (status > 0 && row_count < metas_capacity) {
