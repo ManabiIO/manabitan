@@ -11592,7 +11592,10 @@ static int encode_term_content_token_binary_row(
             const uint8_t* const glossary_src = src + row->glossary_start;
             const uint8_t* row_expr_ptr = 0;
             uint32_t row_expr_len = 0u;
-            extract_unescaped_expression_slice(src, row, &row_expr_ptr, &row_expr_len);
+            if (glossary_len >= 10u && glossary_src[0] == '[' &&
+                (glossary_src[1] == '{' || glossary_src[1] == '[' || is_ws(glossary_src[1]))) {
+                extract_unescaped_expression_slice(src, row, &row_expr_ptr, &row_expr_len);
+            }
             uint32_t encoded_glossary_len = 0u;
             if (glossary_len >= 64u && glossary_src[0] == '[') {
                 if (glossary_src[1] == '{') {
@@ -14492,7 +14495,11 @@ int32_t encode_term_content_token_binary_dedup(
             if (!grow_content_buffer(out_ptr, out_capacity, &out_capacity)) { return -2; }
         }
         const uint32_t length = cursor - start;
-        const uint8_t gloss_marker = mbr6_gloss_marker(out, start, length);
+        const uint8_t gloss_marker = (
+            rows[row].glossary_length >= 10u &&
+            src[rows[row].glossary_start] == '[' &&
+            src[rows[row].glossary_start + 1u] == '['
+        ) ? mbr6_gloss_marker(out, start, length) : 0u;
         if (gloss_marker == 0x0Cu && length < 64u) {
             if (unique_count == 0xffffffffu) { return -3; }
             row_meta[row_offset + 0u] = start;
@@ -15071,6 +15078,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
             const uint32_t term_len_fast = cur_row->term_tags_length;
             const uint32_t header_assumed = 9u + rules_len_fast + def_len_fast;
             const uint32_t header_actual = 7u + rules_len_fast + def_len_fast + term_len_fast;
+            uint8_t gloss_marker = 0u;
             if (
                 reused_gloss_len > 0u &&
                 cur_row->glossary_length > 0u &&
@@ -15115,6 +15123,7 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                     *dst++ = 0u;
                 }
                 cursor = start + header_actual + reused_gloss_len;
+                gloss_marker = out[start + header_actual];
                 hash_content_xxh32_pair(out + start, cursor - start, FNV1A_OFFSET, MIX_OFFSET, &hash1, &hash2);
                 if ((hash1 | hash2) == 0u) { hash1 = 1u; }
             } else {
@@ -15134,9 +15143,15 @@ int32_t parse_and_encode_term_bank_token_binary_dedup(
                     cursor = start;
                     if (!grow_content_buffer(out_ptr, out_capacity, &out_capacity)) { return -2; }
                 }
+                if (
+                    cur_row->glossary_length >= 10u &&
+                    src[cur_row->glossary_start] == '[' &&
+                    (src[cur_row->glossary_start + 1u] == '{' || src[cur_row->glossary_start + 1u] == '[' || is_ws(src[cur_row->glossary_start + 1u]))
+                ) {
+                    gloss_marker = mbr6_gloss_marker(out, start, cursor - start);
+                }
             }
             const uint32_t length = cursor - start;
-            const uint8_t gloss_marker = mbr6_gloss_marker(out, start, length);
             prev_row_expr_relative = is_expr_relative_marker(gloss_marker);
             bank_has_expr_relative |= prev_row_expr_relative;
             if (gloss_marker == 0x0Cu && length < 64u) {
